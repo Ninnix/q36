@@ -1,4 +1,32 @@
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t) {
+    if (!e->ink || t->ndim < 2 || t->dim[1]%8) return false;
+    uint64_t width = t->dim[0], rows = t->dim[1];
+    switch (t->type) {
+    case Q36_TENSOR_F32:
+        return (width == 64 && rows%64 == 0) ||
+               (width == 4608 && rows == 64) || (width == 2304 && rows == 128);
+    case Q36_TENSOR_IQ4_NL:
+        return width == 1152;
+    case Q36_TENSOR_Q4_K:
+    case Q36_TENSOR_Q5_K:
+    case Q36_TENSOR_Q6_K:
+    case Q36_TENSOR_IQ4_XS:
+        return e->ink->exact_k && t != e->ink->output;
+    case Q36_TENSOR_Q8_0:
+    case Q36_TENSOR_NVFP4:
+    case Q36_TENSOR_IQ3_XXS:
+    case Q36_TENSOR_IQ2_S:
+    case Q36_TENSOR_IQ2_XS:
+    case Q36_TENSOR_IQ2_XXS:
+    case Q36_TENSOR_IQ1_S:
+    case Q36_TENSOR_IQ3_S:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* The 24 weight sets are resident once. Repeated layers have separate device
  * history and KV. Expert routing and causal state stay on the device across a batch. */
 enum {
@@ -25,11 +53,12 @@ static unsigned ink_vk_tiles(unsigned nt) {
     return 8*nt<nt+112 ? 8*nt : nt+112;
 }
 
-static uint64_t ink_vk_act_words(unsigned nt) {
+static uint64_t ink_vk_act_words(unsigned nt,bool iq1) {
     uint64_t words=(uint64_t)nt*ink_vk_layout[IV_ACT].words;
     // A tile holds eight scales and eight half-precision rows per block.
-    // NVFP4 has the smallest blocks, so it bounds the gate and down layouts.
-    uint64_t packed=(uint64_t)ink_vk_tiles(nt)*(INK_D/32)*136;
+    // IQ1_S tiles also carry the Q8_K block sums used by the offset.
+    unsigned span=iq1 && nt>=256 ? INK_D/256*1160 : INK_D/32*136;
+    uint64_t packed=(uint64_t)ink_vk_tiles(nt)*span;
     return nt>=4 && packed>words ? packed : words;
 }
 
@@ -48,7 +77,7 @@ static uint64_t ink_vk_score_words(unsigned nt,unsigned context,unsigned fmt) {
     return (INK_H/INK_KH)*keys;
 }
 static uint64_t ink_vk_scratch_bytes(unsigned nt,unsigned context,unsigned fmt) {
-    uint64_t words=1+9*(nt+112)+ink_vk_act_words(nt)-(uint64_t)nt*ink_vk_layout[IV_ACT].words;
+    uint64_t words=1+9*(nt+112)+8ull*nt+ink_vk_act_words(nt,true)-(uint64_t)nt*ink_vk_layout[IV_ACT].words;
     for (unsigned i=0;i<IV_LOGITS;i++)
         if (!ink_vk_layout[i].owner) words+=(uint64_t)nt*ink_vk_layout[i].words;
     if (nt<12) words+=(12-nt)*4*INK_D;
@@ -62,7 +91,7 @@ typedef struct {
     q36_gpu_tensor *cached[3], *queries;
     q36_gpu_tensor *messages[12], *message_scale[12], *pair[3], *low[3];
     struct ink_dspark *draft;
-    bool verify, reuse, cached_k;
+    bool verify, reuse, cached_k, exact_k;
     uint64_t score_bytes;
 } ink_vk;
 
@@ -99,6 +128,7 @@ static void ink_vk_free(ink_vk *g) {
 static ink_vk *ink_vk_create(q36_engine *e,unsigned context) {
     ink_vk *g=xcalloc(1,sizeof(*g));
     g->model=&e->model;
+    g->exact_k=e->ink->exact_k;
     g->kv_format=e->cache_type_k+3*e->cache_type_v;
     g->kv_row_bytes=ink_kv_row_bytes(e->cache_type_k,e->cache_type_v);
     g->batch=ink_vk_batch(e->prefill_cap_override);
@@ -147,8 +177,8 @@ static bool ink_vk_resize_scratch(ink_vk *g, unsigned nt) {
         uint64_t words=(uint64_t)ink_vk_layout[i].words*nt;
         if (i==IV_MSG && nt<12) words=12*4*INK_D;
         if (i==IV_MSG_SCALE && words<12*64) words=12*64;
-        if (i==IV_ROUTE) words+=1+9*(nt+112);
-        if (i==IV_ACT) words=ink_vk_act_words(nt);
+        if (i==IV_ROUTE) words+=1+9*(nt+112)+(g->exact_k && q36_gpu_inkling_situ_i16() ? 8ull*nt : 0);
+        if (i==IV_ACT) words=ink_vk_act_words(nt,g->exact_k && q36_gpu_inkling_int16());
         if (!(buf[i]=q36_gpu_tensor_alloc_uninitialized(4*words))) goto fail;
     }
     for (unsigned i=0;i<IV_LOGITS;i++) {
@@ -256,6 +286,11 @@ static bool ink_vk_op(ink_vk *g,unsigned op,unsigned groups,q36_gpu_tensor *a,q3
     return q36_gpu_inkling_op(buf,p,g->kv_format);
 }
 
+static bool ink_vk_down_i16(const ink_vk *g,unsigned type) {
+    return g->exact_k && q36_gpu_inkling_int16() &&
+        (type==Q36_TENSOR_IQ4_NL || (type==Q36_TENSOR_Q2_0 && g->nt>=128));
+}
+
 static bool ink_vk_mul(ink_vk *g, const q36_tensor *t, unsigned mode, unsigned rows,
                       q36_gpu_tensor *x,q36_gpu_tensor *out,bool prepared) {
     unsigned width=t->dim[0], stride=t->bytes/(t->elements/width);
@@ -265,6 +300,8 @@ static bool ink_vk_mul(ink_vk *g, const q36_tensor *t, unsigned mode, unsigned r
     unsigned inputs=g->nt*(mode==2 ? 8 : 1);
     q36_gpu_tensor *w=q36_gpu_cached_tensor(g->model->map,g->model->size,t->abs_offset,t->bytes);
     if (!w) return false;
+    if (mode&16)
+        return q36_gpu_inkling_matvec(out,x,w,g->buf[IV_ROUTE],t->type,width,rows,stride,mode,g->nt,g->verify,g->exact_k);
     q36_gpu_tensor *input=x;
     if (prepared) x=g->buf[IV_QUANT];
     else if (ink_packed_k(t->type)) {
@@ -278,27 +315,33 @@ static bool ink_vk_mul(ink_vk *g, const q36_tensor *t, unsigned mode, unsigned r
         g->cached[1]=x;
         x=buf[0];
     }
-    if (g->verify && !mode && ((t->type>=12 && t->type<=14 && rows%4==0) ||
+    if (g->verify && !mode && ((t->type>=12 && t->type<=14 && rows%4==0 &&
+        !(g->exact_k && rows%8==0)) ||
         (t->type==Q36_TENSOR_Q8_0 && rows>=128 && rows%8==0)))
         return q36_gpu_inkling_verify_matmul(out,x,w,t->type,width,rows,g->nt);
     bool iq=t->type==Q36_TENSOR_IQ2_XXS || t->type==Q36_TENSOR_IQ2_XS ||
-            t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ2_S;
+            t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ2_S || t->type==Q36_TENSOR_IQ3_S;
     unsigned dense_tiles=(g->nt+7)/8;
-    bool k=t->type>=Q36_TENSOR_Q4_K && t->type<=Q36_TENSOR_Q6_K;
+    bool k=(t->type>=Q36_TENSOR_Q4_K && t->type<=Q36_TENSOR_Q6_K) || t->type==Q36_TENSOR_IQ4_XS;
     uint64_t pair_words=(uint64_t)dense_tiles*(k ? width/256*1096 : width/32*136);
     bool dense=!mode && (k || t->type==Q36_TENSOR_Q8_0) && pair_words<=(uint64_t)g->nt*INK_D;
-    bool routed=mode && (iq || t->type==Q36_TENSOR_NVFP4);
+    bool down_i16=mode==2 && width==INK_F && ink_vk_down_i16(g,t->type);
+    bool iq1_i16=g->exact_k && mode==1 && t->type==Q36_TENSOR_IQ1_S && width==INK_D &&
+                 g->nt>=256 && q36_gpu_inkling_int16();
+    bool routed=mode && (iq || t->type==Q36_TENSOR_NVFP4 || down_i16 || iq1_i16);
     if ((!g->verify || !mode) && g->nt>=4 && rows%32==0 && (dense || routed) && q36_gpu_inkling_packed()) {
         q36_gpu_tensor *pairs=g->buf[mode ? IV_ACT : IV_DENSE_PAIRS];
         unsigned tiles=mode ? ink_vk_tiles(g->nt) : dense_tiles;
-        unsigned pack=mode==1 && t->type==Q36_TENSOR_IQ3_XXS && width==INK_D && g->nt>=256 ? 35 : 26;
+        bool iq3=t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ3_S;
+        bool gate_i16=mode==1 && (iq3 || (g->exact_k && iq)) && width==INK_D && g->nt>=256;
+        unsigned pack=down_i16 || iq1_i16 || gate_i16 ? 35 : 26;
         if ((!dense || !g->reuse || g->cached[2]!=input || g->cached_k!=k) &&
-            !ink_vk_op(g,pack,width/32,pairs,x,g->buf[IV_ROUTE],NULL,NULL,NULL,width,k ? 2 : iq,mode,tiles,0)) return false;
+            !ink_vk_op(g,pack,width/32,pairs,x,g->buf[IV_ROUTE],NULL,NULL,NULL,width,k || iq1_i16 ? 2 : iq,mode,tiles,0)) return false;
         if (dense) { g->cached[2]=input; g->cached_k=k; }
         mode|=16;
         x=pairs;
     }
-    return q36_gpu_inkling_matvec(out,x,w,g->buf[IV_ROUTE],t->type,width,rows,stride,mode,g->nt,g->verify);
+    return q36_gpu_inkling_matvec(out,x,w,g->buf[IV_ROUTE],t->type,width,rows,stride,mode,g->nt,g->verify,g->exact_k);
 }
 
 static bool ink_vk_mm(ink_vk *g,const q36_tensor *t,unsigned mode,unsigned rows,
@@ -387,6 +430,8 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
     bool full=l->dynamic[0]!=NULL;
     unsigned hist=slot*(2*INK_K+2*INK_D), cap=ink_vk_ring(g,g->cap,full);
     unsigned window=full ? 0 : INK_WINDOW;
+    bool batch_kv=g->exact_k && !full && !g->verify && g->nt>=128 && q36_gpu_inkling_tiled(g->kv_format);
+    bool inline_kv=!full && (g->nt==1 || g->verify);
     g->reuse=true;
     memset(g->cached,0,sizeof(g->cached));
     bool projected=ink_vk_mm(g,l->q,0,INK_Q,v[IV_IN_Q],v[IV_Q]) &&
@@ -397,10 +442,15 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
         ink_vk_mm(g,l->v,0,INK_K,v[shared ? IV_IN_Q : IV_IN_V],v[IV_V]);
     g->reuse=false;
     if (!projected) return false;
-    if ((g->nt==1 || g->verify) && !full) {
-        if (!ink_vk_op(g,g->verify ? 39 : 29,2*INK_KH,kv,v[IV_K],g->history,ink_vk_weight(g,l->conv[0],4*INK_K),
-                ink_vk_weight(g,l->conv[1],4*INK_K),v[IV_V],pos,hist,cap,0,ink_bits(1/sqrtf(5)))) return false;
-    } else for (int j=0;j<2;j++) {
+    q36_gpu_tensor *conv_k=NULL,*conv_v=NULL;
+    if (inline_kv || batch_kv) {
+        conv_k=ink_vk_weight(g,l->conv[0],4*INK_K);
+        conv_v=ink_vk_weight(g,l->conv[1],4*INK_K);
+    }
+    if (inline_kv) {
+        if (!ink_vk_op(g,g->verify ? 39 : 29,2*INK_KH,kv,v[IV_K],g->history,conv_k,conv_v,
+                v[IV_V],pos,hist,cap,0,ink_bits(1/sqrtf(5)))) return false;
+    } else if (!batch_kv) for (int j=0;j<2;j++) {
         q36_gpu_tensor *dyn=full ? v[IV_DYNAMIC] : NULL;
         if (full && !ink_vk_mm(g,l->dynamic[j],0,32,v[IV_IN_K+j],dyn)) return false;
         if (g->nt==1 || g->verify) {
@@ -411,11 +461,12 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
     if (!ink_vk_op(g,4,2*INK_H,v[IV_Q],ink_vk_weight(g,l->clip_q,INK_Q),v[IV_REL],
             ink_vk_weight(g,l->clip_rel,INK_H*INK_REL),v[IV_GATE],NULL,0,0,0,0,full ? pos+1 : 0)) return false;
     unsigned nt=g->nt;
+    q36_gpu_tensor *bias=ink_vk_weight(g,l->bias_rel,INK_WINDOW*INK_REL);
     bool fused=full && nt==1 && !g->verify && pos>=49152 && q36_gpu_inkling_flash_supported(g->kv_format);
     if (fused) {
         unsigned spans=pos/512+1;
         if (!ink_vk_op(g,42,INK_KH*spans,g->scores,v[IV_Q],v[IV_REL],kv,
-                       ink_vk_weight(g,l->bias_rel,INK_WINDOW*INK_REL),v[IV_SINK],pos,spans,0,0,0) ||
+                       bias,v[IV_SINK],pos,spans,0,0,0) ||
             !ink_vk_op(g,43,INK_H,v[IV_CONTEXT],g->scores,NULL,v[IV_GATE],NULL,NULL,pos,spans,0,0,0))
             return false;
     }
@@ -426,20 +477,28 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
         unsigned queries=nt==1 ? 1 : full && pos+j>=INK_WINDOW ? 16 : 8;
         bool packed_values=nt>1 && q36_gpu_inkling_tiled(g->kv_format);
         bool tiled=nt>1 && full && pos+j>=4096 && q36_gpu_inkling_tiled(g->kv_format);
+        bool bulk_values=packed_values && g->exact_k && !g->verify;
         unsigned heads=tiled ? ink_vk_head_tile(g->nt,end) : INK_KH;
-        bool ok=nt==1 || g->verify || ink_vk_op(g,5,2*INK_KH,kv,v[IV_K],v[IV_V],NULL,NULL,NULL,pos+j,0,cap,0,j);
+        bool ok=nt==1 || g->verify;
+        if (batch_kv) {
+            unsigned slice=(j+1)|((j+g->nt==nt) ? 0x80000000u : 0);
+            ok=ink_vk_op(g,29,2*INK_KH,kv,v[IV_K],g->history,conv_k,conv_v,
+                v[IV_V],pos,hist,cap,slice,ink_bits(1/sqrtf(5)));
+        } else if (!ok) {
+            ok=ink_vk_op(g,5,2*INK_KH,kv,v[IV_K],v[IV_V],NULL,NULL,NULL,pos+j,0,cap,bulk_values,j);
+        }
         for (unsigned first=0;ok && first<INK_KH;first+=heads) {
             unsigned k=tiled ? 3*heads : window;
             bool paired=full && nt==1 && end>=1024 && q36_gpu_inkling_tiled(g->kv_format);
             unsigned score=tiled ? 31 : paired ? 34 : queries==1 ? 25 : queries==16 ? 30 : 6;
             ok=ink_vk_op(g,score,heads*(paired ? (end+31)/32 : (end+queries+14)/16),g->scores,v[IV_Q],v[IV_REL],kv,
-                    ink_vk_weight(g,l->bias_rel,INK_WINDOW*INK_REL),v[IV_SINK],pos+j,k,cap,
+                    bias,v[IV_SINK],pos+j,k,cap,
                     tiled ? first : ink_bits(1/sqrtf(INK_HD)),j) &&
                ink_vk_op(g,tiled ? 32 : 7,3*heads,g->scores,NULL,tiled ? v[IV_SINK] : NULL,
-                    NULL,NULL,NULL,pos+j,k,cap,first,j) &&
+                    NULL,NULL,NULL,pos+j,k,cap,tiled ? first : bulk_values,j) &&
                ink_vk_op(g,tiled ? 33 : nt==1 ? 24 : 8,tiled ? heads*4 : INK_K/(packed_values ? 32 : 8),
                     v[IV_CONTEXT],g->scores,kv,v[IV_GATE],NULL,tiled ? v[IV_SINK] : NULL,
-                    pos+j,k,cap,tiled ? first : packed_values,j);
+                    pos+j,k,cap,tiled ? first : (unsigned)(packed_values+bulk_values),j);
         }
         g->nt=nt;
         if (!ok) return false;
@@ -451,14 +510,16 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
 static bool ink_vk_moe(ink_vk *g, const ink_layer *l, unsigned slot, unsigned pos,
                        q36_gpu_tensor *out, bool separate) {
     q36_gpu_tensor **v=g->buf;
-    bool packed=l->down->type==Q36_TENSOR_NVFP4 || l->down->type==Q36_TENSOR_IQ4_NL || l->down->type==Q36_TENSOR_Q8_0;
+    bool packed=l->down->type==Q36_TENSOR_NVFP4 || l->down->type==Q36_TENSOR_IQ4_NL ||
+                l->down->type==Q36_TENSOR_Q8_0 || l->down->type==Q36_TENSOR_Q2_0;
+    bool situ_i16=g->nt>=4 && !g->verify && ink_vk_down_i16(g,l->down->type) && q36_gpu_inkling_situ_i16();
     if (!ink_vk_mm(g,l->router,0,128,v[IV_IN_Q],v[IV_ROUTER]) ||
         !ink_vk_op(g,14,1,v[IV_ROUTE],v[IV_ROUTER],ink_vk_weight(g,l->bias,128),NULL,NULL,NULL,0,0,0,0,0) ||
-        (g->nt>=4 && !g->verify && !ink_vk_op(g,17,1,v[IV_ROUTE],NULL,NULL,NULL,NULL,NULL,0,0,0,0,0)) ||
+        (g->nt>=4 && !g->verify && !ink_vk_op(g,17,1,v[IV_ROUTE],NULL,NULL,NULL,NULL,NULL,0,0,0,0,situ_i16)) ||
         !ink_vk_mm(g,l->gate_up,1,2*INK_F,v[IV_IN_Q],v[IV_GU]) ||
-        !ink_vk_op(g,10,8*INK_F/128,v[packed ? IV_QUANT : IV_ACT],v[IV_GU],v[IV_ROUTE],ink_vk_weight(g,l->gate_scale,128),
-                   NULL,NULL,INK_F,l->gate_scale!=NULL,0,packed,0) ||
-        !ink_vk_mul(g,l->down,2,INK_D,v[IV_ACT],v[IV_GU],packed)) return false;
+        !ink_vk_op(g,10,8*INK_F/128,v[packed && !situ_i16 ? IV_QUANT : IV_ACT],v[IV_GU],v[IV_ROUTE],ink_vk_weight(g,l->gate_scale,128),
+                   NULL,NULL,INK_F,l->gate_scale!=NULL,0,packed,situ_i16) ||
+        !ink_vk_mul(g,l->down,2 | (situ_i16 ? 16 : 0),INK_D,v[IV_ACT],v[IV_GU],packed)) return false;
     unsigned hist=slot*(2*INK_K+2*INK_D)+2*INK_K+INK_D;
     return ink_vk_op(g,g->nt==1 ? 20 : g->verify ? 41 : 11,g->nt==1 ? INK_D/128 : INK_D,
         out,v[IV_GU],v[IV_ROUTE],ink_vk_weight(g,l->down_scale,128),g->history,

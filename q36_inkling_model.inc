@@ -17,6 +17,7 @@ typedef struct ink_weights {
     ink_layer layer[INK_LAYERS];
     const q36_tensor *embd, *output;
     const float *embd_norm, *output_norm, *output_query;
+    bool exact_k;
 } ink_weights;
 
 static void ink_config(const q36_model *m) {
@@ -67,7 +68,8 @@ static void ink_config(const q36_model *m) {
 static bool ink_packed_k(uint32_t type) {
     return type == Q36_TENSOR_Q4_K || type == Q36_TENSOR_Q5_K || type == Q36_TENSOR_Q6_K ||
            type == Q36_TENSOR_IQ2_XXS || type == Q36_TENSOR_IQ2_XS ||
-           type == Q36_TENSOR_IQ3_XXS || type == Q36_TENSOR_IQ2_S;
+           type == Q36_TENSOR_IQ3_XXS || type == Q36_TENSOR_IQ2_S ||
+           type == Q36_TENSOR_IQ1_S || type == Q36_TENSOR_IQ3_S || type == Q36_TENSOR_IQ4_XS;
 }
 
 static const q36_tensor *ink_tensor(const q36_model *m, int il, const char *suffix,
@@ -79,7 +81,8 @@ static const q36_tensor *ink_tensor(const q36_model *m, int il, const char *suff
     const gguf_type_info *fmt = tensor_type(t->type);
     bool supported = ink_packed_k(t->type) || t->type == Q36_TENSOR_F32 ||
                      t->type == Q36_TENSOR_BF16 || t->type == Q36_TENSOR_Q8_0 ||
-                     t->type == Q36_TENSOR_IQ4_NL || t->type == Q36_TENSOR_NVFP4;
+                     t->type == Q36_TENSOR_IQ4_NL || t->type == Q36_TENSOR_NVFP4 ||
+                     t->type == Q36_TENSOR_Q2_0;
     if (!fmt || !supported || t->ndim != (z ? 3u : y ? 2u : 1u) || t->dim[0] != x ||
         (y && t->dim[1] != y) || (z && t->dim[2] != z) || x % fmt->block_elems ||
         (plain && t->type != Q36_TENSOR_F32)) {
@@ -108,6 +111,9 @@ static ink_weights *ink_bind(const q36_model *m) {
         l->out = MAT("attn_output",INK_Q,INK_D,0);
         l->rel = MAT("attn_rel",INK_D,INK_REL*INK_H,0);
         l->gate = MAT("attn_gate",INK_D,INK_Q,0);
+        w->exact_k |= l->q->type == Q36_TENSOR_IQ4_XS || l->k->type == Q36_TENSOR_IQ4_XS ||
+                      l->v->type == Q36_TENSOR_IQ4_XS || l->out->type == Q36_TENSOR_IQ4_XS ||
+                      l->gate->type == Q36_TENSOR_IQ4_XS || l->rel->type == Q36_TENSOR_IQ4_XS;
         l->sink = MAT("attn_sink_proj",INK_D,INK_H,0);
         l->clip_q = DATA("attn_q_clip.weight",INK_HD,INK_H);
         l->clip_rel = DATA("attn_rel_clip.weight",INK_REL,INK_H);

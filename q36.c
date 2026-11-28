@@ -2037,27 +2037,29 @@ bool q36_quant_dot_q8_0_type(uint32_t type, const void *weights,
     }
     if (type != Q36_TENSOR_IQ4_NL && type != Q36_TENSOR_Q2_0) return false;
     if (type == Q36_TENSOR_Q2_0 && n % 64) return false;
-    float sum = 0;
     uint32_t groups = type == Q36_TENSOR_Q2_0 ? 2 : 1;
+    float lanes[2][8] = {{0}};
     for (uint32_t b = 0; b < n / (32 * groups); b++, w += 18) {
         uint16_t h;
         memcpy(&h,w,2);
-        float dot = 0;
         for (uint32_t g = 0; g < groups; g++) {
             const q36_block_q8_0 *q = x + b * groups + g;
-            int acc = 0;
-            for (uint32_t j = 0; j < 32; j++) {
-                uint32_t i = g * 32 + j;
-                int v = type == Q36_TENSOR_IQ4_NL ?
-                    values[(w[2 + j % 16] >> (j < 16 ? 0 : 4)) & 15] :
-                    (int)((w[2 + i / 4] >> (2 * (i % 4))) & 3) - 1;
-                acc += v * q->qs[j];
+            float scale = q36_f16_to_f32(h) * q36_f16_to_f32(q->d);
+            for (uint32_t lane = 0; lane < 8; lane++) {
+                int dot = 0;
+                for (uint32_t k = 0; k < 4; k++) {
+                    uint32_t j = 4 * lane + k;
+                    int v = type == Q36_TENSOR_IQ4_NL ?
+                        values[(w[2 + j % 16] >> (j < 16 ? 0 : 4)) & 15] :
+                        (int)((w[2 + 8*g + lane] >> (2*k)) & 3) - 1;
+                    dot += v * q->qs[j];
+                }
+                lanes[b%2][lane] = fmaf(scale, (float)dot, lanes[b%2][lane]);
             }
-            dot += q36_f16_to_f32(q->d) * (float)acc;
         }
-        sum += q36_f16_to_f32(h) * dot;
     }
-    *out = sum;
+    for (uint32_t lane = 0; lane < 8; lane++) lanes[0][lane] += lanes[1][lane];
+    *out = q36_sum8(lanes[0]);
     return true;
 }
 
@@ -6088,26 +6090,7 @@ static void q36_streaming_lock_static_weights(q36_engine *e) {
 #endif
 
 #ifndef Q36_METAL
-static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t) {
-    if (!e->ink || t->ndim < 2 || t->dim[1]%8) return false;
-    uint64_t width = t->dim[0], rows = t->dim[1];
-    switch (t->type) {
-    case Q36_TENSOR_F32:
-        return (width == 64 && rows%64 == 0) ||
-               (width == 4608 && rows == 64) || (width == 2304 && rows == 128);
-    case Q36_TENSOR_IQ4_NL:
-        return width == 1152;
-    case Q36_TENSOR_Q8_0:
-    case Q36_TENSOR_NVFP4:
-    case Q36_TENSOR_IQ3_XXS:
-    case Q36_TENSOR_IQ2_S:
-    case Q36_TENSOR_IQ2_XS:
-    case Q36_TENSOR_IQ2_XXS:
-        return true;
-    default:
-        return false;
-    }
-}
+static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t);
 #endif
 
 static bool q36_vulkan_set_model_spans(const q36_engine *e) {

@@ -74,7 +74,7 @@ VULKAN_SHADERS := \
 	vulkan/stream_bf16_split.spv \
 	vulkan/inkling_ops.spv vulkan/inkling_dspark.spv vulkan/inkling_q8_verify.spv vulkan/inkling_matvec.spv vulkan/inkling_matvec_dot.spv vulkan/inkling_tile.spv \
 	vulkan/inkling_matvec_fma.spv vulkan/inkling_matvec_iq.spv vulkan/inkling_tile_fma.spv vulkan/inkling_tile_half.spv vulkan/inkling_ops_fma.spv \
-	vulkan/inkling_tile_min.spv vulkan/inkling_matvec_i16_tile.spv vulkan/inkling_expert_verify.spv \
+	vulkan/inkling_tile_min.spv vulkan/inkling_matvec_i16_tile.spv vulkan/inkling_situ_i16.spv vulkan/inkling_expert_verify.spv \
 	vulkan/stream_matvec.spv \
 	vulkan/qwen4_ops.spv \
 	vulkan/gdn_front.spv \
@@ -887,6 +887,8 @@ vulkan/inkling_ops.spv: vulkan/reference_math.glsl
 # Older SPIR-V tools can use the equivalent multiply-add shader.
 vulkan/inkling_ops_fma.spv: vulkan/inkling_ops.comp vulkan/expf.glsl vulkan/reference_math.glsl vulkan/inkling_ops.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_FMA=1 -o $@ $< || cp vulkan/inkling_ops.spv $@
+vulkan/inkling_situ_i16.spv: vulkan/inkling_ops.comp vulkan/expf.glsl vulkan/reference_math.glsl vulkan/inkling_ops_fma.spv
+	$(GLSLC) -O --target-env=vulkan1.1 -DINK_FMA=1 -DINK_SITU_I16=1 -o $@ $< || cp vulkan/inkling_ops_fma.spv $@
 vulkan/inkling_matvec_fma.spv: vulkan/inkling_matvec.comp vulkan/inkling_matvec_dot.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_FMA=1 -o $@ $< || cp vulkan/inkling_matvec_dot.spv $@
 vulkan/inkling_matvec_iq.spv: vulkan/inkling_matvec.comp vulkan/inkling_matvec_dot.spv

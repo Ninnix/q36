@@ -22,9 +22,10 @@
 enum {
     Q36_VK_QK8_0 = 32,
     Q36_VK_INK_OPS = 44,
+    Q36_VK_INK_MAT_TYPES = 43,
     Q36_VK_INK_Q8_Q4 = 7,
     Q36_VK_INK_KEY_INTERLEAVED = 64*9,
-    Q36_VK_INK_NV_TILE = 64*8192,
+    Q36_VK_INK_ALT_WEIGHT = 64*8192,
     Q36_VK_TENSOR_F32     = 0,
     Q36_VK_TENSOR_F16     = 1,
     Q36_VK_TENSOR_Q8_0    = 8,
@@ -302,8 +303,12 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
-    q36_vk_kernel inkling_ops[9][Q36_VK_INK_OPS], inkling_matvec[42][5], inkling_tile[42][5];
-    q36_vk_kernel inkling_iq2_tile, inkling_iq3_tile_i16, inkling_nv_tile, inkling_min_tile[2][5];
+    q36_vk_kernel inkling_ops[9][Q36_VK_INK_OPS];
+    q36_vk_kernel inkling_matvec[Q36_VK_INK_MAT_TYPES][5], inkling_tile[Q36_VK_INK_MAT_TYPES][5];
+    q36_vk_kernel inkling_float_tile[3][5];
+    q36_vk_kernel inkling_k_matvec[4][5], inkling_k_tile[4][5];
+    q36_vk_kernel inkling_iq2_tile, inkling_iq_tile_i16[7], inkling_down_i16[2], inkling_nv_tile, inkling_min_tile[2][5];
+    q36_vk_kernel inkling_situ_i16;
     q36_vk_kernel inkling_expert_verify[3];
     q36_vk_kernel moe_matvec_fast;
     q36_vk_kernel dense_iq3_xxs_decode;
@@ -801,7 +806,7 @@ static const char *q36_vk_prof_matmul_shape(uint32_t type, uint32_t n_tok,
                        type == Q36_VK_TENSOR_IQ2_XS ? "iq2_xs" :
                        type == Q36_VK_TENSOR_IQ2_S ? "iq2_s" :
                        type == Q36_VK_TENSOR_IQ1_S ? "iq1_s" :
-                       type == Q36_VK_TENSOR_IQ4_NL ? "iq4_nl" :
+                       type == Q36_VK_TENSOR_IQ4_NL ? "iq4_nl" : type == 42 ? "q2_0" :
                        type == Q36_VK_TENSOR_IQ4_XS ? "iq4_xs" :
                        type == Q36_VK_TENSOR_Q2_K ? "q2k" :
                        type == Q36_VK_TENSOR_Q3_K ? "q3k" :
@@ -2332,11 +2337,17 @@ static unsigned q36_vk_ink_block_bytes(unsigned type) {
     switch (type) {
     case 0: return 256;
     case 8: return 34;
+    case 12: return 144;
+    case 13: return 176;
+    case 14: return 210;
     case 16: return 66;
     case 17: return 74;
     case 18: return 98;
+    case 19: return 50;
     case 20: return 18;
+    case 21: return 110;
     case 22: return 82;
+    case 23: return 136;
     case 40: return 36;
     default: return 0;
     }
@@ -2349,6 +2360,23 @@ static uint32_t q36_vk_ink_nibbles(uint32_t v) {
 
 static void q36_vk_ink_pack_iq(uint32_t *dst,const uint8_t *w,unsigned r,unsigned type,unsigned bytes) {
     memcpy((uint8_t *)(dst+2*bytes-4)+2*r,w,2);
+    if (type==19 || type==21) {
+        for (unsigned g=0;g<8;g++) {
+            if (type==19) {
+                uint32_t *q=dst+12*g;
+                q[r]=q36_vk_read32(w+2+4*g);
+                memcpy((uint8_t *)(q+8)+2*r,w+34+2*g,2);
+            } else {
+                uint32_t *q=dst+27*g;
+                memcpy(q+2*r,w+2+8*g,8);
+                q[16+r]=q36_vk_read32(w+74+4*g);
+                ((uint8_t *)(q+24))[r]=w[66+g];
+                uint32_t sc=((w[106+g/2]>>(4*(g%2)))&15u)<<(4*r);
+                q[26]=r ? q[26]|sc : sc;
+            }
+        }
+        return;
+    }
     /* Pack the eight groups of a lane together. A decode wave reads one
      * plane at a time and exchanges the shared sign and scale words. */
     if (type==18 || type==22) {
@@ -2408,23 +2436,6 @@ static void q36_vk_ink_pack_rows(void *arg, uint64_t first, uint64_t end) {
         }
         return;
     }
-    if (p->type==20) {
-        /* Adjacent lanes read consecutive blocks of one row. Each plane
-         * contains four low and four high nibbles in dot-product order. */
-        unsigned n=p->blocks;
-        for (uint64_t row=first;row<end;row++) {
-            uint32_t *dst=p->dst+row*(18*n/4);
-            const uint8_t *src=p->src+row*18*n;
-            for (unsigned b=0;b<n;b++,src+=18) {
-                memcpy((uint8_t *)(dst+4*n)+2*b,src,2);
-                for (unsigned j=0;j<4;j++) {
-                    uint32_t v=q36_vk_read32(src+2+4*j);
-                    dst[j*n+b]=q36_vk_ink_nibbles(v)|(q36_vk_ink_nibbles(v>>4)<<16);
-                }
-            }
-        }
-        return;
-    }
     unsigned bytes=q36_vk_ink_block_bytes(p->type), words=2*bytes;
     for (uint64_t tile=first;tile<end;tile++) {
         const uint8_t *src=p->src+tile*8*p->blocks*bytes;
@@ -2435,6 +2446,17 @@ static void q36_vk_ink_pack_rows(void *arg, uint64_t first, uint64_t end) {
                 if (p->type==8) {
                     memcpy(dst+8*r,w+2,32);
                     memcpy((uint8_t *)(dst+64)+2*r,w,2);
+                } else if ((p->type>=12 && p->type<=14) || p->type==23) {
+                    /* Keep each code plane aligned, including the Q6_K tail. */
+                    unsigned n=bytes/4;
+                    for (unsigned j=0;j<n;j++) dst[8*j+r]=q36_vk_read32(w+4*j);
+                    if (p->type==14) memcpy((uint8_t *)(dst+8*n)+2*r,w+4*n,2);
+                } else if (p->type==20) {
+                    for (unsigned j=0;j<4;j++) {
+                        uint32_t v=q36_vk_read32(w+2+4*j);
+                        dst[4*r+j]=q36_vk_ink_nibbles(v)|(q36_vk_ink_nibbles(v>>4)<<16);
+                    }
+                    memcpy((uint8_t *)(dst+32)+2*r,w,2);
                 } else if (p->type==40) {
                     dst[64+r]=q36_vk_read32(w);
                     for (unsigned j=0;j<8;j++) {
@@ -2475,7 +2497,7 @@ static q36_gpu_tensor *q36_vk_weight_load_unlocked(const void *source,uint64_t b
         if (blocks && (type!=0 || blocks==1 || compact)) {
             unsigned row_bytes=blocks*q36_vk_ink_block_bytes(type);
             q36_vk_ink_pack p={(uint32_t *)(root->data+offset),source,blocks,type,compact};
-            q36_gpu_parallel_for_rows(bytes/((type==0 ? (blocks==1 ? 64 : 1) : type==20 ? 1 : 8)*row_bytes),8,q36_vk_ink_pack_rows,&p);
+            q36_gpu_parallel_for_rows(bytes/((type==0 ? (blocks==1 ? 64 : 1) : 8)*row_bytes),8,q36_vk_ink_pack_rows,&p);
         } else if (q36_vk_weight_copy_parallel) {
             q36_vk_weight_copy_ctx c = { root->data + offset, source, bytes };
             q36_gpu_parallel_for_rows((bytes + ((1u << 20) - 1)) >> 20, 8, q36_vk_weight_copy_rows, &c);
@@ -2502,6 +2524,8 @@ static q36_gpu_tensor *q36_vk_weight_get_unlocked(const void *source,uint64_t by
 }
 
 int q36_gpu_inkling_packed(void) { return q36_vk.have_int_dot; }
+bool q36_gpu_inkling_int16(void) { return q36_vk.inkling_down_i16[0].path!=NULL; }
+bool q36_gpu_inkling_situ_i16(void) { return q36_vk.inkling_situ_i16.path!=NULL; }
 int q36_gpu_inkling_tiled(unsigned kv_format) { return kv_format<9 && q36_vk.ink_tiled; }
 
 int q36_gpu_inkling_cache(const void *map,uint64_t size,uint64_t offset,uint64_t bytes,
@@ -3848,18 +3872,26 @@ int q36_gpu_init(void) {
     bool pair_experts=q36_vk.ink_tiled && q36_vk.subgroup_size==64 &&
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
         q36_vk_shader_has_capability(expert_verify,64);
-    for (unsigned i=0;i<42;i++) for (unsigned j=0;j<5;j++) {
+    bool wide_float_tile=q36_vk.ink_tiled && q36_vk_shader_has_capability("vulkan/inkling_tile_fma.spv",6030);
+    for (unsigned i=0;i<Q36_VK_INK_MAT_TYPES;i++) for (unsigned j=0;j<5;j++) {
         const unsigned widths[]={64,1152,2304,3072,4608};
         q36_vk.inkling_matvec[i][j]=Q36_VK_KERNEL(ink_fma ? "vulkan/inkling_matvec_fma.spv" : q36_vk.have_int_dot ?
             "vulkan/inkling_matvec_dot.spv" : "vulkan/inkling_matvec.spv",5,16,4);
         if (ink_fma && widths[j]==2304 && (i==16 || i==17 || i==18 || i==22))
             q36_vk.inkling_matvec[i][j].path="vulkan/inkling_matvec_iq.spv";
         q36_vk.inkling_matvec[i][j].tokens=i+64*widths[j];
+        if (ink_fma && q36_vk.bc250 && i==20 && widths[j]==1152)
+            q36_vk.inkling_matvec[i][j].tokens+=Q36_VK_INK_ALT_WEIGHT;
         q36_vk.inkling_tile[i][j]=Q36_VK_KERNEL(ink_fma ? "vulkan/inkling_tile_fma.spv" : "vulkan/inkling_tile.spv",5,16,4);
         /* The compact IQ3_XXS grid is faster over a full routed batch. */
         if (ink_fma && q36_vk.have_f16 && (i==16 || i==17 || i==22 || i==40))
             q36_vk.inkling_tile[i][j].path="vulkan/inkling_tile_half.spv";
         q36_vk.inkling_tile[i][j].tokens=i+64*widths[j];
+        if (wide_float_tile && (i==0 || i==30 || i==41)) {
+            q36_vk_kernel *k=&q36_vk.inkling_float_tile[i==0 ? 0 : i==30 ? 1 : 2][j];
+            *k=q36_vk.inkling_tile[i][j];
+            k->tokens+=Q36_VK_INK_ALT_WEIGHT;
+        }
         if (ink_fma && q36_vk.bc250 && q36_vk.have_f16 && i==22 && widths[j]==2304)
             q36_vk.inkling_iq2_tile=q36_vk.inkling_tile[i][j];
         if (pair_experts && (((i==18 || i==22) && widths[j]==2304) || (i==40 && widths[j]==1152))) {
@@ -3870,7 +3902,16 @@ int q36_gpu_init(void) {
         if (q36_vk.ink_tiled && q36_vk.have_f16 && i==40 && widths[j]==1152 &&
             q36_vk_shader_has_capability(q36_vk.inkling_tile[i][j].path,9)) {
             q36_vk.inkling_nv_tile=q36_vk.inkling_tile[i][j];
-            q36_vk.inkling_nv_tile.tokens+=Q36_VK_INK_NV_TILE;
+            q36_vk.inkling_nv_tile.tokens+=Q36_VK_INK_ALT_WEIGHT;
+        }
+        if (((i>=12 && i<=14) || i==23) && q36_vk.have_int_dot) {
+            unsigned ki=i==23 ? 3 : i-12;
+            q36_vk.inkling_k_matvec[ki][j]=q36_vk.inkling_matvec[i][j];
+            q36_vk.inkling_k_tile[ki][j]=q36_vk.inkling_tile[i][j];
+            q36_vk.inkling_k_matvec[ki][j].tokens+=Q36_VK_INK_ALT_WEIGHT;
+            q36_vk.inkling_k_tile[ki][j].tokens+=Q36_VK_INK_ALT_WEIGHT;
+            if (ink_fma && q36_vk.bc250 && i<=13)
+                q36_vk.inkling_k_tile[ki][j].path="vulkan/inkling_tile_min.spv";
         }
         if (ink_fma && q36_vk.bc250 && (i==12 || i==13)) {
             q36_vk.inkling_min_tile[i-12][j]=q36_vk.inkling_tile[i][j];
@@ -3879,8 +3920,18 @@ int q36_gpu_init(void) {
     }
     const char *iq3_tile_i16="vulkan/inkling_matvec_i16_tile.spv";
     if (q36_vk.ink_tiled && feat2.features.shaderInt16 && q36_vk_shader_has_capability(iq3_tile_i16,22)) {
-        q36_vk.inkling_iq3_tile_i16=q36_vk.inkling_tile[18][2];
-        q36_vk.inkling_iq3_tile_i16.path=iq3_tile_i16;
+        for (unsigned i=16;i<=22;i++) if (i!=20) {
+            q36_vk.inkling_iq_tile_i16[i-16]=q36_vk.inkling_tile[i][2];
+            q36_vk.inkling_iq_tile_i16[i-16].path=iq3_tile_i16;
+        }
+        q36_vk.inkling_down_i16[0]=q36_vk.inkling_tile[20][1];
+        q36_vk.inkling_down_i16[1]=q36_vk.inkling_tile[42][1];
+        for (unsigned i=0;i<2;i++) q36_vk.inkling_down_i16[i].path=iq3_tile_i16;
+        const char *situ="vulkan/inkling_situ_i16.spv";
+        if (q36_vk.have_storage16 && q36_vk_shader_has_capability(situ,4433)) {
+            q36_vk.inkling_situ_i16=q36_vk.inkling_ops[0][10];
+            q36_vk.inkling_situ_i16.path=situ;
+        }
     }
     q36_vk.ready = true;
     q36_vk_stream_profile_init();
@@ -4073,12 +4124,19 @@ void q36_gpu_cleanup(void) {
         q36_vk_kernel_destroy(&q36_vk.inkling_draft_vocab[type][n]);
     for (unsigned i=0;i<7;i++) q36_vk_kernel_destroy(&q36_vk.inkling_q8_verify[i]);
     q36_vk_kernel_destroy(&q36_vk.inkling_iq2_tile);
-    q36_vk_kernel_destroy(&q36_vk.inkling_iq3_tile_i16);
+    for (unsigned i=0;i<7;i++) q36_vk_kernel_destroy(&q36_vk.inkling_iq_tile_i16[i]);
+    for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.inkling_down_i16[i]);
+    q36_vk_kernel_destroy(&q36_vk.inkling_situ_i16);
     q36_vk_kernel_destroy(&q36_vk.inkling_nv_tile);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.inkling_expert_verify[i]);
     for (unsigned t=0;t<2;t++) for (unsigned i=0;i<5;i++) q36_vk_kernel_destroy(&q36_vk.inkling_min_tile[t][i]);
     for (unsigned fmt=0;fmt<9;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) q36_vk_kernel_destroy(&q36_vk.inkling_ops[fmt][i]);
-    for (unsigned i=0;i<42;i++) for (unsigned j=0;j<5;j++) {
+    for (unsigned i=0;i<3;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.inkling_float_tile[i][j]);
+    for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++) {
+        q36_vk_kernel_destroy(&q36_vk.inkling_k_matvec[i][j]);
+        q36_vk_kernel_destroy(&q36_vk.inkling_k_tile[i][j]);
+    }
+    for (unsigned i=0;i<Q36_VK_INK_MAT_TYPES;i++) for (unsigned j=0;j<5;j++) {
         q36_vk_kernel_destroy(&q36_vk.inkling_matvec[i][j]);
         q36_vk_kernel_destroy(&q36_vk.inkling_tile[i][j]);
     }
@@ -6711,7 +6769,7 @@ static q36_gpu_tensor *q36_vk_ink_tables_unlocked(void) {
     if (q36_vk.ink_tables) return q36_vk.ink_tables;
     const void *grids[]={q36_iq2xxs_grid,q36_iq2xs_grid,q36_iq3xxs_grid,q36_iq2s_grid};
     const unsigned words[]={512,1024,256,2048};
-    q36_gpu_tensor *t=q36_vk_tensor_alloc_kind_unlocked(4*(4352+7680+256+256+4096),true,false);
+    q36_gpu_tensor *t=q36_vk_tensor_alloc_kind_unlocked(4*(4352+7680+256+256+4096+256),true,false);
     if (!t) return NULL;
     uint32_t *dst=(uint32_t *)t->data;
     for (unsigned i=0;i<4;i++) {
@@ -6749,6 +6807,8 @@ static q36_gpu_tensor *q36_vk_ink_tables_unlocked(void) {
                    ((uint32_t)q36_quant_f32_to_f16(sign&2 ? -hi : hi)<<16);
         }
     }
+    for (unsigned i=0;i<256;i++)
+        *dst++=(uint16_t)iq4[i&15] | ((uint32_t)(uint16_t)iq4[i>>4]<<16);
     q36_vk.ink_tables=t;
     return t;
 }
@@ -7059,7 +7119,7 @@ q36_gpu_tensor *q36_gpu_cached_tensor(const void *map, uint64_t size,
 
 int q36_gpu_inkling_op(q36_gpu_tensor *const tensors[6], const uint32_t p[8], unsigned kv_format) {
     unsigned op=p[0];
-    if (op==35 && !q36_vk.inkling_iq3_tile_i16.path) op=26;
+    if (op==35 && !q36_gpu_inkling_int16()) op=26;
     if (op>=Q36_VK_INK_OPS || kv_format>=9) return 0;
     if (op>=31 && !q36_gpu_inkling_tiled(kv_format)) return 0;
     if (!(op>=31 || op==5 || op==6 || op==8 || op==21 || op==22 || op==24 || op==25 || op==29 || op==30))
@@ -7084,7 +7144,9 @@ int q36_gpu_inkling_op(q36_gpu_tensor *const tensors[6], const uint32_t p[8], un
     if (p[0]==6) z=(z+7)/8;
     if (op==30 || op==31) z=(z+15)/16;
     if (op==8 || op==33) z=(z+1)/2;
-    int ok=q36_vk_run_unlocked(names[op],&q36_vk.inkling_ops[kv_format][op],b,p,32,
+    bool situ_i16=op==10 && p[5];
+    q36_vk_kernel *kernel=situ_i16 ? &q36_vk.inkling_situ_i16 : &q36_vk.inkling_ops[kv_format][op];
+    int ok=q36_vk_run_unlocked(situ_i16 ? "ink_situ_i16" : names[op],kernel,b,p,32,
         groups<65535 ? groups : 65535,(groups+65534)/65535,z);
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
@@ -7159,32 +7221,44 @@ int q36_gpu_inkling_verify_matmul(q36_gpu_tensor *out,const q36_gpu_tensor *x,
 
 int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
         q36_gpu_tensor *weights, q36_gpu_tensor *routes, uint32_t type, uint32_t width,
-        uint32_t rows, uint32_t stride, uint32_t mode, uint32_t tokens, bool verify) {
-    if (type>=41) return 0;
+        uint32_t rows, uint32_t stride, uint32_t mode, uint32_t tokens, bool verify, bool exact_k) {
+    if (type>=Q36_VK_INK_MAT_TYPES || type==41) return 0;
     bool paired=(mode&16)!=0;
     mode&=15;
     uint32_t p[4]={width,rows,stride,mode};
     pthread_mutex_lock(&q36_vk_mu);
-    const q36_gpu_tensor *b[5]={weights,x,out,q36_vk_ink_tables_unlocked(),routes ? routes : x};
+    bool iq13=type==Q36_VK_TENSOR_IQ1_S || type==Q36_VK_TENSOR_IQ3_S;
+    q36_gpu_tensor *tables=iq13 ? q36_vk_iq_tables_unlocked() : q36_vk_ink_tables_unlocked();
+    const q36_gpu_tensor *b[5]={weights,x,out,tables,routes ? routes : x};
     const char *name=q36_vk_prof_matmul_shape(type,tokens,width,rows,"inkling_matvec",mode);
     bool serial=verify && (mode || ((type==0 || type==30) && width>=1024 && rows<=128));
+    bool k=type==12 || type==13 || type==14 || type==Q36_VK_TENSOR_IQ4_XS;
+    bool packed_k=exact_k && k && rows%8==0 && q36_vk.have_int_dot;
+    bool wide=rows%16==0 && (type==8 || type==20 || type==40 || type==16 || type==17 || type==18 || type==22 || iq13);
     bool tile=!serial && q36_vk.have_int_dot && tokens>=4 && rows%8==0 &&
-        (type==0 || type==30 || type==8 || (type==20 && width==1152) || type==40 || (type>=12 && type<=14) || type==16 || type==17 || type==18 || type==22);
+        (type==0 || type==30 || type==8 || (type==20 && width==1152 && wide) || type==40 || type==42 ||
+         k || type==16 || type==17 || type==18 || type==22 || (iq13 && wide));
     unsigned wi=width==64 ? 0 : width==1152 ? 1 : width==2304 ? 2 : width==3072 ? 3 : 4;
-    bool wide=rows%16==0 && (type==8 || type==40 || type==16 || type==17 || type==18 || type==22);
     bool dense_q8=paired && !mode && q36_vk.ink_tiled && type==8 && rows%32==0 &&
                   tokens>=256 && tokens%16==0;
     bool paired16=dense_q8 || (paired && rows%24==0 && (mode ? tokens>=128 : tokens%16==0));
     bool nv_tile=paired && mode==2 && type==40 && width==1152 && rows%48==0 &&
                  tokens>=256 && q36_vk.inkling_nv_tile.path;
-    bool iq3_i16=paired && mode==1 && type==18 && width==2304 && rows%32==0 &&
-                 tokens>=256 && q36_vk.inkling_iq3_tile_i16.path;
-    unsigned tile_rows=nv_tile ? 48 : iq3_i16 ? 32 : paired16 && !dense_q8 ? 24 : paired ? 32 : wide ? 16 : 8;
-    unsigned paths=paired16 && !mode ? 16 : wide || type==20 ? 8 : 4;
-    if (!mode && type>=12 && type<=14) {
+    bool iq_native=type==18 || type==21 || (exact_k && (type==16 || type==17 || type==19 || type==22));
+    bool iq_i16=paired && mode==1 && iq_native && width==2304 && rows%32==0 &&
+                 tokens>=256 && q36_gpu_inkling_int16();
+    bool down_i16=paired && mode==2 && (type==20 || type==42);
+    unsigned tile_rows=down_i16 || (iq_i16 && type==19) ? 16 : nv_tile ? 48 :
+                       iq_i16 ? 32 : paired16 && !dense_q8 ? 24 : paired ? 32 : wide ? 16 : 8;
+    unsigned paths=paired16 && !mode ? 16 : wide || type==20 || type==42 ? 8 : 4;
+    if (!mode && k) {
         paths=(paired ? tokens%16==0 : type==14) ? 16 : 8;
-        tile_rows=8;
+        tile_rows=type==14 && packed_k && paired && rows%16==0 ? 16 : 8;
     }
+    bool wide_float=exact_k && !verify && !mode && q36_vk.inkling_float_tile[0][wi].path && tokens>=128 &&
+        ((type==30 && width==2304 && rows==384) || (type==0 &&
+        ((width==64 && rows==2304) || (width==2304 && rows==128) || (width==4608 && rows==64))));
+    if (wide_float) paths=width==64 ? 8 : 16;
     unsigned groups=tokens;
     if (tile) {
         p[3]=mode+16*paired+32*paired16+64*dense_q8+(tokens<<8);
@@ -7193,8 +7267,11 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
         if (mode && paths==4) groups*=2;
     }
     bool narrow=type==0 || type==30;
-    unsigned nr=narrow && width>=1024 && rows<=128 ? 2 : 8;
-    if (!mode && tokens==1 && type>=12 && type<=14 && rows%4==0 && q36_vk.bc250 &&
+    unsigned nr=narrow && width>=1024 &&
+        (rows<=128 || (type==Q36_VK_TENSOR_BF16 && width==2304 && rows==384)) ? 2 : 8;
+    /* The IQ4_XS layout needs the same K-quant reduction in prefill and decode
+     * to keep subsequent activation quantizers on the same side of ties. */
+    if (!exact_k && !mode && tokens==1 && type>=12 && type<=14 && rows%4==0 && q36_vk.bc250 &&
         q36_vk.have_int_dot && q36_vk.have_f16) {
         struct { uint32_t width,rows,tokens,blocks,stride,type; float scale; } k={width,rows,1,width/256,stride,type,1};
         q36_vk_kernel *kernel=type==12 ? &q36_vk.dense_q4k_decode : type==13 ?
@@ -7205,10 +7282,15 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     }
     unsigned storage=type==0 && weights->bytes==(uint64_t)width*rows*2 ? 41 : type;
     q36_vk_kernel *kernel=tile ? &q36_vk.inkling_tile[storage][wi] : &q36_vk.inkling_matvec[storage][wi];
+    if (wide_float) kernel=&q36_vk.inkling_float_tile[storage==0 ? 0 : storage==30 ? 1 : 2][wi];
+    if (packed_k) {
+        unsigned ki=type==23 ? 3 : type-12;
+        kernel=tile ? &q36_vk.inkling_k_tile[ki][wi] : &q36_vk.inkling_k_matvec[ki][wi];
+    }
     if (tile && paired && tokens>=256) {
         if (type==22 && width==2304 && q36_vk.inkling_iq2_tile.path)
             kernel=&q36_vk.inkling_iq2_tile;
-        if ((type==12 || type==13) && q36_vk.inkling_min_tile[type-12][wi].path)
+        if (!packed_k && (type==12 || type==13) && q36_vk.inkling_min_tile[type-12][wi].path)
             kernel=&q36_vk.inkling_min_tile[type-12][wi];
     }
     if (nv_tile) kernel=&q36_vk.inkling_nv_tile;
@@ -7217,7 +7299,8 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
         q36_vk_kernel *expert=&q36_vk.inkling_expert_verify[type==18 ? 0 : type==22 ? 1 : 2];
         if (expert->path) kernel=expert;
     }
-    if (iq3_i16) kernel=&q36_vk.inkling_iq3_tile_i16;
+    if (iq_i16) kernel=&q36_vk.inkling_iq_tile_i16[type-16];
+    if (down_i16) kernel=&q36_vk.inkling_down_i16[type==42];
     int ok=b[3] && q36_vk_run_unlocked(name,kernel,
         b,p,sizeof(p),tile ? 8*groups : (rows+nr-1)/nr,tile ? (rows+8*tile_rows-1)/(8*tile_rows) : mode ? 8 : 1,tile ? 1 : groups);
     pthread_mutex_unlock(&q36_vk_mu);

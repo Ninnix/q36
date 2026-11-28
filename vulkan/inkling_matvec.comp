@@ -30,10 +30,11 @@ layout(binding=4) readonly buffer Routes { uint ids[]; };
 layout(constant_id=0) const uint KEY=64*2304;
 const uint FORMAT=KEY%64, TYPE=FORMAT==41 ? 0 : FORMAT, WIDTH=(KEY/64)%8192;
 const bool nv_tile=KEY>=64*8192 && TYPE==40;
+const bool packed_k=KEY>=64*8192;
 uint xbase, wbase;
 layout(push_constant) uniform Push { uint width, rows, stride, route; } p;
 shared float sums[64], mins[64];
-shared float iq4dots[TYPE==20 ? 8*(WIDTH/32) : 1], iq4scales[TYPE==20 ? 8*(WIDTH/32) : 1];
+shared uint iq4_lut[FORMAT==20 || FORMAT==23 ? 256 : 1];
 const int iq4[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
 const int fp4[16] = int[16](0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
 #ifndef INK_FMA
@@ -73,13 +74,6 @@ uint fp4_codes(uint row,uint lane,uint b,out float scale) {
     uvec2 bits=fp4_words(row,lane,b/2);
     scale=e4m3((bits.y>>((2*(b%2)+lane/4)*8))&255u);
     return bits.x>>((b%2)*16);
-}
-int iq4_weight(uint base,uint b,uint k) {
-    uint u=w[base+(k%4)*(WIDTH/32)+b]>>(16*(k/4));
-    return int(tables[4096+(u&255)]|(tables[4096+((u>>8)&255)]<<16));
-}
-float iq4_scale(uint base,uint b) {
-    return unpackHalf2x16(w[base+4*(WIDTH/32)+b/2]>>(16*(b%2))).x;
 }
 void packed_block(uint row,uint lane,uint b,out uint weight,out float scale) {
     uint tile=row/8,r=row%8;
@@ -216,41 +210,179 @@ float iq_row(uint row,uint lane) {
     return sum;
 }
 int bsum(uint xb,uint i) { return bitfieldExtract(int(x[xbase+xb+66+i/2]),int(16*(i%2)),16); }
-uint k_codes(uint t,uint off,uint g,uint lane) {
+const bool iq13=TYPE==19 || TYPE==21;
+const uint iq13_bytes=TYPE==19 ? 50 : 110;
+#ifdef INK_DOT
+uint iq1_control(uint base,uint row,uint group) {
+    return (w[base+12*group+8+(row%8)/2]>>(16*(row%2)))&65535u;
+}
+#endif
+int iq13_grid(uint row,uint b,uint g,uint lane,out int scale,out int shift) {
+#ifdef INK_DOT
+    uint r=row%8, base=wbase/4+(row/8*(WIDTH/256)+b)*2*iq13_bytes;
+#else
+    uint off=row*p.stride+b*iq13_bytes;
+#endif
+    shift=0;
+    if (TYPE==19) {
+        uint sub=lane/2;
+#ifdef INK_DOT
+        uint at=base+12*g;
+        uint hi=iq1_control(base,r,g), lo=(w[at+r]>>(8*sub))&255u;
+#else
+        uint hi=halfword(off+34+2*g), lo=byte_at(off+2+4*g+sub);
+#endif
+        uint entry=lo|(((hi>>(3*sub))&7u)<<8);
+        scale=int(2*((hi>>12)&7u)+1);
+        shift=(hi&0x8000u)!=0 ? -scale : scale;
+        return int(tables[3360+2*entry+lane%2]);
+    }
+#ifdef INK_DOT
+    uint at=base+27*g;
+    uint lo=(w[at+2*r+lane/4]>>(8*(lane%4)))&255u;
+    uint hi=w[at+24+r/4]>>(8*(r%4)), signs=w[at+16+r]>>(4*lane);
+    uint sc=(w[at+26]>>(4*r))&15u;
+#else
+    uint lo=byte_at(off+2+8*g+lane), hi=byte_at(off+66+g);
+    uint signs=byte_at(off+74+4*g+lane/2)>>(4*(lane%2));
+    uint sc=(byte_at(off+106+g/2)>>(4*(g%2)))&15u;
+#endif
+    scale=int(2*sc+1);
+    return signed_grid(tables[2592+(lo|((hi<<(8-lane))&256u))],signs);
+}
+float iq13_row(uint row,uint lane,out float offset) {
+    float sum=0;
+    offset=0;
+    for (uint b=0;b<WIDTH/256;b++) {
+        uint off=row*p.stride+b*iq13_bytes, xb=b*74;
+        int acc=0, delta=0;
+        [[unroll]] for (uint g=0;g<8;g++) {
+            int scale, shift;
+            int grid=iq13_grid(row,b,g,lane,scale,shift);
+            acc+=scale*dot4(grid,x[xbase+xb+2+8*g+lane]);
+            if (TYPE==19 && lane==0) delta+=shift*(bsum(xb,2*g)+bsum(xb,2*g+1));
+        }
+        float d=iq_scale(row,b,iq13_bytes,off)*uintBitsToFloat(x[xbase+xb]);
+        sum=ink_fma(d,float(acc),sum);
+        if (TYPE==19 && lane==0) offset=ink_fma(d,float(delta),offset);
+    }
+    return sum;
+}
+int q2_weight(uint off) {
+    uint c=byte_at(off), v=(c|(c<<12))&0x000f000fu;
+    v=(v|(v<<6))&0x03030303u;
+    return int((v+0x7f7f7f7fu)^0x80808080u);
+}
+uint iq4_codes(uint codes) {
+#ifdef INK_DOT
+    uint n=codes&0x0f0f0f0fu, pairs=(n|(n>>4))&0x00ff00ffu;
+#ifndef INK_TILE
+    if (TYPE==23 && packed_k) return iq4_lut[pairs&255u]|(iq4_lut[pairs>>16]<<16);
+#endif
+    return tables[4096+(pairs&255u)]|(tables[4096+(pairs>>16)]<<16);
+#else
+    uint weight=0;
+    [[unroll]] for (uint j=0;j<4;j++) weight|=(uint(iq4[(codes>>(8*j))&15u])&255u)<<(8*j);
+    return weight;
+#endif
+}
+const uint down_groups=TYPE==42 ? 2 : 1, down_blocks=WIDTH/(32*down_groups);
+uint iq4_nl_codes(uint row,uint b,uint lane,out float scale) {
+    uint r=row%8, base=wbase/4+(row/8*(WIDTH/32)+b)*36;
+    scale=unpackHalf2x16(w[base+32+r/2]>>(16*(r%2))).x;
+    return w[base+4*r+lane%4]>>(16*(lane/4));
+}
+int down_weight(uint row,uint b,uint g,uint lane,out float scale) {
+    uint off=row*p.stride+b*18;
+    if (TYPE==42) {
+        scale=unpackHalf2x16(halfword(off)).x;
+        return q2_weight(off+2+8*g+lane);
+    }
+#ifdef INK_DOT
+    if (WIDTH==1152) {
+        uint u=iq4_nl_codes(row,b,lane,scale);
+        if (KEY>=64*8192) return int(iq4_lut[u&255u]|(iq4_lut[(u>>8)&255u]<<16));
+        return int(tables[4096+(u&255u)]|(tables[4096+((u>>8)&255u)]<<16));
+    }
+#endif
+    scale=unpackHalf2x16(halfword(off)).x;
+    return int(iq4_codes(word(off+2+4*(lane%4))>>(4*(lane/4))));
+}
+float down_row(uint row,uint lane) {
+    vec2 sum=vec2(0);
+    for (uint chunk=0;chunk<down_blocks;chunk+=2) {
+        [[unroll]] for (uint h=0;h<2;h++) {
+            uint b=chunk+h;
+            if (b>=down_blocks) break;
+            [[unroll]] for (uint g=0;g<down_groups;g++) {
+                float d;
+                int weight=down_weight(row,b,g,lane,d);
+                uint at=xbase+9*(down_groups*b+g);
+                int dot=dot4(weight,x[at+1+lane]);
+                sum[h]=ink_fma(d*unpackHalf2x16(x[at]).x,float(dot),sum[h]);
+            }
+        }
+    }
+    return sum.x+sum.y;
+}
+const uint k_bytes=TYPE==12 ? 144 : TYPE==13 ? 176 : TYPE==14 ? 210 : 136;
+const bool k_min=TYPE==12 || TYPE==13;
+uint k_base(uint row,uint b) { return wbase/4+(row/8*(WIDTH/256)+b)*2*k_bytes; }
+uint k_word(uint base,uint row,uint off,uint j) {
+    return packed_k ? w[base+8*(j/4)+row%8] : word(off+j);
+}
+uint k_byte(uint base,uint row,uint off,uint j) {
+    return packed_k ? (k_word(base,row,off,j)>>(8*(j%4)))&255u : byte_at(off+j);
+}
+uint k_half(uint base,uint row,uint off,uint j) {
+    if (!packed_k) return halfword(off+j);
+    if (TYPE==14 && j==208) return w[base+416+(row%8)/2]>>(16*(row%2));
+    return k_word(base,row,off,j)>>(8*(j%4));
+}
+int q6_scale(uint base,uint row,uint off,uint i) {
+    return int(k_byte(base,row,off,192+i)^128u)-128;
+}
+uint k_codes(uint base,uint row,uint off,uint g,uint lane) {
     uint j=4*lane;
-    if (t==14) {
-        uint lo=word(off+(g/4)*64+(g%2)*32+j), hi=word(off+128+(g/4)*32+j);
+    if (TYPE==23) return iq4_codes(k_word(base,row,off,8+16*g+4*(lane%4))>>(4*(lane/4)));
+    if (TYPE==14) {
+        uint lo=k_word(base,row,off,(g/4)*64+(g%2)*32+j), hi=k_word(base,row,off,128+(g/4)*32+j);
         return ((lo>>(4*((g%4)/2)))&0x0f0f0f0fu)|(((hi>>(2*(g%4)))&0x03030303u)<<4);
     }
-    uint lo=(word(off+(t==12 ? 16 : 48)+(g/2)*32+j)>>(4*(g%2)))&0x0f0f0f0fu;
-    return t==13 ? lo|(((word(off+16+j)>>g)&0x01010101u)<<4) : lo;
+    uint lo=(k_word(base,row,off,(TYPE==12 ? 16 : 48)+(g/2)*32+j)>>(4*(g%2)))&0x0f0f0f0fu;
+    return TYPE==13 ? lo|(((k_word(base,row,off,16+j)>>g)&0x01010101u)<<4) : lo;
+}
+int iq4_xs_scale(uint base,uint row,uint off,uint g) {
+    uint lo=(k_byte(base,row,off,4+g/2)>>(4*(g%2)))&15u, hi=(k_half(base,row,off,2)>>(2*g))&3u;
+    return int(lo+(hi<<4))-32;
 }
 float k_row(uint row,uint lane,out float minimum) {
-    uint t=TYPE, bytes=t==12 ? 144 : t==13 ? 176 : 210;
+    uint t=TYPE;
     float sum=0; minimum=0;
     for (uint b=0;b<WIDTH/256;b++) {
-        uint off=row*p.stride+b*bytes, xb=b*74;
+        uint off=row*p.stride+b*k_bytes, xb=b*74, base=k_base(row,b);
         int acc=0, mins=0;
-        for (uint g=0;g<8;g++) {
+        [[unroll]] for (uint g=0;g<8;g++) {
             uint sx=4*lane;
             int sc, mn=0;
-            if (t==14) sc=int(byte_at(off+192+2*g+sx/16)^128u)-128;
-            else if (g<4) { sc=int(byte_at(off+4+g)&63u);mn=int(byte_at(off+8+g)&63u); }
+            if (t==23) sc=iq4_xs_scale(base,row,off,g);
+            else if (t==14) sc=q6_scale(base,row,off,2*g+sx/16);
+            else if (g<4) { sc=int(k_byte(base,row,off,4+g)&63u);mn=int(k_byte(base,row,off,8+g)&63u); }
             else {
-                sc=int((byte_at(off+8+g)&15u)|((byte_at(off+g)>>6)<<4));
-                mn=int((byte_at(off+8+g)>>4)|((byte_at(off+4+g)>>6)<<4));
+                sc=int((k_byte(base,row,off,8+g)&15u)|((k_byte(base,row,off,g)>>6)<<4));
+                mn=int((k_byte(base,row,off,8+g)>>4)|((k_byte(base,row,off,4+g)>>6)<<4));
             }
             uint act=x[xbase+xb+2+8*g+lane];
-            acc+=sc*dot4(int(k_codes(t,off,g,lane)),act);
+            acc+=sc*dot4(int(k_codes(base,row,off,g,lane)),act);
             if ((t==12 && lane==g/2) || (t==13 && lane==0))
                 mins+=mn*(bsum(xb,2*g)+bsum(xb,2*g+1));
         }
         float xd=uintBitsToFloat(x[xbase+xb]);
         if (t==14) {
             for (uint k=2*lane;k<=2*lane+1;k++)
-                acc-=32*(int(byte_at(off+192+k)^128u)-128)*bsum(xb,k);
-        } else minimum=ink_fma(-unpackHalf2x16(halfword(off+2)).x*xd,float(mins),minimum);
-        float d=unpackHalf2x16(halfword(off+(t==14 ? 208 : 0))).x*xd;
+                acc-=32*q6_scale(base,row,off,k)*bsum(xb,k);
+        } else if (k_min) minimum=ink_fma(-unpackHalf2x16(k_half(base,row,off,2)).x*xd,float(mins),minimum);
+        float d=unpackHalf2x16(k_half(base,row,off,TYPE==14 ? 208 : 0)).x*xd;
         sum=ink_fma(d,float(acc),sum);
     }
     return sum;
@@ -263,12 +395,12 @@ uint path[8], input_base[8], row_out[8];
 vec4 accum(vec4 scale,ivec4 dot,vec4 sum) {
     return ink_fma(scale,vec4(dot),sum);
 }
-// IQ4_NL folds the block scales left to right. Compute independent block
-// products in parallel, then give one lane each ordered row/token sum.
-shared float pieces[TYPE==20 && WIDTH==1152 ? 64*(WIDTH/32) : 1];
-void iq4_tile() {
+// Each row shares the weight load across its routed tokens. Keep even and
+// odd block sums separate until the final eight-lane reduction.
+void down_tile() {
     uint l=gl_LocalInvocationID.x, tile=gl_WorkGroupID.x/8, nt=p.route>>8;
-    uint first=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*8, row=first+l/8;
+    const uint rows=TYPE==20 ? 2 : 1;
+    uint first=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*8*rows, row=first+l/8, lane=l%8;
     uint mode=p.route&15u, desc=16*nt+1+9*tile;
     if (first>=p.rows || (mode!=0 && tile>=ids[16*nt])) return;
     wbase=mode!=0 ? (ids[desc]&127u)*p.rows*p.stride : 0;
@@ -277,30 +409,106 @@ void iq4_tile() {
         uint id=path[t]==~0u ? path[0] : path[t];
         input_base[t]=(mode==1 ? id/8 : id)*(WIDTH/32)*9;
     }
-    for (uint b=l%8;b<WIDTH/32;b+=8) {
-        uint base=wbase/4+row*(p.stride/4);
-        int weights[8];
-        [[unroll]] for (uint k=0;k<8;k++) weights[k]=iq4_weight(base,b,k);
-        float scale=iq4_scale(base,b);
-        [[unroll]] for (uint t=0;t<8;t++) {
-            uint at=input_base[t]+9*b;
-            int dot=0;
-            [[unroll]] for (uint k=0;k<8;k++) dot+=dot4(int(weights[k]),x[at+1+k]);
-            precise float product=(float(dot)*unpackHalf2x16(x[at]).x)*scale;
-            pieces[((l/8)*8+t)*(WIDTH/32)+b]=product;
+    bool second=path[4]!=~0u;
+    float sum[2][2][8];
+    [[unroll]] for (uint r=0;r<rows;r++) [[unroll]] for (uint h=0;h<2;h++)
+        [[unroll]] for (uint t=0;t<8;t++) sum[r][h][t]=0;
+    for (uint chunk=0;chunk<down_blocks;chunk+=2) {
+        [[unroll]] for (uint h=0;h<2;h++) {
+            uint b=chunk+h;
+            if (b>=down_blocks) break;
+            [[unroll]] for (uint g=0;g<down_groups;g++) {
+                float d[2]; int weight[2];
+                [[unroll]] for (uint r=0;r<rows;r++)
+                    weight[r]=down_weight(row+8*r,b,g,lane,d[r]);
+                [[unroll]] for (uint t=0;t<8;t++) if (t<4 || second) {
+                    uint at=input_base[t]+9*(down_groups*b+g);
+                    uint act=x[at+1+lane];
+                    float xd=unpackHalf2x16(x[at]).x;
+                    [[unroll]] for (uint r=0;r<rows;r++)
+                        sum[r][h][t]=ink_fma(d[r]*xd,float(dot4(weight[r],act)),sum[r][h][t]);
+                }
+            }
         }
     }
-    barrier();
-    if (path[l%8]!=~0u) {
-        precise float sum=0;
-        for (uint b=0;b<WIDTH/32;b++) sum+=pieces[l*(WIDTH/32)+b];
-        y[path[l%8]*p.rows+row]=sum;
+    [[unroll]] for (uint r=0;r<rows;r++) [[unroll]] for (uint t=0;t<8;t++) if (t<4 || second) {
+        precise float v=sum[r][0][t]+sum[r][1][t];
+#ifdef INK_FMA
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+#else
+        sums[l]=v; barrier();
+        if (lane==0) v=((sums[l]+sums[l+4])+(sums[l+2]+sums[l+6]))+
+                       ((sums[l+1]+sums[l+5])+(sums[l+3]+sums[l+7]));
+        barrier();
+#endif
+        if (lane==0 && path[t]!=~0u) y[path[t]*p.rows+row+8*r]=v;
     }
 }
+
+#ifdef INK_IQ_TILE_I16
+i16vec4 down_i16_weight(uint row,uint b,uint g,uint lane,out float scale) {
+    if (TYPE==42) {
+        int codes=down_weight(row,b,g,lane,scale);
+        i16vec4 weight;
+        [[unroll]] for (uint k=0;k<4;k++) weight[k]=int16_t(bitfieldExtract(codes,int(8*k),8));
+        return weight;
+    }
+    uint codes=iq4_nl_codes(row,b,lane,scale);
+    return i16vec4(unpackInt2x16(int(tables[16640+(codes&255u)])),
+                   unpackInt2x16(int(tables[16640+((codes>>8)&255u)])));
+}
+
+void down_i16_tile(uint paths,uint tile,uint desc) {
+    uint l=gl_LocalInvocationID.x, lane=l%8;
+    uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*16+l/8;
+    if (row>=p.rows) return;
+    wbase=(ids[desc]&127u)*p.rows*p.stride;
+    vec2 sum[2][2][8];
+    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint h=0;h<2;h++)
+        [[unroll]] for (uint t=0;t<paths/2;t++) sum[r][h][t]=vec2(0);
+    for (uint chunk=0;chunk<down_blocks;chunk+=2) {
+        [[unroll]] for (uint h=0;h<2;h++) {
+            uint b=chunk+h;
+            [[unroll]] for (uint g=0;g<down_groups;g++) {
+                float d[2]; i16vec4 weight[2];
+                [[unroll]] for (uint r=0;r<2;r++) {
+                    weight[r]=down_i16_weight(row+8*r,b,g,lane,d[r]);
+                }
+                [[unroll]] for (uint t=0;t<paths/2;t++) {
+                    uint panel=((tile+t/4)*(WIDTH/32)+down_groups*b+g)*136, at=panel+8+32*(t%4)+lane;
+                    i16vec2 x0=unpackInt2x16(int(x[at])), x1=unpackInt2x16(int(x[at+8]));
+                    i16vec2 x2=unpackInt2x16(int(x[at+16])), x3=unpackInt2x16(int(x[at+24]));
+                    vec2 xd=uintBitsToFloat(uvec2(x[panel+2*(t%4)],x[panel+2*(t%4)+1]));
+                    [[unroll]] for (uint r=0;r<2;r++) {
+                        // Two signed byte products fit in each 16-bit lane.
+                        i16vec4 w=weight[r];
+                        vec2 dot=TYPE==42 ? vec2(w.x*x0+w.y*x1+w.z*x2+w.w*x3) :
+                            vec2(ivec2(w.x*x0+w.y*x1)+ivec2(w.z*x2+w.w*x3));
+                        sum[r][h][t]=ink_fma(vec4(d[r]*xd,0,0),vec4(dot,0,0),vec4(sum[r][h][t],0,0)).xy;
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<paths/2;t++) {
+        precise vec2 v=sum[r][0][t]+sum[r][1][t];
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+        if (lane==0) [[unroll]] for (uint j=0;j<2;j++) {
+            uint id=ids[desc+1+2*t+j+t/4];
+            if (id!=~0u) y[id*p.rows+row+8*r]=v[j];
+        }
+    }
+}
+#endif
 
 int tile_weight(uint row,uint b,uint group,uint lane,bool iq,uint bytes,out int mult,inout float scale) {
     if (iq) {
         uint off=row*p.stride+b*bytes, sc;
+        if (TYPE==21) {
+            int shift;
+            if (group==0) scale=iq_scale(row,b,bytes,off);
+            return iq13_grid(row,b,group,lane,mult,shift);
+        }
         int weight=iq_grid(TYPE,off,row,b,group,lane,sc);
         mult=int(2*sc+1);
         if (group==0) scale=iq_scale(row,b,bytes,off)*(TYPE==18 ? 1 : 0.125);
@@ -362,6 +570,9 @@ vec4 tile_components(uint row,uint b,uint g,uint lane,bool iq,uint bytes,inout f
 // Q8 integers are exact in half precision. Even the largest scaled IQ lane
 // sum (32 * 128 * 62 * 31) is exact in binary32. Only the block rescaling
 // needs the rounded FMA and the eight-lane reduction used by the CPU.
+#ifdef INK_IQ_TILE_I16
+shared uint iq1_activations[TYPE==19 ? 2*1160 : 1];
+#endif
 void paired_tile(uint paths,uint rows) {
     uint l=gl_LocalInvocationID.x, lane=l%8, tile=gl_WorkGroupID.x/8;
     uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*(8*rows)+l/8, nt=p.route>>8;
@@ -369,38 +580,55 @@ void paired_tile(uint paths,uint rows) {
     bool routed=(p.route&15u)!=0, iq=TYPE!=40 && TYPE!=8;
     if (!routed && paths==16) tile*=2;
     uint desc=16*nt+1+9*tile, blocks=WIDTH/(iq ? 256 : 32), groups=iq ? 8 : 1;
-    uint bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : 82;
+    uint bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : iq13 ? iq13_bytes : 82;
+    uint panel_size=8+128*groups+(TYPE==19 ? 64 : 0);
     wbase=routed ? (ids[desc]&127u)*p.rows*p.stride : 0;
     uint id[16];
     [[unroll]] for (uint t=0;t<paths;t++)
         id[t]=routed ? ids[desc+1+t+t/8] : 8*tile+t<nt ? 8*tile+t : ~0u;
-    float result[4][16];
-    [[unroll]] for (uint r=0;r<rows;r++) [[unroll]] for (uint t=0;t<paths;t++) result[r][t]=0;
+    float result[4][16], offset[4][16];
+    [[unroll]] for (uint r=0;r<rows;r++) [[unroll]] for (uint t=0;t<paths;t++) {
+        result[r][t]=0; offset[r][t]=0;
+    }
     for (uint b=0;b<blocks;b++) {
-        uint xb=(tile*blocks+b)*(8+128*groups);
+        uint xb=(tile*blocks+b)*panel_size;
+#ifdef INK_IQ_TILE_I16
+        if (TYPE==19) {
+            // Keep both input panels available while accumulating the IQ1_S offset.
+            for (uint i=l;i<panel_size;i+=64) {
+                iq1_activations[i]=x[xb+i];
+                if (paths==16) iq1_activations[panel_size+i]=x[xb+blocks*panel_size+i];
+            }
+            barrier();
+        }
+#endif
         float dots[4][16], scales[4];
         [[unroll]] for (uint r=0;r<rows;r++) [[unroll]] for (uint t=0;t<paths;t++) dots[r][t]=0;
 #ifdef INK_IQ_TILE_I16
         [[unroll]] for (uint r=0;r<rows;r++) {
             uint out_row=row+8*r;
-            scales[r]=iq_scale(out_row,b,bytes,out_row*p.stride+b*bytes)*(TYPE==18 ? 1 : 0.125);
+            scales[r]=iq_scale(out_row,b,bytes,out_row*p.stride+b*bytes);
         }
         [[dont_unroll]] for (uint g0=0;g0<8;g0+=2) [[unroll]] for (uint gg=0;gg<2;gg++) {
             uint g=g0+gg;
             i16vec4 weights[4];
-            float mult[4];
+            float mult[4]; int shift[4];
             [[unroll]] for (uint r=0;r<rows;r++) {
-                uint sc, out_row=row+8*r;
-                int codes=iq_grid(TYPE,out_row*p.stride+b*bytes,out_row,b,g,lane,sc);
+                uint out_row=row+8*r;
+                int factor, codes=TYPE==19 ? iq13_grid(out_row,b,g,lane,factor,shift[r]) :
+                    tile_weight(out_row,b,g,lane,true,bytes,factor,scales[r]);
                 [[unroll]] for (int k=0;k<4;k++) weights[r][k]=int16_t(bitfieldExtract(codes,8*k,8));
-                mult[r]=float(2*sc+1);
+                mult[r]=float(factor);
             }
             [[unroll]] for (uint t=0;t<paths/2;t++) {
-                uint at=xb+(t/4)*blocks*(8+128*groups)+8+128*g+32*(t%4)+lane;
+                uint panel=xb+(t/4)*blocks*panel_size, at=8+128*g+32*(t%4)+lane;
                 i16vec2 act[4];
-                [[unroll]] for (uint k=0;k<4;k++) act[k]=unpackInt2x16(int(x[at+8*k]));
+                [[unroll]] for (uint k=0;k<4;k++) {
+                    uint v=TYPE==19 ? iq1_activations[(t/4)*panel_size+at+8*k] : x[panel+at+8*k];
+                    act[k]=unpackInt2x16(int(v));
+                }
                 [[unroll]] for (uint r=0;r<rows;r++) {
-                    // Four unscaled IQ3 products fit in a signed 16-bit lane.
+                    // Four products of unscaled codebook values fit in signed 16 bits.
                     i16vec2 dot=i16vec2(0);
                     [[unroll]] for (uint k=0;k<4;k++) dot+=i16vec2(weights[r][k])*act[k];
                     dots[r][2*t]=ink_fma(mult[r],float(dot.x),dots[r][2*t]);
@@ -435,15 +663,47 @@ void paired_tile(uint paths,uint rows) {
             }
         }
 #endif
-        [[unroll]] for (uint t=0;t<paths;t++) {
-            float scale=uintBitsToFloat(x[xb+(t/8)*blocks*(8+128*groups)+t%8]);
-            [[unroll]] for (uint r=0;r<rows;r++) result[r][t]=ink_fma(scales[r]*scale,dots[r][t],result[r][t]);
+#ifdef INK_IQ_TILE_I16
+        // Give each lane one group of the IQ1_S offset and sum it before rescaling.
+        int shift[4];
+        if (TYPE==19) [[unroll]] for (uint r=0;r<rows;r++) {
+            uint out_row=row+8*r, base=wbase/4+(out_row/8*blocks+b)*(2*iq13_bytes);
+            uint hi=iq1_control(base,out_row,lane);
+            int scale=int(2*((hi>>12)&7u)+1);
+            shift[r]=(hi&0x8000u)!=0 ? -scale : scale;
         }
+#endif
+        [[unroll]] for (uint t=0;t<paths;t++) {
+            uint at=(t/8)*panel_size+t%8;
+            uint xd=x[xb+(t/8)*blocks*panel_size+t%8];
+#ifdef INK_IQ_TILE_I16
+            if (TYPE==19) xd=iq1_activations[at];
+            int bs=TYPE==19 ? int(iq1_activations[at+1032+8*lane]) : 0;
+            int total=bitfieldExtract(bs,0,16)+(bs>>16);
+#endif
+            float scale=uintBitsToFloat(xd);
+            [[unroll]] for (uint r=0;r<rows;r++) {
+                result[r][t]=ink_fma(scales[r]*scale,dots[r][t],result[r][t]);
+#ifdef INK_IQ_TILE_I16
+                if (TYPE==19) {
+                    int delta=shift[r]*total;
+                    delta+=subgroupShuffleXor(delta,4);
+                    delta+=subgroupShuffleXor(delta,2);
+                    delta+=subgroupShuffleXor(delta,1);
+                    if (lane==0) offset[r][t]=ink_fma(scales[r]*scale,float(delta),offset[r][t]);
+                }
+#endif
+            }
+        }
+#ifdef INK_IQ_TILE_I16
+        if (TYPE==19) barrier();
+#endif
     }
     [[unroll]] for (uint t=0;t<paths;t++) [[unroll]] for (uint r=0;r<rows;r++) {
         precise float v=result[r][t];
 #ifdef INK_FMA
         v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+        if (TYPE==19) v+=0.125*offset[r][t];
 #else
         sums[l]=v; barrier();
         if (lane==0) v=((sums[l]+sums[l+4])+(sums[l+2]+sums[l+6]))+
@@ -502,7 +762,7 @@ void block_tile(uint tile,uint tile_row,uint lane,uint nt,uint mode) {
     uint desc=16*nt+1+9*tile, row=16*tile_row+gl_LocalInvocationID.x/8;
     if (row>=p.rows || (mode!=0 && tile>=ids[16*nt])) return;
     wbase=mode!=0 ? (ids[desc]&127u)*p.rows*p.stride : 0;
-    bool iq=TYPE==16 || TYPE==17 || TYPE==18 || TYPE==22;
+    bool iq=TYPE==16 || TYPE==17 || TYPE==18 || TYPE==22 || iq13;
     uint blocks=iq ? WIDTH/256 : WIDTH/32, span=blocks*(iq ? 74 : 9);
     uint bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : 82;
     [[unroll]] for (uint t=0;t<8;t++) {
@@ -511,27 +771,43 @@ void block_tile(uint tile,uint tile_row,uint lane,uint nt,uint mode) {
         input_base[t]=(mode==1 ? id/8 : id)*span;
     }
     bool second=path[4]!=~0u;
-    float result[2][8];
-    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<8;t++) result[r][t]=0;
+    float result[2][8], offset[2][8];
+    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<8;t++) {
+        result[r][t]=0; offset[r][t]=0;
+    }
     for (uint b=0;b<blocks;b++) {
-        int dots[2][8];
-        [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<8;t++) dots[r][t]=0;
+        int dots[2][8], delta[2][8];
+        [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<8;t++) {
+            dots[r][t]=0; delta[r][t]=0;
+        }
         float ws[2];
         [[unroll]] for (uint g=0;g<(iq ? 8 : 1);g++) {
-            int weight[2], mult[2];
+            int weight[2], mult[2], shift[2];
             [[unroll]] for (uint r=0;r<2;r++) {
-                weight[r]=tile_weight(row+8*r,b,g,lane,iq,bytes,mult[r],ws[r]);
+                if (iq13) {
+                    uint out_row=row+8*r, off=out_row*p.stride+b*iq13_bytes;
+                    weight[r]=iq13_grid(out_row,b,g,lane,mult[r],shift[r]);
+                    if (g==0) ws[r]=iq_scale(out_row,b,iq13_bytes,off);
+                } else weight[r]=tile_weight(row+8*r,b,g,lane,iq,bytes,mult[r],ws[r]);
             }
             [[unroll]] for (uint t=0;t<8;t++) if (t<4 || second) {
                 uint xoff=input_base[t]+(iq ? 74*b+2+8*g : 9*b+1)+lane;
                 uint act=x[xoff];
                 [[unroll]] for (uint r=0;r<2;r++) dots[r][t]+=mult[r]*dot4(weight[r],act);
+                if (TYPE==19 && lane==0) {
+                    int bs=int(x[input_base[t]+74*b+66+g]);
+                    int sum=bitfieldExtract(bs,0,16)+(bs>>16);
+                    [[unroll]] for (uint r=0;r<2;r++) delta[r][t]+=shift[r]*sum;
+                }
             }
         }
         [[unroll]] for (uint t=0;t<8;t++) if (t<4 || second) {
             uint xw=x[input_base[t]+(iq ? 74 : 9)*b];
             float scale=iq ? uintBitsToFloat(xw) : unpackHalf2x16(xw).x;
-            [[unroll]] for (uint r=0;r<2;r++) result[r][t]=ink_fma(ws[r]*scale,float(dots[r][t]),result[r][t]);
+            [[unroll]] for (uint r=0;r<2;r++) {
+                result[r][t]=ink_fma(ws[r]*scale,float(dots[r][t]),result[r][t]);
+                if (TYPE==19 && lane==0) offset[r][t]=ink_fma(ws[r]*scale,float(delta[r][t]),offset[r][t]);
+            }
         }
     }
     uint l=gl_LocalInvocationID.x;
@@ -540,6 +816,7 @@ void block_tile(uint tile,uint tile_row,uint lane,uint nt,uint mode) {
         [[unroll]] for (uint t=0;t<8;t++) if (t<4 || second) {
             precise float v=result[r][t];
             v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+            if (TYPE==19) v+=0.125*offset[r][t];
             if (lane==0 && path[t]!=~0u) y[path[t]*p.rows+row+8*r]=TYPE==18 ? v*0.25 : v;
         }
 #else
@@ -550,10 +827,12 @@ void block_tile(uint tile,uint tile_row,uint lane,uint nt,uint mode) {
         barrier();
         if (lane==0) {
             precise vec4 v=(tile_sum[l]+tile_sum[l+2])+(tile_sum[l+1]+tile_sum[l+3]);
-            [[unroll]] for (uint t=0;t<4;t++) if (path[t]!=~0u) y[path[t]*p.rows+row+8*r]=TYPE==18 ? v[t]*0.25 : v[t];
+            [[unroll]] for (uint t=0;t<4;t++) if (path[t]!=~0u)
+                y[path[t]*p.rows+row+8*r]=TYPE==18 ? v[t]*0.25 : TYPE==19 ? v[t]+0.125*offset[r][t] : v[t];
             if (second) {
                 v=(tile_extra[l]+tile_extra[l+2])+(tile_extra[l+1]+tile_extra[l+3]);
-                [[unroll]] for (uint t=0;t<4;t++) if (path[t+4]!=~0u) y[path[t+4]*p.rows+row+8*r]=TYPE==18 ? v[t]*0.25 : v[t];
+                [[unroll]] for (uint t=0;t<4;t++) if (path[t+4]!=~0u)
+                    y[path[t+4]*p.rows+row+8*r]=TYPE==18 ? v[t]*0.25 : TYPE==19 ? v[t]+0.125*offset[r][t+4] : v[t];
             }
         }
         barrier();
@@ -568,7 +847,7 @@ void k_tile(uint paths,uint tile,uint row,uint lane,uint nt,uint mode,bool paire
 #else
     const bool separate_min=false;
 #endif
-    uint id[16], input_at[16], bytes=TYPE==12 ? 144 : TYPE==13 ? 176 : 210;
+    uint id[16], input_at[16];
     if (mode!=0) {
         uint base=16*nt+1+9*(tile/2);
         if (tile/2>=ids[16*nt]) return;
@@ -586,19 +865,20 @@ void k_tile(uint paths,uint tile,uint row,uint lane,uint nt,uint mode,bool paire
         sum[t]=0; minimum[t]=0;
     }
     for (uint b=0;b<WIDTH/256;b++) {
-        uint off=row*p.stride+b*bytes;
+        uint off=row*p.stride+b*k_bytes, base=k_base(row,b);
         uint panel=(tile*(paths/8)*(WIDTH/256)+b)*1096;
         float partial[16]; int dot[16], minus[16];
         [[unroll]] for (uint t=0;t<paths;t++) { partial[t]=0; dot[t]=0; minus[t]=0; }
         [[unroll]] for (uint g=0;g<8;g++) {
             int sc,mn=0;
-            if (TYPE==14) sc=int(byte_at(off+192+2*g+lane/4)^128u)-128;
-            else if (g<4) { sc=int(byte_at(off+4+g)&63u); mn=int(byte_at(off+8+g)&63u); }
+            if (TYPE==23) sc=iq4_xs_scale(base,row,off,g);
+            else if (TYPE==14) sc=q6_scale(base,row,off,2*g+lane/4);
+            else if (g<4) { sc=int(k_byte(base,row,off,4+g)&63u); mn=int(k_byte(base,row,off,8+g)&63u); }
             else {
-                sc=int((byte_at(off+8+g)&15u)|((byte_at(off+g)>>6)<<4));
-                mn=int((byte_at(off+8+g)>>4)|((byte_at(off+4+g)>>6)<<4));
+                sc=int((k_byte(base,row,off,8+g)&15u)|((k_byte(base,row,off,g)>>6)<<4));
+                mn=int((k_byte(base,row,off,8+g)>>4)|((k_byte(base,row,off,4+g)>>6)<<4));
             }
-            int code=int(k_codes(TYPE,off,g,lane));
+            int code=int(k_codes(base,row,off,g,lane));
             if (paired) {
                 vec4 weight;
                 [[unroll]] for (uint k=0;k<4;k++) weight[k]=float(sc*bitfieldExtract(code,int(8*k),8));
@@ -633,8 +913,8 @@ void k_tile(uint paths,uint tile,uint row,uint lane,uint nt,uint mode,bool paire
             int m[2];
             [[unroll]] for (uint j=0;j<groups;j++) {
                 uint g=first+j;
-                m[j]=int(g<4 ? (byte_at(off+8+g)&63u) :
-                            (byte_at(off+8+g)>>4)|((byte_at(off+4+g)>>6)<<4));
+                m[j]=int(g<4 ? (k_byte(base,row,off,8+g)&63u) :
+                            (k_byte(base,row,off,8+g)>>4)|((k_byte(base,row,off,4+g)>>6)<<4));
             }
             if (TYPE==13 || lane<4) [[unroll]] for (uint t=0;t<paths;t++) {
                 uint xb=mode==0 ? (min(tile*paths+t,nt-1)*(WIDTH/256)+b)*74 : input_at[t]+b*74;
@@ -655,62 +935,174 @@ void k_tile(uint paths,uint tile,uint row,uint lane,uint nt,uint mode,bool paire
             }
         }
 #endif
-        float ws=unpackHalf2x16(halfword(off+(TYPE==14 ? 208 : 0))).x;
-        float ms=TYPE==14 ? 0 : -unpackHalf2x16(halfword(off+2)).x;
+        float ws=unpackHalf2x16(k_half(base,row,off,TYPE==14 ? 208 : 0)).x;
+        float ms=k_min ? -unpackHalf2x16(k_half(base,row,off,2)).x : 0;
         [[unroll]] for (uint t=0;t<paths;t++) {
             uint xb=mode==0 ? (min(tile*paths+t,nt-1)*(WIDTH/256)+b)*74 : input_at[t]+b*74;
             if (paired) { dot[t]+=int(partial[t]); xb=panel+(t/8)*(WIDTH/256)*1096+t%8; }
             if (TYPE==14) {
                 int bs=int(x[xb+(paired ? 1032+8*lane : 66+lane)]);
-                dot[t]-=32*((int(byte_at(off+192+2*lane)^128u)-128)*bitfieldExtract(bs,0,16)+
-                            (int(byte_at(off+193+2*lane)^128u)-128)*bitfieldExtract(bs,16,16));
+                dot[t]-=32*(q6_scale(base,row,off,2*lane)*bitfieldExtract(bs,0,16)+
+                            q6_scale(base,row,off,2*lane+1)*bitfieldExtract(bs,16,16));
             }
             float xd=uintBitsToFloat(x[xb]);
             sum[t]=ink_fma(ws*xd,float(dot[t]),sum[t]);
-            if (TYPE!=14) minimum[t]=ink_fma(ms*xd,float(minus[t]),minimum[t]);
+            if (k_min) minimum[t]=ink_fma(ms*xd,float(minus[t]),minimum[t]);
         }
     }
     [[unroll]] for (uint t=0;t<paths;t++) {
         precise float v=sum[t], m=minimum[t];
 #ifdef INK_FMA
         v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-        if (TYPE!=14) { m+=subgroupShuffleXor(m,2); m+=subgroupShuffleXor(m,1); v+=m; }
+        if (k_min) { m+=subgroupShuffleXor(m,2); m+=subgroupShuffleXor(m,1); v+=m; }
 #else
         uint l=gl_LocalInvocationID.x;
         sums[l]=v; mins[l]=m; barrier();
         if (lane==0) {
             v=((sums[l]+sums[l+4])+(sums[l+2]+sums[l+6]))+
               ((sums[l+1]+sums[l+5])+(sums[l+3]+sums[l+7]));
-            if (TYPE!=14) v+=(mins[l]+mins[l+2])+(mins[l+1]+mins[l+3]);
+            if (k_min) v+=(mins[l]+mins[l+2])+(mins[l+1]+mins[l+3]);
         }
         barrier();
 #endif
         if (lane==0 && id[t]!=~0u) y[id[t]*p.rows+row]=v;
     }
 }
+
+// Two output rows reuse each activation load. Keep the two 16-product
+// partials exact before applying the reference lane's Q6 zero point.
+void q6_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
+    vec2 sum[2][8];
+    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<paths/2;t++) sum[r][t]=vec2(0);
+    for (uint b=0;b<WIDTH/256;b++) {
+        uint panel=(tile*(paths/8)*(WIDTH/256)+b)*1096;
+        vec2 dot[2][8];
+        ivec2 first[2][8];
+        [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<paths/2;t++) dot[r][t]=vec2(0);
+        [[unroll]] for (uint g=0;g<8;g++) {
+            vec4 weight[2];
+            [[unroll]] for (uint r=0;r<2;r++) {
+                uint out_row=row+8*r, off=out_row*p.stride+210*b, base=k_base(out_row,b);
+                uint code=k_codes(base,out_row,off,g,lane);
+                int scale=q6_scale(base,out_row,off,2*g+lane/4);
+                [[unroll]] for (uint k=0;k<4;k++)
+                    weight[r][k]=float(scale*int((code>>(8*k))&255u));
+            }
+            [[unroll]] for (uint t=0;t<paths/2;t++) {
+                uint at=panel+(t/4)*(WIDTH/256)*1096+8+128*g+32*(t%4)+lane;
+                if (g==4) [[unroll]] for (uint r=0;r<2;r++) {
+                    first[r][t]=ivec2(dot[r][t]);
+                    dot[r][t]=vec2(0);
+                }
+                [[unroll]] for (uint k=0;k<4;k++) {
+                    vec2 act=unpackHalf2x16(x[at+8*k]);
+                    [[unroll]] for (uint r=0;r<2;r++) dot[r][t]=fma(vec2(weight[r][k]),act,dot[r][t]);
+                }
+            }
+        }
+        [[unroll]] for (uint r=0;r<2;r++) {
+            uint out_row=row+8*r, off=out_row*p.stride+210*b, base=k_base(out_row,b);
+            float d=unpackHalf2x16(k_half(base,out_row,off,208)).x;
+            int sa=q6_scale(base,out_row,off,2*lane), sb=q6_scale(base,out_row,off,2*lane+1);
+            [[unroll]] for (uint t=0;t<paths/2;t++) {
+                uint at=panel+(t/4)*(WIDTH/256)*1096+2*(t%4);
+                vec2 dx=uintBitsToFloat(uvec2(x[at],x[at+1]));
+                ivec2 bs=ivec2(x[at+1032+8*lane],x[at+1033+8*lane]);
+                ivec2 v=first[r][t]+ivec2(dot[r][t])-32*(sa*bitfieldExtract(bs,0,16)+sb*(bs>>16));
+                sum[r][t]=ink_fma(vec4(d*dx,0,0),vec4(vec2(v),0,0),vec4(sum[r][t],0,0)).xy;
+            }
+        }
+    }
+    uint l=gl_LocalInvocationID.x;
+    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<paths/2;t++) {
+        precise vec2 v=sum[r][t];
+#ifdef INK_FMA
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+#else
+        tile_sum[l]=vec4(v,0,0); barrier();
+        if (lane==0) v=((tile_sum[l]+tile_sum[l+4])+(tile_sum[l+2]+tile_sum[l+6])).xy+
+                       ((tile_sum[l+1]+tile_sum[l+5])+(tile_sum[l+3]+tile_sum[l+7])).xy;
+        barrier();
+#endif
+        if (lane==0) [[unroll]] for (uint j=0;j<2;j++) {
+            uint id=paths*tile+2*t+j;
+            if (id<nt) y[id*p.rows+row+8*r]=v[j];
+        }
+    }
+}
+
+#ifdef INK_FMA
+// Several prompts share each weight, with the original four FMA chains.
+void float_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
+    vec4 partial[4][4];
+    uint src[16];
+    [[unroll]] for (uint t=0;t<paths/4;t++) [[unroll]] for (uint k=0;k<4;k++) partial[t][k]=vec4(0);
+    [[unroll]] for (uint t=0;t<paths;t++) src[t]=min(paths*tile+t,nt-1)*WIDTH;
+    for (uint i=lane;i<WIDTH;i+=32) {
+        [[unroll]] for (uint k=0;k<4;k++) {
+            uint col=i+8*k, idx=row*WIDTH+col;
+            float weight=TYPE==0 ? float_weight(row,col) : uintBitsToFloat((w[idx/2]>>((col%2)*16))<<16);
+            [[unroll]] for (uint t=0;t<paths/4;t++) {
+                vec4 act;
+                [[unroll]] for (uint j=0;j<4;j++) {
+                    uint bits=x[src[4*t+j]+col];
+                    if (TYPE==30) bits=(bits+32767u+((bits>>16)&1u))&0xffff0000u;
+                    act[j]=uintBitsToFloat(bits);
+                }
+                partial[t][k]=ink_fma(vec4(weight),act,partial[t][k]);
+            }
+        }
+    }
+    [[unroll]] for (uint t=0;t<paths/4;t++) {
+        precise vec4 v=(partial[t][0]+partial[t][2])+(partial[t][1]+partial[t][3]);
+        v+=subgroupShuffleXor(v,4);
+        v+=subgroupShuffleXor(v,TYPE==0 ? 1 : 2); v+=subgroupShuffleXor(v,TYPE==0 ? 2 : 1);
+        if (lane==0) [[unroll]] for (uint j=0;j<4;j++) {
+            uint id=paths*tile+4*t+j;
+            if (id<nt) y[id*p.rows+row]=v[j];
+        }
+    }
+}
+#endif
+
 void main() {
 #ifdef INK_IQ_TILE_I16
     uint tile=gl_WorkGroupID.x/8, nt=p.route>>8;
     if (tile>=ids[16*nt]) return;
     uint desc=16*nt+1+9*tile, flags=ids[desc];
     if ((flags&256u)!=0) return;
-    if ((flags&128u)!=0) paired_tile(16,4);
-    else if (ids[desc+5]==~0u) paired_tile(4,4);
-    else paired_tile(8,4);
+    uint paths=(flags&128u)!=0 ? 16 : ids[desc+5]==~0u ? 4 : 8;
+    if (TYPE==20 || TYPE==42) {
+        if (paths==16) down_i16_tile(16,tile,desc);
+        else if (paths==4) down_i16_tile(4,tile,desc);
+        else down_i16_tile(8,tile,desc);
+    } else if (TYPE==19) {
+        if (paths==16) paired_tile(16,2);
+        else if (paths==4) paired_tile(4,2);
+        else paired_tile(8,2);
+    } else {
+        if (paths==16) paired_tile(16,4);
+        else if (paths==4) paired_tile(4,4);
+        else paired_tile(8,4);
+    }
 #else
-    if (TYPE>=12 && TYPE<=14) {
+    if ((TYPE>=12 && TYPE<=14) || TYPE==23) {
         uint tile=gl_WorkGroupID.x/8, lane=gl_LocalInvocationID.x%8;
-        uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*8+gl_LocalInvocationID.x/8;
         uint nt=p.route>>8, mode=p.route&15u;
+        bool dual=TYPE==14 && packed_k && (p.route&16u)!=0 && p.rows%16==0;
+        uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*(dual ? 16 : 8)+gl_LocalInvocationID.x/8;
         if (row>=p.rows) return;
-        if ((p.route&16u)!=0) {
+        if (dual) {
+            if (nt%16==0) q6_tile(16,tile,row,lane,nt);
+            else q6_tile(8,tile,row,lane,nt);
+        } else if ((p.route&16u)!=0) {
             if (nt%16==0) k_tile(16,tile,row,lane,nt,0,true);
             else k_tile(8,tile,row,lane,nt,0,true);
         } else if (mode!=0) k_tile(4,tile,row,lane,nt,mode,false);
         else k_tile(TYPE==14 ? 16 : 8,tile,row,lane,nt,0,false);
         return;
     }
-    if (TYPE==20) { iq4_tile(); return; }
+    if (TYPE==20 || TYPE==42) { down_tile(); return; }
     if ((p.route&16u)!=0) {
         uint tile=gl_WorkGroupID.x/8, nt=p.route>>8;
         bool routed=(p.route&15u)!=0;
@@ -734,12 +1126,18 @@ void main() {
     uint tile=gl_WorkGroupID.x/8, nt=p.route>>8, mode=p.route&255u;
     uint tile_row=gl_WorkGroupID.y*8+gl_WorkGroupID.x%8, lane=gl_LocalInvocationID.x%8;
     bool iq=TYPE==16 || TYPE==17 || TYPE==18 || TYPE==22;
-    if ((iq || TYPE==8 || TYPE==40) && p.rows%16==0) {
+    if ((iq || iq13 || TYPE==8 || TYPE==40) && p.rows%16==0) {
         block_tile(tile,tile_row,lane,nt,mode);
         return;
     }
     uint row=tile_row*8+gl_LocalInvocationID.x/8;
     if ((row&~7u)>=p.rows) return;
+#ifdef INK_FMA
+    if (packed_k && (TYPE==0 || TYPE==30)) {
+        float_tile(WIDTH==64 ? 8 : 16,tile,row,lane,nt);
+        return;
+    }
+#endif
     bool packed=iq || TYPE==8 || TYPE==40;
     uint span=packed ? (iq ? WIDTH/256*74 : WIDTH/32*9) : WIDTH;
     if (mode!=0) {
@@ -956,10 +1354,11 @@ void main() {
     uint lane=gl_LocalInvocationID.x, j=lane%8, row=8*gl_WorkGroupID.x+lane/8;
     uint token=gl_WorkGroupID.z, rank=gl_WorkGroupID.y, ranks=p.route==0 ? 1 : 8;
     uint input_row=token*(p.route==2 ? 8 : 1)+(p.route==2 ? rank : 0);
-    bool q8=TYPE==8 || TYPE==20 || TYPE==40;
+    bool q8=TYPE==8 || TYPE==20 || TYPE==40 || TYPE==42;
     xbase=input_row*(q8 ? (WIDTH/32)*9 : (TYPE==0 || TYPE==30) ? WIDTH : (WIDTH/256)*74);
     wbase=p.route==0 ? 0 : ids[token*16+rank]*p.rows*p.stride;
-    if ((TYPE==0 || TYPE==30) && WIDTH>=1024 && p.rows<=128) {
+    if ((TYPE==0 || TYPE==30) && WIDTH>=1024 &&
+        (p.rows<=128 || (TYPE==30 && WIDTH==2304 && p.rows==384))) {
         uint row=gl_WorkGroupID.x*2+lane/32, j=lane%32;
         float val=0;
 #ifdef INK_FMA
@@ -997,6 +1396,10 @@ void main() {
 #endif
         return;
     }
+    if ((TYPE==20 || TYPE==23) && packed_k) {
+        [[unroll]] for (uint j=0;j<4;j++) iq4_lut[lane+64*j]=tables[4096+lane+64*j];
+        barrier();
+    }
     precise float sum=0; float minimum=0;
     if (row<p.rows && (TYPE==0 || TYPE==30)) {
         float s[4]=float[4](0,0,0,0);
@@ -1013,42 +1416,12 @@ void main() {
         sum=(s[0]+s[2])+(s[1]+s[3]);
     } else if (row<p.rows && (TYPE==16 || TYPE==17 || TYPE==18 || TYPE==22)) {
         sum=iq_row(row,j);
-    } else if (row<p.rows && TYPE>=12 && TYPE<=14) {
+    } else if (row<p.rows && iq13) {
+        sum=iq13_row(row,j,minimum);
+    } else if (row<p.rows && (TYPE==20 || TYPE==42)) {
+        sum=down_row(row,j);
+    } else if (row<p.rows && ((TYPE>=12 && TYPE<=14) || TYPE==23)) {
         sum=k_row(row,j,minimum);
-    } else if (TYPE==20) {
-        if (row<p.rows) for (uint b=j;b<WIDTH/32;b+=8) {
-            uint off=row*p.stride+b*18;
-            int acc=0;
-#ifdef INK_DOT
-            [[unroll]] for (uint k=0;k<8;k++) {
-                int weight;
-                if (WIDTH==1152) weight=iq4_weight(wbase/4+row*(p.stride/4),b,k);
-                else {
-                    uint n=(word(off+2+4*(k%4))>>(4*(k/4)))&0x0f0f0f0fu;
-                    uint pair=(n|(n>>4))&0x00ff00ffu;
-                    weight=int(tables[4096+(pair&255u)]|(tables[4096+(pair>>16)]<<16));
-                }
-                acc+=dot4(weight,x[xbase+9*b+1+k]);
-            }
-#else
-            for (uint k=0;k<32;k++) {
-                int a=bitfieldExtract(int(x[xbase+9*b+1+k/4]),int(8*(k%4)),8);
-                acc+=iq4[(byte_at(off+2+k%16)>>(4*(k/16)))&15u]*a;
-            }
-#endif
-            iq4dots[(lane/8)*(WIDTH/32)+b]=float(acc)*unpackHalf2x16(x[xbase+9*b]).x;
-            float scale=unpackHalf2x16(halfword(off)).x;
-#ifdef INK_DOT
-            if (WIDTH==1152) scale=iq4_scale(wbase/4+row*(p.stride/4),b);
-#endif
-            iq4scales[(lane/8)*(WIDTH/32)+b]=scale;
-        }
-        barrier();
-        if (j==0 && row<p.rows) {
-            for (uint b=0;b<WIDTH/32;b++) sum+=iq4dots[(lane/8)*(WIDTH/32)+b]*iq4scales[(lane/8)*(WIDTH/32)+b];
-            y[(token*ranks+rank)*p.rows+row]=sum;
-        }
-        return;
     } else if (row<p.rows) {
         for (uint chunk=0;chunk<WIDTH/32;chunk+=4) {
             [[unroll]] for (uint phase=0;phase<4;phase++) {
@@ -1080,6 +1453,7 @@ void main() {
     sum+=subgroupShuffleXor(sum,4);
     sum+=subgroupShuffleXor(sum,TYPE==0 ? 1 : 2); sum+=subgroupShuffleXor(sum,TYPE==0 ? 2 : 1);
     if (TYPE==12 || TYPE==13) { precise float m=minimum+subgroupShuffleXor(minimum,2); m+=subgroupShuffleXor(m,1); sum+=m; }
+    if (TYPE==19) sum+=0.125*minimum;
     if (j==0 && row<p.rows) y[(token*ranks+rank)*p.rows+row]=TYPE==18 ? sum*0.25 : sum;
 #else
     sums[lane]=sum; mins[lane]=minimum; barrier();
@@ -1089,6 +1463,7 @@ void main() {
         precise float result=TYPE==0 ? (sums[lane]+sums[lane+1])+(sums[lane+2]+sums[lane+3])
                                       : (sums[lane]+sums[lane+2])+(sums[lane+1]+sums[lane+3]);
         if (TYPE==18) result*=0.25;
+        if (TYPE==19) result+=0.125*mins[lane];
         if (TYPE==12 || TYPE==13) result+=(mins[lane]+mins[lane+2])+(mins[lane+1]+mins[lane+3]);
         y[(token*ranks+rank)*p.rows+row]=result;
     }

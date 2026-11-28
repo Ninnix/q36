@@ -6,6 +6,7 @@ DENSE_REPO="unsloth/Qwen3.8-27B-GGUF"
 DENSE_SMALL_REPO="ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF"
 FLASH_REPO="Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf"
 INKLING_REPO="unsloth/Inkling-2-Mini-GGUF"
+INKLING_GSQ_REPO="ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
 INKLING_DSPARK_REPO="Ninnix96/Inkling-2-Mini-DSpark-GGUF"
 VISION_REPO="unsloth/Qwen3.6-35B-A3B-GGUF"
 Q2_FILE="Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf"
@@ -16,6 +17,7 @@ DENSE_SMALL_FILE="Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf"
 FLASH_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf"
 FLASH_NGRAM_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00002-of-00002.gguf"
 INKLING_FILE="Inkling-2-Mini-UD-IQ3_XXS.gguf"
+INKLING_GSQ_FILE="Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
 INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
 VISION_REMOTE="mmproj-F16.gguf"
 VISION_FILE="Qwen3.6-35B-A3B-mmproj-F16.gguf"
@@ -38,10 +40,11 @@ Usage:
   ./download_model.sh q2 [--token TOKEN]
   ./download_model.sh q4 [--token TOKEN]
   ./download_model.sh 27b [--token TOKEN]
+  ./download_model.sh 27b-gsq [--token TOKEN]
   ./download_model.sh 27b-q6 [--token TOKEN]
-  ./download_model.sh 27b-iq3-xxs [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
+  ./download_model.sh inkling-2-mini-gsq [--token TOKEN]
   ./download_model.sh inkling-2-mini-dspark [--token TOKEN]
   ./download_model.sh inkling-2-mini-vision [--token TOKEN]
   ./download_model.sh qwen36-vision [--token TOKEN]
@@ -62,15 +65,15 @@ Targets:
   27b
        Dense Qwen3.8 27B Dynamic 3.0 IQ3_S quant from $DENSE_REPO.
 
+  27b-gsq
+       Dense Qwen3.8 27B GSQ-RCO IQ3_XXS from $DENSE_SMALL_REPO.
+       Smaller weights leave more memory for context. Includes an embedded
+       MTP head; enable it with --mtp. Uses the qwen38-vision projector.
+
   27b-q6
        Dense Qwen3.8 27B Dynamic Q6_K quant from $DENSE_REPO, about 20.5 GiB.
        Use a two-board layer pipeline on BC-250. Includes an embedded MTP
        head; enable it with --mtp on the coordinator. CPU inference supported.
-
-  27b-iq3-xxs
-       Dense Qwen3.8 27B GSQ-RCO IQ3_XXS from $DENSE_SMALL_REPO.
-       Smaller weights leave more memory for context. Includes an embedded
-       MTP head; enable it with --mtp. Uses the qwen38-vision projector.
 
   flash-next (also qwen38-flash-next)
        Qwen3.8 Flash Next GSQ-RCO Coder from $FLASH_REPO.
@@ -80,6 +83,10 @@ Targets:
 
   inkling-2-mini
        Inkling-2-Mini UD-IQ3_XXS from $INKLING_REPO, about 10.9 GiB.
+
+  inkling-2-mini-gsq
+       Inkling-2-Mini GSQ-RCO IQ3_S from $INKLING_GSQ_REPO, about 10.6 GiB.
+       Its file-backed embedding table leaves more GPU memory for context.
 
   inkling-2-mini-dspark
        Optional 333 MB speculative decoding head for Inkling-2-Mini
@@ -140,9 +147,10 @@ case "$MODEL" in
     q2) MODEL_FILE=$Q2_FILE ;;
     q4) MODEL_FILE=$Q4_FILE ;;
     27b) MODEL_REPO=$DENSE_REPO; MODEL_FILE=$DENSE_FILE ;;
+    27b-gsq) MODEL_REPO=$DENSE_SMALL_REPO; MODEL_FILE=$DENSE_SMALL_FILE ;;
     27b-q6) MODEL_REPO=$DENSE_REPO; MODEL_FILE=$DENSE_Q6_FILE ;;
-    27b-iq3-xxs) MODEL_REPO=$DENSE_SMALL_REPO; MODEL_FILE=$DENSE_SMALL_FILE ;;
     inkling-2-mini) MODEL_REPO=$INKLING_REPO; MODEL_FILE=$INKLING_FILE ;;
+    inkling-2-mini-gsq) MODEL_REPO=$INKLING_GSQ_REPO; MODEL_FILE=$INKLING_GSQ_FILE ;;
     inkling-2-mini-dspark)
         MODEL_REPO=$INKLING_DSPARK_REPO
         MODEL_FILE=$INKLING_DSPARK_FILE
@@ -249,6 +257,10 @@ artifact_identity() {
             expected_bytes=11663310784
             expected_sha=fd9ccedae17c1bb89744612fbb46730b5275f2a342133d0419776bd1ae311657
             ;;
+        "$INKLING_GSQ_FILE")
+            expected_bytes=11425259648
+            expected_sha=8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb
+            ;;
         "$INKLING_DSPARK_FILE")
             expected_bytes=333053536
             expected_sha=89cddd423e0b05a55ee97384c6cc3b45e608e683f5a70030892bfceb9dfa6f05
@@ -351,7 +363,7 @@ elif [ "$LINK_MODEL" -eq 1 ]; then
     cd "$ROOT"
     ln -sfn "$OUT_DIR/$MODEL_FILE" q36moe.gguf
     echo "Linked ./q36moe.gguf -> $OUT_DIR/$MODEL_FILE"
-    if [ "$MODEL" = "q2" ] || [ "$MODEL" = "27b-iq3-xxs" ]; then
+    if [ "$MODEL_FILE" = "$Q2_FILE" ] || [ "$MODEL_FILE" = "$DENSE_SMALL_FILE" ]; then
         echo "Enable the embedded MTP head with:"
         echo "  ./q36 -m $OUT_DIR/$MODEL_FILE --mtp"
     elif [ -n "$MODEL_EXTRA_FILE" ]; then

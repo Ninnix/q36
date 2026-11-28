@@ -16,11 +16,12 @@ TARGETS = {
     'q2': ['Q2_FILE'],
     'q4': ['Q4_FILE'],
     '27b': ['DENSE_FILE'],
+    '27b-gsq': ['DENSE_SMALL_FILE'],
     '27b-q6': ['DENSE_Q6_FILE'],
-    '27b-iq3-xxs': ['DENSE_SMALL_FILE'],
     'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'inkling-2-mini': ['INKLING_FILE'],
+    'inkling-2-mini-gsq': ['INKLING_GSQ_FILE'],
     'inkling-2-mini-dspark': ['INKLING_DSPARK_FILE'],
     'inkling-2-mini-vision': ['INKLING_VISION_FILE'],
     'qwen36-vision': ['VISION_FILE'],
@@ -35,7 +36,7 @@ class DownloadModel(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for name in ('mkdir', 'mv', 'ln', 'dirname', 'wc'):
+        for name in ('cat', 'mkdir', 'mv', 'ln', 'dirname', 'wc'):
             (self.bin / name).symlink_to(shutil.which(name))
         hash_tool = next((name for name in ('sha256sum', 'shasum') if shutil.which(name)), None)
         if hash_tool is None:
@@ -87,6 +88,18 @@ with out.open('ab') as dst:
         self.assertIn(message, result.stderr)
         self.assertFalse(self.link.is_symlink())
 
+    def test_usage(self):
+        result = self.run_model('--help')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        targets = (
+            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'flash-next', 'inkling-2-mini',
+            'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
+            'qwen36-vision', 'qwen38-vision',
+        )
+        usage = result.stdout.split('Usage:\n')[1].split('\n\n')[0]
+        self.assertEqual(usage.splitlines(),
+                         [f'  ./download_model.sh {target} [--token TOKEN]' for target in targets])
+
     def test_all_targets_and_existing_files(self):
         for target, keys in TARGETS.items():
             with self.subTest(target=target):
@@ -113,6 +126,15 @@ with out.open('ab') as dst:
                                      '/resolve/main/Inkling-2-Mini-DSpark-333M.gguf')
                 else:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
+                    if keys[0] == 'DENSE_SMALL_FILE':
+                        self.assertIn('Enable the embedded MTP head with:', result.stdout)
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF'
+                                         '/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
+                    elif keys[0] == 'INKLING_GSQ_FILE':
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF'
+                                         '/resolve/main/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf')
                 calls = self.log.read_text()
                 result = self.run_model(target)
                 self.assertEqual(result.returncode, 0, result.stderr)

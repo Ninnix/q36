@@ -13,8 +13,9 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 | `q2` | Qwen3.6-35B-A3B IQ2_XXS/Q2_K | About 12.1 GB | Default resident MoE model for 16 GB machines |
 | `q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Recommended for two-machine distributed inference |
 | `27b` | Qwen3.8-27B UD-IQ3_S | 11.21 GiB | Resident dense model |
-| `27b-iq3-xxs` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
+| `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
+| `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
 | `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
 
 For a first run on the BC-250:
@@ -60,7 +61,7 @@ Both dense releases use the same CLI, server, agent, evaluation, and vision
 projector. Download and run the smaller model:
 
 ```sh
-./download_model.sh 27b-iq3-xxs
+./download_model.sh 27b-gsq
 ./q36 -m gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf
 ```
 

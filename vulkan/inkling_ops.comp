@@ -1,6 +1,10 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef INK_SITU_I16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 #include "reference_math.glsl"
 #ifdef INK_FMA
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -17,6 +21,9 @@ vec4 ink_fma(vec4 a,vec4 b,vec4 c);
 #endif
 layout(local_size_x=128,local_size_x_id=1) in;
 layout(binding=0) buffer Output { float a[]; };
+#ifdef INK_SITU_I16
+layout(binding=0) writeonly buffer PackedOutput { uint16_t a16[]; };
+#endif
 layout(binding=1) readonly buffer Input { float b[]; };
 layout(binding=2) buffer State { float c[]; };
 layout(binding=3) readonly buffer D { float d[]; };
@@ -170,6 +177,10 @@ int quant4(float x,float inv) {
     precise float q=x*inv+8.5;
     return clamp(int(q),0,15);
 }
+float kv_inverse(float d,uint type) {
+    if (d==0) return 0;
+    return type==1 ? q36_router_round(1.0LF/double(d)) : q36_div(1,d);
+}
 void store_head(float x,uint ch,bool value,uint pos,uint l) {
     double ss=total(square(x),l);
     lanes[l]=value ? x*inv_norm(ss,128) : clip_head(x,ss,22.62741661);
@@ -181,12 +192,46 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
         return;
     }
     uint block=l/32;
+#ifdef INK_FMA
+    if ((OP==5 || OP==29) && p.m!=0) {
+        float extreme=lanes[l];
+        uint index=l%32;
+        [[unroll]] for (uint step=16;step>0;step/=2) {
+            float other=subgroupShuffleXor(extreme,step);
+            uint ix=subgroupShuffleXor(index,step);
+            if (abs(other)>abs(extreme) || (abs(other)==abs(extreme) && ix<index)) {
+                extreme=other;
+                index=ix;
+            }
+        }
+        // Round both Q8 divisions at the CPU's FP32 boundaries. A one-ULP
+        // scale change can send a cache sample across a half-integer.
+        float d=type==1 ? q36_router_round(double(abs(extreme))/127.0LF) : extreme*(-0.125);
+        float inv=kv_inverse(d,type);
+        if (type==2) {
+            float v=lanes[l];
+            int q=quant4(v,inv)-8, den=q*q;
+            // Nonzero terms have comparable magnitudes, so their FP64 sum is exact.
+            double num=double(v)*double(q);
+            [[unroll]] for (uint step=16;step>0;step/=2) {
+                num+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(num),step));
+                den+=subgroupShuffleXor(den,step);
+            }
+            if (den!=0 && l%32==0) {
+                precise float refined=d+(float(num/double(den))-d)*0.25;
+                d=refined;
+                inv=d==0 ? 0 : q36_div(1,d);
+            }
+        }
+        if (l%32==0) { kv_inv[block]=inv; kv_scale[block]=q36_half(d); }
+    } else
+#endif
     if (l%32==0) {
         float extreme=lanes[l];
         for (uint j=1;j<32;j++)
             if (abs(lanes[l+j])>abs(extreme)) extreme=lanes[l+j];
-        float d=type==1 ? q36_div(abs(extreme),127) : extreme*(-0.125);
-        float inv=d==0 ? 0 : q36_div(1,d);
+        float d=type==1 ? q36_router_round(double(abs(extreme))/127.0LF) : extreme*(-0.125);
+        float inv=kv_inverse(d,type);
         if (type==2) {
             // Match the CPU KV encoder's quarter-step least-squares scale fit.
             double num=0;
@@ -293,6 +338,20 @@ vec2 value_sum(vec2 acc,uint l) {
 }
 shared float probabilities[8];
 shared uint selected[8], starts[128];
+#ifdef INK_SITU_I16
+void pack_situ_i16(uint token,uint i,uint l,float value) {
+    uint route=8*token+i/p.n, inverse=16*p.u+1+9*(p.u+112);
+    uint slot=floatBitsToUint(c[inverse+route]);
+    uint block=(i%p.n)/32, panel=(slot/8*(p.n/32)+block)*136;
+    uint sub=l%32, col=slot%8;
+    float maximum=abs(value);
+    [[unroll]] for (uint j=16;j!=0;j/=2) maximum=max(maximum,subgroupShuffleXor(maximum,j));
+    if (sub==0) a[panel+col]=unpackHalf2x16(q36_half(ink_div(maximum,127))).x;
+    float inv=maximum==0 ? 0 : ink_div(127,maximum);
+    uint word=panel+8+32*(col/2)+8*(sub%4)+sub/4;
+    a16[2*word+col%2]=uint16_t(int(roundEven(value*inv)));
+}
+#endif
 void pack_q8(uint dst,uint l,float value,bool valid) {
     lanes[l]=value; barrier();
     float maximum=abs(value);
@@ -524,6 +583,33 @@ void flash_merge(uint g,uint l) {
     for (uint s=0;s<n;s++) acc=ink_fma(b[at+s*130+l],flash_rescale[s],acc);
     uint dst=g*128+l;
     a[dst]=(acc*inv)*d[dst];
+}
+#endif
+
+#ifdef INK_FMA
+void ink_value_pair_sum(inout vec2 acc[2][3][4],uint row[2],uint lo[2],uint length[2],
+                         uint pos,uint nq,uint t,uint pair,uint phys,bool complete) {
+    uint data=cache_word(phys,true,false,pair/(1u<<VT)), scale=cache_word(phys,true,true,pair/32);
+    vec2 v[4];
+    if (VT==2) {
+        uint word=floatBitsToUint(c[data]);
+        float sc=unpackHalf2x16(floatBitsToUint(c[scale]))[(pair/16)%2];
+        [[unroll]] for (uint u=0;u<4;u++) {
+            uint bits=word>>(8*u);
+            v[u]=vec2(ivec2(bits&15,(bits>>4)&15)-8)*sc;
+        }
+    } else {
+        [[unroll]] for (uint u=0;u<4;u++)
+            v[u]=cache_value_at(data+u/(1u<<VT),scale,pair+u);
+    }
+    [[unroll]] for (uint z=0;z<2;z++) if (complete || (z<nq && t>=lo[z] && t<=pos+z))
+        [[unroll]] for (uint h=0;h<3;h++) {
+            float w=b[row[z]+h*length[z]+t-lo[z]];
+            [[unroll]] for (uint u=0;u<4;u++) {
+                acc[z][h][u].x=ink_fma(w,v[u].x,acc[z][h][u].x);
+                acc[z][h][u].y=ink_fma(w,v[u].y,acc[z][h][u].y);
+            }
+        }
 }
 #endif
 
@@ -945,7 +1031,13 @@ void main() {
             v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
             if ((lane&7)==0) z+=double(v);
         }
-        float inv=q36_router_round(1.0LF/(total(z,l)+double(q36_router_exp(-top))));
+        double mass=total(z,l);
+        float inv;
+        if (p.m!=0) {
+            if (l==0) lanes[0]=q36_router_round(1.0LF/(mass+double(q36_router_exp(-top))));
+            barrier();
+            inv=lanes[0];
+        } else inv=q36_router_round(1.0LF/(mass+double(q36_router_exp(-top))));
         [[unroll]] for (uint k=0;k<8;k++) if (k*wg+l<len) a[oa+row+k*wg+l]=result[k]*inv;
         for (uint j=8*wg+l;j<len;j+=wg) a[oa+row+j]*=inv;
 #else
@@ -1033,31 +1125,32 @@ void main() {
             [[unroll]] for (uint h=0;h<3;h++)
                 [[unroll]] for (uint u=0;u<4;u++) acc[z][h][u]=vec2(0);
         }
-        for (uint t=(first&~31u)+time;t<pos+nq;t+=32) {
+        uint end=pos+nq, base=first&~31u;
+        if (p.m>1 && nq==2) {
+            // Only the first and last pages need per-query window checks.
+            uint full_start=(lo[1]+31u)&~31u, full_end=(pos+1u)&~31u;
+            for (;base<end && base<full_start;base+=32) {
+                uint t=base+time;
+                if (t<first || t>=end) continue;
+                uint phys=start+t-first;
+                if (phys>=p.j) phys-=p.j;
+                ink_value_pair_sum(acc,row,lo,length,pos,nq,t,pair,phys,false);
+            }
+            if (base<full_end) {
+                uint phys=start+base+time-first;
+                if (phys>=p.j) phys-=p.j;
+                for (;base<full_end;base+=32) {
+                    ink_value_pair_sum(acc,row,lo,length,pos,nq,base+time,pair,phys,true);
+                    phys+=32;
+                    if (phys>=p.j) phys-=p.j;
+                }
+            }
+        }
+        for (uint t=base+time;t<end;t+=32) {
             if (t<first) continue;
             uint phys=start+t-first;
             if (phys>=p.j) phys-=p.j;
-            uint data=cache_word(phys,true,false,pair/(1u<<VT)), scale=cache_word(phys,true,true,pair/32);
-            vec2 v[4];
-            if (VT==2) {
-                uint word=floatBitsToUint(c[data]);
-                float sc=unpackHalf2x16(floatBitsToUint(c[scale]))[(pair/16)%2];
-                [[unroll]] for (uint u=0;u<4;u++) {
-                    uint bits=word>>(8*u);
-                    v[u]=vec2(ivec2(bits&15,(bits>>4)&15)-8)*sc;
-                }
-            } else {
-                [[unroll]] for (uint u=0;u<4;u++)
-                    v[u]=cache_value_at(data+u/(1u<<VT),scale,pair+u);
-            }
-            [[unroll]] for (uint z=0;z<2;z++) if (z<nq && t>=lo[z] && t<=pos+z)
-                [[unroll]] for (uint h=0;h<3;h++) {
-                    float w=b[row[z]+h*length[z]+t-lo[z]];
-                    [[unroll]] for (uint u=0;u<4;u++) {
-                        acc[z][h][u].x=ink_fma(w,v[u].x,acc[z][h][u].x);
-                        acc[z][h][u].y=ink_fma(w,v[u].y,acc[z][h][u].y);
-                    }
-                }
+            ink_value_pair_sum(acc,row,lo,length,pos,nq,t,pair,phys,false);
         }
         [[unroll]] for (uint z=0;z<2;z++) if (z<nq)
             [[unroll]] for (uint h=0;h<3;h++) [[unroll]] for (uint u=0;u<4;u++) {
@@ -1131,6 +1224,10 @@ void main() {
         float sc=p.k!=0 ? d[od+id] : 1, gate=b[ob+base]*sc, up=b[ob+base+p.n]*sc;
         precise float act=(4*ink_tanh(gate*0.25))*sig(gate);
         precise float value=act*(25*ink_tanh(up*0.04));
+#ifdef INK_SITU_I16
+        if (p.t!=0) pack_situ_i16(token,i,l,value);
+        else
+#endif
         if (p.m!=0) pack_q8(((oa+i)/32)*9,l,value,true); else a[oa+i]=value;
     } else if (OP==12 && i<p.n) {
         precise float v=(e[oa+i]-ink_tanh(d[od+i])*e[oa+i])+ink_tanh(c[oc+i])*b[(token*4+p.j)*width+i];
@@ -1211,6 +1308,7 @@ void main() {
             uint expert=floatBitsToUint(a[(i/8)*16+i%8]);
             uint slot=atomicAdd(starts[expert],1);
             a[base+2+9*(slot/8)+slot%8]=uintBitsToFloat(i);
+            if (p.t!=0) a[base+1+9*(p.u+112)+i]=uintBitsToFloat(slot);
         }
     } else if (OP==18) {
         uint msg=(token*4+g)*width;
@@ -1300,9 +1398,10 @@ void main() {
         bool value=OP==22 || (OP==29 && g>=8);
         uint ch=(g%8)*128+l, h=(p.k+(OP==29 ? i : ch))*3;
         bool separate=OP==29 && value;
-        uint t=verify_kv ? token : 0;
+        bool batch=OP==29 && p.m!=0;
+        uint t=batch ? token+(p.m&0x7fffffffu)-1 : verify_kv ? token : 0;
         vec3 prev;
-        if (!verify_kv) prev=p.n==0 ? vec3(0) : vec3(c[h],c[h+1],c[h+2]);
+        if (!verify_kv && !batch) prev=p.n==0 ? vec3(0) : vec3(c[h],c[h+1],c[h+2]);
         else for (int j=0;j<3;j++) {
             int row=int(t)+j-3;
             if (row<0) prev[j]=p.n==0 ? 0 : c[h+uint(row+3)];
@@ -1318,7 +1417,10 @@ void main() {
         }
         precise float val=(now+conv)*uintBitsToFloat(p.t);
         store_head(val,ch,value,(p.n+t)%p.j,l);
-        if (!verify_kv) {
+        if (batch) {
+            // The final slice can commit the tail after earlier slices read the old history.
+            if ((p.m&0x80000000u)!=0 && token+1==p.u) { c[h]=prev.y; c[h+1]=prev.z; c[h+2]=now; }
+        } else if (!verify_kv) {
             c[h]=prev.y; c[h+1]=prev.z; c[h+2]=now;
         } else {
             // Verification rows share the pre-block history. Commit its new
