@@ -4,6 +4,7 @@ set -e
 REPO="Ninnix96/Qwen3.6-35B-A3B-gguf"
 DENSE_REPO="unsloth/Qwen3.8-27B-GGUF"
 DENSE_SMALL_REPO="ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF"
+QWEN4_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 FLASH_REPO="Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf"
 INKLING_REPO="unsloth/Inkling-2-Mini-GGUF"
 INKLING_GSQ_REPO="ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
@@ -14,6 +15,8 @@ Q4_FILE="Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf"
 DENSE_FILE="Qwen3.8-27B-UD-IQ3_S.gguf"
 DENSE_Q6_FILE="Qwen3.8-27B-UD-Q6_K.gguf"
 DENSE_SMALL_FILE="Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf"
+QWEN4_FILE="Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
+QWEN4_EXTRA_FILE="Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"
 FLASH_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf"
 FLASH_NGRAM_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00002-of-00002.gguf"
 INKLING_FILE="Inkling-2-Mini-UD-IQ3_XXS.gguf"
@@ -42,6 +45,7 @@ Usage:
   ./download_model.sh 27b [--token TOKEN]
   ./download_model.sh 27b-gsq [--token TOKEN]
   ./download_model.sh 27b-q6 [--token TOKEN]
+  ./download_model.sh qwen4-35b [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
   ./download_model.sh inkling-2-mini-gsq [--token TOKEN]
@@ -74,6 +78,10 @@ Targets:
        Dense Qwen3.8 27B Dynamic Q6_K quant from $DENSE_REPO, about 20.5 GiB.
        Use a two-board layer pipeline on BC-250. Includes an embedded MTP
        head; enable it with --mtp on the coordinator. CPU inference supported.
+
+  qwen4-35b
+       Qwen4-35B-A3B UD-IQ2_XXS from $QWEN4_REPO.
+       Downloads both shards (23.4 GB). Pass the first shard with -m.
 
   flash-next (also qwen38-flash-next)
        Qwen3.8 Flash Next GSQ-RCO Coder from $FLASH_REPO.
@@ -142,6 +150,7 @@ LINK_MODEL=1
 MODEL_REPO=$REPO
 MODEL_REMOTE=
 MODEL_EXTRA_FILE=
+MODEL_PREFIX=
 
 case "$MODEL" in
     q2) MODEL_FILE=$Q2_FILE ;;
@@ -161,6 +170,12 @@ case "$MODEL" in
         MODEL_REMOTE=$VISION_REMOTE
         MODEL_FILE=$INKLING_VISION_FILE
         LINK_MODEL=0
+        ;;
+    qwen4-35b)
+        MODEL_REPO=$QWEN4_REPO
+        MODEL_PREFIX=UD-IQ2_XXS/
+        MODEL_FILE=$QWEN4_FILE
+        MODEL_EXTRA_FILE=$QWEN4_EXTRA_FILE
         ;;
     flash-next|qwen38-flash-next)
         MODEL_REPO=$FLASH_REPO
@@ -245,6 +260,14 @@ artifact_identity() {
             expected_bytes=10442827840
             expected_sha=63f29a2189a6b4cc31f81e093d3856ad293a5583114439f41ae1ed7af4093262
             ;;
+        "$QWEN4_FILE")
+            expected_bytes=11876524128
+            expected_sha=514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295
+            ;;
+        "$QWEN4_EXTRA_FILE")
+            expected_bytes=11520258240
+            expected_sha=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+            ;;
         "$FLASH_FILE")
             expected_bytes=21986609760
             expected_sha=f519acc9e3c6d570299224f589b5d1b0a7868698ea1736809480f87dbb07a1e9
@@ -310,7 +333,7 @@ download_one() {
     out="$OUT_DIR/$file"
     part="$out.part"
     aria2_part="$out.aria2"
-    url="https://huggingface.co/$repo/resolve/main/$remote"
+    url="https://huggingface.co/$repo/resolve/main/$MODEL_PREFIX$remote"
 
     mkdir -p "$OUT_DIR"
 
@@ -333,7 +356,8 @@ download_one() {
     echo "If the download stops, run the same command again to resume it."
 
     if [ -n "$TOKEN" ]; then
-        curl -fL --progress-meter -C - -H "Authorization: Bearer $TOKEN" -o "$part" "$url"
+        printf 'Authorization: Bearer %s\n' "$TOKEN" |
+            curl -fL --progress-meter -C - -H @- -o "$part" "$url"
     else
         curl -fL --progress-meter -C - -o "$part" "$url"
     fi
@@ -366,7 +390,7 @@ elif [ "$LINK_MODEL" -eq 1 ]; then
     if [ "$MODEL_FILE" = "$Q2_FILE" ] || [ "$MODEL_FILE" = "$DENSE_SMALL_FILE" ]; then
         echo "Enable the embedded MTP head with:"
         echo "  ./q36 -m $OUT_DIR/$MODEL_FILE --mtp"
-    elif [ -n "$MODEL_EXTRA_FILE" ]; then
+    elif [ "$MODEL_FILE" = "$FLASH_FILE" ]; then
         echo "Both GGUF shards are required. Run using the first shard:"
         echo "  ./q36 -m \"$OUT_DIR/$MODEL_FILE\" --vulkan --ssd-streaming"
     fi

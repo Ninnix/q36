@@ -205,14 +205,26 @@ static void test_attention_head(void) {
     for (uint32_t i = 0; i < 96; i++)
         values[i] = q36_f32_to_f16(i < 32 ? 0.5f : i < 64 ? -0.25f : 4096);
     for (uint32_t h = 0; h < 2; h++) {
-        q36_full_attn_head(out,scores,&cache,q,gate,h,1,NULL);
+        q36_full_attn_head(out,scores,&cache,q,gate,h,1,NULL,NULL);
         for (uint32_t i = 0; i < 32; i++)
             check(out[i] == 0.0625f,"grouped attention ignores future cache rows and applies its gate");
-        q36_full_attn_head(out,scores,&cache,q,gate,h,1,sinks);
+        q36_full_attn_head(out,scores,&cache,q,gate,h,1,sinks,NULL);
         for (uint32_t i = 0; i < 32; i++)
             check(fabsf(out[i] - 1.0f / 24) < 1e-7f,"attention sink participates only in the denominator");
     }
     g_q36_shape = saved;
+}
+
+static void test_packed_projections(void) {
+    q36_tensor pair = {.type=Q36_TENSOR_Q8_0,.ndim=2,.dim={256,260},
+        .rel_offset=32,.abs_offset=96,.bytes=260*272,.elements=260*256};
+    q36_tensor views[2], *down, *inject;
+    q36_q4_projection_pair(views,&down,&inject,&pair,256,256,4);
+    check(down->dim[1] == 256 && down->abs_offset == pair.abs_offset &&
+          down->bytes == 256*272,"packed projection prefix");
+    check(inject->dim[1] == 4 && inject->abs_offset == down->abs_offset+down->bytes &&
+          inject->rel_offset == down->rel_offset+down->bytes && inject->elements == 4*256 &&
+          inject->bytes+down->bytes == pair.bytes,"packed projection tail");
 }
 
 static void test_ngram(void) {
@@ -241,6 +253,11 @@ static void test_ngram(void) {
     uint32_t id = 0;
     float result[160];
     check(q36_q4_ngram_read(&m,&id,1,result) && !memcmp(values,result,sizeof(values)),"disk n-gram gather");
+    m.ngram.dim[0] = 128;
+    result[128] = -1;
+    check(q36_q4_ngram_read(&m,&id,1,result) && result[128] == -1 &&
+          !memcmp(values,result,128*sizeof(float)),"Qwen4 35B n-gram width");
+    m.ngram.dim[0] = 160;
     id = 1;
     check(!q36_q4_ngram_read(&m,&id,1,result),"n-gram row bounds");
     m.ngram.dim[1] = 2;
@@ -254,7 +271,13 @@ static void test_sparse_tail(void) {
     g_q36_shape.n_layer = 48;
     g_q36_shape.n_ssm_dt_rank = 48;
     q36_q4_state st;
-    q36_q4_state_init(&st,2054);
+    q36_engine e = {.backend=Q36_BACKEND_VULKAN};
+    q36_q4_state_init(&st,2054,&e);
+    check(!st.lin_state && !st.lin_hist && !st.attn_k && !st.attn_v && !st.idx_k,
+          "Vulkan owns recurrent state and KV storage");
+    q36_q4_state_free(&st);
+    e.backend=Q36_BACKEND_CPU;
+    q36_q4_state_init(&st,2054,&e);
     size_t bytes = 2560u * 512 * 4 + 512 * 4;
     float *map = xcalloc(1,bytes);
     q36_model m = {.map = (const uint8_t *)map,.size = bytes};
@@ -264,12 +287,24 @@ static void test_sparse_tail(void) {
     for (uint32_t i = 0; i < 128; i++) map[norm.abs_offset / 4 + i] = 1;
     q36_layer_weights l = {.indexer_q_proj=&q,.indexer_k_proj=&k,.indexer_q_norm=&norm,.indexer_k_norm=&norm};
     float input[2560] = {0};
-    int32_t selected[2054];
-    uint32_t count = q36_q4_select(&m,&l,3,&st,input,2053,selected);
+    int32_t *selected;
+    uint32_t count = q36_q4_select(&m,&l,3,&st,input,0,&selected);
+    check(count == 1 && !selected,"dense prefix needs no sparse index");
+    count = q36_q4_select(&m,&l,3,&st,input,2053,&selected);
     check(count == 2050,"sparse attention selection budget and tail");
     for (uint32_t i = 0; i < 2048; i++) check(selected[i] == (int32_t)i,"sparse attention stable ties");
     check(selected[2048] == 2052 && selected[2049] == 2053,"incomplete sparse attention block stays visible");
-    check(q36_q4_reserve(&st,2055) && st.cap >= 2055,"attention cache growth");
+    free(selected);
+    for (uint32_t i=0; i<12; i++) {
+        st.attn_k[((uint64_t)i*st.cap+2053)*512+511]=i+1;
+        st.attn_v[(uint64_t)i*st.cap*512]=i+2;
+        st.idx_k[((uint64_t)i*st.cap+1)*128]=i+3;
+    }
+    check(q36_q4_reserve(&st,2055,2070) && st.cap == 2070,"attention cache growth");
+    for (uint32_t i=0; i<12; i++)
+        check(st.attn_k[((uint64_t)i*st.cap+2053)*512+511]==i+1 &&
+              st.attn_v[(uint64_t)i*st.cap*512]==i+2 &&
+              st.idx_k[((uint64_t)i*st.cap+1)*128]==i+3,"CPU cache rows survive stride change");
     q36_q4_state_free(&st);
     free(map);
 }
@@ -284,19 +319,20 @@ static void test_layer_slices(const char *path) {
     g_q36_q4_threads = 16;
     g_q36_q4_streaming = true;
     q36_q4_state full, prefix, suffix;
-    q36_q4_state_init(&full,2);
-    q36_q4_state_init(&prefix,2);
-    q36_q4_state_init(&suffix,2);
+    q36_engine e = {.backend=Q36_BACKEND_CPU,.variant=g_q36_shape.variant};
+    q36_q4_state_init(&full,2,&e);
+    q36_q4_state_init(&prefix,2,&e);
+    q36_q4_state_init(&suffix,2,&e);
     float residual[10240];
     float *want = xmalloc(Q36_N_VOCAB*sizeof(float));
     float *got = xmalloc(Q36_N_VOCAB*sizeof(float));
     int tokens[] = {9707,11};
     for (uint32_t pos = 0; pos < 2; pos++) {
-        check(q36_q4_forward_token(&m,&w,&full,tokens[pos],pos,want,NULL,NULL),"CPU reference token");
+        check(q36_q4_forward_token(&m,&w,&full,tokens[pos],pos,want),"CPU reference token");
         check(q36_q4_forward_slice_token(&m,&w,&prefix,tokens[pos],pos,0,25,NULL,
-                                        NULL,residual,NULL,NULL),"CPU prefix HC streams");
-        check(q36_q4_forward_slice_token(&m,&w,&suffix,tokens[pos],pos,26,47,residual,
-                                        got,NULL,NULL,NULL),"CPU suffix and output HC mix");
+                                        NULL,residual,NULL),"CPU prefix HC streams");
+        check(q36_q4_forward_slice_token(&m,&w,&suffix,tokens[pos],pos,26,Q36_N_LAYER-1,residual,
+                                        got,NULL,NULL),"CPU suffix and output HC mix");
         check(q36_all_finite(got,Q36_N_VOCAB) &&
               !memcmp(want,got,Q36_N_VOCAB*sizeof(float)),"CPU layer-slice logits are bit identical");
     }
@@ -308,7 +344,7 @@ static void test_layer_slices(const char *path) {
 int main(int argc, char **argv) {
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
     test_vector_exp(); test_f32_dot(); test_softmax(); test_delta_state(); test_dense_mixed_ffn();
-    test_attention_head(); test_ngram(); test_sparse_tail();
+    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
     if (argc == 2) test_layer_slices(argv[1]);
     return 0;

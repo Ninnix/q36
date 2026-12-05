@@ -2,6 +2,13 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef Q36_QWEN4_FMA
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+float router_fma(float a,float b,float c);
+#else
+#define router_fma fma
+#endif
 layout(local_size_x = 64) in;
 layout(binding = 0) readonly buffer W { uint w[]; };
 layout(binding = 1) readonly buffer X { float x[]; };
@@ -38,6 +45,53 @@ void main() {
         if (lane==0 && row+r*2<pc.rows) y[pc.out_offset+row+r*2]=sum;
     }
 }
+#elif defined(Q36_QWEN4_FMA)
+layout(constant_id=0) const uint KEY=1;
+const uint TOKENS=KEY&15u;
+layout(binding=0) readonly buffer Panel { uvec4 panels[]; };
+void main() {
+    uint lane=gl_LocalInvocationID.x%32, row=gl_WorkGroupID.x*2+gl_LocalInvocationID.x/32;
+    if (row>=pc.rows) return;
+    uint first=gl_WorkGroupID.y*TOKENS;
+    float sum[TOKENS];
+    [[unroll]] for (uint t=0;t<TOKENS;t++) sum[t]=0;
+    // Load a panel ahead of the CPU's 32 ordered FMA chains.
+    for (uint i=lane;i<2048;i+=512) {
+        float weight[16];
+        if (KEY>16) {
+            uint r=row+(pc.type>>8);
+            [[unroll]] for (uint k=0;k<2;k++) {
+                uvec4 data=panels[((r/4*8+i/256+k)*4+r%4)*32+lane];
+                [[unroll]] for (uint j=0;j<4;j++) {
+                    weight[8*k+2*j]=uintBitsToFloat(data[j]<<16);
+                    weight[8*k+2*j+1]=uintBitsToFloat(data[j]&0xffff0000u);
+                }
+            }
+        } else [[unroll]] for (uint k=0;k<16;k++) {
+            uint j=row*2048+i+32*k;
+            if (pc.type==0) weight[k]=uintBitsToFloat(w[j]);
+            else {
+                uint pair=w[j/2];
+                weight[k]=uintBitsToFloat(j%2==0 ? pair<<16 : pair&0xffff0000u);
+            }
+        }
+        [[unroll]] for (uint t=0;t<TOKENS;t++) {
+            float act[16];
+            [[unroll]] for (uint k=0;k<16;k++) {
+                float v=x[(first+t)*16384+i+32*k];
+                uint u=floatBitsToUint(v);
+                act[k]=KEY<32 ? v : uintBitsToFloat((u+32767u+((u>>16)&1u))&0xffff0000u);
+            }
+            [[unroll]] for (uint k=0;k<16;k++) sum[t]=router_fma(weight[k],act[k],sum[t]);
+        }
+    }
+    [[unroll]] for (uint t=0;t<TOKENS;t++) {
+        precise float v=sum[t];
+        v+=subgroupShuffleXor(v,16); v+=subgroupShuffleXor(v,8);
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,KEY<32 ? 1 : 2); v+=subgroupShuffleXor(v,KEY<32 ? 2 : 1);
+        if (lane==0) y[(first+t)*pc.out_offset+row]=v;
+    }
+}
 #elif defined(Q36_BATCH)
 layout(constant_id = 0) const uint TOKENS = 8;
 void main() {
@@ -72,18 +126,22 @@ void main() {
         }
         return;
     }
+    bool router=pc.type==0 || pc.type==41;
+    uint input_stride=router ? 16384 : pc.width;
+    uint output_stride=router ? pc.out_offset : pc.rows;
     float sums[32];
     [[unroll]] for (uint t = 0; t < TOKENS; t++) sums[t] = 0;
     if (row < pc.rows) for (uint i = lane; i < pc.width; i += 32) {
         uint off = row*pc.row_bytes + i*2;
-        float weight = uintBitsToFloat(((w[off/4] >> ((off&2)*8)) & 65535u) << 16);
-        [[unroll]] for (uint t = 0; t < TOKENS; t++) sums[t] = fma(weight,x[(token_base+t)*pc.width+i],sums[t]);
+        float weight = pc.type==0 ? uintBitsToFloat(w[row*pc.width+i]) :
+            uintBitsToFloat(((w[off/4] >> ((off&2)*8)) & 65535u) << 16);
+        [[unroll]] for (uint t = 0; t < TOKENS; t++) sums[t] = router_fma(weight,x[(token_base+t)*input_stride+i],sums[t]);
     }
     [[unroll]] for (uint t = 0; t < TOKENS; t++) {
-        float sum = sums[t];
+        precise float sum = sums[t];
         sum += subgroupShuffleXor(sum,16); sum += subgroupShuffleXor(sum,8);
-        sum += subgroupShuffleXor(sum,4); sum += subgroupShuffleXor(sum,2); sum += subgroupShuffleXor(sum,1);
-        if ((wide ? index : lane) == 0 && row < pc.rows) y[(token_base+t)*pc.rows+row] = sum;
+        sum += subgroupShuffleXor(sum,4); sum += subgroupShuffleXor(sum,router ? 1 : 2); sum += subgroupShuffleXor(sum,router ? 2 : 1);
+        if (lane == 0 && row < pc.rows) y[(token_base+t)*output_stride+row] = sum;
     }
 }
 #elif defined(Q36_BF16_SPLIT)

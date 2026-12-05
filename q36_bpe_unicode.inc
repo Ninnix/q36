@@ -1,6 +1,6 @@
 /* GPT-4o pre-tokenization, using Unicode 16.0.0 categories. Each range
  * start is packed with its class: other, letter/mark, number or whitespace. */
-static const uint32_t ink_ranges[] = {
+static const uint32_t bpe_unicode_ranges[] = {
     0x0,0x27,0x38,0x83,0x84,0xc2,0xe8,0x105,0x16c,0x185,0x1ec,0x217,
     0x218,0x283,0x284,0x2a9,0x2ac,0x2ca,0x2d0,0x2d5,0x2d8,0x2e6,0x2e9,0x2ec,
     0x2f2,0x2fc,0x301,0x35c,0x361,0x3dc,0x3e1,0xb08,0xb19,0xb48,0xb81,0xb94,
@@ -149,43 +149,52 @@ static const uint32_t ink_ranges[] = {
 
 static uint32_t utf8_decode_one(const char *s, uint64_t len, uint64_t *pos);
 
-static unsigned ink_char(const char *s, uint64_t len, uint64_t pos) {
+static unsigned bpe_unicode_class(const char *s, uint64_t len, uint64_t pos) {
     if (pos >= len) return 0;
     uint32_t cp = utf8_decode_one(s,len,&pos);
-    uint32_t lo = 0, hi = sizeof(ink_ranges)/sizeof(*ink_ranges);
+    uint32_t lo = 0, hi = sizeof(bpe_unicode_ranges)/sizeof(*bpe_unicode_ranges);
     while (hi-lo > 1) {
         unsigned mid = (lo+hi)/2;
-        if (cp < (ink_ranges[mid] >> 2)) hi = mid;
+        if (cp < (bpe_unicode_ranges[mid] >> 2)) hi = mid;
         else lo = mid;
     }
-    return ink_ranges[lo] & 3;
+    return bpe_unicode_ranges[lo] & 3;
 }
 
-static void ink_tokenize(const q36_vocab *v, const char *s, token_vec *out) {
+static void bpe_tokenize_unicode(const q36_vocab *v, const char *s, token_vec *out) {
     uint64_t n = strlen(s), end = 0;
     while (end < n) {
         uint64_t start = end, next = next_utf8_char(s,n,start);
-        unsigned c = ink_char(s,n,start);
-        bool prefix = c != 1 && c != 2 && !ascii_newline(s[start]) && ink_char(s,n,next) == 1;
-        if (c == 1 || prefix) {
+        unsigned c = bpe_unicode_class(s,n,start);
+        bool prefix = c != 1 && c != 2 && !ascii_newline(s[start]) && bpe_unicode_class(s,n,next) == 1;
+        /* Qwen4 splits contractions first and accepts an uninterrupted run
+         * of letters. Inkling attaches contractions to its case-split words. */
+        if (v->qwen4_tokenizer && qwen_match_suffix(s,n,start,&end)) {
+            bpe_emit_piece(v,(q36_str){s+start,end-start},out);
+            continue;
+        }
+        if (v->qwen4_tokenizer && (c == 1 || prefix)) {
+            end = next;
+            while (end < n && bpe_unicode_class(s,n,end) == 1) end = next_utf8_char(s,n,end);
+        } else if (c == 1 || prefix) {
             end = prefix ? next : start;
             /* The GGUF's GPT-4o regex splits a lowercase run before the
              * next ASCII capital. Non-ASCII letters match either case. */
-            while (end < n && ink_char(s,n,end) == 1 && !(s[end] >= 'a' && s[end] <= 'z'))
+            while (end < n && bpe_unicode_class(s,n,end) == 1 && !(s[end] >= 'a' && s[end] <= 'z'))
                 end = next_utf8_char(s,n,end);
-            while (end < n && ink_char(s,n,end) == 1 && !(s[end] >= 'A' && s[end] <= 'Z'))
+            while (end < n && bpe_unicode_class(s,n,end) == 1 && !(s[end] >= 'A' && s[end] <= 'Z'))
                 end = next_utf8_char(s,n,end);
             qwen_match_suffix(s,n,end,&end);
         } else if (c == 2) {
             end = next;
-            for (int j = 1; j < 3 && ink_char(s,n,end) == 2; j++) end = next_utf8_char(s,n,end);
-        } else if (!c || (s[start] == ' ' && next < n && !ink_char(s,n,next))) {
+            for (int j = 1; j < (v->inkling ? 3 : 1) && bpe_unicode_class(s,n,end) == 2; j++) end = next_utf8_char(s,n,end);
+        } else if (!c || (s[start] == ' ' && next < n && !bpe_unicode_class(s,n,next))) {
             end = next;
-            while (end < n && !ink_char(s,n,end)) end = next_utf8_char(s,n,end);
-            while (end < n && (ascii_newline(s[end]) || s[end] == '/')) end++;
+            while (end < n && !bpe_unicode_class(s,n,end)) end = next_utf8_char(s,n,end);
+            while (end < n && (ascii_newline(s[end]) || (v->inkling && s[end] == '/'))) end++;
         } else {
             uint64_t newline = 0, last = start;
-            while (end < n && ink_char(s,n,end) == 3) {
+            while (end < n && bpe_unicode_class(s,n,end) == 3) {
                 last = end;
                 end = next_utf8_char(s,n,end);
                 if (ascii_newline(s[last])) newline = end;

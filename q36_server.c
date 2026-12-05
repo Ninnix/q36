@@ -2629,8 +2629,65 @@ static void render_inkling_image_parts(q36_engine *e, q36_tokens *tokens,
     }
 }
 
-static char *render_request_chat(q36_engine *e, const request *r,
+static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs, const char *tools) {
+    buf header = {0};
+    buf_printf(&header,"Reasoning effort is set to %s.",q36_qwen4_effort(r->think_mode));
+    if (tools && *tools) {
+        buf_puts(&header,"\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
+                         "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        buf_puts(&header,tools);
+        buf_puts(&header,"\n</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                         "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    q36_chat_append_message(e,&r->prompt,"system",header.ptr);
+    buf_free(&header);
+    int last_query = last_chat_query(msgs);
+    for (int i = 0; i < msgs->len; i++) {
+        const chat_msg *m = msgs->v+i;
+        if (!strcmp(m->role,"assistant")) {
+            char *reasoning = NULL, *content = assistant_message_parts(m,&reasoning);
+            q36_tokenize_rendered_chat(e,"<|im_start|>assistant\n<think>",&r->prompt);
+            if (r->preserve_thinking || i > last_query) q36_tokenize_text(e,reasoning,&r->prompt);
+            q36_tokenize_rendered_chat(e,"</think>",&r->prompt);
+            q36_tokenize_text(e,content,&r->prompt);
+            for (int j = 0; j < m->calls.len; j++) {
+                const tool_call *tc = m->calls.v+j;
+                buf body = {0};
+                buf_printf(&body,"\n<function=%s>\n",tc->name ? tc->name : "");
+                append_qwen_arguments(&body,tc->arguments,NULL);
+                buf_puts(&body,"</function>\n");
+                q36_tokenize_rendered_chat(e,"<tool_call>",&r->prompt);
+                q36_tokenize_text(e,body.ptr,&r->prompt);
+                q36_tokenize_rendered_chat(e,"</tool_call>",&r->prompt);
+                buf_free(&body);
+            }
+            q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
+            free(content);
+            free(reasoning);
+        } else if (m->result_count) {
+            size_t pos = 0;
+            for (size_t j = 0; j < m->result_count; j++) {
+                const tool_result_span *span = m->results+j;
+                if (pos < span->start) {
+                    char *part = xstrndup(m->content+pos,span->start-pos);
+                    if (text_has_trimmed_content(part)) q36_chat_append_message(e,&r->prompt,"user",part);
+                    free(part);
+                }
+                q36_chat_append_message(e,&r->prompt,"tool",span->text);
+                pos = span->end;
+            }
+            if (text_has_trimmed_content(m->content+pos))
+                q36_chat_append_message(e,&r->prompt,"user",m->content+pos);
+        } else q36_chat_append_message(e,&r->prompt,m->role,m->content);
+    }
+    q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+    return render_tokens_text(e,&r->prompt,NULL);
+}
+
+static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools) {
+    if (e && !strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) return render_qwen4_chat(e,r,msgs,tools);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
                                              r->qwen38,r->preserve_thinking);
@@ -2698,7 +2755,7 @@ static bool request_tokenize_multimodal_prompt(q36_engine *e, server *s,
         count += m->images.len;
     }
     if (count == 0) {
-        q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+        if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
         return true;
     }
     if (count > 16) {
@@ -3843,7 +3900,7 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
         think_mode_from_enabled(thinking_enabled,
             q36_model_think_mode(e, think_mode_from_budget(r, reasoning_effort))), ctx_size);
     r->prompt_text = render_request_chat(e,r,&msgs,NULL);
-    q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+    if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
     chat_msgs_free(&msgs);
     return true;
 bad:
@@ -9952,6 +10009,7 @@ static void append_model_json(buf *b, const server *s) {
     const char *id = q36_engine_model_name(s->engine);
     append_model_json_profile(b, q36_session_ctx(s->session), s->default_tokens, id,
                               !strcmp(id,"inkling-2-mini") ? "Inkling 2 Mini" :
+                              !strcmp(id,"qwen4-35b-a3b") ? "Qwen4 35B A3B" :
                               q36_engine_is_qwen38(s->engine) ?
                               "Qwen 3.8 27B" : "Qwen 3.6 35B A3B");
 }

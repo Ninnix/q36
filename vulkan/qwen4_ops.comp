@@ -1,5 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#ifdef Q36_QWEN4_FMA
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #ifdef Q36_ROUTER_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -18,27 +22,150 @@ layout(binding = 3) buffer D { float d[]; };
 layout(binding = 4) buffer E { float e[]; };
 layout(binding = 5) buffer F { float f[]; };
 layout(push_constant) uniform Push { uint op, n, rows, pos, cap, aux, type, mode; } p;
-#define OP (OP_KIND==0 ? p.op : OP_KIND-1)
+#define OP (OP_KIND==0 ? p.op : OP_KIND%64-1)
+#define KV_LAYOUT (OP_KIND>=64 ? (OP_KIND/64)%16 : p.pos)
 shared double sums[256];
 shared float norm_scale[2];
 shared double attention_denom;
 shared float attention_max;
-shared float vals[OP_KIND!=0 && OP_KIND!=13 && OP_KIND!=29 ? 256 : 2052];
+shared float qsa_query[256], qsa_parts[256];
+shared float vals[OP_KIND!=0 && OP_KIND!=13 && OP_KIND!=29 && OP_KIND!=93 ? 256 : 2052];
 shared uint ids[256];
-shared uint qsa_score, qsa_index, qsa_mask, qsa_rank, qsa_nan;
+shared uint qsa_score, qsa_bucket, qsa_mask, qsa_rank, qsa_nan;
 uint qsa_key(float score) {
     uint bits=floatBitsToUint(score==0 ? 0.0 : score);
     return (bits & 0x80000000u)!=0 ? ~bits : bits ^ 0x80000000u;
 }
+#ifdef Q36_ROUTER_SUBGROUP
+const uint qsa_hist_offset=4104, qsa_bounds_offset=qsa_hist_offset+8*256;
+shared uint qsa_coarse_bin, qsa_coarse_count, qsa_coarse_rank, qsa_min[8], qsa_max[8], qsa_collect;
+shared bool qsa_equal;
+uint qsa_coarse_key(uint key) {
+    // Use four mantissa bits over the usual score range. End bins saturate.
+    return uint(clamp(int(key>>19)-int((0x80000000u+(120u<<23))>>19),0,255));
+}
+#endif
+// Each lane owns consecutive blocks. Prefix counts let tied scores take the
+// remaining places in block order, without sorting their indices.
+uint qsa_prefix(uint lane,uint count) {
+#ifdef Q36_ROUTER_SUBGROUP
+    uint sum=subgroupInclusiveAdd(count);
+    if (gl_SubgroupInvocationID+1==gl_SubgroupSize) ids[gl_SubgroupID]=sum;
+    barrier();
+    for (uint j=0;j<gl_SubgroupID;j++) sum+=ids[j];
+#else
+    ids[lane]=count;
+    barrier();
+    for (uint step=1;step<256;step*=2) {
+        uint add=lane>=step ? ids[lane-step] : 0;
+        barrier(); ids[lane]+=add; barrier();
+    }
+    uint sum=ids[lane];
+#endif
+    barrier();
+    return sum-count;
+}
+#ifdef Q36_QWEN4_FMA
+#define q36_ple_float q36_router_round
+#define q36_ple_root(x) q36_router_round(sqrt(double(x)))
+#define q36_div(a,b) q36_router_div(a,b)
+float sig(float v) {
+    precise float den=1.0+q36_router_exp(-v);
+    return q36_div(1.0,den);
+}
+#else
+#define q36_ple_float float
+#define q36_ple_root sqrt
 float sig(float v) { return q36_sigmoid(v); }
-float silu(float v) { return q36_silu(v); }
+#endif
+float silu(float v) { return q36_div(v,1.0+q36_router_vector_exp(-v)); }
+float norm_rsqrt(double mean,float eps) {
+    if (p.type==0) return q36_rsqrt(float(mean)+eps);
+    precise float x=q36_router_round(mean)+eps;
+    float root=q36_router_round(sqrt(double(x)));
+    return q36_div(1.0,root);
+}
+#ifdef Q36_QWEN4_FMA
+// The argument is bounded by the model context. Splitting pi/2 keeps
+// quadrant reduction accurate at the largest supported position.
+vec2 unit_circle(float theta) {
+    double q=roundEven(double(theta)*0.63661977236758134308LF);
+    precise double r=(double(theta)-q*1.57079632673412561417LF)-q*6.07710050650619224932e-11LF;
+    // Coefficients from Arm optimized-routines sincosf (MIT), 2018-2021.
+    double r2=r*r, r3=r2*r, r4=r2*r2;
+    double sp=fma(r2,-0.00019517298981385725LF,0.008332178146138854LF), cp=fma(r2,2.4390450703564542e-05LF,-0.001388676379437604LF);
+    float s=q36_router_round(fma(r3*r2,sp,fma(r3,-0.16666654943701084LF,r)));
+    float c=q36_router_round(fma(r4*r2,cp,fma(r4,0.041666623324344516LF,fma(r2,-0.49999999725108224LF,1.0LF))));
+    uint phase=uint(q)&3u;
+    return phase==0 ? vec2(c,s) : phase==1 ? vec2(-s,c) : phase==2 ? vec2(-c,-s) : vec2(s,-c);
+}
+vec2 rope_pair(vec2 x,uint pos,uint pair) {
+    precise float theta=float(pos);
+    for (uint j=0;j<pair;j++) theta*=uintBitsToFloat(0x3f1ab32bu);
+    vec2 cs=unit_circle(theta);
+    return vec2(q36_router_fma(x.x,cs.x,-x.y*cs.y),q36_router_fma(x.x,cs.y,x.y*cs.x));
+}
+float log_one_plus(float x) {
+    if (x<5.9604644775390625e-8) return x;
+    int e;
+    double m=frexp(1.0LF+double(x),e);
+    if (m<0.70710678118654752440LF) { m*=2.0LF; e--; }
+    double v=(m-1.0LF)/(m+1.0LF), r=v*v;
+    double c=1.0LF/19.0LF;
+    for (int k=17;k>=3;k-=2) c=fma(c,r,1.0LF/double(k));
+    return q36_router_round(double(e)*0.69314718055994530942LF+2.0LF*v*fma(c,r,1.0LF));
+}
+
+#else
+vec2 rope_pair(vec2 x, uint pos, uint pair) {
+    precise float theta = float(pos);
+    for (uint j=0; j<pair; j++) theta *= pow(1e7,-2.0/64.0);
+    float c=cos(theta), s=sin(theta);
+    return vec2(fma(x.x,c,-x.y*s),fma(x.x,s,x.y*c));
+}
+#define log_one_plus q36_log1p
+#endif
 double reduce(double v) {
     uint l = gl_LocalInvocationID.x;
     sums[l] = v; barrier();
+#ifdef Q36_QWEN4_FMA
+    for (uint j=128;j>=gl_SubgroupSize;j/=2) {
+        if (l<j) sums[l]+=sums[l+j];
+        barrier();
+    }
+    if (l<gl_SubgroupSize) {
+        double s=sums[l];
+        for (uint j=gl_SubgroupSize/2;j>0;j/=2)
+            s+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(s),j));
+        if (l==0) sums[0]=s;
+    }
+    barrier();
+#else
     for (uint j = 128; j > 0; j /= 2) { if (l < j) sums[l] += sums[l + j]; barrier(); }
+#endif
     double result = sums[0];
     barrier();
     return result;
+}
+/* Quantized attention uses one orthonormal transform per K head or 64 V
+ * channels. Applying it again restores the original value coordinates. */
+float hadamard(float x, uint width) {
+    uint lane=gl_LocalInvocationID.x;
+    for (uint step=1; step<width; step*=2) {
+#ifdef Q36_QWEN4_FMA
+        if (step<gl_SubgroupSize) {
+            float other=subgroupShuffleXor(x,step);
+            x=(lane&step)==0 ? x+other : other-x;
+            continue;
+        }
+#endif
+        vals[lane]=x;
+        barrier();
+        float other=vals[lane^step];
+        x=(lane&step)==0 ? x+other : other-x;
+        barrier();
+    }
+    return x*(width==64 ? 0.125 : 0.0625);
 }
 float bf16(float v) {
     uint u = floatBitsToUint(v);
@@ -57,34 +184,397 @@ uint row_offset(uint binding, uint token) {
     if (((p.cap>>(16+binding))&1u)!=0) return token*p.type;
     return ((p.cap >> binding) & 1u) != 0 ? token * (((p.cap >> (8+binding)) & 1u) != 0 ? 32768u : 16384u) : 0;
 }
+#ifdef Q36_ROUTER_SUBGROUP
+layout(binding=0) writeonly buffer SelectedQuads { uvec4 selected_quads[]; };
+layout(binding=1) readonly buffer ScoreQuads { vec4 score_quads[]; };
+
+// Keep the classification of each block so the scatter only visits winners.
+void qsa_scatter_masks(uint lane,uint blocks) {
+    uint span=(blocks+1023)/1024*4, first=lane*span;
+    uvec3 greater=uvec3(0), equal=uvec3(0);
+    [[unroll]] for (uint part=0;part<3;part++) {
+        uint start=32*part;
+        if (span<=start) break;
+        for (uint j=0;j<min(32,span-start);j+=4) {
+            uint block=first+start+j;
+            if (block>=blocks) break;
+            bool whole=block+4<=blocks;
+            vec4 value=whole ? score_quads[(offset_b+block)/4] : vec4(0);
+            [[unroll]] for (uint k=0;k<4;k++) if (block+k<blocks) {
+                uint key=qsa_key(whole ? value[k] : B(block+k))&qsa_mask, bit=1u<<(j+k);
+                if (key>qsa_score) greater[part]|=bit;
+                if (key==qsa_score) equal[part]|=bit;
+            }
+        }
+    }
+    uvec3 ec=bitCount(equal), gc=bitCount(greater);
+    uint eq=ec.x+ec.y+ec.z, gt=gc.x+gc.y+gc.z;
+    uint before=qsa_prefix(lane,eq), need=qsa_rank+1;
+    uint take=before<need ? min(eq,need-before) : 0;
+    uint out_at=offset_a/4+qsa_prefix(lane,gt+take);
+    [[unroll]] for (uint part=0;part<3;part++) {
+        uint bits=greater[part]|(take>0 ? equal[part] : 0);
+        while (bits!=0) {
+            uint j=uint(findLSB(bits));
+            bits&=bits-1;
+            if ((equal[part]&(1u<<j))!=0) {
+                take--;
+                if (take==0) bits&=~equal[part];
+            }
+            uint row=4*(first+32*part+j);
+            selected_quads[out_at++]=uvec4(row)+uvec4(0,1,2,3);
+        }
+    }
+}
+#endif
+/* QSA can select arbitrary cache rows, including the incomplete final block. */
+uint kv_word(bool key, uint byte_offset) {
+    uint i=byte_offset>>2;
+    return key ? floatBitsToUint(C(i)) : floatBitsToUint(D(i));
+}
+/* The aligned Q8/Q4 rows store all 16 FP16 scales before their payloads. */
+float kv_aligned_scale(bool key,uint base,uint block) {
+    return unpackHalf2x16(kv_word(key,4*(base+block/2)))[block&1u];
+}
+float kv_at(bool key,uint row,uint col) {
+    if ((p.mode&1024u)!=0) {
+        uint base=row*(key ? 136 : 72), block=col/32, j=col%32;
+        float scale=kv_aligned_scale(key,base,block);
+        uint at=base+8+(key ? 8*block+j%8 : 4*block+(j%16)/4);
+        uint word=kv_word(key,4*at);
+        int v=key ? bitfieldExtract(int(word),int(8*(j/8)),8) :
+                    int((word>>(8*(j%4)+4*(j/16)))&15u)-8;
+        return scale*float(v);
+    }
+    if (KV_LAYOUT==0)
+        return key ? C(col*p.aux+row) : D(row*512+col);
+    uint fmt=KV_LAYOUT-1, type=key ? fmt%3 : fmt/3;
+    uint i=row*512+col;
+    if (type==0) return unpackHalf2x16(kv_word(key,i*2))[i&1u];
+    uint j=i%32, base=i/32*(type==1 ? 34 : 18);
+    float scale=unpackHalf2x16(kv_word(key,base))[(base>>1)&1u];
+    uint at=base+2+(type==1 ? j : (j&15u));
+    uint q=(kv_word(key,at)>>(8*(at&3u)))&255u;
+    int v=type==1 ? int(q^128u)-128 : int((q>>(j>=16 ? 4 : 0))&15u)-8;
+    return scale*float(v);
+}
+#ifdef Q36_QWEN4_FMA
+/* Quantized K/V decode is shared by all eight query heads for a KV head.
+ * The eight QK lanes and 32 V chains retain the CPU reduction order. */
+const uint span_groups=OP_KIND>=4096 ? 2 : 1;
+shared vec4 span_query[OP_KIND>=1024 ? 256*span_groups : 1];
+shared vec4 span_weight[OP_KIND>=1024 ? 128*span_groups : 1];
+shared uint span_first[OP_KIND>=1024 ? 32 : 1], span_next[OP_KIND>=1024 ? 128 : 1];
+shared vec4 span_max[span_groups];
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+vec4 span_fma(vec4 a,vec4 b,vec4 c);
+
+vec4 span_keys(uint row,uint col) {
+    if (OP_KIND>=8192) {
+        uint base=row*136, block=col/32;
+        float scale=kv_aligned_scale(true,base,block);
+        int v=int(kv_word(true,4*(base+8+block*8+(col&7u))));
+        return scale*vec4(bitfieldExtract(v,0,8),bitfieldExtract(v,8,8),bitfieldExtract(v,16,8),v>>24);
+    }
+    const uint type=(KV_LAYOUT-1)%3;
+    uint block=(row*16+col/32)*(type==1 ? 34 : 18);
+    float scale=unpackHalf2x16(kv_word(true,block))[(block>>1)&1u];
+    uint at=block+2+(col&7u);
+    int shift=int(8*(at&3u));
+    uint a=kv_word(true,at), b=kv_word(true,at+8);
+    if (type==1) {
+        uint c=kv_word(true,at+16), d=kv_word(true,at+24);
+        return scale*vec4(bitfieldExtract(ivec4(a,b,c,d),shift,8));
+    }
+    uvec2 v=uvec2(a,b)>>shift;
+    return scale*(vec4(uvec4(v,v>>4)&15u)-8);
+}
+
+const uint span_columns=256/Q36_LOCAL_SIZE;
+vec2 span_values(uint row,uint col) {
+    if (OP_KIND>=8192) {
+        uint base=row*72, block=col/32, j=col%32;
+        float scale=kv_aligned_scale(false,base,block);
+        uint word=kv_word(false,4*(base+8+4*block+(j%16)/4))>>(8*(j%4)+4*(j/16));
+        return scale*(vec2(word&15u,(word>>8)&15u)-8);
+    }
+    if (span_columns==1) return vec2(kv_at(false,row,col),0);
+    const uint type=(KV_LAYOUT-1)/3;
+    uint i=row*512+col;
+    if (type==0) return unpackHalf2x16(kv_word(false,2*i));
+    uint j=i%32,base=(i/32)*(type==1 ? 34 : 18);
+    float d=unpackHalf2x16(kv_word(false,base))[(base>>1)&1u];
+    uint at=base+2+(type==1 ? j : (j&15u));
+    uint word=kv_word(false,at)>>(8*(at&3u));
+    if (type==1) return d*vec2(bitfieldExtract(int(word),0,8),bitfieldExtract(int(word),8,8));
+    if (j>=16) word>>=4;
+    return d*(vec2(word&15u,(word>>8)&15u)-8);
+}
+
+void attention_span(uint lane,uint group,uint token) {
+    group*=4*span_groups;
+    uint head=group%16, first=group/16*128, base=(head/8)*256;
+    bool dense=(p.mode&256u)!=0;
+    uint total=p.cap==0 ? p.rows : dense ? p.rows-(gl_NumWorkGroups.y-1-token) : floatBitsToUint(F(4096));
+    if (first>=total) {
+        for (uint h=0;h<4*span_groups;h++) {
+            uint at=(group+h)*258;
+            [[unroll]] for (uint c=0;c<span_columns;c++) A(at+span_columns*lane+c)=0;
+            if (lane==0) { A(at+256)=-1.0/0.0; A(at+257)=0; }
+        }
+        return;
+    }
+    uint count=min(total-first,128u);
+    if (!dense && lane<count) ids[lane]=floatBitsToUint(F(first+lane));
+    [[unroll]] for (uint k=0;k<span_groups;k++) [[unroll]] for (uint c=0;c<span_columns;c++) {
+        uint j=lane+c*Q36_LOCAL_SIZE;
+        vec4 q;
+        [[unroll]] for (uint h=0;h<4;h++) q[h]=B((head+4*k+h)*256+j);
+        span_query[256*k+j]=q;
+    }
+    barrier();
+    for (uint tile=0;tile<count;tile+=Q36_LOCAL_SIZE/8) {
+        uint t=tile+lane/8,row=dense ? first+t : t<count ? ids[t] : 0;
+        vec4 dot[span_groups][4];
+        [[unroll]] for(uint r=0;r<span_groups;r++) [[unroll]] for(uint k=0;k<4;k++) dot[r][k]=vec4(0);
+        if(t<count) for(uint j=lane%8;j<256;j+=32) {
+            vec4 value;
+            if ((KV_LAYOUT-1)%3!=0) value=span_keys(row,base+j);
+            [[unroll]] for(uint k=0;k<4;k++){
+                uint col=j+8*k;
+                vec4 key=vec4((KV_LAYOUT-1)%3==0 ? kv_at(true,row,base+col) : value[k]);
+                [[unroll]] for(uint r=0;r<span_groups;r++) dot[r][k]=span_fma(span_query[256*r+col],key,dot[r][k]);
+            }
+        }
+        [[unroll]] for(uint r=0;r<span_groups;r++){
+            precise vec4 v=(dot[r][0]+dot[r][1])+(dot[r][2]+dot[r][3]);
+            v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+            if(lane%8==0 && t<count)span_weight[128*r+t]=v*.0625;
+        }
+    }
+    if (!dense && lane<32) {
+        /* Index the sparse rows once so each output column can visit its
+         * FMA chain in forward order without an indexed register write. */
+        uint next=~0u;
+        if ((p.mode&512u)!=0) {
+            // QSA emits aligned four-token blocks, followed by the raw tail.
+            for (uint i=(count+3)/4;i>0;i--) {
+                uint start=4*(i-1), t=start+(lane&3u);
+                if (t<count && (ids[start]&28u)==(lane&28u)) {
+                    span_next[t]=next;
+                    next=t;
+                }
+            }
+        } else {
+            for (uint i=count;i>0;i--) if (ids[i-1]%32==lane) {
+                span_next[i-1]=next;
+                next=i-1;
+            }
+        }
+        span_first[lane]=next;
+    }
+    barrier();
+    [[unroll]] for(uint r=0;r<span_groups;r++){
+        vec4 m=lane<count ? span_weight[128*r+lane] : vec4(-1.0/0.0);
+        for(uint j=gl_SubgroupSize/2;j>0;j/=2) m=max(m,subgroupShuffleXor(m,j));
+        if(gl_SubgroupInvocationID==0)span_query[256*r+gl_SubgroupID]=m;
+    }
+    barrier();
+    if(lane<span_groups) {
+        vec4 m=span_query[lane*256];
+        for(uint j=1;j<gl_NumSubgroups;j++)m=max(m,span_query[lane*256+j]);
+        span_max[lane]=m;
+    }
+    barrier();
+    [[unroll]] for(uint r=0;r<span_groups;r++){
+        vec4 w=vec4(0);
+        if(lane<count){
+            w=span_weight[128*r+lane]-span_max[r];
+            [[unroll]] for(uint h=0;h<4;h++)w[h]=q36_router_vector_exp(w[h]);
+            span_weight[128*r+lane]=w;
+        }
+        precise vec4 v=w+subgroupShuffleXor(w,4);
+        v+=subgroupShuffleXor(v,2);v+=subgroupShuffleXor(v,1);
+        if(lane<128 && lane%8==0)span_query[256*r+lane/8]=v;
+    }
+    barrier();
+    if(lane<4*span_groups){
+        uint r=lane/4,h=lane%4;
+        double sum=0;
+        for(uint i=0;i<count;i+=8) sum+=double(span_query[256*r+i/8][h]);
+        vals[lane]=q36_router_round(1.0LF/sum);
+        A((group+lane)*258+256)=span_max[r][h];
+        A((group+lane)*258+257)=float(sum);
+    }
+    barrier();
+    if(lane<count) {
+        [[unroll]] for (uint r=0;r<span_groups;r++)
+            span_weight[128*r+lane]*=vec4(vals[4*r],vals[4*r+1],vals[4*r+2],vals[4*r+3]);
+    }
+    barrier();
+    // Visit the leaves in reduction order. Prefill shares a packed V
+    // load between two output columns while keeping both chains independent.
+    precise vec4 parity_sum[span_columns][span_groups][2];
+    [[unroll]] for (uint parity=0;parity<2;parity++) {
+        precise vec4 pair_sum[span_columns][span_groups][2];
+        [[unroll]] for (uint q=0;q<2;q++) [[unroll]] for (uint part_id=0;part_id<2;part_id++) {
+            uint j=parity+2*q+4*part_id;
+            precise vec4 part[span_columns][span_groups][2];
+            [[unroll]] for (uint s=0;s<4;s++) {
+                uint slot=j+8*s;
+                vec4 value[span_columns][span_groups];
+                [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
+                    value[c][r]=vec4(0);
+                if (dense) {
+                    for (uint t=slot;t<count;t+=32) {
+                        vec2 v=span_values(first+t,base+span_columns*lane);
+                        [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
+                            value[c][r]=span_fma(span_weight[128*r+t],vec4(v[c]),value[c][r]);
+                    }
+                } else {
+                    for (uint t=span_first[slot];t!=~0u;t=span_next[t]) {
+                        vec2 v=span_values(ids[t],base+span_columns*lane);
+                        [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
+                            value[c][r]=span_fma(span_weight[128*r+t],vec4(v[c]),value[c][r]);
+                    }
+                }
+                [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++) {
+                    if (s%2==0) part[c][r][s/2]=value[c][r];
+                    else part[c][r][s/2]+=value[c][r];
+                }
+            }
+            [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++) {
+                precise vec4 v=part[c][r][0]+part[c][r][1];
+                if (part_id==0) pair_sum[c][r][q]=v;
+                else pair_sum[c][r][q]+=v;
+            }
+        }
+        [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
+            parity_sum[c][r][parity]=pair_sum[c][r][0]+pair_sum[c][r][1];
+    }
+    [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++) {
+        vec4 v=parity_sum[c][r][0]+parity_sum[c][r][1];
+        [[unroll]] for (uint h=0;h<4;h++) A((group+4*r+h)*258+span_columns*lane+c)=v[h];
+    }
+}
+
+#endif
+float gdn_conv_at(uint i,uint token) {
+    precise float v=0;
+    [[unroll]] for (uint tap=0;tap<4;tap++) {
+        uint j=token+tap;
+        float sample_value=j<3 ? D(j*p.n+i) : b[(j-3)*16384u+i];
+        v+=C(4*i+tap)*sample_value;
+    }
+    return silu(v);
+}
+
+#ifdef Q36_QWEN4_NORM64
+layout(binding=0) writeonly buffer NormOutput { vec4 av[]; };
+layout(binding=1) readonly buffer NormInput { vec4 bv[]; };
+layout(binding=2) readonly buffer NormWeight { vec4 cv[]; };
+shared dvec4 norm_sums[64];
+
+void norm_vec4(uint group,uint lane) {
+    uint src=(offset_b+group*2048)/4+lane;
+    uint dst=(offset_a+group*2048)/4+lane;
+    uint w=(offset_c+(p.mode==0 ? group*2048 : 0))/4+lane;
+    precise dvec4 sum=dvec4(0);
+    // Each lane follows four of the original 256 sum chains.
+    [[unroll]] for (uint k=0;k<8;k++) {
+        vec4 v=bv[src+64*k];
+        sum+=dvec4(v*v);
+    }
+    if (gl_SubgroupSize<64) {
+        norm_sums[lane]=sum;
+        barrier();
+        if (lane<32) sum+=norm_sums[lane+32];
+    }
+    for (uint q=gl_SubgroupSize/2;q>0;q/=2)
+        [[unroll]] for (uint k=0;k<4;k++)
+            sum[k]+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(sum[k]),q));
+    if (lane==0) {
+        precise double full=(sum.x+sum.z)+(sum.y+sum.w);
+        norm_scale[0]=norm_rsqrt(full/2048.0,1e-6);
+    }
+    barrier();
+    [[unroll]] for (uint k=0;k<8;k++)
+        av[dst+64*k]=(bv[src+64*k]*norm_scale[0])*cv[w+64*k];
+}
+#endif
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint group = gl_WorkGroupID.x + (p.cap != 0 ? gl_WorkGroupID.z : gl_WorkGroupID.y) * 65535;
     uint i = group * gl_WorkGroupSize.x + lane, token = p.cap != 0 ? gl_WorkGroupID.y : 0;
     offset_a=row_offset(0,token); offset_b=row_offset(1,token); offset_c=row_offset(2,token);
     offset_d=row_offset(3,token); offset_e=row_offset(4,token); offset_f=row_offset(5,token);
+#ifdef Q36_QWEN4_NORM64
+    norm_vec4(group,lane);
+#else
+#ifdef Q36_QWEN4_FMA
+    if (OP_KIND>=1024) { attention_span(lane,group,token); return; }
+#endif
     if (OP == 23) {
+        uint used=p.mode==8 ? 8 : 10;
+        float prob=0;
+        if (used==8) {
+            // Qwen4 normalizes all 256 scores before selecting and
+            // renormalizing the eight winners. Preserve both F32 roundings.
+#ifdef Q36_ROUTER_SUBGROUP
+            float m=subgroupMax(B(lane));
+            if (subgroupElect()) vals[gl_SubgroupID]=m;
+            barrier();
+            float maximum=subgroupMax(gl_SubgroupInvocationID<gl_NumSubgroups ? vals[gl_SubgroupInvocationID] : -1.0/0.0);
+#else
+            vals[lane]=B(lane);
+            barrier();
+            for (uint j=128;j>0;j>>=1) {
+                if (lane<j) vals[lane]=max(vals[lane],vals[lane+j]);
+                barrier();
+            }
+            float maximum=vals[0];
+#endif
+            barrier();
+            vals[lane]=q36_router_vector_exp(B(lane)-maximum);
+            barrier();
+            if (lane<32) {
+                uint b=lane*8;
+                precise float s=((vals[b]+vals[b+4])+(vals[b+2]+vals[b+6]))+
+                                ((vals[b+1]+vals[b+5])+(vals[b+3]+vals[b+7]));
+                sums[lane]=s;
+            }
+            barrier();
+            if (lane==0) {
+                double total=0;
+                for (uint j=0;j<32;j++) total+=sums[j];
+                sums[0]=1.0LF/total;
+            }
+            barrier();
+            prob=vals[lane]*q36_router_round(sums[0]);
+            barrier();
+        }
 #ifdef Q36_ROUTER_SUBGROUP
         /* Only each wave's top ten can reach the global top ten. Rank that
          * small candidate set, retaining the expert-index tie break. */
-        float score=B(lane);
-        for (uint k=0; k<10; k++) {
+        float score=used==8 ? prob : B(lane);
+        for (uint k=0; k<used; k++) {
             float maximum=subgroupMax(score);
             uint selected=subgroupMin(score==maximum ? lane : 0xffffffffu);
-            if (subgroupElect()) { uint at=gl_SubgroupID*10+k; vals[at]=maximum; ids[at]=selected; }
+            if (subgroupElect()) { uint at=gl_SubgroupID*used+k; vals[at]=maximum; ids[at]=selected; }
             if (lane==selected) score=-1.0/0.0;
         }
         barrier();
-        uint candidates=gl_NumSubgroups*10;
+        uint candidates=gl_NumSubgroups*used;
         score=lane<candidates ? vals[lane] : 0;
         uint id=lane<candidates ? ids[lane] : 0, rank=0;
         if (lane<candidates) for (uint j=0; j<candidates; j++)
             if (vals[j]>score || (vals[j]==score && ids[j]<id)) rank++;
         barrier();
-        if (lane<candidates && rank<10) { vals[rank]=score; ids[rank]=id; }
+        if (lane<candidates && rank<used) { vals[rank]=score; ids[rank]=id; }
 #else
         if (p.n<=256) {
-            if (lane<p.n) vals[lane]=B(lane);
+            if (lane<p.n) vals[lane]=used==8 ? prob : B(lane);
             barrier();
             float score=lane<p.n ? vals[lane] : 0;
             uint rank=0;
@@ -96,7 +586,7 @@ void main() {
                 }
             }
             barrier();
-            if (lane<p.n && rank<10) { vals[rank]=score; ids[rank]=lane; }
+            if (lane<p.n && rank<used) { vals[rank]=score; ids[rank]=lane; }
         } else {
             for (uint expert=lane; expert<p.n; expert+=256) {
                 float v=B(expert); uint rank=0;
@@ -104,26 +594,38 @@ void main() {
                     float other=B(j);
                     if (other>v || (other==v && j<expert)) rank++;
                 }
-                if (rank<10) { vals[rank]=v; ids[rank]=expert; }
+                if (rank<used) { vals[rank]=v; ids[rank]=expert; }
             }
         }
 #endif
         barrier();
+        if (used==8) {
+            if (lane==0) {
+                double total=0;
+                for (uint j=0;j<8;j++) total+=vals[j];
+                sums[0]=total;
+            }
+            barrier();
+            if (lane<8) {
+                A(lane)=uintBitsToFloat(ids[lane]);
+                A(64+lane)=q36_router_round(double(vals[lane])/double(q36_router_round(sums[0])));
+            }
+            return;
+        }
         if (lane==0) vals[10]=vals[0];
         barrier();
-        if (lane<10) vals[lane]=lane<8 ? q36_router_vector_exp(vals[lane]-vals[10]) :
+        if (lane<used) vals[lane]=lane<8 ? q36_router_vector_exp(vals[lane]-vals[10]) :
                                        q36_router_exp(vals[lane]-vals[10]);
         barrier();
         if (lane==0) {
             precise float first=((vals[0]+vals[4])+(vals[2]+vals[6]))+
                                 ((vals[1]+vals[5])+(vals[3]+vals[7]));
             precise double total=double(first);
-            total+=double(vals[8]);
-            total+=double(vals[9]);
+            total+=double(vals[8]); total+=double(vals[9]);
             sums[0]=1.0/total;
         }
         barrier();
-        if (lane<10) {
+        if (lane<used) {
             A(lane)=uintBitsToFloat(ids[lane]);
             A(64+lane)=vals[lane]*float(sums[0]);
         }
@@ -133,12 +635,12 @@ void main() {
         double ss = 0;
         for (uint j = lane; j < n; j += 256) { float v = B(group * stride + j); ss += double(v * v); }
         ss=reduce(ss);
-        if (lane==0) norm_scale[0]=q36_rsqrt(float(ss/double(n))+1e-6);
+        if (lane==0) norm_scale[0]=norm_rsqrt(ss/double(n),1e-6);
         barrier();
         float scale=norm_scale[0];
         for (uint j = lane; j < n; j += 256) {
             float v = B(group * stride + j) * scale * C(((OP == 0 || OP == 31) && p.mode == 0) ? base + j : j);
-            if (OP == 10) v *= sig(D(base + j));
+            if (OP == 10) v *= sig(D(p.aux + base + j));
             A(base + j) = v;
             if (OP==31) D(base+j)=bf16(v);
         }
@@ -146,45 +648,100 @@ void main() {
             memoryBarrierBuffer(); barrier();
             if (lane < 32) {
                 uint k = base + lane;
-                float theta = float(p.pos + token) * pow(1e7, -float(2 * lane) / 64.0);
-                float x = A(k), y = A(k + 32);
-                A(k) = x * cos(theta) - y * sin(theta);
-                A(k + 32) = x * sin(theta) + y * cos(theta);
+                vec2 xy=rope_pair(vec2(A(k),A(k+32)),p.pos+token,lane);
+                A(k)=xy.x; A(k+32)=xy.y;
             }
         }
-    } else if (OP == 1) { if (i < p.n) A(i) = silu(A(i) * 0.25); }
+    } else if (OP == 1) {
+        if (i < p.rows) B(i) = 2 * sig(A(p.n+i) * 0.25);
+        if (i < p.n) A(i) = silu(A(i) * 0.25);
+    }
     else if (OP == 2) {
-        if (i < p.n) { float v = 0; for (uint s = 0; s < 4; s++) v = fma(B(s * p.n + i),sig(C(s * p.n + i)),v); A(i) = v * 0.25; }
+        if (i < p.n) {
+            precise float v=0;
+            for (uint s=0;s<4;s++) {
+                uint j=s*p.n+i;
+                if (p.mode!=0) {
+                    precise float den=1.0+q36_router_exp(-C(j));
+                    precise float term=B(j)*q36_div(1.0,den);
+                    v+=term;
+                } else v=fma(B(j),sig(C(j)),v);
+            }
+            A(i)=v*0.25;
+        }
     } else if (OP == 3) { if (i < 4) A(i) = 2 * sig(A(i) * 0.25); }
-    else if (OP == 4) { if (i < 4 * p.n) A(i) += B(i % p.n) * C(i / p.n); }
+    else if (OP == 4) {
+        if (i<4*p.n) {
+            if (p.type!=0) {
+                precise float contribution=B(i%p.n)*C(i/p.n);
+                A(i)+=contribution;
+            } else A(i)+=B(i%p.n)*C(i/p.n);
+        }
+    }
     else if (OP == 5) {
         uint base = group * p.n;
         double dot = 0;
-        for (uint j = lane; j < p.n; j += 256) dot += double(B(base + j)) * C(base + j);
-        float v = float(reduce(dot) / sqrt(double(p.n)));
-        float gate = sig(sign(v) * sqrt(max(abs(v), 1e-6)));
+        for (uint j = lane; j < p.n; j += 256) dot += double(B(base+j)*C(base+j));
+        float v = q36_ple_float(reduce(dot)) * q36_div(1.0,q36_ple_root(float(p.n)));
+        float gate = sig(sign(v) * q36_ple_root(max(abs(v), 1e-6)));
         for (uint j = lane; j < p.n; j += 256) A(base + j) = gate * D(j);
     } else if (OP == 6) {
         if (i < p.n) {
-            double v = 0;
-            for (uint tap = 0; tap < 4; tap++) {
-                uint back = (3 - tap) * 3;
-                v += double(E(4 * i + tap)) * (back == 0 ? C(i) : D((9 - back) * p.n + i));
+            uint nt=max(1u,p.rows);
+            float w[4];
+            for (uint tap=0;tap<4;tap++) {
+                uint j=4*i+tap;
+                w[tap]=p.mode!=0 ? unpackHalf2x16(floatBitsToUint(E(j/2)))[j%2] : E(j);
             }
-            A(i) += B(i) + silu(float(v));
-            for (uint j = 0; j < 8; j++) D(j * p.n + i) = D((j + 1) * p.n + i);
-            D(8 * p.n + i) = C(i);
+            for (uint t=0;t<nt;t++) {
+                double v=0;
+                for (uint tap=0;tap<4;tap++) {
+                    uint back=(3-tap)*3;
+                    v+=double(w[tap])*(t>=back ? C((t-back)*16384+i) : D((9+t-back)*p.n+i));
+                }
+                A(t*16384+i)+=B(t*16384+i)+silu(q36_ple_float(v));
+            }
+            for (uint j=0;j<9;j++)
+                D(j*p.n+i)=j+nt>=9 ? C((j+nt-9)*16384+i) : D((j+nt)*p.n+i);
         }
     } else if (OP == 7) {
+        if (p.mode==65536u) {
+            if (group>=16) {
+                uint col=4096+(group-16)*256+lane;
+                A(col)=gdn_conv_at(col,token);
+                return;
+            }
+            uint col=group*128+lane;
+            float q=0,k=0;
+            if (lane<128) { q=gdn_conv_at(col,token); k=gdn_conv_at(2048+col,token); }
+            double q2=reduce(double(q*q)),k2=reduce(double(k*k));
+            if (lane==0) {
+                norm_scale[0]=norm_rsqrt(q2/128.0,1e-6/128.0);
+                norm_scale[1]=norm_rsqrt(k2/128.0,1e-6/128.0);
+            }
+            barrier();
+            if (lane<128) {
+                precise float nq=(q*norm_scale[0])*q36_rsqrt(128.0);
+                precise float nk=(k*norm_scale[1])*q36_rsqrt(128.0);
+                for (uint j=0;j<p.rows;j++) { E(col+2048*j)=nq; F(col+2048*j)=nk; }
+            }
+            return;
+        }
+        if (p.mode==65537u) {
+            // Publish the last three input rows after all readers finish.
+            [[unroll]] for (uint t=0;t<3;t++) D(t*p.n+i)=B((p.rows-3+t)*16384u+i);
+            return;
+        }
         if (i < p.n) {
             float history[3]=float[3](D(i),D(p.n+i),D(2*p.n+i));
             /* Each channel owns its history. Keep token order in registers
              * instead of launching one convolution for every prompt token. */
             for (uint t=0; t<max(1u,p.mode); t++) {
                 uint at=t*16384u+i;
-                double v=double(C(4*i+3))*B(at);
-                for (uint tap=0; tap<3; tap++) v+=double(C(4*i+tap))*history[tap];
-                A(at)=silu(float(v));
+                precise float v=0;
+                for (uint tap=0; tap<3; tap++) v+=C(4*i+tap)*history[tap];
+                v+=C(4*i+3)*B(at);
+                A(at)=silu(v);
                 history[0]=history[1]; history[1]=history[2]; history[2]=B(at);
             }
             for (uint tap=0; tap<3; tap++) D(tap*p.n+i)=history[tap];
@@ -194,27 +751,78 @@ void main() {
         double q = 0, k = 0;
         if (lane < n) { q = double(C(kh * n + lane) * C(kh * n + lane)); k = double(C(2048 + kh * n + lane) * C(2048 + kh * n + lane)); }
         q=reduce(q); k=reduce(k);
-        if (lane==0) { norm_scale[0]=q36_rsqrt(float(q)+1e-6); norm_scale[1]=q36_rsqrt(float(k)+1e-6); }
+        if (lane==0) {
+            norm_scale[0]=norm_rsqrt(q/128.0,1e-6/128.0);
+            norm_scale[1]=norm_rsqrt(k/128.0,1e-6/128.0);
+        }
         barrier();
         float qs=norm_scale[0], ks=norm_scale[1];
         if (lane < n) {
-            float q=C(kh*n+lane)*qs, k=C(2048+kh*n+lane)*ks;
-            uint count=p.mode==1 ? 3 : 1;
+            precise float q=(C(kh*n+lane)*qs)*q36_rsqrt(128.0);
+            precise float k=(C(2048+kh*n+lane)*ks)*q36_rsqrt(128.0);
+            uint count=max(1u,p.mode);
             for (uint j=0; j<count; j++) { A((group+j*16)*n+lane)=q; B((group+j*16)*n+lane)=k; }
         }
     } else if (OP == 9) {
-        if (i < 48) { float v = C(i) + E(i); A(i) = exp(D(i) * (v > 20 ? v : log(1 + exp(v)))); A(48 + i) = sig(B(i)); }
-    } else if (OP == 12) {
-        uint qbase = group * 256, kvhead = group / 12;
-        uint count = p.cap != 0 ? floatBitsToUint(F(4096)) : p.rows;
-        for (uint t = lane; t < count; t += 256) {
-            uint idx = floatBitsToUint(F(t));
+        if (i < p.n) {
+            float v=C(p.aux+i)+E(i);
+            A(i)=q36_router_exp(D(i)*(v>20 ? v : log_one_plus(q36_router_exp(v))));
+            A(p.n+i)=sig(B(i));
+        }
+    } else if (OP == 12 || OP == 32) {
+        bool dense=(p.mode&256u)!=0;
+        uint gqa=p.mode&255u, heads=2*gqa, head=OP==32 ? group%heads : group;
+        uint first=OP==32 ? (group/heads)*128 : 0;
+        uint qbase=head*256, kvhead=head/gqa;
+        uint count=p.cap==0 ? p.rows : dense ? p.rows-(gl_NumWorkGroups.y-1-token) : floatBitsToUint(F(4096));
+        if (OP==32) {
+            if (first>=count) {
+                A(group*258+lane)=0;
+                if (lane==0) { A(group*258+256)=-1.0/0.0; A(group*258+257)=0; }
+                return;
+            }
+            count=min(count-first,128u);
+        }
+        if (KV_LAYOUT!=0) {
+            qsa_query[lane]=B(qbase+lane);
+            if (!dense && lane<count) ids[lane]=floatBitsToUint(F(first+lane));
+            barrier();
+            // Eight lanes cover one key. The four registers per lane retain
+            // the CPU cache dot's 32 FMA chains and horizontal sum.
+            uint part=lane&7u, start=lane-part;
+            for (uint tile=0;tile<count;tile+=32) {
+                uint t=tile+lane/8, row=dense ? first+t : t<count ? ids[t] : 0;
+                float a[4]=float[4](0,0,0,0);
+                if (t<count) for (uint j=part;j<256;j+=32)
+                    [[unroll]] for (uint k=0;k<4;k++) {
+                        uint col=j+8*k;
+                        a[k]=q36_router_fma(qsa_query[col],kv_at(true,row,kvhead*256+col),a[k]);
+                    }
+                precise float v=(a[0]+a[1])+(a[2]+a[3]);
+#ifdef Q36_QWEN4_FMA
+                v+=subgroupShuffleXor(v,4);
+                v+=subgroupShuffleXor(v,2);
+                v+=subgroupShuffleXor(v,1);
+                if (part==0 && t<count) vals[t]=v*0.0625;
+#else
+                qsa_parts[lane]=v;
+                barrier();
+                if (part==0 && t<count) {
+                    precise float even=(qsa_parts[start]+qsa_parts[start+4])+(qsa_parts[start+2]+qsa_parts[start+6]);
+                    precise float odd=(qsa_parts[start+1]+qsa_parts[start+5])+(qsa_parts[start+3]+qsa_parts[start+7]);
+                    vals[t]=(even+odd)*0.0625;
+                }
+                barrier();
+#endif
+            }
+        } else for (uint t = lane; t < count; t += 256) {
+            uint idx = floatBitsToUint(F(first+t));
             double dot = 0;
             for (uint j=0; j<256; j+=8) {
                 float query[8], key[8];
                 [[unroll]] for (uint k=0; k<8; k++) {
                     query[k]=B(qbase+j+k);
-                    key[k]=C((kvhead*256+j+k)*p.aux+idx);
+                    key[k]=kv_at(true,idx,kvhead*256+j+k);
                 }
                 [[unroll]] for (uint k=0; k<8; k++) dot+=double(query[k])*key[k];
             }
@@ -227,38 +835,176 @@ void main() {
             attention_max=mx;
         }
         barrier();
-        for (uint t = lane; t < count; t += 256) vals[t] = exp(vals[t] - attention_max);
+        for (uint t = lane; t < count; t += 256)
+            vals[t]=KV_LAYOUT!=0 ? q36_router_vector_exp(vals[t]-attention_max) : exp(vals[t]-attention_max);
         barrier();
         if (lane==0) {
             double denom=0;
-            for (uint t=0; t<count; t++) denom+=vals[t];
+            if (KV_LAYOUT!=0) for (uint t=0;t<count;t+=8) {
+                float v[8];
+                [[unroll]] for (uint j=0;j<8;j++) v[j]=t+j<count ? vals[t+j] : 0;
+                precise float even=(v[0]+v[4])+(v[2]+v[6]);
+                precise float odd=(v[1]+v[5])+(v[3]+v[7]);
+                denom+=double(even+odd);
+            } else for (uint t=0;t<count;t++) denom+=vals[t];
             attention_denom=denom;
         }
         barrier();
-        double sum = 0;
-        uint aligned=count&~7u;
-        for (uint t=0; t<aligned; t+=8) {
-            float weight[8], value[8];
-            [[unroll]] for (uint k=0; k<8; k++) {
-                weight[k]=vals[t+k];
-                value[k]=D(floatBitsToUint(F(t+k))*512+kvhead*256+lane);
+        float output_value;
+        if (KV_LAYOUT!=0) {
+            // Normalize before the V product, including short partial spans.
+            if (lane<count) vals[lane]*=q36_router_round(1.0LF/attention_denom);
+            barrier();
+            float acc[32];
+            if (dense) {
+                // Contiguous rows give every FMA chain its own register.
+                [[unroll]] for (uint j=0;j<32;j++) {
+                    acc[j]=0;
+                    for (uint t=j;t<count;t+=32)
+                        acc[j]=q36_router_fma(vals[t],kv_at(false,first+t,kvhead*256+lane),acc[j]);
+                }
+            } else {
+                [[unroll]] for (uint j=0;j<32;j++) acc[j]=0;
+                // Each slot has the same FMA chain as the CPU KV row. Sparse
+                // selection can leave gaps between the original token positions.
+                for (uint t=0;t<count;t++) {
+                    uint row=ids[t], j=row%32;
+                    acc[j]=q36_router_fma(vals[t],kv_at(false,row,kvhead*256+lane),acc[j]);
+                }
             }
-            [[unroll]] for (uint k=0; k<8; k++) sum+=double(weight[k])*value[k];
+            [[unroll]] for (uint j=0;j<8;j++) {
+                precise float v=(acc[j]+acc[j+8])+(acc[j+16]+acc[j+24]);
+                acc[j]=v;
+            }
+            precise float even=(acc[0]+acc[4])+(acc[2]+acc[6]);
+            precise float odd=(acc[1]+acc[5])+(acc[3]+acc[7]);
+            output_value=even+odd;
+        } else {
+            double sum = 0;
+            uint aligned=count&~7u;
+            for (uint t=0; t<aligned; t+=8) {
+                float weight[8], value[8];
+                [[unroll]] for (uint k=0; k<8; k++) {
+                    weight[k]=vals[t+k];
+                    value[k]=kv_at(false,floatBitsToUint(F(first+t+k)),kvhead*256+lane);
+                }
+                [[unroll]] for (uint k=0; k<8; k++) sum+=double(weight[k])*value[k];
+            }
+            for (uint t=aligned; t<count; t++) sum+=double(vals[t])*kv_at(false,floatBitsToUint(F(first+t)),kvhead*256+lane);
+            output_value=float(sum / attention_denom);
         }
-        for (uint t=aligned; t<count; t++) sum+=double(vals[t])*D(floatBitsToUint(F(t))*512+kvhead*256+lane);
-        A(qbase + lane) = float(sum / attention_denom) * sig(E(group * 512 + 256 + lane));
+        if (OP==32) {
+            A(group*258+lane)=output_value;
+            if (lane==0) { A(group*258+256)=attention_max; A(group*258+257)=float(attention_denom); }
+            return;
+        }
+        if (p.pos>=4) {
+            barrier();
+            output_value=hadamard(output_value,64);
+        }
+        A(qbase + lane) = output_value * sig(E(group * 512 + 256 + lane));
+    } else if (OP == 33) {
+        uint heads=2*p.mode, base=group*258, pitch=heads*258;
+        if (lane==0) {
+            float mx=-1.0/0.0;
+            for (uint s=0;s<p.rows;s++) mx=max(mx,B(base+s*pitch+256));
+            double total=0;
+            for (uint s=0;s<p.rows;s++) {
+                vals[s]=B(base+s*pitch+257)*exp(B(base+s*pitch+256)-mx);
+                total+=vals[s];
+            }
+            attention_denom=total;
+        }
+        barrier();
+        double v=0;
+        for (uint s=0;s<p.rows;s++) v+=double(vals[s])*B(base+s*pitch+lane);
+        float outval=float(v/attention_denom);
+        if (p.pos>=4) { barrier(); outval=hadamard(outval,64); }
+        A(group*256+lane)=outval*sig(E(group*512+256+lane));
     } else if (OP == 13) { if (i < p.n) A(i) = silu(B(i)) * C(i); }
-    else if (OP == 14) { if (i < p.n) A(i) += B(i) * uintBitsToFloat(p.aux); }
-    else if (OP == 15) { if (i < p.n) A(i) += B(i) * sig(C(0)); }
+    else if (OP == 14 || OP == 15) {
+        if (i < p.n) {
+            float weight=OP==14 ? uintBitsToFloat(p.aux) : sig(C(0));
+            precise float term=B(i)*weight;
+            A(i)+=term;
+        }
+    }
     else if (OP == 16 || OP == 24) {
+#ifdef Q36_QWEN4_FMA
+        if (OP_KIND==17 && p.mode!=0) {
+            uint block=32*group+lane/8, j=lane%8;
+            uint at=(p.mode>=2 ? (3+block)*128 : block*512)+j;
+            if (p.mode==3) {
+                if (block>=p.rows) return;
+                float key[16];
+                [[unroll]] for (uint k=0;k<16;k++) key[k]=B(at+8*k);
+                // Reuse a pooled key across four consecutive query rows.
+                for (uint t=4*token;t<min(4*token+4,p.aux);t++) {
+                    if (block>=(p.pos+t+1)/4) continue;
+                    offset_a=row_offset(0,t);
+                    offset_c=row_offset(2,t);
+                    float total=0, radius=0;
+                    [[unroll]] for (uint h=0;h<4;h++) {
+                        float sum=0, a=0;
+                        [[unroll]] for (uint k=0;k<16;k++) {
+                            float query=C(h*128+j+8*k);
+                            sum=fma(key[k],query,sum);
+                            a=fma(abs(key[k]),abs(query),a);
+                        }
+                        [[unroll]] for (uint k=4;k>0;k>>=1) {
+                            sum+=subgroupShuffleXor(sum,k); a+=subgroupShuffleXor(a,k);
+                        }
+                        total+=max(0.0,sum);
+                        radius+=a;
+                    }
+                    if (j==0) {
+                        A(block)=total;
+                        // Cover product accumulation, reduction and the sum of heads.
+                        A(p.rows+block)=radius*0.0000152587890625+1e-30;
+                    }
+                }
+                return;
+            }
+            if (block>=(p.cap!=0 ? (p.pos+token+1)/4 : p.rows)) return;
+            if (p.mode==4 && abs(A(block)-E(4097))>E(4098)) return;
+            // Fold the reference's first two shuffle stages into each lane.
+            const uint offsets[4]=uint[](0,16,8,24);
+            vec4 key[4];
+            [[unroll]] for (uint k=0;k<4;k++) {
+                uint off=at+offsets[k];
+                key[k]=vec4(B(off),B(off+64),B(off+32),B(off+96));
+            }
+            double total=0;
+            for (uint h=0;h<4;h++) {
+                double part[4];
+                [[unroll]] for (uint k=0;k<4;k++) {
+                    uint col=h*128+j+offsets[k];
+                    precise double v=(double(key[k].x)*C(col)+double(key[k].y)*C(col+64))+
+                                     (double(key[k].z)*C(col+32)+double(key[k].w)*C(col+96));
+                    part[k]=v;
+                }
+                precise double s=(part[0]+part[1])+(part[2]+part[3]);
+                [[unroll]] for (uint k=4;k>0;k>>=1)
+                    s+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(s),k));
+                if (j==0 && s>0) total+=s;
+            }
+            if (j==0) A(block)=float(total);
+            return;
+        }
+#endif
         if (OP==24) group+=p.aux;
         if (group >= (p.cap != 0 ? (p.pos+token+1)/4 : p.rows)) return;
-        if (OP==16 && p.mode==1) {
-            if (lane<128) vals[lane]=B(group*512+lane);
+        uint key_at=p.mode==2 ? (3+group)*128 : group*512;
+        if (OP==16 && p.mode!=0) {
+            if (lane<128) vals[lane]=B(key_at+lane);
             barrier();
         } else {
         float pooled = 0;
-        if (lane < 128) for (uint t = 0; t < 4; t++) pooled += B((group * 4 + t) * 128 + lane) * 0.25;
+        if (lane<128) for (uint t=0;t<4;t++) {
+            uint row=group*4+t;
+            float raw=p.mode!=2 ? B(row*128+lane) : row<p.pos ? A(t*128+lane) : B((row-p.pos)*16384+lane);
+            pooled+=raw*0.25;
+        }
         double ss=reduce(double(pooled)*pooled);
         if (lane==0) norm_scale[0]=q36_rsqrt(float(ss/128.0)+1e-6);
         barrier();
@@ -266,14 +1012,13 @@ void main() {
         if (lane < 128) vals[lane] = pooled * scale * D(lane);
         barrier();
         if (lane < 32) {
-            float theta = float(group * 4) * pow(1e7, -float(2 * lane) / 64.0);
-            float x = vals[lane], y = vals[lane + 32];
-            vals[lane] = x * cos(theta) - y * sin(theta); vals[lane + 32] = x * sin(theta) + y * cos(theta);
+            vec2 xy=rope_pair(vec2(vals[lane],vals[lane+32]),group*4,lane);
+            vals[lane]=xy.x; vals[lane+32]=xy.y;
         }
         barrier();
         }
         if (OP==24) {
-            if (lane<128) A(group*512+lane)=vals[lane];
+            if (lane<128) A(key_at+lane)=vals[lane];
             return;
         }
         double total = 0;
@@ -293,69 +1038,191 @@ void main() {
             if (lane==0) A(4096)=uintBitsToFloat(count);
             return;
         }
+        bool cutoff=p.mode==3, shortlist=false;
+        uint shortlist_count=0, shortlist_rank=0;
+#ifdef Q36_ROUTER_SUBGROUP
+        if (OP_KIND==93 && p.mode==5) {
+            ids[lane]=0;
+            barrier();
+            uint lo=~0u,hi=0u;
+            for (uint j=256*group+lane;j<blocks;j+=2048) {
+                uint key=qsa_key(B(j));
+                lo=min(lo,key); hi=max(hi,key);
+                atomicAdd(ids[qsa_coarse_key(key)],1);
+            }
+            lo=subgroupMin(lo); hi=subgroupMax(hi);
+            if (gl_SubgroupInvocationID==0) {
+                qsa_min[gl_SubgroupID]=lo;
+                qsa_max[gl_SubgroupID]=hi;
+            }
+            barrier();
+            A(qsa_hist_offset+256*group+lane)=uintBitsToFloat(ids[lane]);
+            if (lane==0) {
+                lo=~0u; hi=0u;
+                for (uint j=0;j<gl_NumSubgroups;j++) {
+                    lo=min(lo,qsa_min[j]); hi=max(hi,qsa_max[j]);
+                }
+                A(qsa_bounds_offset+2*group)=uintBitsToFloat(lo);
+                A(qsa_bounds_offset+2*group+1)=uintBitsToFloat(hi);
+            }
+            return;
+        }
+        if (OP_KIND==93) {
+            uint sum=0;
+            [[unroll]] for (uint j=0;j<8;j++) sum+=floatBitsToUint(A(qsa_hist_offset+256*j+lane));
+            ids[lane]=sum;
+            barrier();
+            if (lane==0) {
+                uint lo=~0u,hi=0u;
+                [[unroll]] for (uint j=0;j<8;j++) {
+                    lo=min(lo,floatBitsToUint(A(qsa_bounds_offset+2*j)));
+                    hi=max(hi,floatBitsToUint(A(qsa_bounds_offset+2*j+1)));
+                }
+                qsa_equal=lo==hi;
+                uint rank=511;
+                for (int d=255;d>=0;d--) {
+                    if (rank<ids[d]) {
+                        qsa_coarse_bin=uint(d); qsa_coarse_count=ids[d]; qsa_coarse_rank=rank;
+                        break;
+                    }
+                    rank-=ids[d];
+                }
+            }
+            barrier();
+            if (qsa_equal) {
+                for (uint j=lane;j<2048;j+=256) A(j)=uintBitsToFloat(j);
+                if (lane<count%4) A(2048+lane)=uintBitsToFloat(blocks*4+lane);
+                if (lane==0) A(4096)=uintBitsToFloat(2048+count%4);
+                return;
+            }
+            shortlist_count=qsa_coarse_count;
+            shortlist_rank=qsa_coarse_rank;
+            shortlist=shortlist_count<=2048;
+            if (shortlist) {
+                // Radix passes need only the keys in the cutoff bin, in any order.
+                if (lane==0) qsa_collect=0;
+                barrier();
+                for (uint j=4*lane;j<blocks;j+=1024) {
+                    bool whole=j+4<=blocks && (offset_b&3u)==0;
+                    vec4 value=whole ? score_quads[(offset_b+j)/4] : vec4(0);
+                    [[unroll]] for (uint k=0;k<4;k++) if (j+k<blocks) {
+                        uint key=qsa_key(whole ? value[k] : B(j+k));
+                        if (qsa_coarse_key(key)==qsa_coarse_bin)
+                            vals[atomicAdd(qsa_collect,1)]=uintBitsToFloat(key);
+                    }
+                }
+                barrier();
+            }
+        }
+#endif
+        float radius=0;
+        uint keys[8];
         if (lane==0) qsa_nan=0;
-        for (uint k=lane; k<blocks; k+=256) {
-            if (blocks<=2048) vals[k]=B(k);
-            if (isnan(B(k))) atomicOr(qsa_nan,1);
+        barrier();
+        for (uint j=0;j<chunk;j++) {
+            uint block=lane*chunk+j;
+            if (block>=blocks) break;
+            float score=B(block);
+            if (cutoff) {
+                float error=B(p.n+block);
+                radius=max(radius,isinf(error) || isnan(error) || isinf(score) || isnan(score) ? 1.0/0.0 : error);
+            }
+            if (blocks<=2048) {
+                vals[block]=score;
+                keys[j]=qsa_key(score);
+                if (isnan(score)) atomicOr(qsa_nan,1);
+            }
         }
         barrier();
-        if (p.mode==1 && blocks>512 && qsa_nan==0) {
-            if (lane==0) { qsa_score=0; qsa_index=0; qsa_mask=0; qsa_rank=511; }
+        if (cutoff) {
+#ifdef Q36_ROUTER_SUBGROUP
+            float max_radius=subgroupMax(radius);
+            if (gl_SubgroupInvocationID==0) vals[gl_SubgroupID]=max_radius;
             barrier();
-            /* Select the 512th (score, reverse index) key. Radix passes avoid
-             * ranking every block against the full context, including ties. */
-            for (int pass=11; pass>=0; pass--) {
+            if (lane==0) {
+                for (uint j=0;j<gl_NumSubgroups;j++) radius=max(radius,vals[j]);
+                A(4098)=2.0*radius;
+            }
+#else
+            float max_radius=radius;
+            vals[lane]=max_radius;
+            barrier();
+            if (lane==0) {
+                for (uint j=0;j<256;j++) radius=max(radius,vals[j]);
+                A(4098)=2.0*radius;
+            }
+#endif
+        }
+        if (((p.mode==1 || OP_KIND==93) && qsa_nan==0) || cutoff) {
+            if (lane==0) { qsa_score=0; qsa_mask=0; qsa_rank=shortlist ? shortlist_rank : 511; }
+            barrier();
+            uint range=shortlist ? shortlist_count : blocks, radix_chunk=(range+255)/256;
+            for (int shift=28;shift>=0;shift-=4) {
                 if (lane<16) ids[lane]=0;
                 barrier();
-                uint shift=uint(pass>=4 ? pass-4 : pass)*4;
-                for (uint j=0; j<chunk; j++) {
-                    uint block=lane*chunk+j;
-                    if (block>=blocks) break;
-                    uint key=qsa_key(blocks<=2048 ? vals[block] : B(block));
-                    bool match=pass>=4 ? (key&qsa_mask)==qsa_score :
-                        key==qsa_score && (((16383u-block)&qsa_mask)==qsa_index);
-                    if (match) atomicAdd(ids[((pass>=4 ? key : 16383u-block)>>shift)&15u],1);
+                for (uint j=0;j<radix_chunk;j++) {
+                    uint block=lane*radix_chunk+j;
+                    if (block>=range) break;
+                    uint key=shortlist ? floatBitsToUint(vals[block]) : blocks<=2048 ? keys[j] : qsa_key(B(block));
+                    if ((key&qsa_mask)==qsa_score) atomicAdd(ids[(key>>shift)&15u],1);
                 }
                 barrier();
                 if (lane==0) {
-                    for (int digit=15; digit>=0; digit--) {
-                        if (qsa_rank>=ids[digit]) qsa_rank-=ids[digit];
-                        else {
-                            if (pass>=4) qsa_score|=uint(digit)<<shift;
-                            else qsa_index|=uint(digit)<<shift;
+                    for (int digit=15;digit>=0;digit--) {
+                        if (qsa_rank<ids[digit]) {
+                            qsa_score|=uint(digit)<<shift;
+                            qsa_bucket=ids[digit];
                             break;
                         }
+                        qsa_rank-=ids[digit];
                     }
                     qsa_mask|=15u<<shift;
-                    if (pass==4) qsa_mask=0;
                 }
                 barrier();
+                // Resolve enough prefix bits to separate neighboring coarse bins.
+                if (qsa_bucket==1 && (!shortlist || shift<=16)) break;
             }
-            uint cutoff=16383u-qsa_index, total=0;
-            for (uint j=0; j<chunk; j++) {
-                uint block=lane*chunk+j;
-                if (block>=blocks) break;
-                uint key=qsa_key(blocks<=2048 ? vals[block] : B(block));
-                if (key>qsa_score || (key==qsa_score && block<=cutoff)) total++;
+            if (cutoff) {
+                if (qsa_mask==~0u) {
+                    if (lane==0) A(4097)=uintBitsToFloat(qsa_score^0x80000000u);
+                } else for (uint j=0;j<chunk;j++) {
+                    uint block=lane*chunk+j;
+                    if (block>=blocks) break;
+                    float score=B(block);
+                    if ((qsa_key(score)&qsa_mask)==qsa_score) A(4097)=score;
+                }
+                return;
             }
-            ids[lane]=total;
-            barrier();
-            for (uint step=1; step<256; step*=2) {
-                uint add=lane>=step ? ids[lane-step] : 0;
-                barrier(); ids[lane]+=add; barrier();
-            }
-            uint offset=ids[lane]-total;
-            for (uint j=0; j<chunk; j++) {
-                uint block=lane*chunk+j;
-                if (block>=blocks) break;
-                uint key=qsa_key(blocks<=2048 ? vals[block] : B(block));
-                if (key>qsa_score || (key==qsa_score && block<=cutoff)) {
-                    for (uint k=0; k<4; k++) A(offset*4+k)=uintBitsToFloat(block*4+k);
-                    offset++;
+#ifdef Q36_ROUTER_SUBGROUP
+            if (OP_KIND==93 && blocks<=3*32*256 && ((offset_a|offset_b)&3u)==0)
+                qsa_scatter_masks(lane,blocks);
+            else
+#endif
+            {
+                uint greater=0, equal=0;
+                for (uint j=0;j<chunk;j++) {
+                    uint block=lane*chunk+j;
+                    if (block>=blocks) break;
+                    uint key=(blocks<=2048 ? keys[j] : qsa_key(B(block)))&qsa_mask;
+                    greater+=uint(key>qsa_score);
+                    equal+=uint(key==qsa_score);
+                }
+                uint before=qsa_prefix(lane,equal), need=qsa_rank+1;
+                equal=before<need ? min(equal,need-before) : 0;
+                uint offset=qsa_prefix(lane,greater+equal);
+                for (uint j=0;j<chunk;j++) {
+                    uint block=lane*chunk+j;
+                    if (block>=blocks) break;
+                    uint key=(blocks<=2048 ? keys[j] : qsa_key(B(block)))&qsa_mask;
+                    if (key>qsa_score || (key==qsa_score && equal>0)) {
+                        if (key==qsa_score) equal--;
+                        for (uint k=0;k<4;k++) A(offset*4+k)=uintBitsToFloat(block*4+k);
+                        offset++;
+                    }
                 }
             }
-            if (lane<count%4) A(min(blocks,512u)*4+lane)=uintBitsToFloat(blocks*4+lane);
-            if (lane==0) A(4096)=uintBitsToFloat(min(blocks,512u)*4+count%4);
+            if (lane<count%4) A(2048+lane)=uintBitsToFloat(blocks*4+lane);
+            if (lane==0) A(4096)=uintBitsToFloat(2048+count%4);
             return;
         }
         uint keep[8], total=0;
@@ -371,15 +1238,7 @@ void main() {
             keep[j]=block<blocks && rank<512 ? 1 : 0;
             total+=keep[j];
         }
-        ids[lane]=total;
-        barrier();
-        for (uint step=1; step<256; step*=2) {
-            uint add=lane>=step ? ids[lane-step] : 0;
-            barrier();
-            ids[lane]+=add;
-            barrier();
-        }
-        uint offset=ids[lane]-total;
+        uint offset=qsa_prefix(lane,total);
         for (uint j=0; j<chunk; j++) if (keep[j]!=0) {
             for (uint k=0; k<4; k++) A(offset*4+k)=uintBitsToFloat((lane*chunk+j)*4+k);
             offset++;
@@ -394,16 +1253,43 @@ void main() {
             barrier();
         }
         if (lane==0) A(group)=2*sig(vals[0]*0.25);
-    } else if (OP == 25) { if (i<p.n) A(i*p.aux+p.pos+token)=B(i); }
+    } else if (OP == 30) { A(i)=hadamard(B(i),p.n); }
+    else if (OP == 25) { if (i<p.n) A(i*p.aux+p.pos+token)=B(i); }
     else if (OP == 26) { if (i<p.n*p.rows) A((i/p.rows)*p.aux+i%p.rows)=B((i/p.rows)*p.pos+i%p.rows); }
-    else if (OP == 17) { if (i < p.n) A((p.pos+token)*p.n+i)=B(i); }
+    else if (OP == 17) {
+        uint row=p.pos+token;
+        if (i<p.n && (p.mode==0 || row>=p.aux)) A((p.mode==0 ? row : row%4)*p.n+i)=B(i);
+    }
     else if (OP == 18) { if (i < p.n) A(i) = 0; }
-    else if (OP == 19) { if (i < p.n * 4) A(i) = B(i % p.n); }
+    else if (OP == 19) {
+        if (i<p.n*4) {
+            uint col=i%p.n;
+            if (p.mode==0) A(i)=B(col);
+            else {
+                const int iq4[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+                uint id=p.mode==1 ? p.pos : floatBitsToUint(B(token));
+                uint base=(id*(p.n/32)+col/32)*18, at=base+2+(col&15u);
+                float scale=unpackHalf2x16(floatBitsToUint(C(base/4)))[(base/2)&1u];
+                uint q=floatBitsToUint(C(at/4))>>(8*(at%4)+4*((col%32)/16));
+                A(i)=scale*float(iq4[q&15u]);
+            }
+        }
+    }
     else if (OP == 22) {
         if (i < p.n) {
             float sum = 0;
-            for (uint k = 0; k < 10; k++) sum += B(k*p.n+i) * C(64+k);
-            A(i) = sum;
+            for (uint k=0; k<(p.mode&15u); k++) {
+                precise float term=B(k*p.n+i)*C(64+k);
+                sum+=term;
+            }
+            if ((p.mode&16u)!=0) {
+                precise float shared_value=D(i)*sig(E(0));
+                precise float mixture=sum+shared_value;
+                [[unroll]] for (uint j=0;j<4;j++) {
+                    precise float term=mixture*F(j);
+                    A(j*p.n+i)+=term;
+                }
+            } else A(i)=sum;
         }
     }
     else if (OP == 21) {
@@ -415,6 +1301,45 @@ void main() {
         }
         if (lane == 0) A(p.pos + group) = vals[0];
     } else if (OP == 20) {
+        if (p.mode==2) {
+            uint col=lane&31u, start=lane-col, block=group*8+lane/32;
+            uint base=block*32;
+#ifdef Q36_QWEN4_FMA
+            float v=base<p.n ? B(base+col) : 0, maximum=abs(v);
+            [[unroll]] for (uint j=16;j>0;j>>=1) maximum=max(maximum,subgroupShuffleXor(maximum,j));
+            float inv=0;
+            if (col==0 && base<p.n) {
+                A(block*9)=uintBitsToFloat(q36_half(q36_div(maximum,127.0)));
+                if (maximum!=0) inv=q36_div(127.0,maximum);
+            }
+            inv=subgroupShuffle(inv,gl_SubgroupInvocationID&~31u);
+            uint q=uint(int(roundEven(v*inv)))&255u, first=gl_SubgroupInvocationID&~3u;
+            uint packed=q|(subgroupShuffle(q,first+1)<<8)|(subgroupShuffle(q,first+2)<<16)|(subgroupShuffle(q,first+3)<<24);
+            if (col%4==0 && base<p.n) A(block*9+1+col/4)=uintBitsToFloat(packed);
+#else
+            vals[lane]=base<p.n ? abs(B(base+col)) : 0;
+            barrier();
+            for (uint j=16;j>0;j>>=1) {
+                if (col<j) vals[lane]=max(vals[lane],vals[lane+j]);
+                barrier();
+            }
+            if (col==0 && base<p.n) {
+                float amax=vals[lane];
+                A(block*9)=uintBitsToFloat(q36_half(q36_div(amax,127.0)));
+                vals[lane]=amax==0 ? 0 : q36_div(127.0,amax);
+            }
+            barrier();
+            if (col<8 && base<p.n) {
+                uint packed=0;
+                for (uint j=0;j<4;j++) {
+                    int q=int(roundEven(B(base+col*4+j)*vals[start]));
+                    packed|=(uint(q)&255u)<<(8*j);
+                }
+                A(block*9+1+col)=uintBitsToFloat(packed);
+            }
+#endif
+            return;
+        }
         if (p.type == 30) { if (i < p.n) A(i) = bf16(B(i)); return; }
         uint width = (p.type == 42 || p.type == 20 || p.type == 8) ? 32 : 256;
         if (p.type == 0 || p.type == 1) { if (i < p.n) A(i) = B(i); return; }
@@ -443,4 +1368,5 @@ void main() {
         }
         if (lane < width && base + lane < p.n) A(base + lane) = clamp(quant,-128,127) * scale;
     }
+#endif
 }

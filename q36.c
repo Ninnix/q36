@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <float.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -30,6 +31,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/uio.h>
+#endif
 #include <unistd.h>
 
 #include "q36.h"
@@ -88,7 +92,12 @@ typedef enum {
     Q36_VARIANT_27B,
     Q36_VARIANT_FLASH_NEXT,
     Q36_VARIANT_INKLING,
+    Q36_VARIANT_QWEN4_35B,
 } q36_variant;
+
+static bool q36_variant_is_qwen4(q36_variant variant) {
+    return variant == Q36_VARIANT_FLASH_NEXT || variant == Q36_VARIANT_QWEN4_35B;
+}
 
 typedef struct {
     const char *name;
@@ -314,7 +323,7 @@ typedef struct {
     uint64_t value_pos;
 } q36_kv;
 
-typedef struct {
+typedef struct q36_tensor {
     q36_str name;
     uint32_t ndim;
     uint64_t dim[Q36_MAX_DIMS];
@@ -323,12 +332,15 @@ typedef struct {
     uint64_t abs_offset;
     uint64_t elements;
     uint64_t bytes;
+    const struct q36_tensor *parent; /* GGUF tensor owning a projection view. */
 } q36_tensor;
 
 typedef struct {
     int fd;
     int ngram_fd;
+    bool ngram_dontcache;
     q36_tensor ngram;
+    q36_tensor (*projection_views)[8];
     const uint8_t *map;
     uint64_t size;
     uint32_t version;
@@ -487,6 +499,7 @@ typedef struct q36_vocab {
     int image_pad_id;
     int video_pad_id;
     bool inkling;
+    bool qwen4_tokenizer;
     int content_text_id;
     bool add_bos;
     str_i32_table token_to_id;
@@ -1239,7 +1252,7 @@ static bool q36_backend_supports_ssd_streaming(q36_backend backend) {
 
 
 static bool q36_engine_uses_vulkan_runtime(const q36_engine *e) {
-    return e && !e->ink && e->variant != Q36_VARIANT_FLASH_NEXT && q36_backend_uses_graph(e->backend);
+    return e && !e->ink && !q36_variant_is_qwen4(e->variant) && q36_backend_uses_graph(e->backend);
 }
 
 static void q36_die(const char *msg) {
@@ -1394,6 +1407,10 @@ bool q36_parse_think_option(const char *name, q36_think_mode *mode) {
 /* Inkling's max is an alias for xhigh, independent of context size.
  * Qwen uses a separate long-context max prompt and treats minimal as low. */
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode) {
+    if (e && e->variant == Q36_VARIANT_QWEN4_35B) {
+        if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
+        if (mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
+    }
     if (q36_engine_is_inkling(e)) return mode == Q36_THINK_MAX ? Q36_THINK_XHIGH : mode;
     return mode == Q36_THINK_MINIMAL ? Q36_THINK_LOW : mode;
 }
@@ -1588,6 +1605,28 @@ static unsigned ink_vk_batch(unsigned requested) {
     return requested && requested<512 ? requested : 512;
 }
 
+static uint32_t q36_q4_index_rows(uint32_t tokens) { return 3+tokens/4; }
+
+enum { Q36_Q4_SPAN_BATCH = 256 };
+
+static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool typed,
+                                   uint32_t *score_stride, uint32_t *span_stride) {
+    uint32_t score=(ctx/4+1)*sizeof(float), span=0;
+    if (typed) {
+        uint32_t selected=ctx<2051 ? ctx : 2051;
+        span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+        score=(score+15u)&~15u;
+        uint32_t limit=score>span ? score : span;
+        /* QSA refinement needs a score and an error bound per block. */
+        score=score<=limit/2 ? 2*score : limit;
+    } else if (score<65536) score=65536;
+    if (score_stride) *score_stride=score;
+    if (span_stride) *span_stride=span;
+    uint64_t index_bytes=(uint64_t)rows*score;
+    uint64_t span_bytes=(uint64_t)(rows<Q36_Q4_SPAN_BATCH ? rows : Q36_Q4_SPAN_BATCH)*span;
+    return index_bytes>span_bytes ? index_bytes : span_bytes;
+}
+
 q36_context_memory q36_context_memory_estimate_configured(
         q36_backend backend,
         int ctx_size,
@@ -1621,14 +1660,36 @@ q36_context_memory q36_context_memory_estimate_configured(
         m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
         return m;
     }
-    if (g_q36_shape.variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(g_q36_shape.variant)) {
         m.prefill_cap = 1;
+        if (backend == Q36_BACKEND_VULKAN) {
+            m.prefill_cap = prefill_chunk ? prefill_chunk : g_q36_shape.variant == Q36_VARIANT_QWEN4_35B ? Q36_GPU_QWEN4_BATCH_DEFAULT : 1;
+            uint32_t limit=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B ? Q36_GPU_QWEN4_BATCH_MAX : 32;
+            if (m.prefill_cap>limit) m.prefill_cap=limit;
+            if (m.prefill_cap > (uint32_t)ctx_size) m.prefill_cap = ctx_size;
+        }
         m.raw_cap = ctx_size;
-        m.raw_bytes = 12ull * (uint32_t)ctx_size * (512 + 512 + 128) * sizeof(float);
-        m.compressed_bytes = 48ull * 48 * 128 * 128 * sizeof(float) +
-                             48ull * 3 * 10240 * sizeof(float) + 9ull * 10240 * sizeof(float);
-        m.scratch_bytes = 2ull * 248320 * sizeof(float) +
-            (backend == Q36_BACKEND_VULKAN ? (16u << 20) + 22u * 65536 : 10240u * 16);
+        uint32_t kv = backend == Q36_BACKEND_VULKAN && g_q36_shape.variant == Q36_VARIANT_QWEN4_35B ?
+            q36_kv_cache_row_bytes(cache_type_k,512) + q36_kv_cache_row_bytes(cache_type_v,512) :
+            1024*(backend == Q36_BACKEND_CPU ? sizeof(uint16_t) : sizeof(float));
+        uint32_t index_rows=ctx_size;
+        if (backend==Q36_BACKEND_VULKAN && g_q36_shape.variant==Q36_VARIANT_QWEN4_35B) {
+            const char *cache=getenv("Q36_VK_FLASH_QSA_CACHE");
+            if (!cache || strcmp(cache,"0")) index_rows=q36_q4_index_rows(ctx_size);
+        }
+        m.raw_bytes=(uint64_t)(Q36_N_LAYER/4)*((uint64_t)ctx_size*kv+(uint64_t)index_rows*128*sizeof(float));
+        uint64_t recurrent = Q36_N_LAYER - Q36_N_LAYER / Q36_FULL_ATTENTION_INTERVAL;
+        m.compressed_bytes = (recurrent * (Q36_N_SSM_DT_RANK * 128 * 128 + 3 * Q36_N_SSM_CONV_DIM) +
+                              9u * 4 * Q36_N_EMBD) * sizeof(float);
+        m.scratch_bytes=2ull*248320*sizeof(float) + 10240u*16;
+        if (backend==Q36_BACKEND_VULKAN) {
+            uint32_t cap=m.prefill_cap>1 ? 8 : 1;
+            while (cap<m.prefill_cap) cap*=2;
+            bool typed=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
+            uint32_t buffers=typed && cap>1 ? 8 : 21;
+            m.scratch_bytes=2ull*248320*sizeof(float)+(16u<<20)+(uint64_t)cap*buffers*65536+
+                q36_q4_score_bytes(ctx_size,cap,typed,NULL,NULL);
+        }
         m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
         return m;
     }
@@ -1933,6 +1994,23 @@ void q36_quant_q4_0_key(const float *x, void *out, int64_t n) {
             if (q1 > 15) q1 = 15;
             y[b].qs[i] = (uint8_t)(q0 | (q1 << 4));
         }
+    }
+}
+/* For values, preserve the projection onto the input: <x, d*q> = <x, x>.
+ * Least-squares rounding alone tends to shrink attention output. */
+void q36_quant_q4_0_value(const float *x, void *out, int64_t n) {
+    if (!x || !out || n < 0 || n % 32) return;
+    q36_quant_q4_0_key(x,out,n);
+    q36_block_q4_0 *y=out;
+    for (int64_t b=0;b<n/32;b++) {
+        double xx=0, xq=0;
+        for (unsigned i=0;i<32;i++) {
+            double v=x[b*32+i];
+            int q=((y[b].qs[i%16] >> (i<16 ? 0 : 4)) & 15)-8;
+            xx+=v*v;
+            xq+=v*q;
+        }
+        if (xq) y[b].d=q36_quant_f32_to_f16((float)(xx/xq));
     }
 }
 #if defined(__GNUC__) && !defined(__clang__)
@@ -4214,6 +4292,7 @@ static bool model_get_array(const q36_model *m, const char *key, q36_array_ref *
 
 static void model_close(q36_model *m) {
     if (!m) return;
+    free(m->projection_views);
     free(m->kv);
     free(m->tensors);
     if (m->map) munmap((void *)m->map, (size_t)m->size);
@@ -5442,16 +5521,11 @@ static bool q36_streaming_routed_expert_layout(
         uint64_t gate = 0, up = 0, down = 0;
         if (q36_streaming_layer_routed_expert_bytes(
                 &weights->layer[il], &gate, &up, &down, NULL)) {
-#ifdef Q36_METAL
             if (gate > max_gate) max_gate = gate;
             if (up > max_up) max_up = up;
             if (down > max_down) max_down = down;
-#else
-            /* Preserve the Vulkan single-size-class cache ABI. */
-            max_gate = gate;
-            max_up = up;
-            max_down = down;
-            break;
+#ifndef Q36_METAL
+            if (g_q36_shape.variant != Q36_VARIANT_QWEN4_35B) break;
 #endif
         }
     }
@@ -5481,6 +5555,7 @@ static bool q36_weights_streaming_layer_experts_uniform(
      * precision class is cache-compatible. */
     return true;
 #else
+    if (g_q36_shape.variant == Q36_VARIANT_QWEN4_35B) return true;
     uint64_t base = 0;
     uint64_t bytes = 0;
     if (!weights || il >= Q36_N_LAYER) return true;
@@ -5529,6 +5604,12 @@ static bool q36_streaming_full_layer_budget(const q36_weights *weights,
 #endif
 
 
+static bool q36_tensor_in_draft_layer(const q36_tensor *t) {
+    char prefix[32];
+    int n=snprintf(prefix,sizeof(prefix),"blk.%u.",Q36_N_LAYER);
+    return n>0 && (uint64_t)n<=t->name.len && !memcmp(t->name.ptr,prefix,(size_t)n);
+}
+
 static Q36_MAYBE_UNUSED bool q36_engine_owns_tensor(const q36_engine *e, const q36_tensor *t) {
     if (!q36_dist_enabled(&e->distributed)) return true;
     if (t->name.len > 4 && !memcmp(t->name.ptr, "blk.", 4)) {
@@ -5551,12 +5632,24 @@ static Q36_MAYBE_UNUSED bool q36_engine_owns_tensor(const q36_engine *e, const q
 }
 
 #ifndef Q36_NO_GPU
+static int q36_weights_tensor_routed_layer(const q36_weights *w, const q36_tensor *t);
+
 static bool q36_weights_streaming_non_routed_bytes(const q36_engine *e,
                                                    uint64_t *bytes_out) {
     const q36_weights *weights = &e->weights;
     uint64_t bytes = 0;
     if (bytes_out) *bytes_out = 0;
     if (!weights || !bytes_out) return false;
+    if (e->variant == Q36_VARIANT_QWEN4_35B) {
+        for (uint64_t i=0; i<e->model.n_tensors; i++) {
+            const q36_tensor *t=e->model.tensors+i;
+            if (q36_engine_owns_tensor(e,t) && !q36_tensor_in_draft_layer(t) &&
+                !q36_streq(t->name,"per_layer_token_embd.weight") &&
+                q36_weights_tensor_routed_layer(weights,t)<0) bytes+=t->bytes;
+        }
+        *bytes_out=bytes;
+        return true;
+    }
     const q36_tensor *skip[Q36_N_LAYER * 3u];
     uint32_t n_skip = 0;
     for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
@@ -5678,8 +5771,9 @@ static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
 }
 
 static uint64_t q36_streaming_context_bytes(q36_engine *e, int ctx) {
+    uint32_t cap=e->variant==Q36_VARIANT_QWEN4_35B ? 1 : q36_engine_gpu_prefill_cap(e);
     q36_context_memory m = q36_context_memory_estimate_configured(
-        e->backend, ctx, q36_engine_gpu_prefill_cap(e), e->cache_type_k, e->cache_type_v);
+        e->backend, ctx, cap, e->cache_type_k, e->cache_type_v);
     return m.total_bytes;
 }
 #endif
@@ -5700,11 +5794,21 @@ static bool q36_engine_configure_streaming_auto_cache(q36_engine *e) {
         fprintf(stderr, "q36: SSD streaming context and static weights leave no expert-cache room\n");
         return false;
     }
-    q36_ssd_cache_plan plan;
-    if (!q36_ssd_auto_cache_plan(recommended, 80, e->streaming_model_limit, fixed,
-                                 per_expert, (uint64_t)(e->layer_end - e->layer_start + 1u) * Q36_N_EXPERT, &plan)) return false;
     uint64_t requested = e->ssd_streaming_cache_bytes ?
         e->ssd_streaming_cache_bytes / per_expert : e->ssd_streaming_cache_experts;
+    uint64_t slots=(uint64_t)(e->layer_end-e->layer_start+1u)*Q36_N_EXPERT;
+    if (e->variant==Q36_VARIANT_QWEN4_35B && !e->ssd_streaming_cache_bytes && !requested) {
+        /* Auto-sized slots fit every layer's largest quant block. Bound their
+         * total allocation by the routed weights' actual compressed size. */
+        uint64_t banks=0;
+        for (uint32_t layer=e->layer_start;layer<=e->layer_end;layer++) {
+            const q36_layer_weights *l=e->weights.layer+layer;
+            banks+=l->ffn_gate_exps->bytes+l->ffn_up_exps->bytes+l->ffn_down_exps->bytes;
+        }
+        slots=banks/per_expert;
+    }
+    q36_ssd_cache_plan plan;
+    if (!q36_ssd_auto_cache_plan(recommended,80,e->streaming_model_limit,fixed,per_expert,slots,&plan)) return false;
     uint32_t fitted = plan.cache_experts;
     if (requested && requested < fitted) fitted = (uint32_t)requested;
     if (!fitted || (e->ssd_streaming_cache_bytes && !requested)) {
@@ -5923,7 +6027,8 @@ static bool q36_engine_seed_streaming_expert_cache(q36_engine *e) {
     uint32_t counts[Q36_N_LAYER];
     bool seen[Q36_N_LAYER][Q36_N_EXPERT];
     const char *path = getenv("Q36_VK_STREAMING_EXPERT_HOTLIST");
-    const bool disable_default = getenv("Q36_VK_DISABLE_STREAMING_EXPERT_HOTLIST") != NULL;
+    const bool disable_default = e->variant == Q36_VARIANT_QWEN4_35B ||
+                                 getenv("Q36_VK_DISABLE_STREAMING_EXPERT_HOTLIST") != NULL;
     double t0 = q36_now_sec();
 
     if (automatic && (!path || !path[0]) &&
@@ -6010,6 +6115,13 @@ static bool q36_vulkan_prewarm_enabled(void) {
     return !env || !env[0] || env[0] != '0';
 }
 
+#ifndef Q36_METAL
+static bool q36_q4_resident(const q36_engine *e) {
+    return e->backend == Q36_BACKEND_VULKAN && (e->variant == Q36_VARIANT_QWEN4_35B ||
+           (!e->ssd_streaming && q36_dist_enabled(&e->distributed)));
+}
+#endif
+
 static int q36_weights_tensor_routed_layer(const q36_weights *w, const q36_tensor *t) {
     if (!w || !t) return -1;
     for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
@@ -6022,13 +6134,10 @@ static int q36_weights_tensor_routed_layer(const q36_weights *w, const q36_tenso
 
 static bool q36_tensor_is_disabled_embedded_mtp(const q36_engine *e,
                                                 const q36_tensor *t) {
-    char prefix[32];
-    int len;
     if (!e || e->mtp_embedded || !t) return false;
-    if (!Q36_MODEL_DENSE && e->model.n_tensors != Q36_TENSOR_COUNT + Q36_MOE_MTP_TENSORS) return false;
-    len = snprintf(prefix, sizeof(prefix), "blk.%u.", Q36_N_LAYER);
-    return len > 0 && (uint64_t)len <= t->name.len &&
-           memcmp(t->name.ptr, prefix, (size_t)len) == 0;
+    if (!Q36_MODEL_DENSE && e->variant != Q36_VARIANT_QWEN4_35B &&
+        e->model.n_tensors != Q36_TENSOR_COUNT + Q36_MOE_MTP_TENSORS) return false;
+    return q36_tensor_in_draft_layer(t);
 }
 
 #ifdef Q36_METAL
@@ -6045,7 +6154,8 @@ static bool q36_metal_q5_output_cache_candidate(const q36_engine *e,
 
 static bool q36_vulkan_prewarm_skip_tensor(const q36_engine *e, const q36_tensor *t) {
     /* An unused MTP block must not consume the resident model arena. */
-    if (!q36_engine_owns_tensor(e, t) || t == e->weights.token_embd || t->bytes == 0 ||
+    if (!q36_engine_owns_tensor(e, t) || (t == e->weights.token_embd && e->variant != Q36_VARIANT_QWEN4_35B) ||
+        (q36_variant_is_qwen4(e->variant) && q36_streq(t->name,"per_layer_token_embd.weight")) || t->bytes == 0 ||
         q36_tensor_is_disabled_embedded_mtp(e, t)) return true;
 #ifdef Q36_METAL
     if (q36_metal_q5_output_cache_candidate(e, t)) return true;
@@ -6091,6 +6201,19 @@ static void q36_streaming_lock_static_weights(q36_engine *e) {
 
 #ifndef Q36_METAL
 static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t);
+
+static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
+    if (e->variant==Q36_VARIANT_QWEN4_35B && !q36_dist_enabled(&e->distributed) && q36_gpu_qwen4_native()) {
+        if (t->type==Q36_TENSOR_F32 && t->ndim==2 && t->dim[0]==2048 && t->dim[1]==256) return true;
+        if (t->type==Q36_TENSOR_BF16 && t->ndim==2 && t->dim[0]==2048 &&
+            (t->dim[1]==128 || t->dim[1]==512) && q36_gpu_inkling_tiled(0)) return true;
+        if (!e->ssd_streaming && t->ndim==2 && t->dim[1]%8==0 && q36_gpu_qwen4_k_shape(t->type,t->dim[0])>=0)
+            return true;
+        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==22))
+            return q36_gpu_inkling_tiled(0);
+    }
+    return ink_vk_pack_weight(e,t);
+}
 #endif
 
 static bool q36_vulkan_set_model_spans(const q36_engine *e) {
@@ -6111,7 +6234,7 @@ static bool q36_vulkan_set_model_spans(const q36_engine *e) {
         offsets[count] = t->abs_offset;
         sizes[count] = t->bytes;
 #ifndef Q36_METAL
-        if (t->type == Q36_TENSOR_F32 && ink_vk_pack_weight(e, t))
+        if (t->type == Q36_TENSOR_F32 && q36_vulkan_pack_weight(e,t))
             sizes[count] = q36_gpu_inkling_f32_weight_bytes(e->model.map + t->abs_offset, t->bytes);
 #endif
         if (sizes[count] > max_bytes) max_bytes = sizes[count];
@@ -6136,7 +6259,9 @@ typedef struct {
 static void *q36_prewarm_reader_main(void *arg) {
     q36_prewarm_reader *r = arg;
     const q36_engine *e = r->e;
-    const uint64_t window = 512ull * 1024 * 1024;
+    /* The resident 35B trunk already occupies most of the BC-250's RAM. */
+    const uint64_t window = (e->backend == Q36_BACKEND_VULKAN &&
+        e->variant == Q36_VARIANT_QWEN4_35B ? 64ull : 512ull) * 1024 * 1024;
     const size_t chunk = 4u * 1024 * 1024;
     char *buf = malloc(chunk);
     uint64_t read_bytes = 0;
@@ -6178,19 +6303,20 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
         const q36_tensor *t = &e->model.tensors[i];
         if (q36_vulkan_prewarm_skip_tensor(e, t)) continue;
         bool cached;
+        uint64_t staged_bytes=t->bytes;
 #ifndef Q36_METAL
         if (input_fd >= 0) cached = q36_gpu_cache_model_range_from_fd(
             e->model.map,e->model.size,t->abs_offset,t->bytes,input_fd) != 0;
-        else if (ink_vk_pack_weight(e, t))
+        else if (q36_vulkan_pack_weight(e,t)) {
             cached=q36_gpu_inkling_cache(e->model.map,e->model.size,t->abs_offset,t->bytes,t->type,t->dim[0]);
-        else
+            if (cached) staged_bytes=q36_gpu_tensor_bytes(q36_gpu_cached_tensor(e->model.map,e->model.size,t->abs_offset,t->bytes));
+        } else
 #endif
         cached = q36_gpu_cache_model_range(e->model.map,e->model.size,t->abs_offset,t->bytes,NULL) != 0;
         if (cached) {
 #ifdef MADV_DONTNEED
-            /* Inkling stages these weights into UMA. Release complete source
-             * pages after the copy, while keeping CPU embeddings mapped. */
-            if (e->ink && t->bytes >= (1u<<20)) {
+            /* Release complete source pages after staging the weights on UMA. */
+            if ((e->ink || e->variant == Q36_VARIANT_QWEN4_35B) && t->bytes >= (1u<<20)) {
                 size_t page = (size_t)getpagesize();
                 uint64_t begin = ((t->abs_offset+page-1)/page)*page;
                 uint64_t end = (t->abs_offset+t->bytes)/page*page;
@@ -6202,7 +6328,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
                 }
             }
 #endif
-            resident_bytes += t->bytes;
+            resident_bytes += staged_bytes;
             resident_tensors++;
         } else {
             complete = false;
@@ -6214,6 +6340,9 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
         __atomic_store_n(&reader.staged, UINT64_MAX, __ATOMIC_RELAXED);
         pthread_join(reader_thread, NULL);
     }
+    /* A trailing prefetch can repopulate source pages after their upload. */
+    if (complete && e->variant == Q36_VARIANT_QWEN4_35B)
+        q36_model_drop_pages(&e->model);
 #ifdef Q36_METAL
     if (q36_metal_q5_output_cache_candidate(e, e->weights.output) &&
         !q36_gpu_prepare_q5_k_output_cache(
@@ -6233,9 +6362,9 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
             (void)q36_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size, t->abs_offset, t->bytes, NULL);
         }
     }
-    if (q36_dist_enabled(&e->distributed) && !e->ssd_streaming) {
-        fprintf(stderr, "q36: resident pipeline weights: %.3f GiB, %u tensors, %.2f s, %s\n",
-                resident_bytes / 1073741824.0, resident_tensors,
+    if ((q36_dist_enabled(&e->distributed) || e->variant == Q36_VARIANT_QWEN4_35B) && !e->ssd_streaming) {
+        fprintf(stderr, "q36: resident %sweights: %.3f GiB, %u tensors, %.2f s, %s\n",
+                q36_dist_enabled(&e->distributed) ? "pipeline " : "", resident_bytes / 1073741824.0, resident_tensors,
                 q36_now_sec() - started, complete ? "ready" : "incomplete");
     }
     return complete;
@@ -7501,7 +7630,7 @@ static float q36_kv_dot(const uint8_t *row, q36_kv_cache_type type,
 static void q36_full_attn_head(float *out, float *scores,
                                 const q36_full_attn_cache *cache,
                                 const float *q, const float *gate,
-                                uint32_t h, uint32_t pos, const float *sinks) {
+                                uint32_t h, uint32_t pos, const float *sinks, const int32_t *selected) {
     uint32_t kvh = h / (Q36_N_HEAD / Q36_N_HEAD_KV);
     uint32_t count = pos + 1 < cache->len ? pos + 1 : cache->len;
     uint32_t kbytes = q36_kv_cache_row_bytes(cache->type_k,Q36_N_HEAD_DIM);
@@ -7509,7 +7638,8 @@ static void q36_full_attn_head(float *out, float *scores,
     float scale = 1.0f / sqrtf((float)Q36_N_HEAD_DIM);
     float max = sinks ? sinks[h] : -INFINITY;
     for (uint32_t t = 0; t < count; t++) {
-        const uint8_t *k = cache->k + (uint64_t)t * cache->k_row_bytes + (uint64_t)kvh * kbytes;
+        uint32_t row = selected ? (uint32_t)selected[t] : t;
+        const uint8_t *k = cache->k + (uint64_t)row * cache->k_row_bytes + (uint64_t)kvh * kbytes;
         scores[t] = q36_kv_dot(k,cache->type_k,q,Q36_N_HEAD_DIM) * scale;
         if (scores[t] > max) max = scores[t];
     }
@@ -7526,8 +7656,9 @@ static void q36_full_attn_head(float *out, float *scores,
     for (uint32_t j = 0; j < Q36_N_VALUE_DIM; j++) {
         float sums[32] = {0}, lanes[8];
         for (uint32_t t = 0; t < count; t++) {
-            const uint8_t *v = cache->v + (uint64_t)t * cache->v_row_bytes + (uint64_t)kvh * vbytes;
-            sums[t % 32] = fmaf(q36_kv_cache_at(v,cache->type_v,j),scores[t],sums[t % 32]);
+            uint32_t row = selected ? (uint32_t)selected[t] : t;
+            const uint8_t *v = cache->v + (uint64_t)row * cache->v_row_bytes + (uint64_t)kvh * vbytes;
+            sums[row % 32] = fmaf(q36_kv_cache_at(v,cache->type_v,j),scores[t],sums[row % 32]);
         }
         for (uint32_t i = 0; i < 8; i++)
             lanes[i] = (sums[i] + sums[i + 8]) + (sums[i + 16] + sums[i + 24]);
@@ -7585,7 +7716,7 @@ static bool q36_forward_full_attn(const q36_engine *e, const q36_layer_weights *
         q36_full_attn_head(acc + (uint64_t)h * Q36_N_VALUE_DIM,rt->scores,cache,
                            q + (uint64_t)h * Q36_N_HEAD_DIM,
                            qg + (uint64_t)h * Q36_N_HEAD_DIM * 2u + Q36_N_HEAD_DIM,
-                           h,pos,have_sinks ? sinks : NULL);
+                           h,pos,have_sinks ? sinks : NULL,NULL);
     if (!q36_tensor_matvec(e, l->attn_output, acc, out, rt->work4, Q36_N_SSM_INNER, Q36_N_EMBD)) {
         fprintf(stderr, "q36: full_attn attn_output failed at layer=%u pos=%u\n", il, pos);
         return false;
@@ -7710,8 +7841,8 @@ typedef struct {
     const float *qg;
     const q36_full_attn_cache *cache;
     const float *sinks;
+    const int32_t *selected;
     uint32_t pos0;
-    bool have_sinks;
 } q36_full_attn_scores_ctx;
 
 typedef struct {
@@ -7762,7 +7893,7 @@ static void q36_full_attn_scores_worker(void *opaque, uint64_t row0, uint64_t ro
         q36_full_attn_head(ctx->out + idx * Q36_N_VALUE_DIM,scores,ctx->cache,
                            ctx->q + ((uint64_t)t * Q36_N_HEAD + h) * Q36_N_HEAD_DIM,
                            ctx->qg + ((uint64_t)t * Q36_N_HEAD + h) * Q36_N_HEAD_DIM * 2u + Q36_N_HEAD_DIM,
-                           h,ctx->pos0 + t,ctx->have_sinks ? ctx->sinks : NULL);
+                           h,ctx->pos0 + t,ctx->sinks,ctx->selected);
     }
     free(scores);
 }
@@ -8026,9 +8157,9 @@ static bool q36_forward_full_attn_batch(const q36_engine *e,
     sctx.q = rt->batch_q;
     sctx.qg = rt->batch_qg;
     sctx.cache = cache;
-    sctx.sinks = sinks;
+    sctx.sinks = have_sinks ? sinks : NULL;
+    sctx.selected = NULL;
     sctx.pos0 = pos0;
-    sctx.have_sinks = have_sinks;
     q36_parallel_for_rows((uint64_t)n_tok * Q36_N_HEAD, 1, e->n_threads, q36_full_attn_scores_worker, &sctx);
     if (!q36_quantize_activation_batch_for_type(l->attn_output->type, rt->batch_attn_out,
                                                rt->batch_xq, n_tok, Q36_N_SSM_INNER, e->n_threads)) {
@@ -10035,7 +10166,7 @@ static bool q36_forward_token_cpu(q36_session *s, int token, uint32_t pos, bool 
         return ink_vk_forward(s,&token,NULL,1,pos,compute_logits);
 #endif
     if (s->engine->ink) return ink_forward(s, token, pos, compute_logits);
-    if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) return q36_q4_forward(s, token, pos, compute_logits);
+    if (q36_variant_is_qwen4(s->engine->variant)) return q36_q4_forward(s, token, pos, compute_logits);
     q36_engine *e;
     q36_cpu_runtime *rt;
     if (!s || !s->runtime) return false;
@@ -10246,7 +10377,7 @@ static void bpe_emit_piece(const q36_vocab *vocab, q36_str raw_piece, token_vec 
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
     int whole;
-    if (vocab->inkling && table_get(&vocab->token_to_id, encoded, encoded_len, &whole)) {
+    if ((vocab->inkling || vocab->qwen4_tokenizer) && table_get(&vocab->token_to_id, encoded, encoded_len, &whole)) {
         q36_tokens_push(out, whole);
         free(encoded);
         return;
@@ -10362,10 +10493,13 @@ static uint64_t qwen_consume_letters(const char *s, uint64_t len, uint64_t pos) 
     return pos;
 }
 
-#include "q36_inkling_tokenizer.inc"
+#include "q36_bpe_unicode.inc"
 
 static void bpe_tokenize_text(const q36_vocab *vocab, const char *text, token_vec *out) {
-    if (vocab->inkling) { ink_tokenize(vocab,text,out); return; }
+    if (vocab->qwen4_tokenizer || vocab->inkling) {
+        bpe_tokenize_unicode(vocab,text,out);
+        return;
+    }
     uint64_t len = strlen(text);
     uint64_t pos = 0;
     while (pos < len) {
@@ -10508,7 +10642,10 @@ static void vocab_load(q36_vocab *vocab, const q36_model *model) {
         vocab->video_pad_id = -1;
         return;
     }
-    vocab->bos_id = (int)required_u32(model, "tokenizer.ggml.bos_token_id");
+    vocab->qwen4_tokenizer = g_q36_shape.variant == Q36_VARIANT_QWEN4_35B;
+    if (vocab->qwen4_tokenizer && (uint32_t)vocab->n_vocab != Q36_N_VOCAB)
+        q36_die("invalid Qwen4 vocabulary");
+    vocab->bos_id = vocab->qwen4_tokenizer ? -1 : (int)required_u32(model, "tokenizer.ggml.bos_token_id");
     vocab->eos_id = (int)required_u32(model, "tokenizer.ggml.eos_token_id");
     vocab->add_bos = model_get_bool(model, "tokenizer.ggml.add_bos_token", &vocab->add_bos) ? vocab->add_bos : false;
     vocab->im_start_id = vocab_lookup(vocab, "<|im_start|>");
@@ -10629,7 +10766,25 @@ static char *q36_chat_content_text(const char *text, bool controls) {
     return trimmed;
 }
 
+const char *q36_qwen4_effort(q36_think_mode mode) {
+    switch (mode) {
+    case Q36_THINK_NONE: return "off";
+    case Q36_THINK_MINIMAL: case Q36_THINK_LOW: return "low";
+    case Q36_THINK_MAX: case Q36_THINK_XHIGH: return "xhigh";
+    default: return "high";
+    }
+}
+
+/* The model takes its effort in a leading system message, including when
+ * the caller supplied another system message. */
+static void qwen4_effort_message(q36_engine *e, q36_tokens *tokens, const char *effort) {
+    char text[96];
+    snprintf(text,sizeof(text),"<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n",effort);
+    q36_tokenize_rendered_chat(e,text,tokens);
+}
+
 void q36_chat_begin(q36_engine *e, q36_tokens *tokens) {
+    if (e->vocab.qwen4_tokenizer) qwen4_effort_message(e,tokens,"high");
     if (e->vocab.add_bos && e->vocab.bos_id >= 0)
         q36_tokens_push(tokens, e->vocab.bos_id);
 }
@@ -10652,13 +10807,25 @@ static const char *ink_chat_role(const char *role) {
 }
 
 void q36_chat_append_max_effort_prefix(q36_engine *e, q36_tokens *tokens) {
-    if (!e->ink) bpe_tokenize_text(&e->vocab, Q36_REASONING_EFFORT_MAX_PREFIX, tokens);
+    if (!e->ink && !e->vocab.qwen4_tokenizer) bpe_tokenize_text(&e->vocab, Q36_REASONING_EFFORT_MAX_PREFIX, tokens);
 }
 
 void q36_chat_append_message(q36_engine *e, q36_tokens *tokens, const char *role, const char *content) {
     if (!role) role = "user";
     if (!content) content = "";
     if (!strcmp(role, "developer")) role = "system";
+    if (e->vocab.qwen4_tokenizer) {
+        bool tool = !strcmp(role,"tool") || !strcmp(role,"function");
+        chat_append_open_role(e,tokens,tool ? "tool" : role);
+        if (!strcmp(role,"assistant")) {
+            q36_tokens_push(tokens,e->vocab.think_start_id);
+            q36_tokens_push(tokens,e->vocab.think_end_id);
+        }
+        bpe_tokenize_text(&e->vocab,content,tokens);
+        if (tool) bpe_tokenize_text(&e->vocab,"\n",tokens);
+        chat_append_close_role(e,tokens);
+        return;
+    }
     if (e->ink) {
         q36_tokenize_rendered_chat(e,ink_chat_role(role),tokens);
         q36_tokenize_rendered_chat(e,"<|content_text|>",tokens);
@@ -10754,6 +10921,29 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
 }
 
 void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
+    if (e->vocab.qwen4_tokenizer) {
+        static const char *efforts[] = {"high","off","low","xhigh"};
+        q36_tokens prefix = {0};
+        for (size_t i = 0; i < sizeof(efforts)/sizeof(*efforts); i++) {
+            prefix.len = 0;
+            qwen4_effort_message(e,&prefix,efforts[i]);
+            int old = prefix.len;
+            if (tokens->len < old || memcmp(tokens->v,prefix.v,old*sizeof(int))) continue;
+            prefix.len = 0;
+            qwen4_effort_message(e,&prefix,q36_qwen4_effort(think_mode));
+            int len = tokens->len;
+            for (int j = old; j < prefix.len; j++) q36_tokens_push(tokens,0);
+            memmove(tokens->v+prefix.len,tokens->v+old,(len-old)*sizeof(int));
+            memcpy(tokens->v,prefix.v,prefix.len*sizeof(int));
+            tokens->len = len-old+prefix.len;
+            break;
+        }
+        q36_tokens_free(&prefix);
+        chat_append_open_role(e,tokens,"assistant");
+        q36_tokens_push(tokens,e->vocab.think_start_id);
+        if (think_mode == Q36_THINK_NONE) q36_tokens_push(tokens,e->vocab.think_end_id);
+        return;
+    }
     if (e->ink) {
         /* Emit the effort message between leading system messages and the
          * first user turn, as specified by the embedded chat template. */
@@ -11433,6 +11623,114 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
     return true;
 }
 
+#ifndef Q36_NO_GPU
+static bool q36_gpu_prepare_model_weights(q36_engine *e) {
+    q36_gpu_set_ssd_streaming(e->ssd_streaming);
+    if (!q36_engine_configure_streaming_auto_cache(e)) {
+        return false;
+    }
+    if (e->ssd_streaming_full_layers > Q36_N_LAYER) {
+        fprintf(stderr, "q36: --ssd-streaming-full-layers must be between 0 and %u\n",
+                Q36_N_LAYER);
+        return false;
+    }
+    if (e->ssd_streaming && e->ssd_streaming_full_layers != 0) {
+        uint32_t reserve = 0;
+        uint64_t resident_bytes = 0;
+        if (!q36_streaming_full_layer_budget(&e->weights,
+                                              e->ssd_streaming_full_layers,
+                                              &reserve,
+                                              &resident_bytes)) {
+            fprintf(stderr, "q36: SSD streaming full-layer byte accounting failed\n");
+            return false;
+        }
+        if ((uint64_t)reserve + Q36_N_EXPERT > e->ssd_streaming_cache_experts) {
+            uint32_t old = e->ssd_streaming_full_layers;
+            e->ssd_streaming_full_layers = e->ssd_streaming_cache_experts > Q36_N_EXPERT ?
+                (e->ssd_streaming_cache_experts - Q36_N_EXPERT) / Q36_N_EXPERT : 0;
+            if (!q36_streaming_full_layer_budget(&e->weights, e->ssd_streaming_full_layers,
+                                                  &reserve, &resident_bytes)) {
+                return false;
+            }
+            fprintf(stderr, "q36: SSD full layers reduced %u -> %u for runtime headroom\n",
+                    old, e->ssd_streaming_full_layers);
+        }
+        e->ssd_streaming_cache_experts -= (uint32_t)reserve;
+        fprintf(stderr,
+                "q36: SSD streaming keeps %u full routed layers resident "
+                "(%.2f GiB); dynamic cache %u experts\n",
+                e->ssd_streaming_full_layers,
+                (double)resident_bytes / 1073741824.0,
+                e->ssd_streaming_cache_experts);
+    } else if (e->ssd_streaming && e->ssd_streaming_full_layers_set) {
+        fprintf(stderr, "q36: SSD streaming full resident layers disabled\n");
+    }
+    q36_gpu_set_streaming_full_layers(e->ssd_streaming ?
+                                      e->ssd_streaming_full_layers : 0);
+    q36_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
+#ifdef Q36_METAL
+    q36_streaming_lock_static_weights(e);
+#endif
+    if (e->ssd_streaming) {
+        uint64_t slab_gate_bytes = 0, slab_up_bytes = 0;
+        uint64_t slab_down_bytes = 0, slab_expert_bytes = 0;
+        if (q36_streaming_routed_expert_layout(
+                &e->weights, &slab_gate_bytes, &slab_up_bytes,
+                &slab_down_bytes, &slab_expert_bytes)) {
+#ifndef Q36_METAL
+            if (e->variant==Q36_VARIANT_QWEN4_35B)
+                q36_gpu_qwen4_stream_cache_layout(slab_gate_bytes,slab_up_bytes,slab_down_bytes);
+            else
+#endif
+                q36_gpu_set_streaming_expert_cache_layout(slab_gate_bytes,slab_up_bytes,slab_down_bytes);
+            uint32_t routed = 0;
+            for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
+                const q36_layer_weights *l = &e->weights.layer[il];
+                if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
+                routed++;
+            }
+            uint32_t cache_floor = 2u * routed * Q36_N_EXPERT_USED;
+            if (e->ssd_streaming_cache_experts < cache_floor) {
+                fprintf(stderr,
+                        "q36: WARNING: SSD streaming cache has %u experts; %u are recommended to retain two decode routes per cacheable layer\n",
+                        e->ssd_streaming_cache_experts, cache_floor);
+            }
+        }
+    }
+    if (!q36_vulkan_set_model_spans(e) ||
+        !q36_gpu_set_model_fd(e->model.fd)) {
+        return false;
+    }
+#ifdef Q36_METAL
+    if (e->ssd_streaming && e->ssd_streaming_full_layers != 0) {
+        for (uint32_t il = 0;
+             il < e->ssd_streaming_full_layers; il++) {
+            q36_gpu_stream_expert_table table =
+                q36_stream_expert_table_make(
+                    &e->model, &e->weights.layer[il], il);
+            if (!q36_gpu_stream_expert_cache_load_layer(&table)) {
+                fprintf(stderr,
+                        "q36: Metal failed to load full resident routed layer %u\n",
+                        il);
+                return false;
+            }
+        }
+    }
+#endif
+    bool cached = q36_vulkan_prewarm_weights(e);
+    if ((!cached && (e->variant == Q36_VARIANT_QWEN4_35B ||
+                    (q36_dist_enabled(&e->distributed) && !e->ssd_streaming))) ||
+        !q36_gpu_finish_model_cache()) {
+        fprintf(stderr, "q36: unable to make assigned model weights resident\n");
+        return false;
+    }
+    if (!q36_engine_seed_streaming_expert_cache(e)) {
+        return false;
+    }
+    return true;
+}
+#endif
+
 int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     q36_engine *e;
     if (!out || !opt || !opt->model_path || !opt->model_path[0]) return 1;
@@ -11528,6 +11826,12 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     e->variant = g_q36_shape.variant;
+    if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
+        (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {
+        fprintf(stderr,"q36: qwen4exp CPU requires f16 K and V caches\n");
+        q36_engine_close(e);
+        return 1;
+    }
     if (!q36_load_directional_steering(e) || !q36_load_activation_dump(e)) {
         q36_engine_close(e);
         return 1;
@@ -11603,17 +11907,17 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         q36_engine_close(e);
         return 1;
     }
-    if (e->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(e->variant)) {
         if (e->backend == Q36_BACKEND_METAL || opt->mtp_path || opt->vision_path ||
             opt->directional_steering_file) {
-            fprintf(stderr, "q36: Flash Next supports CPU/Vulkan text inference; MTP, vision and steering are unavailable\n");
+            fprintf(stderr, "q36: %s supports CPU/Vulkan text inference only\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
         if (q36_dist_enabled(&e->distributed) &&
             ((e->layer_start == 0 && e->layer_end < 1) ||
              (e->layer_start > 0 && e->layer_start <= 1))) {
-            fprintf(stderr,"q36: Flash Next PLE layer 1 must belong to the coordinator\n");
+            fprintf(stderr,"q36: qwen4exp PLE layer 1 must belong to the coordinator\n");
             q36_engine_close(e);
             return 1;
         }
@@ -11627,10 +11931,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         g_q36_q4_streaming = e->ssd_streaming;
         q36_cpu_threads_reserve(e->n_threads);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-        if (e->backend == Q36_BACKEND_VULKAN && q36_dist_enabled(&e->distributed) &&
-            !e->ssd_streaming && (!q36_vulkan_set_model_spans(e) ||
-            !q36_vulkan_prewarm_weights(e) || !q36_gpu_finish_model_cache())) {
-            fprintf(stderr,"q36: unable to make assigned Flash Next weights resident\n");
+        if (q36_q4_resident(e) && !q36_gpu_prepare_model_weights(e)) {
+            fprintf(stderr,"q36: unable to make %s trunk weights resident\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
@@ -11755,108 +12057,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             q36_gpu_set_micro_batch(true);
             q36_gpu_set_micro_batch(false);
         }
-        q36_gpu_set_ssd_streaming(e->ssd_streaming);
-        if (!q36_engine_configure_streaming_auto_cache(e)) {
-            q36_engine_close(e);
-            return 1;
-        }
-        if (e->ssd_streaming_full_layers > Q36_N_LAYER) {
-            fprintf(stderr, "q36: --ssd-streaming-full-layers must be between 0 and %u\n",
-                    Q36_N_LAYER);
-            q36_engine_close(e);
-            return 1;
-        }
-        if (e->ssd_streaming && e->ssd_streaming_full_layers != 0) {
-            uint32_t reserve = 0;
-            uint64_t resident_bytes = 0;
-            if (!q36_streaming_full_layer_budget(&e->weights,
-                                                  e->ssd_streaming_full_layers,
-                                                  &reserve,
-                                                  &resident_bytes)) {
-                fprintf(stderr, "q36: SSD streaming full-layer byte accounting failed\n");
-                q36_engine_close(e);
-                return 1;
-            }
-            if ((uint64_t)reserve + Q36_N_EXPERT > e->ssd_streaming_cache_experts) {
-                uint32_t old = e->ssd_streaming_full_layers;
-                e->ssd_streaming_full_layers = e->ssd_streaming_cache_experts > Q36_N_EXPERT ?
-                    (e->ssd_streaming_cache_experts - Q36_N_EXPERT) / Q36_N_EXPERT : 0;
-                if (!q36_streaming_full_layer_budget(&e->weights, e->ssd_streaming_full_layers,
-                                                      &reserve, &resident_bytes)) {
-                    q36_engine_close(e);
-                    return 1;
-                }
-                fprintf(stderr, "q36: SSD full layers reduced %u -> %u for runtime headroom\n",
-                        old, e->ssd_streaming_full_layers);
-            }
-            e->ssd_streaming_cache_experts -= (uint32_t)reserve;
-            fprintf(stderr,
-                    "q36: SSD streaming keeps %u full routed layers resident "
-                    "(%.2f GiB); dynamic cache %u experts\n",
-                    e->ssd_streaming_full_layers,
-                    (double)resident_bytes / 1073741824.0,
-                    e->ssd_streaming_cache_experts);
-        } else if (e->ssd_streaming && e->ssd_streaming_full_layers_set) {
-            fprintf(stderr, "q36: SSD streaming full resident layers disabled\n");
-        }
-        q36_gpu_set_streaming_full_layers(e->ssd_streaming ?
-                                          e->ssd_streaming_full_layers : 0);
-        q36_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
-#ifdef Q36_METAL
-        q36_streaming_lock_static_weights(e);
-#endif
-        if (e->ssd_streaming) {
-            uint64_t slab_gate_bytes = 0, slab_up_bytes = 0;
-            uint64_t slab_down_bytes = 0, slab_expert_bytes = 0;
-            if (q36_streaming_routed_expert_layout(
-                    &e->weights, &slab_gate_bytes, &slab_up_bytes,
-                    &slab_down_bytes, &slab_expert_bytes)) {
-                q36_gpu_set_streaming_expert_cache_layout(
-                    slab_gate_bytes, slab_up_bytes, slab_down_bytes);
-                uint32_t routed = 0;
-                for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
-                    const q36_layer_weights *l = &e->weights.layer[il];
-                    if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
-                    routed++;
-                }
-                uint32_t cache_floor = 2u * routed * Q36_N_EXPERT_USED;
-                if (e->ssd_streaming_cache_experts < cache_floor) {
-                    fprintf(stderr,
-                            "q36: WARNING: SSD streaming cache has %u experts; %u are recommended to retain two decode routes per cacheable layer\n",
-                            e->ssd_streaming_cache_experts, cache_floor);
-                }
-            }
-        }
-        if (!q36_vulkan_set_model_spans(e) ||
-            !q36_gpu_set_model_fd(e->model.fd)) {
-            q36_engine_close(e);
-            return 1;
-        }
-#ifdef Q36_METAL
-        if (e->ssd_streaming && e->ssd_streaming_full_layers != 0) {
-            for (uint32_t il = 0;
-                 il < e->ssd_streaming_full_layers; il++) {
-                q36_gpu_stream_expert_table table =
-                    q36_stream_expert_table_make(
-                        &e->model, &e->weights.layer[il], il);
-                if (!q36_gpu_stream_expert_cache_load_layer(&table)) {
-                    fprintf(stderr,
-                            "q36: Metal failed to load full resident routed layer %u\n",
-                            il);
-                    q36_engine_close(e);
-                    return 1;
-                }
-            }
-        }
-#endif
-        bool cached = q36_vulkan_prewarm_weights(e);
-        if ((!cached && q36_dist_enabled(&e->distributed) && !e->ssd_streaming) ||
-            !q36_gpu_finish_model_cache()) {
-            fprintf(stderr, "q36: unable to make assigned model weights resident\n");
-            q36_engine_close(e);
-            return 1;
-        }
-        if (!q36_engine_seed_streaming_expert_cache(e)) {
+        if (!q36_gpu_prepare_model_weights(e)) {
             q36_engine_close(e);
             return 1;
         }
@@ -11991,6 +12192,7 @@ int q36_engine_set_power(q36_engine *e, int power_percent) {
 
 const char *q36_engine_model_name(q36_engine *e) {
     if (e && e->ink) return "inkling-2-mini";
+    if (e && e->variant == Q36_VARIANT_QWEN4_35B) return "qwen4-35b-a3b";
     if (e && e->variant == Q36_VARIANT_FLASH_NEXT) return "qwen3.8-flash-next";
     if (e && e->variant == Q36_VARIANT_27B) return "qwen3.8-27b";
     return "qwen3.6-35b-a3b";
@@ -11998,6 +12200,7 @@ const char *q36_engine_model_name(q36_engine *e) {
 
 int q36_engine_model_id(q36_engine *e) {
     /* Different dense weights must never restore each other's KV state. */
+    if (e && e->variant == Q36_VARIANT_QWEN4_35B) return 7;
     if (e && e->ink) return 6;
     if (e && e->variant == Q36_VARIANT_FLASH_NEXT) return 5;
     if (e && e->variant == Q36_VARIANT_27B && e->gsq_rco) return 4;
@@ -12014,6 +12217,10 @@ void q36_engine_sampling_defaults(q36_engine *e, float *temperature,
     if (!temperature || !top_k || !top_p || !min_p) return;
     if (e && e->ink) {
         *temperature = 1; *top_k = 0; *top_p = 1; *min_p = 0;
+        return;
+    }
+    if (e && e->variant == Q36_VARIANT_QWEN4_35B) {
+        *temperature = 1; *top_k = 20; *top_p = 0.95f; *min_p = 0;
         return;
     }
     *temperature = Q36_DEFAULT_TEMPERATURE;
@@ -12189,7 +12396,8 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0 || ctx_size > Q36_CONTEXT_ALLOC_MAX) return 1;
     uint64_t reserved = 0;
 #ifndef Q36_NO_GPU
-    if (!e->ink && e->variant != Q36_VARIANT_FLASH_NEXT && !q36_streaming_reserve_session(e, ctx_size, &reserved)) {
+    if (!e->ink && e->variant != Q36_VARIANT_FLASH_NEXT && e->backend != Q36_BACKEND_CPU &&
+        !q36_streaming_reserve_session(e, ctx_size, &reserved)) {
         fprintf(stderr, "q36: requested context leaves insufficient SSD streaming memory\n");
         return 1;
     }
@@ -12211,9 +12419,9 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         else
 #endif
         s->runtime = xcalloc(1, sizeof(ink_state));
-    } else if (e->variant == Q36_VARIANT_FLASH_NEXT) {
+    } else if (q36_variant_is_qwen4(e->variant)) {
         q36_q4_state *rt = xcalloc(1, sizeof(*rt));
-        q36_q4_state_init(rt, ctx_size < 256 ? (uint32_t)ctx_size : 256);
+        q36_q4_state_init(rt, ctx_size < 256 ? (uint32_t)ctx_size : 256,e);
         s->runtime = rt;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend == Q36_BACKEND_VULKAN && !q36_q4_gpu_init(rt,e)) {
@@ -12285,7 +12493,7 @@ void q36_session_free(q36_session *s) {
         else
 #endif
         ink_free(s->runtime);
-    } else if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    } else if (q36_variant_is_qwen4(s->engine->variant)) {
         q36_q4_state_free(s->runtime);
         free(s->runtime);
     } else if (q36_engine_uses_vulkan_runtime(s->engine)) {
@@ -12319,7 +12527,7 @@ static bool q36_session_reserve_kv(q36_session *s, uint32_t need,
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) return ink_vk_reserve(s,need);
 #endif
     if (s->engine->ink) return ink_reserve(s, need);
-    if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) return q36_q4_reserve(s->runtime, need);
+    if (q36_variant_is_qwen4(s->engine->variant)) return q36_q4_reserve(s->runtime, need,s->ctx_size);
 #ifdef Q36_NO_GPU
     (void)rows;
 #endif
@@ -12431,35 +12639,57 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
         q36_gpu_stream_expert_cache_reset_route_hotness();
     }
 #endif
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    q36_q4_gpu *ple=s->engine->variant==Q36_VARIANT_QWEN4_35B &&
+        s->engine->backend==Q36_BACKEND_VULKAN && !s->engine->ssd_streaming ?
+        ((q36_q4_state *)s->runtime)->gpu : NULL;
+#endif
     while (i < prompt->len) {
         if (s->cancel && s->cancel(s->cancel_ud)) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+            q36_q4_gpu_ple_discard(ple);
+#endif
             if (err && errlen) snprintf(err, errlen, "interrupted");
             return Q36_SESSION_SYNC_INTERRUPTED;
         }
-        if (s->engine->ink || s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+        if (s->engine->ink || q36_variant_is_qwen4(s->engine->variant)) {
             unsigned n=1;
             bool ok;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-            bool ink_vulkan=s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN;
-            if (ink_vulkan) {
-                n=ink_vk_batch(s->engine->prefill_cap_override);
+            bool vk=s->engine->backend==Q36_BACKEND_VULKAN;
+            if (vk) {
+                n=s->engine->ink ? ink_vk_batch(s->engine->prefill_cap_override) : q36_q4_gpu_prefill_cap(s->engine);
                 if (n>(unsigned)(prompt->len-i)) n=prompt->len-i;
+                if (ple) {
+                    uint32_t next=prompt->len-i-n;
+                    if (next>ple->batch_cap) next=ple->batch_cap;
+                    q36_q4_gpu_ple_schedule(ple,&s->engine->model,prompt->v+i+n,next);
+                }
             }
 #endif
             bool logits=i+n==(unsigned)prompt->len;
             q36_dump_select(s,i,n,logits);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-            if (ink_vulkan) {
-                /* The prefix length is known. Allocate its pages once across
-                 * all prefill chunks so retired KV buffers do not pile up. */
-                ok=q36_session_reserve_kv(s,prompt->len,i) &&
-                   ink_vk_forward(s,prompt->v+i,NULL,n,i,logits);
+            if (vk) {
+                uint32_t reserve=prompt->len;
+                if (s->engine->variant==Q36_VARIANT_QWEN4_35B &&
+                    reserve>((q36_q4_state *)s->runtime)->cap && reserve<(uint32_t)s->ctx_size) {
+                    // Leave room to decode when the prompt already needs a larger cache.
+                    uint32_t room=(uint32_t)s->ctx_size-reserve;
+                    reserve+=room<Q36_GPU_QWEN4_BATCH_DEFAULT ? room : Q36_GPU_QWEN4_BATCH_DEFAULT;
+                }
+                ok=q36_session_reserve_kv(s,reserve,i) && (s->engine->ink ?
+                   ink_vk_forward(s,prompt->v+i,NULL,n,i,logits) :
+                   q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL));
             } else
 #endif
             ok=q36_session_reserve_kv(s,i+1,i) &&
                q36_forward_token_cpu(s,prompt->v[i],i,logits);
             s->dump_active=false;
             if (!ok) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+                q36_q4_gpu_ple_discard(ple);
+#endif
                 if (err && errlen) snprintf(err, errlen, "prefill failed at token %d", i);
                 s->checkpoint_valid = false;
                 return 1;
@@ -12523,6 +12753,9 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
         if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_chunk", i, prompt->len);
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    q36_q4_gpu_ple_discard(ple);
+#endif
     return 0;
 }
 
@@ -12791,7 +13024,7 @@ static bool q36_session_ensure_logits_host(q36_session *s) {
         s->logits_host_valid=true;
         return true;
     }
-    if (s->engine->variant==Q36_VARIANT_FLASH_NEXT && s->engine->backend==Q36_BACKEND_VULKAN) {
+    if (q36_variant_is_qwen4(s->engine->variant) && s->engine->backend==Q36_BACKEND_VULKAN) {
         q36_q4_state *st=s->runtime;
         q36_q4_gpu *g=st ? st->gpu : NULL;
         if (!g || !q36_gpu_tensor_read(g->v[Q4_LOGITS],0,s->logits,Q36_N_VOCAB*sizeof(float))) return false;
@@ -13599,21 +13832,21 @@ static void q36_session_reset_runtime(q36_session *s) {
         if (s->engine->backend==Q36_BACKEND_CPU) ink_reset(s->runtime);
         return;
     }
-    if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(s->engine->variant)) {
         q36_q4_state *rt = s->runtime;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         const char *reuse=getenv("Q36_VK_FLASH_RESET_REUSE");
         if (s->engine->backend==Q36_BACKEND_VULKAN && (!reuse || strcmp(reuse,"0"))) {
-            if (!q36_q4_gpu_reset(rt)) q36_die("cannot reset Flash Next Vulkan state");
+            if (!q36_q4_gpu_reset(rt)) q36_die("cannot reset qwen4exp Vulkan state");
             return;
         }
 #endif
         uint32_t cap = rt->cap;
         q36_q4_state_free(rt);
-        q36_q4_state_init(rt, cap);
+        q36_q4_state_init(rt,cap,s->engine);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend == Q36_BACKEND_VULKAN && !q36_q4_gpu_init(rt,s->engine))
-            q36_die("cannot reset Flash Next Vulkan state");
+            q36_die("cannot reset qwen4exp Vulkan state");
 #endif
     } else if (q36_engine_uses_vulkan_runtime(s->engine)) {
 #ifndef Q36_NO_GPU
@@ -13719,7 +13952,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
         return (8ull*st->cap + 40ull*sliding) *
                ink_kv_row_bytes(s->engine->cache_type_k,s->engine->cache_type_v);
     }
-    if (s->engine->variant==Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(s->engine->variant)) {
         const q36_q4_state *st = s->runtime;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (st->gpu) {
@@ -13729,7 +13962,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
             return bytes;
         }
 #endif
-        return (uint64_t)(Q36_N_LAYER/4)*st->cap*2*Q36_N_HEAD_KV*Q36_N_HEAD_DIM*sizeof(float);
+        return (uint64_t)(Q36_N_LAYER/4)*st->cap*(2 * Q36_N_HEAD_KV * Q36_N_HEAD_DIM * sizeof(uint16_t));
     }
 #ifndef Q36_NO_GPU
     if (q36_engine_uses_vulkan_runtime(s->engine)) {
@@ -14042,7 +14275,7 @@ uint64_t q36_session_payload_bytes(q36_session *s) {
         return Q36_PAYLOAD_U32_FIELDS_INK_VULKAN * sizeof(uint32_t) +
                ink_payload_data_bytes(s->runtime, rows, ink_payload_has_logits(s));
 #endif
-    if (s->dist || s->engine->ink || s->engine->variant == Q36_VARIANT_FLASH_NEXT)
+    if (s->dist || s->engine->ink || q36_variant_is_qwen4(s->engine->variant))
         return sizeof(q36_payload_header) + (uint64_t)rows * sizeof(int32_t);
     bool typed = s->engine &&
         (s->engine->cache_type_k != Q36_KV_CACHE_F16 ||
@@ -14184,7 +14417,7 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
         return rc;
     }
     /* Replay restores PLE history as well as recurrent and attention state. */
-    if (s->dist || s->engine->ink || s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (s->dist || s->engine->ink || q36_variant_is_qwen4(s->engine->variant)) {
         q36_payload_header h = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_TOKEN_ONLY, rows};
         return q36_payload_write_bytes(fp, &h, sizeof(h), err, errlen) ||
                q36_payload_write_bytes(fp, s->checkpoint.v,
@@ -14424,7 +14657,7 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         q36_payload_set_err(err, errlen, "pipeline restore requires a token-only checkpoint");
         return 1;
     }
-    if (s->engine->ink || s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (s->engine->ink || q36_variant_is_qwen4(s->engine->variant)) {
         q36_payload_set_err(err,errlen,"this model requires a token replay checkpoint");
         return 1;
     }
@@ -14699,7 +14932,7 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     memset(info, 0, sizeof(*info));
     info->n_layers = Q36_N_LAYER;
     info->n_embd = Q36_N_EMBD;
-    info->n_hidden = Q36_N_EMBD * (e->variant == Q36_VARIANT_FLASH_NEXT ? 4u : 1u);
+    info->n_hidden = Q36_N_EMBD * (q36_variant_is_qwen4(e->variant) ? 4u : 1u);
     info->n_vocab = Q36_N_VOCAB;
     info->layer_start = e->layer_start;
     info->layer_end = e->layer_end;
@@ -14710,9 +14943,9 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     if (e->ink && e->backend==Q36_BACKEND_VULKAN) info->prefill_cap=ink_vk_batch(e->prefill_cap_override);
     info->context_size = e->context_size;
     info->mtp = e->mtp_ready;
-    info->speculation = !e->ink && e->variant != Q36_VARIANT_FLASH_NEXT &&
+    info->speculation = !e->ink && !q36_variant_is_qwen4(e->variant) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
-    if (e->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(e->variant)) {
         info->prefill_cap=1;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         info->prefill_cap=q36_q4_gpu_prefill_cap(e);
@@ -14723,7 +14956,7 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
      * with identical names and quantization, without paging in the whole model. */
     for (uint64_t i = 0; i < e->model.n_tensors; i++) {
         const q36_tensor *t = &e->model.tensors[i];
-        if (t->bytes < 32) continue;
+        if (t->bytes < 32 || (e->variant == Q36_VARIANT_QWEN4_35B && q36_tensor_in_draft_layer(t))) continue;
         info->fingerprint ^= hash_bytes(e->model.map + t->abs_offset, 32);
         info->fingerprint *= UINT64_C(1099511628211);
         info->fingerprint ^= hash_bytes(e->model.map + t->abs_offset + t->bytes - 32, 32);
@@ -14762,7 +14995,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     for (uint32_t i = 0; i < n_tokens; i++)
         if (tokens[i] < 0 || tokens[i] >= (int)Q36_N_VOCAB) goto fail;
     if (!q36_session_reserve_kv(s, pos0 + n_tokens, pos0)) goto fail;
-    if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(s->engine->variant)) {
         if (s->slice_spec_active) goto fail;
         q36_engine *e = s->engine;
         q36_q4_state *st = s->runtime;
@@ -14777,14 +15010,17 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             ok = q36_q4_gpu_forward_batch(s,tokens,n_tokens,pos0,output_logits,
                                           layer_start,layer_end,input_hidden,output_hidden);
             q36_gpu_submit_limit(previous);
-            if (ok && output_logits) memcpy(logits,s->logits,Q36_N_VOCAB*sizeof(float));
+            if (ok && output_logits) {
+                ok=q36_session_ensure_logits_host(s);
+                if (ok) memcpy(logits,s->logits,Q36_N_VOCAB*sizeof(float));
+            }
         } else
 #endif
         {
             if (n_tokens != 1) goto fail;
             ok = q36_q4_forward_slice_token(&e->model,&e->weights,st,tokens[0],pos0,
                 layer_start,layer_end,input_hidden,output_logits ? logits : NULL,output_hidden,
-                layer_end+1 == Q36_N_LAYER ? st->last_h : NULL,NULL);
+                layer_end+1 == Q36_N_LAYER ? st->last_h : NULL);
         }
         if (!ok) goto fail;
         s->slice_pos+=n_tokens;
@@ -14828,7 +15064,7 @@ int q36_session_read_final_hidden(q36_session *s, uint32_t n_tokens,
         float *hidden, char *err, size_t errlen) {
     if (!s || s->engine->ink || !s->runtime || !hidden || !n_tokens ||
         s->engine->layer_end + 1u != Q36_N_LAYER) goto fail;
-    if (s->engine->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(s->engine->variant)) {
         q36_q4_state *st = s->runtime;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend == Q36_BACKEND_VULKAN) {
@@ -14869,7 +15105,7 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
         float *logits, char *err, size_t errlen) {
     if (!s || s->engine->ink || !s->runtime || !hidden || (!logits && !s->slice_spec_active)) goto fail;
     q36_engine *e = s->engine;
-    if (e->variant == Q36_VARIANT_FLASH_NEXT) {
+    if (q36_variant_is_qwen4(e->variant)) {
         if (!logits) goto fail;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend == Q36_BACKEND_VULKAN) {
@@ -14925,10 +15161,10 @@ fail:
 
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen) {
-    if (s && s->engine->variant == Q36_VARIANT_FLASH_NEXT && count == 1)
+    if (s && q36_variant_is_qwen4(s->engine->variant) && count == 1)
         return q36_session_read_final_hidden(s,1,hidden,err,errlen);
 #ifndef Q36_NO_GPU
-    if (s && s->engine->variant != Q36_VARIANT_FLASH_NEXT && hidden && count &&
+    if (s && !q36_variant_is_qwen4(s->engine->variant) && hidden && count &&
         q36_engine_uses_vulkan_runtime(s->engine) &&
         s->engine->layer_end + 1u == Q36_N_LAYER) {
         q36_vulkan_runtime *rt = s->runtime;
@@ -14995,7 +15231,7 @@ fail:
 int q36_session_pipeline_spec_commit(q36_session *s, uint32_t count,
         char *err, size_t errlen) {
 #ifndef Q36_NO_GPU
-    if (!s || s->engine->variant == Q36_VARIANT_FLASH_NEXT ||
+    if (!s || q36_variant_is_qwen4(s->engine->variant) ||
         !s->slice_spec_active || !count || count > s->slice_spec_n) goto fail;
     if (count < s->slice_spec_n && !q36_vulkan_replay_recurrent(s, count)) goto fail;
     s->slice_pos = s->slice_spec_pos + count;
@@ -15015,7 +15251,7 @@ fail:
 int q36_session_pipeline_project(q36_session *s, const float *hidden,
         int excluded, int *top, char *err, size_t errlen) {
 #ifndef Q36_NO_GPU
-    if (s && s->engine->variant != Q36_VARIANT_FLASH_NEXT && s->slice_spec_active && top &&
+    if (s && !q36_variant_is_qwen4(s->engine->variant) && s->slice_spec_active && top &&
         !q36_session_project_logits(s, hidden, NULL, err, errlen)) {
         q36_vulkan_runtime *rt = s->runtime;
         uint64_t bytes = (uint64_t)Q36_N_VOCAB * sizeof(float);
@@ -15040,15 +15276,15 @@ fail:
 int q36_session_pipeline_read_logits(q36_session *s, float *logits,
         char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && logits && s->engine->variant==Q36_VARIANT_FLASH_NEXT &&
+    if (s && logits && q36_variant_is_qwen4(s->engine->variant) &&
         s->engine->backend==Q36_BACKEND_VULKAN && !q36_session_ensure_logits_host(s)) goto fail;
 #endif
-    if (s && s->engine->variant == Q36_VARIANT_FLASH_NEXT && logits && s->logits_host_valid) {
+    if (s && q36_variant_is_qwen4(s->engine->variant) && logits && s->logits_host_valid) {
         if (logits != s->logits) memcpy(logits,s->logits,Q36_N_VOCAB*sizeof(float));
         return 0;
     }
 #ifndef Q36_NO_GPU
-    if (s && s->engine->variant != Q36_VARIANT_FLASH_NEXT &&
+    if (s && !q36_variant_is_qwen4(s->engine->variant) &&
         q36_engine_uses_vulkan_runtime(s->engine) && logits) {
         q36_vulkan_runtime *rt = s->runtime;
         uint64_t bytes = (uint64_t)Q36_N_VOCAB * sizeof(float);

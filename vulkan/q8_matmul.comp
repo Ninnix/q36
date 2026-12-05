@@ -1,0 +1,208 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef Q36_SHARED_PAIR
+#extension GL_GOOGLE_include_directive : require
+#include "expf.glsl"
+#define ink_fma q36_router_fma
+#elif defined(INK_FMA)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+float ink_fma(float a,float b,float c);
+#else
+#extension GL_GOOGLE_include_directive : require
+#include "expf.glsl"
+#define ink_fma q36_router_fma
+#endif
+
+#ifndef Q36_Q8_GROUP
+#define Q36_Q8_GROUP 64
+#endif
+layout(local_size_x=Q36_Q8_GROUP) in;
+layout(constant_id=0) const uint NT=2;
+layout(binding=0) readonly buffer Weight { uint w[]; };
+layout(binding=1) readonly buffer Input { uint x[]; };
+layout(binding=2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Push { uint width,rows,stride,route; } p;
+
+#ifdef Q36_SHARED_PAIR
+layout(binding=3) readonly buffer Up { uint up[]; };
+float swiglu(float gate,float value) {
+    precise float den=1.0+q36_router_vector_exp(-gate);
+    return q36_router_div(gate,den)*value;
+}
+uint weight_word(uint j,bool second) { return second ? up[j] : w[j]; }
+#else
+uint weight_word(uint j,bool second) { return w[j]; }
+#endif
+
+void operand(uint block,uint blocks,uint tile,uint row,uint lane,bool second,out int weight,out float scale) {
+#ifdef Q36_RAW_Q8
+    uint off=(tile*8+row)*p.stride+block*34, wi=(off+2)/4+lane;
+    uint lo=weight_word(wi,second);
+    weight=int((off&2u)!=0 ? lo : (lo>>16)|(weight_word(wi+1,second)<<16));
+    scale=unpackHalf2x16(weight_word(off/4,second))[(off/2)&1u];
+#else
+    uint base=(tile*blocks+block)*68;
+    weight=int(w[base+8*row+lane]);
+    scale=unpackHalf2x16(w[base+64+row/2]>>(16*(row%2))).x;
+#endif
+}
+
+#ifdef Q36_RAW_Q8
+// Share each weight across the prompt tile. Only the eight ordered FMA
+// chains per token are serial. Other lanes prepare the next block panel.
+#ifdef Q36_Q8_DECODE
+const uint tokens=1, panel=NT;
+#else
+const uint tokens=NT, panel=32;
+#endif
+#ifdef Q36_SHARED_PAIR
+shared int terms[1024];
+shared float scales[128];
+#else
+shared int terms[8*panel*tokens];
+shared float scales[panel*tokens];
+#endif
+
+#ifndef Q36_Q8_DECODE
+// Eight rows share eight packed inputs. Four lanes keep the two halves of
+// each CPU dot product live until its original horizontal reduction.
+void matrix8() {
+    uint lid=gl_LocalInvocationID.x, r=(lid/4)%8, t=lid/32, lane=lid%4;
+#ifdef Q36_SHARED_PAIR
+    const uint rows=4;
+#else
+    const uint rows=8;
+#endif
+    uint row0=gl_WorkGroupID.x*rows, first=gl_WorkGroupID.y*8, blocks=p.width/32;
+    float lo=0.0, hi=0.0;
+    for (uint base=0;base<blocks;base+=8) {
+        for (uint i=lid;i<512;i+=256) {
+            uint k=i%8, row=i/8%8, b=i/64;
+            uint at=((first+row)*blocks+base+b)*9, slot=(b*8+k)*8+row;
+            terms[512+slot]=int(x[at+1+k]);
+            if (k==0) scales[b*16+8+row]=unpackHalf2x16(x[at]).x;
+            int wv=0; float d=0;
+            uint index=row0+row%rows;
+            if (index<p.rows) operand(base+b,blocks,index/8,index%8,k,row>=rows,wv,d);
+            terms[slot]=wv;
+            if (k==0) scales[b*16+row]=d;
+        }
+        barrier();
+        [[unroll]] for (uint b=0;b<8;b++) {
+            float d=scales[b*16+r]*scales[b*16+8+t];
+            uint off=(b*8+lane)*8;
+            lo=ink_fma(d,float(dotPacked4x8EXT(terms[off+r],terms[512+off+t])),lo);
+            hi=ink_fma(d,float(dotPacked4x8EXT(terms[off+32+r],terms[544+off+t])),hi);
+        }
+        barrier();
+    }
+    precise float v=lo+hi;
+    v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+#ifdef Q36_SHARED_PAIR
+    float other=subgroupShuffleXor(v,16);
+    if (lane==0 && r<4) y[(first+t)*p.route+row0+r]=swiglu(v,other);
+#else
+    if (lane==0 && row0+r<p.rows) y[(first+t)*p.route+row0+r]=v;
+#endif
+}
+#endif
+
+void main() {
+#ifndef Q36_Q8_DECODE
+    if (NT==8 && p.rows>64) { matrix8(); return; }
+#endif
+#ifdef Q36_SHARED_PAIR
+    uint lid=gl_LocalInvocationID.x, row=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+    uint side=lid/128, lane=lid%8;
+    for (uint b=(lid%128)/8;b<64;b+=16) {
+        uint at=(token*64+b)*9, slot=side*64+b;
+        int weight; float d;
+        operand(b,64,row/8,row%8,lane,side!=0,weight,d);
+        terms[slot*8+lane]=dotPacked4x8EXT(weight,int(x[at+1+lane]));
+        if (lane==0) scales[slot]=d*unpackHalf2x16(x[at]).x;
+    }
+    barrier();
+    if (lid>=16) return;
+    float sum=0;
+    for (uint b=0;b<64;b+=8) [[unroll]] for (uint k=0;k<8;k++) {
+        uint slot=lid/8*64+b+k;
+        sum=ink_fma(scales[slot],float(terms[slot*8+lane]),sum);
+    }
+    precise float v=sum;
+    v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+    float other=subgroupShuffleXor(v,8);
+    if (lid==0) y[token*p.route+row]=swiglu(v,other);
+#else
+    uint lid=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    uint first=gl_WorkGroupID.y*tokens;
+#ifdef Q36_Q8_DECODE
+    const uint blocks=NT;
+#else
+    uint blocks=p.width/32;
+#endif
+    float sum=0;
+    for (uint base=0;base<blocks;base+=panel) {
+        uint n=min(panel,blocks-base);
+        for (uint i=lid;i<8*n;i+=Q36_Q8_GROUP) {
+            uint b=base+i/8, lane=i%8;
+            int weight; float d;
+            operand(b,blocks,row/8,row%8,lane,false,weight,d);
+            [[unroll]] for (uint t=0;t<tokens;t++) {
+                uint src=((first+t)*blocks+b)*9, at=(i/8)*tokens+t;
+                terms[at*8+lane]=dotPacked4x8EXT(weight,int(x[src+1+lane]));
+                if (lane==0) scales[at]=d*unpackHalf2x16(x[src]).x;
+            }
+        }
+        barrier();
+        if (lid<8*tokens) for (uint b=0;b<n;b+=8) {
+            float d[8]; int dot[8];
+            [[unroll]] for (uint k=0;k<8;k++) {
+                d[k]=scales[(b+k)*tokens+lid/8];
+                dot[k]=terms[(b+k)*tokens*8+lid];
+            }
+            [[unroll]] for (uint k=0;k<8;k++) sum=ink_fma(d[k],float(dot[k]),sum);
+        }
+#ifndef Q36_Q8_DECODE
+        barrier();
+#endif
+    }
+    if (lid>=8*tokens) return;
+    precise float v=sum;
+    v+=subgroupShuffleXor(v,4);
+    v+=subgroupShuffleXor(v,2);
+    v+=subgroupShuffleXor(v,1);
+    if (lid%8==0) y[(first+lid/8)*p.route+row]=v;
+#endif
+}
+#else
+void addBlock(uint block,uint blocks,uint tile,uint row,uint lane,inout float acc[NT]) {
+    int weight; float scale;
+    operand(block,blocks,tile,row,lane,false,weight,scale);
+    [[unroll]] for (uint t=0;t<NT;t++) {
+        uint src=(t*blocks+block)*9;
+        float d=scale*unpackHalf2x16(x[src]).x;
+        acc[t]=ink_fma(d,float(dotPacked4x8EXT(weight,int(x[src+1+lane]))),acc[t]);
+    }
+}
+
+// Issue independent weight loads ahead of each row's ordered FMA chain.
+void main() {
+    uint lid=gl_LocalInvocationID.x, lane=lid%8, blocks=p.width/32;
+    uint tile=gl_WorkGroupID.x, row=lid/8, b=0;
+    float acc[NT];
+    [[unroll]] for (uint t=0;t<NT;t++) acc[t]=0;
+    for (;b+7<blocks;b+=8)
+        [[unroll]] for (uint k=0;k<8;k++) addBlock(b+k,blocks,tile,row,lane,acc);
+    for (;b<blocks;b++) addBlock(b,blocks,tile,row,lane,acc);
+    [[unroll]] for (uint t=0;t<NT;t++) {
+        precise float sum=acc[t];
+        sum+=subgroupShuffleXor(sum,4);
+        sum+=subgroupShuffleXor(sum,2);
+        sum+=subgroupShuffleXor(sum,1);
+        if (lane==0) y[t*p.rows+8*tile+row]=sum;
+    }
+}
+#endif

@@ -1,6 +1,6 @@
 #version 460
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint FORMAT = 0xffffffffu;
+layout(constant_id = 0) const uint FORMAT = 0;
 layout(binding = 0) readonly buffer W { uint wb[]; };
 layout(binding = 1) readonly buffer X { float x[]; };
 layout(binding = 2) writeonly buffer Y { float y[]; };
@@ -17,8 +17,8 @@ uint tab8(uint p) { return (tables[p / 4] >> (8 * (p % 4))) & 255u; }
 const int iq4[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
 float value(uint row, uint i) {
     uint b = row * pc.row_bytes;
-    uint t = FORMAT == 0xffffffffu ? pc.type : FORMAT;
-    if (t == 0) return uintBitsToFloat(u32(b + 4 * i));
+    uint t = FORMAT;
+    if (t == 0) return uintBitsToFloat(wb[(b >> 2) + i]);
     if (t == 1) return h(b + 2 * i);
     if (t == 30) return uintBitsToFloat(u16(b + 2 * i) << 16);
     if (t == 8) { b += (i / 32) * 34; return h(b) * float(i8(b + 2 + i % 32)); }
@@ -31,8 +31,18 @@ float value(uint row, uint i) {
         uint q = (u8(b + 8 + s * 16 + i % 16) >> (i % 32 >= 16 ? 4 : 0)) & 15u;
         return h(b) * float(scale) * float(iq4[q]);
     }
-    if (t == 16 || t == 22) {
-        b += (i / 256) * (t == 16 ? 66 : 82); i %= 256;
+    if (t == 18) {
+        b += (i / 256) * 98; i %= 256;
+        uint group = i / 32, lane = (i % 32) / 8;
+        uint packed = u32(b + 66 + 4 * group);
+        uint entry = u8(b + 2 + i / 4);
+        uint grid = tab8(3104 * 4 + entry * 4 + i % 4);
+        uint signs = tab8(2048 + ((packed >> (7 * lane)) & 127u));
+        float scale = h(b) * float(2 * (packed >> 28) + 1) * 0.25;
+        return scale * float(grid) * ((signs & (1u << (i % 8))) != 0 ? -1.0 : 1.0);
+    }
+    if (t == 16 || t == 17 || t == 22) {
+        b += (i / 256) * (t == 16 ? 66 : t == 17 ? 74 : 82); i %= 256;
         uint group = i / 32, lane = (i % 32) / 8, sub = i % 8;
         uint entry, signs;
         float d;
@@ -43,6 +53,13 @@ float value(uint row, uint i) {
             signs = tab8(2048 + ((packed >> (7 * lane)) & 127u));
             table = 0;
             d = h(b) * (0.5 + float(packed >> 28)) * 0.25;
+        } else if (t == 17) {
+            uint qs = u16(b + 2 + 8 * group + 2 * lane);
+            uint sc = u8(b + 66 + group);
+            entry = qs & 511u;
+            signs = tab8(2048 + (qs >> 9));
+            d = h(b) * (0.5 + float(lane < 2 ? sc & 15u : sc >> 4)) * 0.25;
+            table = 7456;
         } else {
             entry = u8(b + 2 + 4 * group + lane) | ((u8(b + 66 + group) << (8 - 2 * lane)) & 768u);
             signs = u8(b + 34 + 4 * group + lane);
@@ -76,24 +93,35 @@ void main() {
     uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
     uint input_base = 0, output_base = pc.out_offset;
 #ifdef Q36_BATCH
-    input_base = gl_WorkGroupID.y * pc.width;
-    output_base += gl_WorkGroupID.y * pc.rows;
+    input_base = gl_WorkGroupID.y * (FORMAT == 0 ? 16384u : pc.width);
+    output_base = FORMAT == 0 ? gl_WorkGroupID.y * pc.out_offset : output_base + gl_WorkGroupID.y * pc.rows;
 #endif
     if (row >= pc.rows) return;
-    if ((FORMAT == 0xffffffffu ? pc.type : FORMAT) == 30 && pc.width % 32 == 0) {
-        float v = 0;
-        if (lane < 32) for (uint i = lane; i < pc.width; i += 32) v += value(row,i) * x[input_base+i];
+    uint type=FORMAT;
+    if ((type==0 || type==30) && pc.width % 32 == 0) {
+        precise float v = 0;
+        if (lane < 32) for (uint i = lane; i < pc.width; i += 32) v=fma(value(row,i),x[input_base+i],v);
         if (lane < 32) partial[lane] = v;
         barrier();
-        if (lane < 8) partial[lane] = (partial[lane]+partial[lane+16])+(partial[lane+8]+partial[lane+24]);
+        if (lane < 8) {
+            precise float sum=(partial[lane]+partial[lane+16])+(partial[lane+8]+partial[lane+24]);
+            partial[lane]=sum;
+        }
         barrier();
         if (lane < 4) partial[lane] += partial[lane+4];
         barrier();
-        if (lane == 0) y[output_base+row] = (partial[0]+partial[2])+(partial[1]+partial[3]);
+        if (lane == 0) {
+            precise float sum=type==0 ? (partial[0]+partial[1])+(partial[2]+partial[3]) :
+                                        (partial[0]+partial[2])+(partial[1]+partial[3]);
+            y[output_base+row]=sum;
+        }
         return;
     }
     double sum = 0;
-    for (uint i = lane; i < pc.width; i += 64) sum += double(value(row, i)) * double(x[input_base+i]);
+    for (uint i = lane; i < pc.width; i += 64) {
+        float w=value(row,i), a=x[input_base+i];
+        sum += type==0 ? double(w*a) : double(w)*double(a);
+    }
     sums[lane] = sum;
     barrier();
     for (uint n = 32; n > 0; n /= 2) { if (lane < n) sums[lane] += sums[lane + n]; barrier(); }

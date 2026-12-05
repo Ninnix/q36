@@ -7,10 +7,24 @@
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef Q36_ROUTED_DOWN
+#extension GL_KHR_shader_subgroup_clustered : require
+#define ROW_SUM(v) subgroupClusteredAdd(v,16)
+#else
+#define ROW_SUM(v) subgroupAdd(v)
+#endif
+
+#ifdef Q36_PAIRED
+layout(set=0,binding=0) readonly buffer Gate { uint gw[]; };
+layout(set=0,binding=5) readonly buffer Up { uint uw[]; };
+layout(set=0,binding=6) writeonly buffer UpOutput { float up_y[]; };
+bool read_up;
+#else
+layout(set = 0, binding = 0) readonly buffer Weights { uint8_t wb[]; };
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer Weights { uint8_t wb[]; };
 layout(set = 0, binding = 1) readonly buffer Q8K { uint q8[]; };
 layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
@@ -42,7 +56,9 @@ layout(push_constant) uniform Push {
 #endif
 } pc;
 
-#ifdef Q36_TYPE
+#ifdef Q36_PAIRED
+layout(constant_id=0) const uint QTYPE=16;
+#elif defined(Q36_TYPE)
 #define QTYPE Q36_TYPE
 #else
 #define QTYPE pc.type
@@ -92,12 +108,19 @@ void init_route(void) {
 uint input_word(uint off) {
 #ifdef Q36_ROUTED
     off += route_token*16384u;
+#ifdef Q36_ROUTED_DOWN
+    off += route_rank*pc.blocks*74u;
+#endif
 #endif
     return q8[off];
 }
 void store_output(uint token, uint row, float value) {
 #ifdef Q36_ROUTED
+#ifdef Q36_ROUTED_DOWN
+    y[route_token*32768u+route_rank*pc.out_dim+row]=value;
+#else
     y[route_token*16384u+route_rank*pc.out_dim+row]=value;
+#endif
 #else
     y[token * pc.out_dim + row] = value;
 #endif
@@ -109,20 +132,41 @@ uint weight_offset(uint off) {
 #endif
     return off;
 }
+#ifdef Q36_PAIRED
+uint pair_word(uint i) { return read_up ? uw[i] : gw[i]; }
+uint load_u8(uint off) {
+    uint i=weight_offset(off);
+    return (pair_word(i/4)>>(8*(i%4)))&255u;
+}
+uint load_u16(uint off) {
+    uint i=weight_offset(off);
+    return (pair_word(i/4)>>(8*(i%4)))&65535u;
+}
+uint load_u32(uint off) {
+    uint i=weight_offset(off), lo=pair_word(i/4);
+    return i%4==0 ? lo : (lo>>16)|(pair_word(i/4+1)<<16);
+}
+#else
 uint load_u8(uint off) {
     return uint(wb[weight_offset(off)]);
 }
 uint load_u16(uint off) {
     off = weight_offset(off);
-    return uint(wb[off]) | (uint(wb[off+1u]) << 8u);
+    return uint(wb[off]) | (uint(wb[off+1])<<8);
 }
 uint load_u32(uint off) {
     off = weight_offset(off);
-    return uint(wb[off]) | (uint(wb[off+1u]) << 8u) | (uint(wb[off+2u]) << 16u) | (uint(wb[off+3u]) << 24u);
+    return uint(wb[off]) | (uint(wb[off+1])<<8) | (uint(wb[off+2])<<16) | (uint(wb[off+3])<<24);
 }
+#endif
 
 uint table_u8(uint off) {
+#ifdef Q36_PAIRED
+    uint bits=off-TAB_KSIGNS_BYTES;
+    return bits|((uint(bitCount(bits))&1u)<<7u);
+#else
     return (tables[off >> 2u] >> (8u * (off & 3u))) & 255u;
+#endif
 }
 
 vec4 unpack_i8(uint v) {
@@ -359,7 +403,30 @@ void iq1_verify(void) {
 }
 #endif
 
-#if Q36_TOKENS > 1 && defined(Q36_TYPE) && (Q36_TYPE == 17 || Q36_TYPE == 22)
+#ifdef Q36_PAIRED
+/* Each lane owns one 32-value group in the 2048-column routed pair.
+ * Gate and up share activation loads and the selected expert index. */
+void main() {
+    init_route();
+    init_signs();
+    uint lid=gl_LocalInvocationID.x, b=lid/8, group=lid%8;
+    uint qbase=b*Q8K_WORDS;
+    float dx=uintBitsToFloat(input_word(qbase));
+    int qv[8];
+    [[unroll]] for (uint j=0;j<8;j++) qv[j]=int(input_word(qbase+2+8*group+j));
+    [[unroll]] for (uint r=0;r<ROWS;r++) {
+        uint row=gl_WorkGroupID.x*ROWS+r;
+        read_up=false;
+        float gate=subgroupAdd(dx*block_dot(row,b,group,qv));
+        read_up=true;
+        float up=subgroupAdd(dx*block_dot(row,b,group,qv));
+        if (lid==0) {
+            store_output(0,row,gate);
+            up_y[route_token*16384+route_rank*pc.out_dim+row]=up;
+        }
+    }
+}
+#elif Q36_TOKENS > 1 && defined(Q36_TYPE) && (Q36_TYPE == 17 || Q36_TYPE == 22)
 /* Decode each weight group once, but keep every token's scaled sum local
  * so the compiler retains the ordinary decode contraction order. */
 void main(void) {
@@ -474,8 +541,13 @@ void main(void) {
     init_signs();
 #endif
     uint lid = gl_LocalInvocationID.x;
-    uint lane8 = lid & 7u;
     uint first_row = gl_WorkGroupID.x * ROWS;
+#ifdef Q36_ROUTED_DOWN
+    /* Two input blocks occupy sixteen lanes per row. */
+    first_row=(4*gl_WorkGroupID.x+lid/16)*ROWS;
+    lid%=16;
+#endif
+    uint lane8 = lid & 7u;
     float acc[N_TOKENS][ROWS];
     UNROLL for (uint t = 0u; t < N_TOKENS; t++)
         UNROLL for (uint r = 0u; r < ROWS; r++) acc[t][r] = 0.0;
@@ -498,7 +570,7 @@ void main(void) {
 
     UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
         UNROLL for (uint r = 0u; r < ROWS; r++) {
-            float total = subgroupAdd(acc[t][r]);
+            float total = ROW_SUM(acc[t][r]);
             uint row = first_row + r;
             if (lid == 0u && row < pc.out_dim) store_output(t,row,total * pc.scale);
         }

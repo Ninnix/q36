@@ -1441,7 +1441,16 @@ void main() {
             uint src=((p.j==1 ? id/8 : id)*groups+block)*stride;
             int word=floatBitsToInt(b[src+(p.k!=0 ? 2 : 1)+8*(g%step)+j]);
             val[side]=bitfieldExtract(word,int(8*k),8);
-            if (p.k==2 && l%32==0) a[at+1032+8*(g%step)+2*pair+side]=b[src+66+g%step];
+            if (p.k==2 && l%32==0) {
+                uint s=g%step;
+                if (p.t!=2) a[at+1032+8*s+2*pair+side]=b[src+66+s];
+                else if (s%2==0) {
+                    // The split Q4_K correction needs two adjacent 32-value sums.
+                    int e=floatBitsToInt(b[src+66+s]), o=floatBitsToInt(b[src+67+s]);
+                    uint lo=uint(bitfieldExtract(e,0,16)+(e>>16)), hi=uint(bitfieldExtract(o,0,16)+(o>>16));
+                    a[at+1032+4*s+2*pair+side]=uintBitsToFloat((lo&65535u)|(hi<<16));
+                }
+            }
             if (g%step==0 && l%32==0)
                 a[at+2*pair+side]=p.k!=0 ? b[src] : unpackHalf2x16(floatBitsToUint(b[src])).x;
         }
@@ -1450,6 +1459,7 @@ void main() {
             uvec2 bits=uvec2(val)&65535u;
             packed=bits.x|(bits.y<<16);
         } else packed=packHalf2x16(vec2(val));
-        a[at+8+128*(g%step)+l]=uintBitsToFloat(packed);
+        uint word=OP==35 && p.t!=0 ? 32*pair+4*j+k : l;
+        a[at+8+128*(g%step)+word]=uintBitsToFloat(packed);
     }
 }

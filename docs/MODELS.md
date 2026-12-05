@@ -2,7 +2,7 @@
 
 [README](../README.md#start-here) | [Distributed inference](DISTRIBUTED.md) | [SSD streaming](SSD_STREAMING.md)
 
-QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, and
+QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, and
 Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 `./download_model.sh --help` lists filenames and options.
 
@@ -16,6 +16,7 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
+| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 23.4 GB, two shards | CPU or single-board Vulkan with disk-backed n-grams |
 | `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
 
 For a first run on the BC-250:

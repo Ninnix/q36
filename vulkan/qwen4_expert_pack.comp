@@ -1,0 +1,35 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Input { uint x[]; };
+layout(binding=1) readonly buffer Tiles { uint ids[]; };
+layout(binding=2) writeonly buffer Panel { uint outv[]; };
+layout(binding=2) writeonly buffer WidePanel { uvec4 packed_panel[]; };
+layout(push_constant) uniform Push { uint blocks, routed, paths; } p;
+
+uint source(uint path,uint b) {
+    uint expert=p.routed!=0 ? (path%8)*p.blocks : 0;
+    return (path/8)*16384+(expert+b)*74;
+}
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, b=gl_WorkGroupID.x, tile=gl_WorkGroupID.y;
+    uint desc=(1+p.paths)*tile, at=(tile*p.blocks+b)*129*p.paths;
+    if (ids[desc]==~0u) return;
+    // Two routed tokens share each packed multiply. Padding duplicates a
+    // valid input only in lanes whose output is discarded by the expert.
+    for (uint pair=0;pair<p.paths/2;pair++) {
+        uint a=ids[desc+1+2*pair], c=ids[desc+2+2*pair];
+        uint ia=source(a==~0u ? ids[desc+1] : a,b);
+        uint ic=source(c==~0u ? ids[desc+1] : c,b);
+        if (lane==0) { outv[at+2*pair]=x[ia]; outv[at+2*pair+1]=x[ic]; }
+        int x0=int(x[ia+2+lane]), x1=int(x[ic+2+lane]);
+        uvec4 packed;
+        for (uint k=0;k<4;k++) {
+            uint u=uint(bitfieldExtract(x0,int(8*k),8))&65535u;
+            uint v=uint(bitfieldExtract(x1,int(8*k),8));
+            packed[k]=u|(v<<16);
+        }
+        // Each dot lane can fetch all four activation pairs in one load.
+        packed_panel[(at+p.paths)/4+(lane/8)*4*p.paths+pair*8+lane%8]=packed;
+    }
+}

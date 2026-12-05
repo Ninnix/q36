@@ -6,6 +6,12 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef Q36_ROUTED_DOWN
+#extension GL_KHR_shader_subgroup_clustered : require
+#define ROW_SUM(v) subgroupClusteredAdd(v,16)
+#else
+#define ROW_SUM(v) subgroupAdd(v)
+#endif
 
 #ifndef Q36_WAVES
 #define Q36_WAVES 1
@@ -17,6 +23,10 @@ layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wh[]; };
 layout(set = 0, binding = 1) readonly buffer Q8K { uint q8[]; };
 layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
+
+#ifdef Q36_ROUTED_DOWN
+layout(set = 0, binding = 4) readonly buffer Selected { uint selected[]; };
+#endif
 
 #ifndef Q36_TOKENS
 #define Q36_TOKENS 1
@@ -78,10 +88,21 @@ int signed_bytes(uint grid, uint signs) {
 #endif
 
 void main(void) {
+    uint xbase=0, wbase=0, ybase=0;
+#ifdef Q36_ROUTED_DOWN
+    uint tok=gl_WorkGroupID.z, rank=gl_WorkGroupID.y;
+    xbase=tok*16384u+rank*pc.blocks*Q8K_WORDS;
+    wbase=selected[tok*16384u+rank]*pc.out_dim*pc.row_bytes;
+    ybase=tok*32768u+rank*pc.out_dim;
+#endif
     uint lid = gl_LocalInvocationID.x & 63u;
     uint itid = lid & 7u;
     uint first_row = (gl_WorkGroupID.x * Q36_WAVES +
                       gl_LocalInvocationID.x / 64u) * ROWS;
+#ifdef Q36_ROUTED_DOWN
+    first_row=(4*gl_WorkGroupID.x+lid/16)*ROWS;
+    lid%=16;
+#endif
     float acc[N_TOKENS][ROWS];
     UNROLL for (uint t = 0u; t < N_TOKENS; t++)
         UNROLL for (uint r = 0u; r < ROWS; r++) acc[t][r] = 0.0;
@@ -109,8 +130,8 @@ void main(void) {
         float yd[N_TOKENS];
         UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
             uint offset = t * pc.blocks * Q8K_WORDS;
-            UNROLL for (uint l = 0u; l < 8u; l++) qv[t][l] = int(q8[offset + qbase + 2u + 8u * itid + l]);
-            yd[t] = uintBitsToFloat(q8[offset + qbase]);
+            UNROLL for (uint l = 0u; l < 8u; l++) qv[t][l] = int(q8[xbase + offset + qbase + 2u + 8u * itid + l]);
+            yd[t] = uintBitsToFloat(q8[xbase + offset + qbase]);
         }
         uint ib = itid;
 
@@ -119,7 +140,7 @@ void main(void) {
 #if Q36_BOUNDS
             if (row >= pc.out_dim) continue;
 #endif
-            uint base = row * pc.row_bytes + 98u * b;
+            uint base = wbase + row * pc.row_bytes + 98u * b;
             uint aux = load_u32(base + 66u + 4u * ib);
             /* These 32 byte products sum exactly in f32; packed integer dots
              * preserve the decode result before applying float scales. */
@@ -157,14 +178,14 @@ void main(void) {
 
     UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
         UNROLL for (uint r = 0u; r < ROWS; r++) {
-            float total = subgroupAdd(acc[t][r]);
+            float total = ROW_SUM(acc[t][r]);
             uint row = first_row + r;
             if (lid == 0u
 #if Q36_BOUNDS
                 && row < pc.out_dim
 #endif
             )
-                y[t * pc.out_dim + row] = total * (0.25 * pc.scale);
+                y[ybase + t * pc.out_dim + row] = total * (0.25 * pc.scale);
         }
     }
 }

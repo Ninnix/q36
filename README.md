@@ -3,7 +3,7 @@
 </p>
 
 **QuarkStar** is a small native inference engine for **Qwen3.6-35B-A3B**,
-**Qwen3.8-27B**, **Qwen3.8 Flash Next**, and **Inkling 2 Mini**.
+**Qwen3.8-27B**, **Qwen3.8 Flash Next**, **Qwen4-35B-A3B**, and **Inkling 2 Mini**.
 It is self-contained and deliberately narrow, not a general GGUF runner.
 Use the GGUF files the project provides; they are part of the project itself.
 The main paths are model-specific Vulkan and Metal graph executors with
@@ -108,17 +108,9 @@ notice in our `LICENSE` file.
 
 ### To Unsloth and ISTA
 
-The supported dense Qwen3.8-27B weights come from
-[Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) and
-[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF).
-Thank you to both teams for making these quantized models available:
-Unsloth provides the UD-IQ3_S and UD-Q6_K releases, and ISTA-DASLab provides
-the smaller GSQ-RCO IQ3_XXS release. Their work gives QuarkStar dense-model options for
-different memory budgets.
 
-Download the 20.5 GiB Q6_K model with `./download_model.sh 27b-q6`.
-It supports distribuited inference
-[two-board Vulkan pipeline with MTP](docs/DISTRIBUTED.md#qwen38-27b-q6_k).
+Thank you to both teams for making these quantized models available.
+
 
 ## Status
 

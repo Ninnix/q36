@@ -189,6 +189,7 @@ int q36_engine_set_power(q36_engine *e, int power_percent);
 const char *q36_engine_model_name(q36_engine *e);
 int q36_engine_model_id(q36_engine *e);
 bool q36_engine_is_qwen38(q36_engine *e);
+const char *q36_qwen4_effort(q36_think_mode mode);
 const char *q36_qwen38_effort_instruction(q36_think_mode mode);
 q36_think_mode q36_qwen38_mode_for_budget(int budget);
 int q36_think_close_rank_limit(int think_tokens, int start_tokens);

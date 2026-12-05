@@ -5,6 +5,19 @@
 #endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#ifdef Q36_QWEN4_FMA
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+vec4 delta_fma(vec4 a,vec4 b,vec4 c);
+#define DeltaValue vec4
+#define DELTA_UNROLL [[unroll]]
+#else
+#define delta_fma fma
+#define DeltaValue float
+#define DELTA_UNROLL
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -36,9 +49,30 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint N = 128u;
+#ifdef Q36_QWEN4_FMA
+const uint LANES = 32u;
+const uint VEC_COLS = 4u;
+vec4 delta_sum(vec4 x) {
+    precise vec4 v=x;
+    v+=subgroupShuffleXor(v,16); v+=subgroupShuffleXor(v,8);
+    v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,1); v+=subgroupShuffleXor(v,2);
+    return v;
+}
+#else
 const uint LANES = 8u;
-const uint COLS = 8u;
+const uint VEC_COLS = 1u;
+#define delta_sum(v) subgroupClusteredAdd(v,LANES)
+#endif
+const uint COLS = 64u/LANES;
 const uint ROWS = N / LANES;
+
+uint state_index(uint mat,uint key,uint value) {
+#ifdef Q36_QWEN4_FMA
+    return mat+value*N+key;
+#else
+    return mat+key*N+value;
+#endif
+}
 
 #ifdef Q36_MTP_VERIFY
 /* RADV may remove a float16 cast round trip, and packHalf can round toward
@@ -61,13 +95,20 @@ void main(void) {
     uint h = gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
     uint lane = lid & (LANES - 1u);
-    uint j = gl_WorkGroupID.y * COLS + lid / LANES;
+    uint j = gl_WorkGroupID.y * COLS * VEC_COLS + lid / LANES;
     if (h >= pc.n_heads || pc.state_dim != N) return;
 
     uint mat = h * N * N;
-    float state[ROWS];
-    for (uint r = 0u; r < ROWS; r++)
-        state[r] = float(initial[mat + (r * LANES + lane) * N + j]);
+    DeltaValue state[ROWS];
+    DELTA_UNROLL for (uint r = 0u; r < ROWS; r++) {
+#ifdef Q36_QWEN4_FMA
+        // Four independent state columns share each Q and K load.
+        [[unroll]] for (uint c=0;c<VEC_COLS;c++)
+            state[r][c]=initial[state_index(mat,r*LANES+lane,j+COLS*c)];
+#else
+        state[r] = float(initial[state_index(mat,r*LANES+lane,j)]);
+#endif
+    }
 
     float norm = inversesqrt(float(N));
     for (uint tok = 0u; tok < pc.n_tok; tok++) {
@@ -82,8 +123,8 @@ void main(void) {
         float beta=gb[control+pc.n_heads+h];
         float qr[ROWS];
         float kr[ROWS];
-        float sk = 0.0;
-        for (uint r = 0u; r < ROWS; r++) {
+        DeltaValue sk = DeltaValue(0);
+        DELTA_UNROLL for (uint r = 0u; r < ROWS; r++) {
             uint i = r * LANES + lane;
             kr[r] = k[vec + i];
 #ifdef Q36_STATE_SOURCE
@@ -91,23 +132,35 @@ void main(void) {
 #endif
                 qr[r] = q[vec + i];
             state[r] *= decay;
-            sk = fma(state[r], kr[r], sk);
+            sk = delta_fma(state[r], DeltaValue(kr[r]), sk);
         }
-        sk = subgroupClusteredAdd(sk, LANES);
-        float d = (v[vec + value_offset + j] - sk) * beta;
-        float outj = 0.0;
-        for (uint r = 0u; r < ROWS; r++) {
-            state[r] = fma(kr[r], d, state[r]);
+        sk = delta_sum(sk);
+        DeltaValue vin;
+#ifdef Q36_QWEN4_FMA
+        [[unroll]] for (uint c=0;c<VEC_COLS;c++) vin[c]=v[vec+value_offset+j+COLS*c];
+#else
+        vin=v[vec+value_offset+j];
+#endif
+        precise DeltaValue d = (vin - sk) * beta;
+        DeltaValue outj = DeltaValue(0);
+        DELTA_UNROLL for (uint r = 0u; r < ROWS; r++) {
+            state[r] = delta_fma(DeltaValue(kr[r]), d, state[r]);
 #ifdef Q36_STATE_SOURCE
             if (!STATE_ONLY)
 #endif
-                outj = fma(state[r], qr[r], outj);
+                outj = delta_fma(state[r], DeltaValue(qr[r]), outj);
         }
 #ifdef Q36_STATE_SOURCE
         if (!STATE_ONLY) {
 #endif
-            outj = subgroupClusteredAdd(outj, LANES);
-            if (lane == 0u) y[vec + j] = outj * norm;
+            outj = delta_sum(outj);
+            if (lane == 0u) {
+#ifdef Q36_QWEN4_FMA
+                [[unroll]] for (uint c=0;c<VEC_COLS;c++) y[vec+j+COLS*c]=outj[c]*norm;
+#else
+                y[vec+j]=outj*norm;
+#endif
+            }
 #ifdef Q36_STATE_SOURCE
         }
 #endif
@@ -119,11 +172,14 @@ void main(void) {
 #endif
     }
 
-    for (uint r = 0u; r < ROWS; r++) {
-#ifdef Q36_STATE_F16
-        s[mat + (r * LANES + lane) * N + j] = float16_t(state[r]);
+    DELTA_UNROLL for (uint r = 0u; r < ROWS; r++) {
+#ifdef Q36_QWEN4_FMA
+        [[unroll]] for (uint c=0;c<VEC_COLS;c++)
+            s[state_index(mat,r*LANES+lane,j+COLS*c)]=state[r][c];
+#elif defined(Q36_STATE_F16)
+        s[state_index(mat,r*LANES+lane,j)] = float16_t(state[r]);
 #else
-        s[mat + (r * LANES + lane) * N + j] = state[r];
+        s[state_index(mat,r*LANES+lane,j)] = state[r];
 #endif
     }
 }

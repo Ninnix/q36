@@ -506,7 +506,8 @@ static void test_encode_prompt_mode(q36_engine *engine,
                                     q36_think_mode think_mode,
                                     bool hf_template,
                                     q36_tokens *prompt) {
-    if (!hf_template || !strcmp(q36_engine_model_name(engine),"inkling-2-mini")) {
+    if (!hf_template || !strcmp(q36_engine_model_name(engine),"inkling-2-mini") ||
+        !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
         q36_encode_chat_prompt(engine, system, prompt_text, think_mode, prompt);
         return;
     }
@@ -6609,6 +6610,12 @@ static void test_llama_parity_case(q36_engine *engine,
         size_t n = strlen(fmt)+strlen(prompt_text)+1;
         rendered = test_xcalloc(n,1);
         snprintf(rendered,n,fmt,prompt_text);
+    } else if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
+        const char *fmt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                          "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        size_t n = strlen(fmt)+strlen(prompt_text)+1;
+        rendered = test_xcalloc(n,1);
+        snprintf(rendered,n,fmt,prompt_text);
     } else rendered = test_render_hf_chat_prompt("", prompt_text, Q36_THINK_NONE);
     TEST_ASSERT(rendered != NULL);
     if (!rendered) goto done;
@@ -6635,6 +6642,8 @@ static void test_llama_parity_case(q36_engine *engine,
 
     {
         struct llama_context_params cp = llama_context_default_params();
+        if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b"))
+            cp.type_k = cp.type_v = GGML_TYPE_F16;
         cp.n_ctx = (uint32_t)tc->ctx;
         cp.n_batch = llama_mode == TEST_LLAMA_SEQ ? 1u : (uint32_t)tc->ctx;
         cp.n_ubatch = llama_mode == TEST_LLAMA_SEQ ? 1u : (uint32_t)(tc->ctx < 2048 ? tc->ctx : 2048);
@@ -6756,6 +6765,7 @@ static void test_llama_parity_seq(void) {
         return;
     }
     engine = test_open_runtime_engine(test_model_path(), test_reference_threads());
+    TEST_ASSERT(engine != NULL);
     if (!engine) return;
     if (!test_require_session_backend("llama-parity-seq", engine, 4096)) {
         q36_engine_close(engine);
@@ -6770,6 +6780,19 @@ static void test_llama_parity_seq(void) {
     llama_model = llama_model_load_from_file(test_model_path(), mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
+    if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
+        const struct llama_vocab *vocab = llama_model_get_vocab(llama_model);
+        const char *samples[] = {"123 ٤٢", "It's I'LL DON'T", "Été. 对不对？",
+                                 "  \r\n\n hello!?\n.. world  ", "a<|im_end|>b"};
+        for (size_t i = 0; i < sizeof(samples)/sizeof(*samples); i++) {
+            llama_token ref[128];
+            q36_tokens got = {0};
+            q36_tokenize_text(engine,samples[i],&got);
+            int n = llama_tokenize(vocab,samples[i],strlen(samples[i]),ref,128,false,false);
+            TEST_ASSERT(n >= 0 && n == got.len && !memcmp(ref,got.v,n*sizeof(*ref)));
+            q36_tokens_free(&got);
+        }
+    }
     test_llama_quant_dots(engine);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (!test_vector_case_selected(cases[i].id)) continue;
