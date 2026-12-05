@@ -130,6 +130,27 @@ kernel void q36_rope_qwen(device float *x [[buffer(0)]],
     x[base + pair + 32u] = fma(a, sn, b * cs);
 }
 
+// Qwen multimodal RoPE uses a time, height and width position per token.
+kernel void q36_rope_qwen_mrope(device float *x [[buffer(0)]],
+                                device const uint *positions [[buffer(1)]],
+                                constant q36_rope_args &args [[buffer(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint pair = gid.x & 31u;
+    uint head = gid.x >> 5u;
+    uint tok = gid.y;
+    if (head >= args.heads || tok >= args.tokens) return;
+    uint axis = pair % 3u;
+    float pos = (axis == 2u && pair >= 30u) ? 0.0f : float(positions[tok * 3u + axis]);
+    float scale = pow(10000000.0f, -2.0f / 64.0f);
+    float theta = pos;
+    for (uint i = 0; i < pair; i++) theta *= scale;
+    float cs = cos(theta), sn = sin(theta);
+    ulong base = ((ulong)tok * args.heads + head) * 256u;
+    float a = x[base + pair], b = x[base + pair + 32u];
+    x[base + pair] = a * cs - b * sn;
+    x[base + pair + 32u] = a * sn + b * cs;
+}
+
 struct q36_steer_args { uint layer; uint width; uint rows; float scale; };
 
 kernel void q36_directional_steering(
