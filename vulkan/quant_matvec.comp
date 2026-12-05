@@ -38,13 +38,13 @@ layout(binding=2) writeonly buffer Output { float y[]; };
 layout(binding=3) readonly buffer Tables { uint tables[]; };
 layout(binding=4) readonly buffer Routes { uint ids[]; };
 layout(constant_id=0) const uint KEY=64*2304;
-#ifdef Q36_QWEN4_K_TILE
+#if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE != 0
 const uint FORMAT=Q36_QWEN4_K_TILE, TYPE=FORMAT, WIDTH=TYPE==14 ? (KEY/64)%8192 : 2048;
 #else
 const uint FORMAT=KEY%64, TYPE=FORMAT==41 ? 0 : FORMAT, WIDTH=(KEY/64)%8192;
 #endif
-#if defined(INK_TILE) && defined(INK_IQ_TILE_I16)
-#ifdef Q36_QWEN4_K_TILE
+#if defined(INK_TILE) && defined(Q36_QWEN4_K_TILE)
+#if Q36_QWEN4_K_TILE != 0
 const bool k_dual_wide=true, k_wide_q6=TYPE==14, k_wide_input=true;
 shared uvec4 k_input[512];
 shared vec2 k_dot_sums[TYPE==12 ? 128 : 1];
@@ -884,6 +884,7 @@ void block_tile(uint tile,uint tile_row,uint lane,uint nt,uint mode) {
 #endif
     }
 }
+#if !defined(INK_IQ_TILE_I16) || defined(Q36_QWEN4_K_TILE)
 // Unpack each K-quant word once for the whole token tile. Keep the minimum
 // correction on its original lanes until the final reduction.
 void k_tile(uint paths,uint tile,uint row,uint lane,uint nt,uint mode,bool paired) {
@@ -1252,6 +1253,8 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
     }
 }
 
+#endif
+
 #ifdef INK_FMA
 // Several prompts share each weight, with the original four FMA chains.
 void float_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
@@ -1288,7 +1291,8 @@ void float_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
 
 
 void main() {
-#ifdef INK_IQ_TILE_I16
+#if !defined(INK_IQ_TILE_I16) || defined(Q36_QWEN4_K_TILE)
+#ifdef Q36_QWEN4_K_TILE
     if (k_dual_wide || KEY>=256*8192) {
         uint tile=gl_WorkGroupID.x/8, lane=gl_LocalInvocationID.x%8;
         uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*16+gl_LocalInvocationID.x/8;
@@ -1312,6 +1316,7 @@ void main() {
         else k_tile(TYPE==14 ? 16 : 8,tile,row,lane,nt,0,false);
         return;
     }
+#endif
 #ifdef INK_IQ_TILE_I16
     uint tile=gl_WorkGroupID.x/8, nt=p.route>>8;
     if (tile>=ids[16*nt]) return;

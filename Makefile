@@ -61,7 +61,7 @@ VULKAN_SHADERS := \
 	vulkan/qwen4_ops64.spv vulkan/qwen4_ops_fma.spv vulkan/qwen4_span128.spv vulkan/qwen4_norm64.spv \
 	vulkan/qwen4_router.spv vulkan/qwen4_router_fma.spv vulkan/qwen4_router_proj.spv \
 	vulkan/flash_matvec_batch.spv \
-	vulkan/qwen4_hc_quant.spv vulkan/qwen4_hc_up.spv vulkan/qwen4_iq_tile.spv vulkan/qwen4_expert_pack.spv vulkan/qwen4_k_pair.spv vulkan/qwen4_k_pair_i16.spv vulkan/qwen4_k_tile_q4.spv vulkan/qwen4_k_tile_q6.spv vulkan/qwen4_q8.spv vulkan/qwen4_shared_q8.spv vulkan/qwen4_q8_decode64.spv vulkan/qwen4_q8_decode256.spv vulkan/qwen4_gate_up.spv \
+	vulkan/qwen4_hc_quant.spv vulkan/qwen4_hc_up.spv vulkan/qwen4_iq_tile.spv vulkan/qwen4_expert_pack.spv vulkan/qwen4_k_pair.spv vulkan/qwen4_k_pair_i16.spv vulkan/qwen4_k_tile_i16.spv vulkan/qwen4_k_tile_q4.spv vulkan/qwen4_k_tile_q6.spv vulkan/qwen4_q8.spv vulkan/qwen4_shared_q8.spv vulkan/qwen4_q8_decode64.spv vulkan/qwen4_q8_decode256.spv vulkan/qwen4_gate_up.spv \
 	vulkan/flash_q8_batch.spv \
 	vulkan/flash_quantize.spv \
 	vulkan/flash_iq2.spv \
@@ -1469,6 +1469,9 @@ vulkan/qwen4_k_pair.spv: vulkan/quant_matvec.comp
 
 vulkan/qwen4_k_pair_i16.spv: vulkan/quant_matvec.comp vulkan/qwen4_k_pair.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_FMA=1 -DINK_IQ_TILE_I16=1 -DQ36_QWEN4_K_PAIR=1 -o $@ $< || cp vulkan/qwen4_k_pair.spv $@
+
+vulkan/qwen4_k_tile_i16.spv: vulkan/quant_matvec.comp vulkan/quant_matmul_tile_fma.spv
+	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_TILE=1 -DINK_FMA=1 -DINK_IQ_TILE_I16=1 -DQ36_QWEN4_K_TILE=0 -o $@ $< || cp vulkan/quant_matmul_tile_fma.spv $@
 
 vulkan/qwen4_k_tile_q4.spv: vulkan/quant_matvec.comp vulkan/quant_matmul_tile_fma.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_TILE=1 -DINK_FMA=1 -DINK_IQ_TILE_I16=1 -DQ36_QWEN4_K_TILE=12 -o $@ $< || cp vulkan/quant_matmul_tile_fma.spv $@

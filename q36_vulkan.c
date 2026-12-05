@@ -285,7 +285,7 @@ typedef struct {
     q36_vk_kernel router_topk;
     q36_vk_kernel router_topk_fast;
     q36_vk_kernel moe_tiles, qwen4_moe_tiles;
-    q36_vk_kernel kv_store;
+    q36_vk_kernel kv_store, kv_store_qwen4_half;
     q36_vk_kernel kv_store_quant;
     q36_vk_kernel kv_store_q4_key;
     q36_vk_kernel kv_store_qwen4;
@@ -1666,7 +1666,7 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
                            (k->tokens%64==8 && strstr(k->path,"quant_matmul_tile_fma")) ||
                            k==&q36_vk.inkling_iq2_tile ||
                            (k->tokens%64>=12 && k->tokens%64<=14 &&
-                            (strstr(k->path,"quant_matmul_tile") || strstr(k->path,"qwen4_k_tile_q"))))) ||
+                            (strstr(k->path,"quant_matmul_tile") || strstr(k->path,"qwen4_k_tile_"))))) ||
          (strstr(k->path, "dense_") && strstr(k->path, "_mmq.spv")) ||
          strstr(k->path, "delta_net_cols.spv") ||
          strstr(k->path, "matmul_q8_0_mm_f16_wide.spv") ||
@@ -3509,6 +3509,8 @@ int q36_gpu_init(void) {
     q36_vk.qwen4_moe_tiles=q36_vk.moe_tiles;
     q36_vk.qwen4_moe_tiles.tokens=16384;
     q36_vk.kv_store = Q36_VK_KERNEL("vulkan/kv_store.spv", 4, 16, (1u << 0) | (1u << 1));
+    q36_vk.kv_store_qwen4_half = q36_vk.kv_store;
+    q36_vk.kv_store_qwen4_half.tokens = 1;
     q36_vk.kv_store_quant = Q36_VK_KERNEL("vulkan/kv_store_quant.spv", 2, 20, 1u << 0);
     q36_vk.kv_store_q4_key = Q36_VK_KERNEL("vulkan/kv_store_q4_key.spv", 2, 20, 1u << 0);
     q36_vk.kv_store_qwen4 = Q36_VK_KERNEL("vulkan/kv_store_qwen4.spv", 2, 20, 1u << 0);
@@ -4129,8 +4131,10 @@ int q36_gpu_init(void) {
         }
         q36_vk.inkling_down_i16[0]=q36_vk.inkling_tile[20][1];
         q36_vk.inkling_down_i16[1]=q36_vk.inkling_tile[42][1];
-        for (unsigned i=0;i<2;i++) {
-            q36_vk.qwen4_k_tile[1][i].path=iq3_tile_i16;
+        /* Compile Qwen4 K-quant tiles separately from the routed IQ tiles. */
+        const char *k_tile_i16="vulkan/qwen4_k_tile_i16.spv";
+        if (q36_vk_shader_has_capability(k_tile_i16,22)) for (unsigned i=0;i<2;i++) {
+            q36_vk.qwen4_k_tile[1][i].path=k_tile_i16;
             q36_vk.qwen4_k_tile_pair[i]=q36_vk.qwen4_k_tile[1][i];
             q36_vk.qwen4_k_tile_pair[i].tokens+=4*Q36_VK_INK_ALT_WEIGHT;
         }
@@ -4140,7 +4144,7 @@ int q36_gpu_init(void) {
             q36_vk.qwen4_k_tile_q6[i].path=q6_tile;
         }
         const char *q4_tile="vulkan/qwen4_k_tile_q4.spv";
-        if (q36_vk_shader_has_capability(q4_tile,22)) {
+        if (q36_vk.qwen4_k_tile_pair[1].path && q36_vk_shader_has_capability(q4_tile,22)) {
             q36_vk.qwen4_k_tile_pair[2]=q36_vk.qwen4_k_tile_pair[1];
             q36_vk.qwen4_k_tile_pair[2].path=q4_tile;
         }
@@ -4372,6 +4376,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.moe_tiles);
     q36_vk_kernel_destroy(&q36_vk.qwen4_moe_tiles);
     q36_vk_kernel_destroy(&q36_vk.kv_store);
+    q36_vk_kernel_destroy(&q36_vk.kv_store_qwen4_half);
     q36_vk_kernel_destroy(&q36_vk.kv_store_quant);
     q36_vk_kernel_destroy(&q36_vk.kv_store_q4_key);
     q36_vk_kernel_destroy(&q36_vk.kv_store_qwen4);
@@ -7974,7 +7979,7 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
                 bool wide_q4=paired_rows && width==2048 && tokens%16==0 && q36_vk.qwen4_k_tile_pair[2].path;
                 q36_vk_kernel *q6_tile=&q36_vk.qwen4_k_tile_q6[width==4096];
                 bool wide_q6=type==14 && tokens>=64 && tokens%16==0 && rows%16==0 && q6_tile->path;
-                uint32_t op=(type==12 && q36_gpu_inkling_int16()) || wide_q6 ? 35 : 26;
+                uint32_t op=(type==12 && q36_vk.qwen4_k_tile_pair[0].path) || wide_q6 ? 35 : 26;
                 uint32_t layout=wide_q4 ? 2 : wide_q6 || (paired_rows && width==2048);
                 uint32_t pp[8]={op,width,2,0,tokens/8,layout,tokens,direct_pack ? 16384u : width/32};
                 ok=q36_vk_run_unlocked("qwen4_k_pack",&q36_vk.tensor_ops[0][op],pack,pp,32,width/32,1,tokens/8);
@@ -9094,7 +9099,7 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
         !q36_gpu_tensor_range_ok(v_cache, 0, (uint64_t)cap * v_cache_row_bytes)) {
         return 0;
     }
-    /* Round both GPU cache rows with the same FP16 conversion as the CPU. */
+    /* Qwen4 uses CPU rounding. The fused Qwen3 writer uses native packing. */
     if (k_cache_type == 0u && v_cache_type == 0u &&
         k_cache_row_bytes == k_row * sizeof(uint16_t) &&
         v_cache_row_bytes == v_row * sizeof(uint16_t) &&
@@ -9109,7 +9114,8 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
         const q36_gpu_tensor *bindings[4] = { k_cache, v_cache, k, v };
         uint32_t row_max = k_row > v_row ? k_row : v_row;
         pthread_mutex_lock(&q36_vk_mu);
-        ok = q36_vk_run_unlocked("attn_kv_store", &q36_vk.kv_store, bindings, &push, sizeof(push),
+        q36_vk_kernel *kernel = fit_values ? &q36_vk.kv_store_qwen4_half : &q36_vk.kv_store;
+        ok = q36_vk_run_unlocked("attn_kv_store", kernel, bindings, &push, sizeof(push),
                                  (row_max / 2u + 255u) / 256u, n_tok, 1);
         pthread_mutex_unlock(&q36_vk_mu);
         if (ok) return 1;
