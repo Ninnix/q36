@@ -29,6 +29,7 @@ typedef struct {
     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
     q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
     struct q36_q4_ple_prefetch *ple_prefetch;
+    struct q36_q4_ple_reader *ple_reader;
     q36_q4_mtp_gpu *mtp;
     uint32_t cap, first, last, row_cap, tokens, batch_cap, score_stride, span_stride;
     q36_q4_cache cache;
@@ -240,6 +241,57 @@ static void q36_q4_gather_rows(void *arg, uint64_t first, uint64_t end) {
         float *dst=c->out+(i/16)*c->stride+(i%16)*c->m->ngram.dim[0];
         c->ok[i]=q36_q4_ngram_read(c->m,c->rows+i,1,dst);
     }
+}
+
+typedef struct q36_q4_ple_reader {
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t wake;
+    q36_q4_gather *job;
+    bool stop;
+} q36_q4_ple_reader;
+
+static void *q36_q4_ple_reader_run(void *arg) {
+    q36_q4_ple_reader *reader=arg;
+    pthread_mutex_lock(&reader->mu);
+    while (!reader->stop) {
+        while (!reader->job && !reader->stop) pthread_cond_wait(&reader->wake,&reader->mu);
+        if (reader->stop) break;
+        q36_q4_gather *job=reader->job;
+        pthread_mutex_unlock(&reader->mu);
+        q36_parallel_for_rows(16,1,g_q36_q4_threads,q36_q4_gather_rows,job);
+        pthread_mutex_lock(&reader->mu);
+        reader->job=NULL;
+        pthread_cond_signal(&reader->wake);
+    }
+    pthread_mutex_unlock(&reader->mu);
+    return NULL;
+}
+
+static q36_q4_ple_reader *q36_q4_ple_reader_create(void) {
+    q36_q4_ple_reader *reader=calloc(1,sizeof(*reader));
+    if (!reader) return NULL;
+    if (!pthread_mutex_init(&reader->mu,NULL)) {
+        if (!pthread_cond_init(&reader->wake,NULL)) {
+            if (!pthread_create(&reader->thread,NULL,q36_q4_ple_reader_run,reader)) return reader;
+            pthread_cond_destroy(&reader->wake);
+        }
+        pthread_mutex_destroy(&reader->mu);
+    }
+    free(reader);
+    return NULL;
+}
+
+static void q36_q4_ple_reader_free(q36_q4_ple_reader *reader) {
+    if (!reader) return;
+    pthread_mutex_lock(&reader->mu);
+    reader->stop=true;
+    pthread_cond_signal(&reader->wake);
+    pthread_mutex_unlock(&reader->mu);
+    pthread_join(reader->thread,NULL);
+    pthread_cond_destroy(&reader->wake);
+    pthread_mutex_destroy(&reader->mu);
+    free(reader);
 }
 
 typedef struct q36_q4_ple_prefetch {
@@ -716,6 +768,7 @@ static bool q36_q4_gpu_reserve(q36_q4_gpu *g, uint32_t cap, uint32_t rows) {
 static void q36_q4_gpu_free(q36_q4_gpu *g) {
     if (!g) return;
     q36_q4_gpu_ple_discard(g);
+    q36_q4_ple_reader_free(g->ple_reader);
     for (uint32_t i=Q4_NBUF;i-- > 0;) {
         if (!g->base[i]) { q36_gpu_tensor_free(g->v[i]); continue; }
         for (uint32_t t = 0; t < g->row_cap; t++)
@@ -962,6 +1015,60 @@ static bool q36_q4_gpu_logits(q36_q4_gpu *g,q36_session *s) {
     return s->logits_host_valid;
 }
 
+static bool q36_q4_gpu_layer(q36_session *s, q36_q4_gpu *g, uint32_t il,
+                            int token, uint32_t pos, bool gathered) {
+    const uint32_t E=Q36_N_EMBD;
+    const q36_model *m=&s->engine->model;
+    const q36_layer_weights *l=s->engine->weights.layer+il;
+    if ((il==1 && !q36_q4_gpu_ple(g,m,l,s->runtime,token,gathered)) ||
+        !q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
+        !(q36_layer_is_full_attention(il) ? q36_q4_gpu_attention(g,m,l,il,pos,false) : q36_q4_gpu_linear(g,m,l,il)) ||
+        !Q4_OP(4,E,(4*E+255)/256,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) ||
+        !q36_q4_gpu_hc(g,m,l->hc_ffn_norm,l->hc_ffn_down,l->hc_ffn_up,l->hc_ffn_inject) ||
+        !q36_q4_gpu_moe(g,m,l,s,il,true)) {
+        fprintf(stderr,"q36: Qwen4 Vulkan failed at layer %u\n",il);
+        return false;
+    }
+    if (getenv("Q36_Q4_DUMP_PREFIX")) {
+        float row[4*E];
+        if (!q36_gpu_tensor_read(g->v[Q4_R],0,row,sizeof(row))) return false;
+        q36_q4_dump("l_last",il,row,4*E);
+    }
+    return true;
+}
+
+static bool q36_q4_gpu_first_layer(q36_session *s, q36_q4_gpu *g, int token, uint32_t pos) {
+    q36_q4_state *st=s->runtime;
+    const q36_model *m=&s->engine->model;
+    q36_q4_ple_reader *reader=g->ple_reader;
+    /* Layer zero uses the combined beta/alpha projection. Map its idle PLE
+     * slice before recording GPU work so the later copy needs no fence. */
+    float *out=q36_gpu_tensor_contents_named(g->v[Q4_ALPHA],"flash_ple_gather");
+    if (!out) return false;
+
+    uint32_t rows[16];
+    int prev[3];
+    memcpy(prev,st->ple_prev,sizeof(prev));
+    q36_q4_ple_step(token,prev,rows);
+    float values[16*128];
+    q36_q4_gather gather={.m=m,.rows=rows,.out=values,.stride=16*128};
+    pthread_mutex_lock(&reader->mu);
+    reader->job=&gather;
+    pthread_cond_signal(&reader->wake);
+    pthread_mutex_unlock(&reader->mu);
+
+    bool ok=q36_q4_gpu_embed(g,m,s->engine->weights.token_embd,&token,1) &&
+            q36_q4_gpu_layer(s,g,0,token,pos,false);
+    pthread_mutex_lock(&reader->mu);
+    while (reader->job) pthread_cond_wait(&reader->wake,&reader->mu);
+    pthread_mutex_unlock(&reader->mu);
+    if (!ok || !q36_q4_gather_ok(&gather,1)) return false;
+
+    memcpy(out,values,sizeof(values));
+    memcpy(st->ple_prev,prev,sizeof(prev));
+    return true;
+}
+
 static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bool logits,
     uint32_t first, uint32_t last, const float *input, float *output, const float *image) {
     q36_q4_state *st = s->runtime;
@@ -973,28 +1080,25 @@ static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bo
     if (!image && !q36_q4_gpu_positions(s,pos,1,NULL)) return false;
     g->input_q8 = false;
     bool gathered=q36_q4_gpu_ple_ahead(s->engine,first,last);
-    if (gathered && !q36_q4_gpu_gather(g,m,st,&token,1,Q4_ALPHA)) return false;
-    if (input) {
-        if (!q36_gpu_tensor_write(g->v[Q4_R],0,input,4u*E*sizeof(float))) return false;
-    } else if (image) {
-        if (!q36_q4_gpu_embed_image(g,image,1)) return false;
-    } else if (!q36_q4_gpu_embed(g,m,w->token_embd,&token,1)) return false;
-    for (uint32_t il = first; il <= last; il++) {
-        const q36_layer_weights *l = w->layer + il;
-        if ((il == 1 && !q36_q4_gpu_ple(g,m,l,st,token,gathered)) ||
-            !q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
-            !(q36_layer_is_full_attention(il) ? q36_q4_gpu_attention(g,m,l,il,pos,false) : q36_q4_gpu_linear(g,m,l,il)) ||
-            !Q4_OP(4,E,(4*E+255)/256,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) ||
-            !q36_q4_gpu_hc(g,m,l->hc_ffn_norm,l->hc_ffn_down,l->hc_ffn_up,l->hc_ffn_inject) ||
-            !q36_q4_gpu_moe(g,m,l,s,il,true)) {
-            fprintf(stderr,"q36: Qwen4 Vulkan failed at layer %u\n",il); return false;
-        }
-        if (getenv("Q36_Q4_DUMP_PREFIX")) {
-            float row[4*E];
-            if (!q36_gpu_tensor_read(g->v[Q4_R],0,row,sizeof(row))) return false;
-            q36_q4_dump("l_last",il,row,4*E);
-        }
+    const char *overlap=getenv("Q36_VK_QWEN4_PLE_OVERLAP");
+    bool read_ahead=gathered && first==0 && logits && !input && !image &&
+        !g->mtp && !g->ple_prefetch && !s->vision_state && m->ngram.dim[0]==128 &&
+        q36_gpu_qwen4_native() && !q36_dist_enabled(&s->engine->distributed) &&
+        (!overlap || strcmp(overlap,"0"));
+    if (read_ahead && !g->ple_reader) g->ple_reader=q36_q4_ple_reader_create();
+    if (read_ahead && g->ple_reader) {
+        if (!q36_q4_gpu_first_layer(s,g,token,pos)) return false;
+        first++;
+    } else {
+        if (gathered && !q36_q4_gpu_gather(g,m,st,&token,1,Q4_ALPHA)) return false;
+        if (input) {
+            if (!q36_gpu_tensor_write(g->v[Q4_R],0,input,4u*E*sizeof(float))) return false;
+        } else if (image) {
+            if (!q36_q4_gpu_embed_image(g,image,1)) return false;
+        } else if (!q36_q4_gpu_embed(g,m,w->token_embd,&token,1)) return false;
     }
+    for (uint32_t il=first;il<=last;il++)
+        if (!q36_q4_gpu_layer(s,g,il,token,pos,gathered)) return false;
     if (g->mtp && !s->vision_state && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_history(s,&token,1,pos)) return false;
     if (last + 1 == Q36_N_LAYER && (logits || q36_dist_enabled(&s->engine->distributed))) {
         if (!q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
