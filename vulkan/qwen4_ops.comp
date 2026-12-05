@@ -178,6 +178,10 @@ uint offset_a, offset_b, offset_c, offset_d, offset_e, offset_f;
 #define D(i) d[offset_d+(i)]
 #define E(i) e[offset_e+(i)]
 #define F(i) f[offset_f+(i)]
+// Qwen4 35B uses interleaved M-RoPE sections [11,11,10,0].
+uint image_rope_pos(uint pos,uint pair) {
+    return floatBitsToUint(F(3*pos+pair%3));
+}
 uint row_offset(uint binding, uint token) {
     if (binding==0 && OP==20 && p.aux!=0) return token*p.aux;
     /* Score rows grow with context; p.type carries their stride in floats. */
@@ -648,7 +652,9 @@ void main() {
             memoryBarrierBuffer(); barrier();
             if (lane < 32) {
                 uint k = base + lane;
-                vec2 xy=rope_pair(vec2(A(k),A(k+32)),p.pos+token,lane);
+                uint pos=p.pos+token;
+                if (p.rows!=0) pos=image_rope_pos(pos,lane);
+                vec2 xy=rope_pair(vec2(A(k),A(k+32)),pos,lane);
                 A(k)=xy.x; A(k+32)=xy.y;
             }
         }
@@ -1020,7 +1026,9 @@ void main() {
         if (lane < 128) vals[lane] = pooled * scale * D(lane);
         barrier();
         if (lane < 32) {
-            vec2 xy=rope_pair(vec2(vals[lane],vals[lane+32]),group*4,lane);
+            uint pos=group*4;
+            if (p.n==0) pos=image_rope_pos(pos,lane);
+            vec2 xy=rope_pair(vec2(vals[lane],vals[lane+32]),pos,lane);
             vals[lane]=xy.x; vals[lane+32]=xy.y;
         }
         barrier();

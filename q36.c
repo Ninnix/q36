@@ -607,6 +607,7 @@ struct q36_engine {
     bool mtp_embedded;
     uint64_t mtp_embedded_bytes;
     q36_model vision_model;
+    uint32_t vision_ple_token;
     q36_vocab vocab;
     q36_weights weights;
     q36_mtp_weights mtp_weights;
@@ -10878,7 +10879,8 @@ int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,
         q36_chat_append_message(e, tokens, role, parts[0]);
         return 1;
     }
-    bool tool = !strcmp(role, "tool");
+    bool qwen4 = e->vocab.qwen4_tokenizer;
+    bool tool = !strcmp(role, "tool") || (qwen4 && !strcmp(role, "function"));
     if (e->ink) {
         if (!tool && strcmp(role, "user")) goto invalid;
         for (size_t i = 0; i <= image_count; i++) {
@@ -10889,13 +10891,21 @@ int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,
         }
         return 1;
     }
-    chat_append_open_role(e, tokens, tool ? "user" : role);
-    if (tool) q36_tokenize_rendered_chat(e, "<tool_response>\n", tokens);
+    if (qwen4 && !strcmp(role, "developer")) role = "system";
+    chat_append_open_role(e, tokens, tool ? (qwen4 ? "tool" : "user") : role);
+    if (tool && !qwen4) q36_tokenize_rendered_chat(e, "<tool_response>\n", tokens);
     for (size_t i = 0; i <= image_count; i++) {
-        if (parts[i]) q36_tokenize_rendered_chat(e, parts[i], tokens);
-        if (i < image_count) q36_prompt_append_vision(e, tokens, &spans[i], &images[i], err, errlen);
+        if (parts[i]) {
+            if (qwen4) bpe_tokenize_text(&e->vocab, parts[i], tokens);
+            else q36_tokenize_rendered_chat(e, parts[i], tokens);
+        }
+        if (i < image_count && !q36_prompt_append_vision(e, tokens, &spans[i], &images[i], err, errlen))
+            return 0;
     }
-    if (tool) q36_tokenize_rendered_chat(e, "\n</tool_response>", tokens);
+    if (tool) {
+        if (qwen4) bpe_tokenize_text(&e->vocab, "\n", tokens);
+        else q36_tokenize_rendered_chat(e, "\n</tool_response>", tokens);
+    }
     chat_append_close_role(e, tokens);
     return 1;
 invalid:
@@ -10910,8 +10920,8 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     char *err, size_t errlen) {
     if (!e || !tokens || !span || !embedding) return 0;
     char *text = q36_chat_content_text(content, true);
-    if (e->ink) {
-        const char *parts[] = {NULL, text};
+    if (e->ink || e->vocab.qwen4_tokenizer) {
+        const char *parts[] = {e->ink ? NULL : text, e->ink ? text : NULL};
         int ok = q36_chat_append_multimodal_message(e, tokens, role ? role : "user",
                                                    parts, embedding, 1, span, err, errlen);
         free(text);
@@ -11602,6 +11612,11 @@ static bool q36_load_activation_dump(q36_engine *e) {
 
 static bool q36_load_vision(q36_engine *e, const char *path) {
     if (!path || !path[0]) return true;
+    bool qwen4 = e->variant == Q36_VARIANT_QWEN4_35B;
+    if (q36_variant_is_qwen4(e->variant) && (!qwen4 || e->backend != Q36_BACKEND_VULKAN)) {
+        fprintf(stderr, "q36: vision on this model requires Qwen4-35B-A3B with Vulkan\n");
+        return false;
+    }
     q36_model *m = &e->vision_model;
     model_open(m, path, false);
     q36_str arch, projector;
@@ -11618,8 +11633,17 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
     madvise((void *)m->map, (size_t)m->size, MADV_RANDOM);
 #endif
     q36_model_drop_pages(m);
+    if (qwen4) {
+        model_get_u32(&e->model, "qwen4exp.ple.image_token_id", &e->vision_ple_token);
+        if (!e->vision_ple_token)
+            e->vision_ple_token = required_u32(&e->model, "qwen4exp.ple.eos_token_id");
+        if (e->vision_ple_token >= Q36_N_VOCAB) {
+            fprintf(stderr, "q36: invalid Qwen4 vision n-gram token\n");
+            return false;
+        }
+    }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (e->backend == Q36_BACKEND_VULKAN && !q36_gpu_vision_stream_init(m->max_tensor_bytes)) {
+    if (!qwen4 && e->backend == Q36_BACKEND_VULKAN && !q36_gpu_vision_stream_init(m->max_tensor_bytes)) {
         fprintf(stderr, "q36: unable to allocate streamed vision weight buffer\n");
         return false;
     }
@@ -11914,9 +11938,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         return 1;
     }
     if (q36_variant_is_qwen4(e->variant)) {
-        if (e->backend == Q36_BACKEND_METAL || opt->vision_path ||
-            opt->directional_steering_file) {
-            fprintf(stderr, "q36: %s supports CPU/Vulkan text inference only\n",g_q36_shape.name);
+        if (e->backend == Q36_BACKEND_METAL || opt->directional_steering_file) {
+            fprintf(stderr, "q36: %s requires CPU or Vulkan and does not support steering\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
@@ -12149,10 +12172,22 @@ static int q36_engine_vision_encode(q36_engine *e, q36_image *image,
         if (err && errlen) snprintf(err, errlen, "vision is not enabled; pass --vision FILE");
         return 0;
     }
-    if (e->ink ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
+    bool qwen4 = e->variant == Q36_VARIANT_QWEN4_35B;
+    if ((e->ink || qwen4) ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "vision requires the Vulkan backend");
         return 0;
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (qwen4) {
+        if (!q36_gpu_vision_stream_init(e->vision_model.max_tensor_bytes)) {
+            if (err && errlen) snprintf(err, errlen, "unable to allocate streamed vision weight buffer");
+            return 0;
+        }
+        int ok = q36_vision_encode_image(e, image, out, err, errlen);
+        q36_gpu_vision_stream_release();
+        return ok;
+    }
+#endif
     return e->ink ? ink_vision_encode(e, image, out, err, errlen) :
                     q36_vision_encode_image(e, image, out, err, errlen);
 }
@@ -12709,7 +12744,7 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
                 }
                 ok=q36_session_reserve_kv(s,reserve,i) && (s->engine->ink ?
                    ink_vk_forward(s,prompt->v+i,NULL,n,i,logits) :
-                   q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL));
+                   q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL));
             } else
 #endif
             ok=q36_session_reserve_kv(s,i+1,i) &&
@@ -12861,7 +12896,8 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
         return 1;
     }
     bool ink = s->engine->ink != NULL;
-    if (ink ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
+    bool qwen4 = s->engine->variant == Q36_VARIANT_QWEN4_35B;
+    if ((ink || qwen4) ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
         if (err && errlen) snprintf(err, errlen, "vision prompts require the Vulkan backend");
         return 1;
     }
@@ -12920,6 +12956,7 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     uint32_t cap;
 #ifndef Q36_METAL
     if (ink) cap = ink_vk_batch(s->engine->prefill_cap_override);
+    else if (qwen4) cap = q36_q4_gpu_prefill_cap(s->engine);
     else
 #endif
         cap = ((q36_vulkan_runtime *)s->runtime)->prefill_cap;
@@ -12963,6 +13000,12 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
                     q36_dump_select(s, pos, n, logits);
                     ok = ink_vk_forward(s, NULL, embedding, n, pos, logits);
                     s->dump_active = false;
+                } else if (qwen4) {
+                    int tokens[Q36_GPU_QWEN4_BATCH_MAX];
+                    for (uint32_t t = 0; t < n; t++) tokens[t] = s->engine->vision_ple_token;
+                    ok = q36_q4_gpu_positions(s, pos, n, positions + 3u*done) &&
+                         q36_q4_gpu_forward_batch(s, tokens, n, pos, logits,
+                                                   0, Q36_N_LAYER-1, NULL, NULL, embedding);
                 }
                 else
 #endif
@@ -13659,7 +13702,7 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (e && e->q4_mtp) {
+    if (e && e->q4_mtp && !s->vision_state) {
         uint32_t previous=q36_gpu_submit_limit(128);
         int n=q36_q4_mtp_step(s,first_token,max_tokens,eos_token,excluded_id,
                              accepted,accepted_cap,boundary,ud,err,errlen);
@@ -15090,7 +15133,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             uint32_t limit=g && g->resident ? (setting ? (uint32_t)atoi(setting) : n_tokens>1 ? 128u : 32u) : 32;
             uint32_t previous=q36_gpu_submit_limit(limit);
             ok = q36_q4_gpu_forward_batch(s,tokens,n_tokens,pos0,output_logits,
-                                          layer_start,layer_end,input_hidden,output_hidden);
+                                          layer_start,layer_end,input_hidden,output_hidden,NULL);
             q36_gpu_submit_limit(previous);
             if (ok && output_logits) {
                 ok=q36_session_ensure_logits_host(s);

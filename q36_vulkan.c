@@ -5274,6 +5274,11 @@ int q36_gpu_vision_stream_init(uint64_t max_weight_bytes) {
     return q36_vk_vision_weight != NULL;
 }
 
+void q36_gpu_vision_stream_release(void) {
+    q36_gpu_tensor_free(q36_vk_vision_weight);
+    q36_vk_vision_weight = NULL;
+}
+
 int q36_gpu_vision_matmul_f16_disk(q36_gpu_tensor *out, int fd,
                                    uint64_t offset, uint64_t in_dim,
                                    uint64_t out_dim,

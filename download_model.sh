@@ -25,6 +25,7 @@ INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
 VISION_REMOTE="mmproj-F16.gguf"
 VISION_FILE="Qwen3.6-35B-A3B-mmproj-F16.gguf"
 DENSE_VISION_FILE="Qwen3.8-27B-mmproj-F16.gguf"
+QWEN4_VISION_FILE="Qwen4-35B-A3B-mmproj-F16.gguf"
 INKLING_VISION_FILE="Inkling-2-Mini-mmproj-F16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -46,6 +47,7 @@ Usage:
   ./download_model.sh 27b-gsq [--token TOKEN]
   ./download_model.sh 27b-q6 [--token TOKEN]
   ./download_model.sh qwen4-35b [--token TOKEN]
+  ./download_model.sh qwen4-vision [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
   ./download_model.sh inkling-2-mini-gsq [--token TOKEN]
@@ -82,6 +84,10 @@ Targets:
   qwen4-35b
        Qwen4-35B-A3B UD-IQ2_XXS from $QWEN4_REPO.
        Downloads both shards (23.4 GB). Pass the first shard with -m.
+
+  qwen4-vision
+       Qwen4-35B-A3B F16 vision projector from $QWEN4_REPO.
+       Pass --vision "$OUT_DIR/$QWEN4_VISION_FILE" for Vulkan vision.
 
   flash-next (also qwen38-flash-next)
        Qwen3.8 Flash Next GSQ-RCO Coder from $FLASH_REPO.
@@ -176,6 +182,12 @@ case "$MODEL" in
         MODEL_PREFIX=UD-IQ2_XXS/
         MODEL_FILE=$QWEN4_FILE
         MODEL_EXTRA_FILE=$QWEN4_EXTRA_FILE
+        ;;
+    qwen4-vision)
+        MODEL_REPO=$QWEN4_REPO
+        MODEL_REMOTE=$VISION_REMOTE
+        MODEL_FILE=$QWEN4_VISION_FILE
+        LINK_MODEL=0
         ;;
     flash-next|qwen38-flash-next)
         MODEL_REPO=$FLASH_REPO
@@ -295,6 +307,10 @@ artifact_identity() {
         "$DENSE_VISION_FILE")
             expected_bytes=927607488
             expected_sha=cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e
+            ;;
+        "$QWEN4_VISION_FILE")
+            expected_bytes=899283200
+            expected_sha=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6
             ;;
         "$INKLING_VISION_FILE")
             expected_bytes=639348160

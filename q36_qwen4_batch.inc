@@ -204,7 +204,8 @@ static bool q36_q4_gpu_mtp_prefill(q36_session *s, const int *tokens, uint32_t n
 }
 
 static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t n,
-    uint32_t pos, bool logits, uint32_t first, uint32_t last, const float *input, float *output) {
+    uint32_t pos, bool logits, uint32_t first, uint32_t last, const float *input, float *output,
+    const float *image) {
     q36_q4_state *st=s->runtime;
     q36_q4_gpu *g=st->gpu;
     const q36_model *m=&s->engine->model;
@@ -212,8 +213,9 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
     if (!g || !n || n>g->batch_cap || !q36_q4_gpu_rows(g,n)) return false;
     g->tokens=n; g->batch=false; g->input_q8=false;
     q36_q4_gpu_row(g,0);
-    if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output);
+    if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output,image);
     if (!g->resident || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
+    if (!image && !q36_q4_gpu_positions(s,pos,n,NULL)) return false;
     bool gathered=q36_q4_gpu_ple_ahead(s->engine,first,last) && !(g->mtp && g->mtp->verify);
     if (gathered && !q36_q4_gpu_gather(g,m,st,tokens,n,Q4_ALPHA)) return false;
     uint32_t hc=4*Q36_N_EMBD;
@@ -223,7 +225,8 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         for (uint32_t t=0;t<n;t++) memcpy(mapped+(uint64_t)t*16384,input+(uint64_t)t*hc,hc*4);
     } else {
         g->batch=true;
-        if (!q36_q4_gpu_embed(g,m,w->token_embd,tokens,n)) return false;
+        if (!(image ? q36_q4_gpu_embed_image(g,image,n) :
+                      q36_q4_gpu_embed(g,m,w->token_embd,tokens,n))) return false;
         g->batch=false;
     }
     uint32_t il=first;
@@ -247,7 +250,7 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
     }
     q36_q4_gpu_row(g,n-1);
     if (g->mtp && g->mtp->verify) return true;
-    if (g->mtp && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_prefill(s,tokens,n,pos)) return false;
+    if (g->mtp && !s->vision_state && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_prefill(s,tokens,n,pos)) return false;
     if (last+1==Q36_N_LAYER && (logits || q36_dist_enabled(&s->engine->distributed)) &&
         !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
     if (output) for (uint32_t t=0; t<n; t++)
@@ -279,7 +282,7 @@ static int q36_q4_gpu_mtp_verify(q36_session *s, const int *tokens, uint32_t pos
     const q36_tensor *out=w->output;
     if (!q36_q4_gpu_mtp_verify_alloc(g)) return 0;
     d->verify=true;
-    bool ok=q36_q4_gpu_forward_batch(s,tokens,2,pos,false,0,Q36_N_LAYER-1,NULL,NULL);
+    bool ok=q36_q4_gpu_forward_batch(s,tokens,2,pos,false,0,Q36_N_LAYER-1,NULL,NULL,NULL);
     d->verify=false;
     g->batch=false;
     for (uint32_t t=0; ok && t<2; t++) {

@@ -501,13 +501,13 @@ typedef struct {
     q36_tokens prompt;
     q36_vision_span *images;
     size_t image_count;
-    char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
     char *model;
     stop_list stops;
     char *raw_body;
     char *prompt_text;
     char **continuation_ids;
     size_t continuation_count;
+    int qwen4_tool_suffix;
     char *tool_schema_key;
     tool_schema_orders tool_orders;
     int max_tokens;
@@ -686,7 +686,6 @@ static void request_free(request *r) {
     for (size_t i = 0; i < r->image_count; i++)
         q36_vision_embedding_free(&r->images[i].embedding);
     free(r->images);
-    free(r->image_markers);
     free(r->model);
     for (int i = 0; i < r->stops.len; i++) free(r->stops.v[i]);
     free(r->stops.v);
@@ -2629,7 +2628,57 @@ static void render_inkling_image_parts(q36_engine *e, q36_tokens *tokens,
     }
 }
 
-static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs, const char *tools) {
+enum { SERVER_MAX_PROMPT_IMAGES = 16 };
+
+typedef struct {
+    server_image_input **inputs;
+    q36_vision_embedding *embeddings;
+    size_t count;
+    char *err;
+    size_t errlen;
+} qwen4_chat_images;
+
+static bool qwen4_append_chat_content(q36_engine *e, request *r, const char *role,
+                                      const char *text, qwen4_chat_images *images) {
+    if (!text) text = "";
+    size_t first = r->image_count, n = 0;
+    const char *parts[SERVER_MAX_PROMPT_IMAGES+1];
+    while (images && first+n < images->count) {
+        const char *marker = images->inputs[first+n]->marker;
+        const char *end = strstr(text, marker);
+        if (!end) break;
+        parts[n++] = xstrndup(text, (size_t)(end-text));
+        text = end+strlen(marker);
+    }
+    if (!n) {
+        if (role) q36_chat_append_message(e, &r->prompt, role, text);
+        else q36_tokenize_text(e, text, &r->prompt);
+        return true;
+    }
+    parts[n] = text;
+    bool ok = true;
+    if (role) {
+        ok = q36_chat_append_multimodal_message(e, &r->prompt, role, parts,
+                images->embeddings+first, n, r->images+first, images->err, images->errlen);
+    } else {
+        for (size_t i = 0; i <= n; i++) {
+            q36_tokenize_text(e, parts[i], &r->prompt);
+            if (i < n && !q36_prompt_append_vision(e, &r->prompt, r->images+first+i,
+                    images->embeddings+first+i, images->err, images->errlen)) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        free((void *)parts[i]);
+        if (r->images[first+i].embedding.data) r->image_count++;
+    }
+    return ok;
+}
+
+static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
+                               const char *tools, qwen4_chat_images *images) {
     buf header = {0};
     buf_printf(&header,"Reasoning effort is set to %s.",q36_qwen4_effort(r->think_mode));
     if (tools && *tools) {
@@ -2642,6 +2691,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
     }
     q36_chat_append_message(e,&r->prompt,"system",header.ptr);
     buf_free(&header);
+    if (r->continuation_count) r->qwen4_tool_suffix = r->prompt.len;
     int last_query = last_chat_query(msgs);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = msgs->v+i;
@@ -2650,7 +2700,10 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
             q36_tokenize_rendered_chat(e,"<|im_start|>assistant\n<think>",&r->prompt);
             if (r->preserve_thinking || i > last_query) q36_tokenize_text(e,reasoning,&r->prompt);
             q36_tokenize_rendered_chat(e,"</think>",&r->prompt);
-            q36_tokenize_text(e,content,&r->prompt);
+            bool ok = qwen4_append_chat_content(e, r, NULL, content, images);
+            free(content);
+            free(reasoning);
+            if (!ok) return NULL;
             for (int j = 0; j < m->calls.len; j++) {
                 const tool_call *tc = m->calls.v+j;
                 buf body = {0};
@@ -2663,23 +2716,23 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 buf_free(&body);
             }
             q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
-            free(content);
-            free(reasoning);
         } else if (m->result_count) {
             size_t pos = 0;
             for (size_t j = 0; j < m->result_count; j++) {
                 const tool_result_span *span = m->results+j;
                 if (pos < span->start) {
                     char *part = xstrndup(m->content+pos,span->start-pos);
-                    if (text_has_trimmed_content(part)) q36_chat_append_message(e,&r->prompt,"user",part);
+                    bool ok = !text_has_trimmed_content(part) ||
+                              qwen4_append_chat_content(e,r,"user",part,images);
                     free(part);
+                    if (!ok) return NULL;
                 }
-                q36_chat_append_message(e,&r->prompt,"tool",span->text);
+                if (!qwen4_append_chat_content(e,r,"tool",span->text,images)) return NULL;
                 pos = span->end;
             }
-            if (text_has_trimmed_content(m->content+pos))
-                q36_chat_append_message(e,&r->prompt,"user",m->content+pos);
-        } else q36_chat_append_message(e,&r->prompt,m->role,m->content);
+            if (text_has_trimmed_content(m->content+pos) &&
+                !qwen4_append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
+        } else if (!qwen4_append_chat_content(e,r,m->role,m->content,images)) return NULL;
     }
     q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
     return render_tokens_text(e,&r->prompt,NULL);
@@ -2687,7 +2740,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
 
 static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools) {
-    if (e && !strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) return render_qwen4_chat(e,r,msgs,tools);
+    if (e && !strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) return render_qwen4_chat(e,r,msgs,tools,NULL);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
                                              r->qwen38,r->preserve_thinking);
@@ -2740,10 +2793,9 @@ static char *render_request_chat(q36_engine *e, request *r,
     return text;
 }
 
-static bool request_tokenize_multimodal_prompt(q36_engine *e, server *s,
-                                               request *r,
-                                               const chat_msgs *msgs,
-                                               char *err, size_t errlen) {
+static bool request_render_chat(q36_engine *e, server *s, request *r,
+                                const chat_msgs *msgs, const char *tools,
+                                char *err, size_t errlen) {
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
@@ -2755,10 +2807,11 @@ static bool request_tokenize_multimodal_prompt(q36_engine *e, server *s,
         count += m->images.len;
     }
     if (count == 0) {
+        r->prompt_text = render_request_chat(e,r,msgs,tools);
         if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
         return true;
     }
-    if (count > 16) {
+    if (count > SERVER_MAX_PROMPT_IMAGES) {
         snprintf(err, errlen, "too many images; at most 16 are allowed");
         return false;
     }
@@ -2788,8 +2841,16 @@ static bool request_tokenize_multimodal_prompt(q36_engine *e, server *s,
     if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
-    r->image_markers = xmalloc(count * sizeof(r->image_markers[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
+    if (!strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) {
+        qwen4_chat_images images = {inputs, embeddings, count, err, errlen};
+        r->prompt_text = render_qwen4_chat(e,r,msgs,tools,&images);
+        ok = r->prompt_text != NULL && r->image_count == count;
+        if (r->prompt_text && !ok)
+            snprintf(err, errlen, "image marker was lost while rendering the request");
+        goto done;
+    }
+    r->prompt_text = render_request_chat(e,r,msgs,tools);
     const char *cursor = r->prompt_text;
     for (size_t i = 0; i < count; i++) {
         const char *marker = strstr(cursor, inputs[i]->marker);
@@ -2807,7 +2868,6 @@ static bool request_tokenize_multimodal_prompt(q36_engine *e, server *s,
             break;
         }
         r->image_count++;
-        memcpy(r->image_markers[i], inputs[i]->marker, sizeof(r->image_markers[i]));
         cursor = marker + strlen(inputs[i]->marker);
     }
     if (ok) {
@@ -2827,8 +2887,6 @@ done:
         for (size_t i = 0; i < r->image_count; i++)
             q36_vision_embedding_free(&r->images[i].embedding);
         free(r->images);
-        free(r->image_markers);
-        r->image_markers = NULL;
         r->images = NULL;
         r->image_count = 0;
     }
@@ -3029,9 +3087,8 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
-    r->prompt_text = render_request_chat(e,r,&msgs,active_tool_schemas);
     request_note_tool_continuation(r, &msgs, active_tool_schemas);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_render_chat(e, s, r, &msgs, active_tool_schemas, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(tool_schemas);
     return true;
@@ -3417,9 +3474,8 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
     const char *active_tools = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
-    r->prompt_text = render_request_chat(e,r,&msgs,active_tools);
     request_note_tool_continuation(r, &msgs, active_tools);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_render_chat(e, s, r, &msgs, active_tools, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(instructions);
     free(tool_schemas);
@@ -3675,9 +3731,8 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_prompt_preserves_reasoning(&msgs, r->preserve_thinking);
-    r->prompt_text = render_request_chat(e,r,&msgs,active_tool_schemas);
     request_note_tool_continuation(r, &msgs, active_tool_schemas);
-    if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) goto image_error;
+    if (!request_render_chat(e, s, r, &msgs, active_tool_schemas, err, errlen)) goto image_error;
     chat_msgs_free(&msgs);
     free(system);
     free(tool_schemas);
@@ -8973,14 +9028,23 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     if (!slot_pending_matches(slot, r)) return false;
     size_t old_count = 0;
     const q36_vision_span *old = q36_session_vision_spans(slot->session, &old_count);
-    if (!old_count || old_count + r->image_count > 16) return false;
-    const char *suffix = strstr(r->prompt_text, q36_engine_is_inkling(s->engine) ?
-                                "<|message_tool|>" : "<|im_start|>user\n<tool_response>\n");
-    if (!suffix) return false;
+    if (!old_count || old_count + r->image_count > SERVER_MAX_PROMPT_IMAGES) return false;
     const q36_tokens *live = q36_session_tokens(slot->session);
     q36_tokens next = {0};
     q36_tokens_copy(&next, live);
-    q36_tokenize_rendered_chat(s->engine, suffix, &next);
+    if (r->qwen4_tool_suffix) {
+        q36_tokens suffix = {.v = r->prompt.v + r->qwen4_tool_suffix,
+                             .len = r->prompt.len - r->qwen4_tool_suffix};
+        tokens_append(&next, &suffix);
+    } else {
+        const char *suffix = strstr(r->prompt_text, q36_engine_is_inkling(s->engine) ?
+                                    "<|message_tool|>" : "<|im_start|>user\n<tool_response>\n");
+        if (!suffix) {
+            q36_tokens_free(&next);
+            return false;
+        }
+        q36_tokenize_rendered_chat(s->engine, suffix, &next);
+    }
     int delta = next.len - r->prompt.len;
     size_t count = old_count + r->image_count;
     q36_vision_span *images = xmalloc(count * sizeof(*images));

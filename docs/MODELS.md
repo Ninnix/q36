@@ -105,6 +105,18 @@ The shards come from
 
 ## Vision
 
+For Qwen4-35B-A3B, download its F16 projector and pass it with the first model
+shard.
+
+```sh
+./download_model.sh qwen4-vision
+./q36 --vulkan -m gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
+  --vision gguf/Qwen4-35B-A3B-mmproj-F16.gguf
+```
+
+Qwen4 allocates its projector buffer when it encodes an image and releases it
+afterward. Image turns use plain decode.
+
 For Qwen3.6, download the matching encoder and start the CLI:
 
 ```sh

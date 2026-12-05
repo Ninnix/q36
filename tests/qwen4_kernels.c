@@ -355,9 +355,18 @@ static bool compact_index_chunks(const q36_model *m) {
     g->v[Q4_W]=q36_gpu_tensor_alloc(width*4);
     float *keys=xmalloc(length*width*4), expected[width], got[width];
     for (unsigned i=0;i<length*width;i++) keys[i]=sinf(i*.031f)+(i%9)*.01f;
-    bool ok=raw && input && g->v[Q4_W] && q36_gpu_tensor_write(raw,0,keys,length*width*4);
-    q36_gpu_tensor *ref[6]={raw,raw,NULL,q36_gpu_cached_tensor(m->map,m->size,norm->abs_offset,norm->bytes)};
-    uint32_t pool[8]={24,width,length/4};
+    uint32_t positions[length][3];
+    for (unsigned i=0;i<length;i++) {
+        positions[i][0]=i/4;
+        positions[i][1]=i/4+i%4;
+        positions[i][2]=i/4+2*(i%4);
+    }
+    g->rope_positions=q36_gpu_tensor_alloc(sizeof(positions));
+    bool ok=raw && input && g->v[Q4_W] && q36_gpu_tensor_write(raw,0,keys,length*width*4) &&
+        g->rope_positions && q36_gpu_tensor_write(g->rope_positions,0,positions,sizeof(positions));
+    q36_gpu_tensor *ref[6]={raw,raw,NULL,q36_gpu_cached_tensor(m->map,m->size,norm->abs_offset,norm->bytes),
+                            NULL,g->rope_positions};
+    uint32_t pool[8]={24,0,length/4};
     ok=ok && q36_gpu_qwen4_op_rows(ref,pool,length/4,1,true);
     const unsigned chunks[]={1,2,3,7,128};
     for (unsigned pos=0,chunk=0;ok && pos<length;chunk++) {
@@ -660,8 +669,25 @@ static bool qwen4_rope(void) {
         ok=q36_gpu_qwen4_op_rows(v,args,1,1,true) && q36_gpu_tensor_read(v[0],0,got,sizeof(got)) &&
            !memcmp(got,want,sizeof(got));
     }
+    const uint32_t axes[][3]={{1,1,1},{37,41,43}};
+    memcpy(want,norm,sizeof(want));
+    for (unsigned axis=0;axis<3;axis++) {
+        float rotated[256];
+        memcpy(rotated,norm,sizeof(rotated));
+        q36_apply_rope_one(rotated,256,axes[1][axis]);
+        for (unsigned pair=axis;pair<32;pair+=3) {
+            want[pair]=rotated[pair];
+            want[pair+32]=rotated[pair+32];
+        }
+    }
+    v[5]=q36_gpu_tensor_alloc(sizeof(axes));
+    uint32_t image[8]={11,256,1,1,0,0,1,1};
+    ok=ok && v[5] && q36_gpu_tensor_write(v[5],0,axes,sizeof(axes)) &&
+       q36_gpu_qwen4_op_rows(v,image,1,1,true) && q36_gpu_tensor_read(v[0],0,got,sizeof(got)) &&
+       !memcmp(got,want,sizeof(got));
+    q36_gpu_tensor_free(v[5]);
     for (unsigned i=0;i<3;i++) q36_gpu_tensor_free(v[i]);
-    fprintf(stderr,"35B rotary queries match CPU across the model context: %s\n",ok ? "OK" : "FAIL");
+    fprintf(stderr,"35B text and image rotary queries match CPU: %s\n",ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -827,7 +853,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
                 uint32_t n=nt-t<count ? nt-t : count;
                 if (n>1 && t+n==nt) n--;
                 ok=q36_q4_gpu_forward_batch(&session,tokens+t,n,t,false,il,il,
-                        input+(uint64_t)t*width,(mode ? after : before)+(uint64_t)t*width);
+                        input+(uint64_t)t*width,(mode ? after : before)+(uint64_t)t*width,NULL);
                 t+=n;
             }
             q36_q4_gpu_free(state.gpu); state.gpu=NULL;

@@ -19,6 +19,7 @@ TARGETS = {
     '27b-gsq': ['DENSE_SMALL_FILE'],
     '27b-q6': ['DENSE_Q6_FILE'],
     'qwen4-35b': ['QWEN4_FILE', 'QWEN4_EXTRA_FILE'],
+    'qwen4-vision': ['QWEN4_VISION_FILE'],
     'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'inkling-2-mini': ['INKLING_FILE'],
@@ -93,7 +94,7 @@ with out.open('ab') as dst:
         result = self.run_model('--help')
         self.assertEqual(result.returncode, 0, result.stderr)
         targets = (
-            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'flash-next', 'inkling-2-mini',
+            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-vision', 'flash-next', 'inkling-2-mini',
             'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
             'qwen36-vision', 'qwen38-vision',
         )
@@ -117,6 +118,7 @@ with out.open('ab') as dst:
                         'inkling-2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',
                         'qwen36-vision': 'unsloth/Qwen3.6-35B-A3B-GGUF',
                         'qwen38-vision': 'unsloth/Qwen3.8-27B-GGUF',
+                        'qwen4-vision': 'unsloth/Qwen4-35B-A3B-GGUF',
                     }[target]
                     self.assertEqual(self.log.read_text().splitlines()[-1],
                                      f'https://huggingface.co/{repo}/resolve/main/mmproj-F16.gguf')

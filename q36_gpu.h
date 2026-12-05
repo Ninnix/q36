@@ -123,6 +123,7 @@ int q36_gpu_tensor_copy(q36_gpu_tensor *dst, uint64_t dst_offset,
                           const q36_gpu_tensor *src, uint64_t src_offset,
                           uint64_t bytes);
 int q36_gpu_vision_stream_init(uint64_t max_weight_bytes);
+void q36_gpu_vision_stream_release(void);
 int q36_gpu_vision_matmul_f16_disk(q36_gpu_tensor *out, int fd,
                                    uint64_t offset, uint64_t in_dim,
                                    uint64_t out_dim,
