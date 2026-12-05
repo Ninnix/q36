@@ -314,7 +314,7 @@ static void test_layer_slices(const char *path) {
     q36_weights w;
     model_open(&m,path,false);
     config_validate_model(&m);
-    q36_q4_bind(&w,&m);
+    q36_q4_bind(&w,&m,NULL);
     q36_q4_open_ngrams(&m,path);
     g_q36_q4_threads = 16;
     g_q36_q4_streaming = true;

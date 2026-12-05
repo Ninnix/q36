@@ -160,15 +160,20 @@ static void q36_q4_skip_mtp(const q36_model *m) {
 #endif
 }
 
-static void q36_q4_bind(q36_weights *w, q36_model *m) {
+typedef struct q36_q4_mtp_weights {
+    q36_layer_weights layer;
+    q36_tensor *eh, *enorm, *hnorm, *norm, *down, *up;
+} q36_q4_mtp_weights;
+
+static void q36_q4_bind(q36_weights *w, q36_model *m, q36_q4_mtp_weights *mtp) {
     memset(w, 0, sizeof(*w));
     const uint32_t E = Q36_N_EMBD, hc = 4 * E, rank = E / 8;
     const uint32_t inner = Q36_N_SSM_INNER, conv = Q36_N_SSM_CONV_DIM;
     const uint32_t heads = Q36_N_SSM_DT_RANK, ff = Q36_N_FF_EXP;
     bool packed = g_q36_shape.variant == Q36_VARIANT_QWEN4_35B;
     if (packed) {
-        q36_q4_skip_mtp(m);
-        m->projection_views = xcalloc(Q36_N_LAYER,sizeof(*m->projection_views));
+        if (!mtp) q36_q4_skip_mtp(m);
+        m->projection_views = xcalloc(Q36_N_LAYER+(mtp!=NULL),sizeof(*m->projection_views));
     }
     w->token_embd = required_tensor(m, "token_embd.weight");
     w->output = required_tensor(m, "output.weight");
@@ -180,8 +185,10 @@ static void q36_q4_bind(q36_weights *w, q36_model *m) {
     q36_q4_plain(w->output_hc_norm,hc);
     q36_q4_expect(w->output_hc_down,2,hc,rank,0);
     q36_q4_expect(w->output_hc_up,2,rank,hc,0);
-    for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
-        q36_layer_weights *l = w->layer + il;
+    for (uint32_t il = 0; il < Q36_N_LAYER+(mtp!=NULL); il++) {
+        bool draft = il == Q36_N_LAYER;
+        bool attention = draft || q36_layer_is_full_attention(il);
+        q36_layer_weights *l = draft ? &mtp->layer : w->layer + il;
 #define Q4_BIND(field, name) l->field = required_tensorf(m, "blk.%u." name, il)
         Q4_BIND(hc_attn_norm,"hc_attn_norm.weight");
         Q4_BIND(hc_attn_up,"hc_attn_up.weight");
@@ -205,7 +212,7 @@ static void q36_q4_bind(q36_weights *w, q36_model *m) {
         Q4_BIND(ffn_gate_shexp,"ffn_gate_shexp.weight");
         Q4_BIND(ffn_up_shexp,"ffn_up_shexp.weight");
         Q4_BIND(ffn_down_shexp,"ffn_down_shexp.weight");
-        if (q36_layer_is_full_attention(il)) {
+        if (attention) {
             Q4_BIND(attn_q,"attn_q.weight"); Q4_BIND(attn_k,"attn_k.weight");
             Q4_BIND(attn_v,"attn_v.weight"); Q4_BIND(attn_output,"attn_output.weight");
             Q4_BIND(attn_q_norm,"attn_q_norm.weight"); Q4_BIND(attn_k_norm,"attn_k_norm.weight");
@@ -244,7 +251,7 @@ static void q36_q4_bind(q36_weights *w, q36_model *m) {
         q36_q4_expect(l->ffn_gate_shexp,2,E,ff,0);
         q36_q4_expect(l->ffn_up_shexp,2,E,ff,0);
         q36_q4_expect(l->ffn_down_shexp,2,ff,E,0);
-        if (q36_layer_is_full_attention(il)) {
+        if (attention) {
             q36_q4_expect(l->attn_q,2,E,2 * inner,0); q36_q4_expect(l->attn_k,2,E,512,0);
             q36_q4_expect(l->attn_v,2,E,512,0); q36_q4_expect(l->attn_output,2,inner,E,0);
             q36_q4_plain(l->attn_q_norm,256); q36_q4_plain(l->attn_k_norm,256);
@@ -264,6 +271,21 @@ static void q36_q4_bind(q36_weights *w, q36_model *m) {
             q36_q4_expect(l->ple_conv,2,4,hc,0);
             if (l->ple_conv->type != Q36_TENSOR_F16 && l->ple_conv->type != Q36_TENSOR_F32)
                 q36_die("unsupported qwen4exp PLE convolution type");
+        }
+        if (draft) {
+            uint64_t ratios[48];
+            q36_q4_array(m,"qwen4exp.attention.compress_ratios",ratios,il+1);
+            if (ratios[il]!=4) q36_die("unsupported Qwen4 MTP attention compression");
+            mtp->eh=required_tensorf(m,"blk.%u.nextn.eh_proj.weight",il);
+            mtp->enorm=required_tensorf(m,"blk.%u.nextn.enorm.weight",il);
+            mtp->hnorm=required_tensorf(m,"blk.%u.nextn.hnorm.weight",il);
+            mtp->norm=required_tensorf(m,"blk.%u.nextn.hc_head_norm.weight",il);
+            mtp->down=required_tensorf(m,"blk.%u.nextn.hc_head_down.weight",il);
+            mtp->up=required_tensorf(m,"blk.%u.nextn.hc_head_up.weight",il);
+            q36_q4_expect(mtp->eh,2,2*E,E,0);
+            q36_q4_plain(mtp->enorm,E); q36_q4_plain(mtp->hnorm,hc);
+            q36_q4_plain(mtp->norm,hc);
+            q36_q4_expect(mtp->down,2,hc,rank,0); q36_q4_expect(mtp->up,2,rank,hc,0);
         }
     }
 }

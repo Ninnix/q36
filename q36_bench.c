@@ -99,8 +99,8 @@ static void usage(FILE *fp) {
         "                         Default: Vulkan/Metal resident q4_0, otherwise f16\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
-        "  --mtp FILE             Optional DSpark or MTP support GGUF. Greedy decode uses\n"
-        "                         the speculative path when --mtp-draft > 1.\n"
+        "  --mtp [FILE]           Use the embedded head or a separate DSpark/MTP GGUF.\n"
+        "                         Greedy decode speculates when --mtp-draft > 1.\n"
         "  --mtp-draft N          Max MTP draft tokens per speculative step. Default: 1\n"
         "  --mtp-margin F         MTP draft confidence gate. Default: 3.0\n"
         "  --mtp-opportunistic    Sample block boundaries and accept greedy tails;\n"
@@ -246,6 +246,7 @@ static bench_config parse_options(int argc, char **argv) {
 
     bool cache_type_k_set = false;
     bool cache_type_v_set = false;
+    bool mtp_embedded = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         char dist_err[256] = {0};
@@ -314,7 +315,8 @@ static bench_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--warm-weights")) {
             c.warm_weights = true;
         } else if (!strcmp(arg, "--mtp")) {
-            c.mtp_path = need_arg(&i, argc, argv, arg);
+            mtp_embedded = i + 1 >= argc || argv[i + 1][0] == '-';
+            c.mtp_path = mtp_embedded ? NULL : argv[++i];
         } else if (!strcmp(arg, "--mtp-draft")) {
             c.mtp_draft_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mtp-opportunistic")) {
@@ -407,8 +409,9 @@ static bench_config parse_options(int argc, char **argv) {
                 Q36_CONTEXT_ALLOC_MAX);
         exit(2);
     }
+    if (mtp_embedded) c.mtp_path = c.model_path;
     if (c.mtp_opportunistic && (!c.mtp_path || c.mtp_draft_tokens <= 1)) {
-        fprintf(stderr, "q36-bench: --mtp-opportunistic requires --mtp FILE and --mtp-draft > 1\n");
+        fprintf(stderr, "q36-bench: --mtp-opportunistic requires --mtp and --mtp-draft > 1\n");
         exit(2);
     }
     if (c.mtp_path && c.mtp_draft_tokens <= 1)

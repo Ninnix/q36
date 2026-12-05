@@ -3,6 +3,13 @@
 static bool q36_q4_gpu_ple_batch(q36_q4_gpu *g, const q36_model *m,
     const q36_layer_weights *l, q36_q4_state *st, const int *tokens) {
     unsigned input=g->cache.typed ? Q4_ALPHA : Q4_X;
+    q36_gpu_tensor *checkpoint=NULL;
+    if (g->mtp && g->mtp->verify) {
+        uint32_t rows[16];
+        memcpy(g->mtp->ple_prev,st->ple_prev,sizeof(st->ple_prev));
+        q36_q4_ple_step(tokens[0],g->mtp->ple_prev,rows);
+        checkpoint=g->mtp->ple_hist;
+    }
     if (!q36_q4_gpu_gather(g,m,st,tokens,g->tokens,input)) return false;
     q36_q4_gpu_row(g,0); g->batch=true;
     if (!Q4_MM(l->ple_key,Q4_TMP,input) || !Q4_MM(l->ple_value,Q4_BLOCK,input) ||
@@ -13,7 +20,7 @@ static bool q36_q4_gpu_ple_batch(q36_q4_gpu *g, const q36_model *m,
         !q36_q4_gpu_weight(g,m,l->ple_conv)) return false;
     g->batch=false;
     return q36_q4_gpu_op(g,6,4*Q36_N_EMBD,Q36_N_EMBD/64,g->base[Q4_R],g->base[Q4_TMP],
-            g->base[Q4_XN],g->ple_hist,g->weight,NULL,g->tokens,0,0,l->ple_conv->type==Q36_TENSOR_F16);
+            g->base[Q4_XN],g->ple_hist,g->weight,checkpoint,g->tokens,0,checkpoint!=NULL,l->ple_conv->type==Q36_TENSOR_F16);
 }
 
 static bool q36_q4_gpu_linear_batch(q36_q4_gpu *g, const q36_model *m,
@@ -24,16 +31,19 @@ static bool q36_q4_gpu_linear_batch(q36_q4_gpu *g, const q36_model *m,
     if (!decay || !dt || !q36_q4_gpu_op(g,9,Q36_N_SSM_DT_RANK,1,g->v[Q4_GB],g->v[Q4_BETA],g->v[l->ssm_beta->parent ? Q4_BETA : Q4_ALPHA],decay,dt,NULL,0,0,l->ssm_beta->parent ? Q36_N_SSM_DT_RANK : 0,0) ||
         !q36_q4_gpu_weight(g,m,l->ssm_conv1d)) return false;
     const uint32_t conv=Q36_N_SSM_CONV_DIM, repeat=Q36_N_SSM_DT_RANK/16;
+    bool verify=g->mtp && g->mtp->verify;
     bool fused=g->cache.typed && g->tokens>=3 && q36_gpu_inkling_tiled(0);
     if (fused && !q36_q4_gpu_op(g,7,conv,16+(conv-4096)/256,g->v[Q4_CONV],g->v[Q4_QKV],
             g->weight,g->hist[il],g->v[Q4_Q],g->v[Q4_K],repeat,0,0,65536)) return false;
     g->batch=false;
     if (!q36_q4_gpu_op(g,7,conv,conv/256,g->base[Q4_CONV],g->base[Q4_QKV],
-            g->weight,g->hist[il],NULL,NULL,fused ? g->tokens : 0,0,0,fused ? 65537 : g->tokens)) return false;
+            g->weight,g->hist[il],verify ? g->mtp->hist[il] : NULL,NULL,
+            fused ? g->tokens : 0,0,verify,fused ? 65537 : g->tokens)) return false;
     q36_q4_gpu_row(g,0); g->batch=true;
     if (!fused && !q36_q4_gpu_op(g,8,128,16,g->v[Q4_Q],g->v[Q4_K],g->v[Q4_CONV],NULL,NULL,NULL,0,0,0,repeat)) return false;
     q36_gpu_tensor *delta[6]={g->state[il],g->base[Q4_Q],g->base[Q4_K],g->base[Q4_CONV],g->base[Q4_GB],g->base[Q4_O]};
-    if (!q36_gpu_qwen4_delta(delta,Q36_N_SSM_DT_RANK,g->tokens)) return false;
+    if (!(verify ? q36_gpu_qwen4_delta_verify(delta,g->mtp->state[il]) :
+                   q36_gpu_qwen4_delta(delta,Q36_N_SSM_DT_RANK,g->tokens))) return false;
     q36_q4_gpu_row(g,0); g->batch=true;
     return q36_q4_gpu_weight(g,m,l->ssm_norm) &&
         q36_q4_gpu_op(g,10,128,Q36_N_SSM_DT_RANK,g->v[Q4_TMP],g->v[Q4_O],g->weight,g->v[l->attn_qkv->parent ? Q4_QKV : Q4_Z],NULL,NULL,0,0,l->attn_qkv->parent ? Q36_N_SSM_CONV_DIM : 0,0) &&
@@ -59,6 +69,14 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     } else if (!q36_q4_gpu_op(g,25,512,2,g->k[il],g->v[Q4_TMP],NULL,NULL,NULL,NULL,0,pos,g->cap,0) ||
         !q36_q4_gpu_op(g,17,512,2,g->value[il],g->v[Q4_Z],NULL,NULL,NULL,NULL,0,pos,0,0)) return false;
     if (!q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP2)) return false;
+    if (g->mtp && g->mtp->verify && g->cache_index && pos%4==2) {
+        /* The proposal closed this group. Keep the seed's raw key in
+         * case the next committed token has to pool the group again. */
+        g->batch=false;
+        bool ok=q36_q4_gpu_op(g,17,128,1,g->index[il],g->v[Q4_TMP2],NULL,NULL,NULL,NULL,0,pos,pos-2,1);
+        g->batch=true;
+        if (!ok) return false;
+    }
     if (crop) {
         g->batch=false;
         if (!logits) return true;
@@ -145,6 +163,46 @@ static bool q36_q4_gpu_moe_batch(q36_q4_gpu *g, const q36_model *m,
     return g->input_q8 && q36_q4_gpu_routed(g,m,l) && q36_q4_gpu_shared(g,m,l,true,true);
 }
 
+static bool q36_q4_gpu_mtp_prefill(q36_session *s, const int *tokens, uint32_t n, uint32_t pos) {
+    q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+    q36_q4_mtp_gpu *d=g->mtp;
+    const q36_model *m=&s->engine->model;
+    const q36_q4_mtp_weights *w=s->engine->q4_mtp;
+    const q36_layer_weights *l=&w->layer;
+    const uint32_t E=Q36_N_EMBD, bytes=E*sizeof(float);
+    if (n<3) return q36_q4_gpu_mtp_history(s,tokens,n,pos);
+    q36_q4_gpu_row(g,0);
+    if (pos && d->cached<pos && !q36_q4_gpu_mtp_row(s,d->hidden,tokens[0],pos-1,-1,NULL)) return false;
+    if (d->cached!=pos) return false;
+
+    /* Target residuals stay live in R. The final trunk layer has finished
+     * with BLOCK, so borrow that panel for the predictor's residuals. */
+    q36_gpu_tensor *R=g->base[Q4_R], *draft=g->base[Q4_BLOCK];
+    g->tokens=n-1;
+    g->batch=true;
+    bool ok=q36_q4_gpu_norm(g,m,w->hnorm,g->v[Q4_XN],g->v[Q4_R],4*E,1,true);
+    g->base[Q4_R]=g->v[Q4_R]=draft;
+    ok=ok && q36_q4_gpu_embed(g,m,s->engine->weights.token_embd,tokens+1,n-1) &&
+       q36_q4_gpu_norm(g,m,w->enorm,g->v[Q4_X],g->v[Q4_R],E,1,true);
+    for (uint32_t i=0; ok && i<4; i++) {
+        q36_gpu_tensor *out=q36_gpu_tensor_view(draft,i*bytes,q36_gpu_tensor_bytes(draft)-i*bytes);
+        ok=out && q36_q4_gpu_op(g,34,E,E/128,g->v[Q4_CONV],g->v[Q4_X],g->v[Q4_XN],
+                                 NULL,NULL,NULL,0,i,0,0) &&
+           q36_gpu_cached_matmul(out,g->base[Q4_CONV],m->map,m->size,w->eh->abs_offset,w->eh->bytes,
+               0,w->eh->type,2*E,E,w->eh->bytes/E,n-1,65536,NULL,true);
+        q36_gpu_tensor_free(out);
+    }
+    ok=ok && q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) &&
+        q36_q4_gpu_attention_batch(g,m,l,Q36_N_LAYER,pos,true,false);
+    g->batch=false;
+    g->tokens=n;
+    g->base[Q4_R]=R;
+    q36_q4_gpu_row(g,n-1);
+    if (!ok) return false;
+    d->cached+=n-1;
+    return q36_gpu_tensor_copy(d->hidden,0,g->v[Q4_R],0,4u*bytes);
+}
+
 static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t n,
     uint32_t pos, bool logits, uint32_t first, uint32_t last, const float *input, float *output) {
     q36_q4_state *st=s->runtime;
@@ -172,7 +230,7 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         /* Following tokens only read this layer's caches. Its final residual
          * is needed once, for the row that supplies the prompt logits. */
         bool attention=q36_layer_is_full_attention(il);
-        bool crop=g->cache.typed && attention && il+1==Q36_N_LAYER && !output &&
+        bool crop=g->cache.typed && attention && il+1==Q36_N_LAYER && !output && !g->mtp &&
             !q36_dist_enabled(&s->engine->distributed) && !q36_route_enabled(s) && !s->dump_active;
         if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens)) return false;
         q36_q4_gpu_row(g,0); g->batch=true;
@@ -186,6 +244,8 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         g->batch=false;
     }
     q36_q4_gpu_row(g,n-1);
+    if (g->mtp && g->mtp->verify) return true;
+    if (g->mtp && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_prefill(s,tokens,n,pos)) return false;
     if (last+1==Q36_N_LAYER && (logits || q36_dist_enabled(&s->engine->distributed)) &&
         !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
     if (output) for (uint32_t t=0; t<n; t++)
@@ -195,4 +255,57 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
 failed_layer:
     fprintf(stderr,"q36: Qwen4 batched Vulkan failed at layer %u\n",il);
     return false;
+}
+
+static bool q36_q4_gpu_mtp_verify_alloc(q36_q4_gpu *g) {
+    q36_q4_mtp_gpu *d=g->mtp;
+    for (uint32_t il=0; il<Q36_N_LAYER; il++) if (g->state[il]) {
+        if (!d->state[il]) d->state[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->state[il]));
+        if (!d->hist[il]) d->hist[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->hist[il]));
+        if (!d->state[il] || !d->hist[il]) return false;
+    }
+    if (!d->ple_hist) d->ple_hist=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->ple_hist));
+    return d->ple_hist!=NULL;
+}
+
+static int q36_q4_gpu_mtp_verify(q36_session *s, const int *tokens, uint32_t pos, int eos, int excluded) {
+    q36_q4_state *st=s->runtime;
+    q36_q4_gpu *g=st->gpu;
+    q36_q4_mtp_gpu *d=g->mtp;
+    const q36_model *m=&s->engine->model;
+    const q36_weights *w=&s->engine->weights;
+    const q36_tensor *out=w->output;
+    if (!q36_q4_gpu_mtp_verify_alloc(g)) return 0;
+    d->verify=true;
+    bool ok=q36_q4_gpu_forward_batch(s,tokens,2,pos,false,0,Q36_N_LAYER-1,NULL,NULL);
+    d->verify=false;
+    g->batch=false;
+    for (uint32_t t=0; ok && t<2; t++) {
+        q36_q4_gpu_row(g,t);
+        ok=q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL);
+    }
+    int top[4];
+    uint32_t bytes=Q36_N_VOCAB*sizeof(float);
+    if (!ok || !q36_gpu_cached_matmul(d->logits,g->base[Q4_X],m->map,m->size,out->abs_offset,out->bytes,
+            0,out->type,Q36_N_EMBD,Q36_N_VOCAB,out->bytes/Q36_N_VOCAB,2,bytes,NULL,true) ||
+        !q36_q4_gpu_top2(g->v[Q4_GATE],d->logits,Q36_N_VOCAB,2,-1,top)) return 0;
+
+    int keep=q36_mtp_accepted_prefix(tokens,top,2,eos,excluded);
+    /* Each GDN dispatch leaves the seed in place. Adopt the second state
+     * only on acceptance. Convolution and PLE save their smaller seed histories. */
+    for (uint32_t il=0; il<Q36_N_LAYER; il++) if (g->state[il]) {
+        q36_gpu_tensor **a=keep==2 ? &g->state[il] : &g->hist[il];
+        q36_gpu_tensor **b=keep==2 ? &d->state[il] : &d->hist[il];
+        q36_gpu_tensor *swap=*a; *a=*b; *b=swap;
+    }
+    if (keep==1) {
+        q36_gpu_tensor *swap=g->ple_hist; g->ple_hist=d->ple_hist; d->ple_hist=swap;
+        memcpy(st->ple_prev,d->ple_prev,sizeof(st->ple_prev));
+    }
+    if (!q36_gpu_tensor_copy(g->base[Q4_LOGITS],0,d->logits,(keep-1u)*bytes,bytes) ||
+        !q36_q4_gpu_mtp_history(s,tokens,keep,pos)) return 0;
+    memcpy(s->gpu_top2,top+2*(keep-1),sizeof(s->gpu_top2));
+    s->gpu_top2_valid=s->gpu_top2[1]>=0;
+    s->logits_host_valid=false;
+    return keep;
 }

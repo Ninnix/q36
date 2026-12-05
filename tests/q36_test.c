@@ -8551,6 +8551,8 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     if (!engine) return;
     TEST_ASSERT(q36_engine_has_mtp(engine));
     TEST_ASSERT(q36_engine_mtp_draft_tokens(engine) > 1);
+    bool token_only=q36_engine_is_inkling(engine) ||
+                    !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b");
     q36_encode_chat_prompt(engine, "",
         "Explain why speculative decoding is exact, then give a small C example.",
         Q36_THINK_NONE, &prompt);
@@ -8576,7 +8578,7 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     TEST_ASSERT(payload != NULL);
     if (payload) {
         uint64_t bytes = q36_session_payload_bytes(spec);
-        if (q36_engine_is_inkling(engine)) TEST_ASSERT(bytes==sizeof(uint32_t)*(3u+prompt.len));
+        if (token_only) TEST_ASSERT(bytes==sizeof(uint32_t)*(3u+prompt.len));
         else TEST_ASSERT(bytes > sizeof(int32_t) * (uint64_t)prompt.len + 1024);
         TEST_ASSERT(q36_session_save_payload(spec, payload, err, sizeof(err)) == 0);
         TEST_ASSERT((uint64_t)ftell(payload) == bytes);
@@ -8707,7 +8709,7 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     }
     const char *min_env = getenv("Q36_TEST_MTP_MIN_ACCEPT");
     if (min_env) TEST_ASSERT(longest >= atoi(min_env));
-    if (draft > 2) TEST_ASSERT(partial > 0);
+    if (q36_engine_mtp_draft_tokens(engine) > 2) TEST_ASSERT(partial > 0);
     int accepted[17];
     int boundary_calls = 0;
     /* Repeat a block known to have a tail, even when the head has since

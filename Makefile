@@ -56,7 +56,7 @@ VULKAN_SHADERS := \
 	vulkan/flash_bf16_pair.spv \
 	vulkan/flash_hc_down_pair.spv \
 	vulkan/flash_hc_down.spv \
-	vulkan/flash_delta.spv vulkan/qwen4_delta.spv \
+	vulkan/flash_delta.spv vulkan/qwen4_delta.spv vulkan/qwen4_delta_verify.spv \
 	vulkan/flash_bf16_r4.spv \
 	vulkan/qwen4_ops64.spv vulkan/qwen4_ops_fma.spv vulkan/qwen4_span128.spv vulkan/qwen4_norm64.spv \
 	vulkan/qwen4_router.spv vulkan/qwen4_router_fma.spv vulkan/qwen4_router_proj.spv \
@@ -1390,6 +1390,9 @@ vulkan/qwen4_router_fma.spv: vulkan/qwen4_ops.comp vulkan/reference_math.glsl vu
 
 vulkan/qwen4_delta.spv: vulkan/delta_net_decode_reg.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_STRIDED=1 -DQ36_QWEN4_FMA=1 -o $@ $<
+
+vulkan/qwen4_delta_verify.spv: vulkan/delta_net_decode_reg.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_STRIDED=1 -DQ36_QWEN4_FMA=1 -DQ36_QWEN4_VERIFY=1 -o $@ $<
 
 vulkan/flash_delta.spv: vulkan/delta_net_decode_reg.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_STRIDED=1 -o $@ $<

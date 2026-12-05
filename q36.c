@@ -598,6 +598,7 @@ static const char *q36_dump_names[Q36_DUMP_COUNT] = {
 struct q36_engine {
     struct ink_weights *ink;
     struct ink_dspark_weights *dspark;
+    struct q36_q4_mtp_weights *q4_mtp;
     q36_dist_options distributed;
     q36_dist_engine *dist;
     uint32_t layer_start, layer_end;
@@ -11913,11 +11914,30 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         return 1;
     }
     if (q36_variant_is_qwen4(e->variant)) {
-        if (e->backend == Q36_BACKEND_METAL || opt->mtp_path || opt->vision_path ||
+        if (e->backend == Q36_BACKEND_METAL || opt->vision_path ||
             opt->directional_steering_file) {
             fprintf(stderr, "q36: %s supports CPU/Vulkan text inference only\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
+        }
+        if (opt->mtp_path) {
+            uint32_t layers = 0;
+            model_get_u32(&e->model,"qwen4exp.nextn_predict_layers",&layers);
+            if (e->variant != Q36_VARIANT_QWEN4_35B || layers != 1 ||
+                strcmp(opt->mtp_path,opt->model_path) || e->backend != Q36_BACKEND_VULKAN ||
+                e->ssd_streaming || q36_dist_enabled(&e->distributed)) {
+                fprintf(stderr,"q36: Qwen4 MTP requires its embedded head and resident Vulkan\n");
+                q36_engine_close(e);
+                return 1;
+            }
+            if (e->mtp_draft_tokens > 2) e->mtp_draft_tokens = 2;
+            if (e->mtp_draft_tokens > 1) {
+                e->q4_mtp=xcalloc(1,sizeof(*e->q4_mtp));
+                e->mtp_ready=e->mtp_embedded=true;
+                for (uint64_t i=0; i<e->model.n_tensors; i++)
+                    if (q36_tensor_in_draft_layer(e->model.tensors+i))
+                        e->mtp_embedded_bytes+=e->model.tensors[i].bytes;
+            }
         }
         if (q36_dist_enabled(&e->distributed) &&
             ((e->layer_start == 0 && e->layer_end < 1) ||
@@ -11928,7 +11948,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
         e->cpu_prefill_cap = 1;
         vocab_load(&e->vocab, &e->model);
-        q36_q4_bind(&e->weights, &e->model);
+        q36_q4_bind(&e->weights, &e->model, e->q4_mtp);
         if (e->layer_start == 0) q36_q4_open_ngrams(&e->model, opt->model_path);
         e->routed_quant_bits = q36_quant_bits_from_type(e->weights.layer[0].ffn_gate_exps->type);
         e->expert_weights_scale = 1.0f;
@@ -11937,7 +11957,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         q36_cpu_threads_reserve(e->n_threads);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (q36_q4_resident(e) && !q36_gpu_prepare_model_weights(e)) {
-            fprintf(stderr,"q36: unable to make %s trunk weights resident\n",g_q36_shape.name);
+            fprintf(stderr,"q36: unable to make %s weights resident\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
@@ -12093,6 +12113,7 @@ void q36_engine_close(q36_engine *e) {
 #endif
     free(e->dspark);
     free(e->ink);
+    free(e->q4_mtp);
     free(e->directional_steering_dirs);
     vocab_free(&e->vocab);
     model_close(&e->vision_model);
@@ -12458,7 +12479,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         free(s);
         return 1;
     }
-    if (e->mtp_ready && !e->dspark) {
+    if (e->mtp_ready && !e->dspark && !e->q4_mtp) {
         s->mtp_logits = xmalloc((size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
         memset(s->mtp_logits, 0, (size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
 
@@ -13464,6 +13485,50 @@ static void q36_mtp_commit_tokens(q36_session *s,const int *tokens,int count,int
 #endif
 
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int excluded,
+                           int *accepted, int capacity, q36_token_boundary_fn boundary,
+                           void *ud, char *err, size_t errlen) {
+    uint32_t pos=s->checkpoint.len;
+    q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+    int proposal=-1;
+    if (s->checkpoint_valid && pos && (uint32_t)first<Q36_N_VOCAB && budget>1 && capacity>1 &&
+        pos+1<(uint32_t)s->ctx_size && first!=eos && !(boundary && boundary(ud,first))) {
+        q36_q4_gpu_row(g,0);
+        if (!q36_q4_gpu_mtp_row(s,g->mtp->hidden,first,pos-1,excluded,&proposal)) {
+            if (err && errlen) snprintf(err,errlen,"Qwen4 MTP draft failed at pos %u",pos);
+            q36_session_invalidate(s);
+            return -1;
+        }
+    }
+    if (proposal>=0 && boundary && boundary(ud,proposal)) proposal=-1;
+    uint32_t out_type=s->engine->weights.output->type;
+    if (proposal>=0 && g->batch_cap>=2 && q36_gpu_inkling_tiled(0) &&
+        out_type>=Q36_TENSOR_Q4_K && out_type<=Q36_TENSOR_Q6_K) {
+        int tokens[2]={first,proposal};
+        int keep=0;
+        if (q36_session_reserve_kv(s,pos+2,pos))
+            keep=q36_q4_gpu_mtp_verify(s,tokens,pos,eos,excluded);
+        if (!keep) {
+            if (err && errlen) snprintf(err,errlen,"Qwen4 MTP verification failed at pos %u",pos);
+            q36_session_invalidate(s);
+            return -1;
+        }
+        q36_mtp_commit_tokens(s,tokens,keep,accepted);
+        q36_mtp_stats_add(1,keep-1,keep==2,2,0);
+        return keep;
+    }
+    if (q36_session_eval_internal(s,first,err,errlen)) return -1;
+    accepted[0]=first;
+    if (proposal<0) return 1;
+    bool match=proposal==q36_session_argmax_excluding(s,excluded);
+    if (match) {
+        if (q36_session_eval_internal(s,proposal,err,errlen)) return -1;
+        accepted[1]=proposal;
+    }
+    q36_mtp_stats_add(1,match,match,2,0);
+    return 1+match;
+}
+
 static void ink_dspark_miss(ink_dspark *d) {
     if (d->retry) d->pause=d->pause_tokens;
     d->retry=!d->retry;
@@ -13594,6 +13659,13 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e && e->q4_mtp) {
+        uint32_t previous=q36_gpu_submit_limit(128);
+        int n=q36_q4_mtp_step(s,first_token,max_tokens,eos_token,excluded_id,
+                             accepted,accepted_cap,boundary,ud,err,errlen);
+        q36_gpu_submit_limit(previous);
+        return n;
+    }
     if (e && e->dspark && !s->vision_state)
         return ink_dspark_step(s,first_token,max_tokens,eos_token,excluded_id,accepted,accepted_cap,boundary,ud,err,errlen);
 #endif
@@ -13967,6 +14039,8 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
             const q36_q4_gpu *g = st->gpu;
             for (uint32_t il=3;il<Q36_N_LAYER;il+=4)
                 bytes += q36_gpu_tensor_bytes(g->k[il]) + q36_gpu_tensor_bytes(g->value[il]);
+            if (g->mtp)
+                bytes += q36_gpu_tensor_bytes(g->k[Q36_N_LAYER]) + q36_gpu_tensor_bytes(g->value[Q36_N_LAYER]);
             return bytes;
         }
 #endif

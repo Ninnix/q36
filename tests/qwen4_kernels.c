@@ -738,7 +738,7 @@ static bool batched_ple(q36_model *m) {
     q36_engine e={.model=*m,.backend=Q36_BACKEND_VULKAN,.variant=g_q36_shape.variant,
                   .layer_start=1,.layer_end=1};
     e.distributed.role=Q36_DISTRIBUTED_WORKER;
-    q36_q4_bind(&e.weights,m);
+    q36_q4_bind(&e.weights,m,NULL);
     q36_layer_weights *l=&e.weights.layer[1];
     const q36_tensor *weights[]={l->ple_key,l->ple_value,l->ple_norm_key,
                                 l->ple_norm_query,l->ple_norm_conv,l->ple_conv};
@@ -799,7 +799,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     if (qwen4) engine.prefill_cap_override=Q36_GPU_QWEN4_BATCH_MAX;
     else engine.distributed.role=Q36_DISTRIBUTED_WORKER;
     uint32_t width=4*Q36_N_EMBD;
-    q36_q4_bind(&engine.weights,m);
+    q36_q4_bind(&engine.weights,m,NULL);
     q36_q4_state state={0}; unsigned nt=qwen4 ? Q36_GPU_QWEN4_BATCH_MAX+1 : 33; state.cap=nt;
     q36_session session={0}; session.engine=&engine; session.runtime=&state;
     const uint32_t layers[]={0,3,11};

@@ -72,6 +72,24 @@ head shares Inkling's token embedding and output projection. Each block begins
 with a target token and can propose up to seven more. The target checks the
 proposals and commits their matching prefix.
 
+## Qwen4 35B A3B on Vulkan
+
+The Unsloth GGUF includes a one-layer predictor. Resident Vulkan can
+verify one proposal alongside the seed with `--mtp --mtp-draft 2`.
+The predictor builds its attention cache from the trunk residuals of the
+committed prefix. The verifier retains the seed's recurrent state when it
+rejects a proposal. Plain runs leave the predictor weights out of GPU memory.
+
+```sh
+./q36-bench --vulkan -m q36moe.gguf --mtp --mtp-draft 2 --mtp-margin 0 \
+  --prompt-file tests/long_context_story_prompt.txt \
+  --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
+```
+
+For draft vocabulary experiments, set `Q36_QWEN4_MTP_DRAFT_ROWS=65536` to
+score a leading slice of the vocabulary. The target verifier scores the
+full vocabulary on every row.
+
 ## Sampling
 
 Opportunistic sampling is the default with `--mtp` at a positive temperature:

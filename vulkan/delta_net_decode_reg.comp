@@ -31,6 +31,9 @@ layout(set = 0, binding = 2) readonly buffer Kbuf { float k[]; };
 layout(set = 0, binding = 3) readonly buffer Vbuf { float v[]; };
 layout(set = 0, binding = 4) readonly buffer GB { float gb[]; };
 layout(set = 0, binding = 5) writeonly buffer Output { float y[]; };
+#ifdef Q36_QWEN4_VERIFY
+layout(set = 0, binding = 6) writeonly buffer Candidate { float candidate[]; };
+#endif
 #ifdef Q36_STATE_SOURCE
 layout(constant_id = 0) const bool STATE_ONLY = false;
 #ifdef Q36_STATE_F16
@@ -170,10 +173,20 @@ void main(void) {
         if (tok + 1u < pc.n_tok)
             for (uint r = 0u; r < ROWS; r++) state[r] = round_state(state[r]);
 #endif
+#ifdef Q36_QWEN4_VERIFY
+        if (tok == 0u) {
+            DELTA_UNROLL for (uint r=0; r<ROWS; r++)
+                [[unroll]] for (uint c=0; c<VEC_COLS; c++)
+                    s[state_index(mat,r*LANES+lane,j+COLS*c)]=state[r][c];
+        }
+#endif
     }
 
     DELTA_UNROLL for (uint r = 0u; r < ROWS; r++) {
-#ifdef Q36_QWEN4_FMA
+#if defined(Q36_QWEN4_VERIFY)
+        [[unroll]] for (uint c=0;c<VEC_COLS;c++)
+            candidate[state_index(mat,r*LANES+lane,j+COLS*c)]=state[r][c];
+#elif defined(Q36_QWEN4_FMA)
         [[unroll]] for (uint c=0;c<VEC_COLS;c++)
             s[state_index(mat,r*LANES+lane,j+COLS*c)]=state[r][c];
 #elif defined(Q36_STATE_F16)

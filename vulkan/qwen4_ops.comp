@@ -652,6 +652,10 @@ void main() {
                 A(k)=xy.x; A(k+32)=xy.y;
             }
         }
+    } else if (OP == 34) {
+        uint width=2*p.n, stream=p.mode!=0 ? i/width : p.pos, col=i%width;
+        if (i<width*(p.mode!=0 ? 4u : 1u))
+            A((p.mode!=0 ? stream*16384 : 0u)+col)=col<p.n ? B(col) : C(stream*p.n+col-p.n);
     } else if (OP == 1) {
         if (i < p.rows) B(i) = 2 * sig(A(p.n+i) * 0.25);
         if (i < p.n) A(i) = silu(A(i) * 0.25);
@@ -701,8 +705,10 @@ void main() {
                 }
                 A(t*16384+i)+=B(t*16384+i)+silu(q36_ple_float(v));
             }
-            for (uint j=0;j<9;j++)
+            for (uint j=0;j<9;j++) {
+                if (p.aux!=0) F(j*p.n+i)=j==8 ? C(i) : D((j+1)*p.n+i);
                 D(j*p.n+i)=j+nt>=9 ? C((j+nt-9)*16384+i) : D((j+nt)*p.n+i);
+            }
         }
     } else if (OP == 7) {
         if (p.mode==65536u) {
@@ -743,6 +749,8 @@ void main() {
                 v+=C(4*i+3)*B(at);
                 A(at)=silu(v);
                 history[0]=history[1]; history[1]=history[2]; history[2]=B(at);
+                if (p.aux!=0 && t==0)
+                    for (uint tap=0; tap<3; tap++) E(tap*p.n+i)=history[tap];
             }
             for (uint tap=0; tap<3; tap++) D(tap*p.n+i)=history[tap];
         }
