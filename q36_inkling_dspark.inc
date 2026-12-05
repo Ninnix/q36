@@ -251,21 +251,12 @@ static bool ink_dspark_reserve(ink_dspark *d,unsigned end) {
     if (d->cap+d->cap/4>cap) cap=d->cap+d->cap/4;
     if (cap>d->max_rows) cap=d->max_rows;
     if (cap<end) return false;
-    q36_gpu_tensor *next[3]={0};
-    bool ok=true;
-    for (unsigned i=0;i<3 && ok;i++) {
-        uint64_t old=q36_gpu_tensor_bytes(d->kv[i]);
-        uint64_t words=(uint64_t)ink_dspark_ring(d,i,cap)*INK_K;
-        if (words*sizeof(float)<=old) continue;
-        next[i]=ink_dspark_alloc(words);
-        ok=next[i] && (!old || q36_gpu_tensor_copy(next[i],0,d->kv[i],0,old));
-    }
     for (unsigned i=0;i<3;i++) {
-        if (ok && next[i]) { q36_gpu_tensor_free(d->kv[i]); d->kv[i]=next[i]; }
-        else q36_gpu_tensor_free(next[i]);
+        uint64_t bytes=(uint64_t)ink_dspark_ring(d,i,cap)*INK_K*sizeof(float);
+        if (!ink_vk_grow_kv(&d->kv[i],bytes,d->cap!=0)) return false;
     }
-    if (ok) d->cap=cap;
-    return ok;
+    d->cap=cap;
+    return true;
 }
 
 static void ink_dspark_trim_kv(ink_dspark *d,unsigned rows) {
@@ -278,15 +269,19 @@ static void ink_dspark_trim_kv(ink_dspark *d,unsigned rows) {
     d->cap=0;
 }
 
-static bool ink_dspark_tap(ink_dspark *d,unsigned slot,q36_gpu_tensor *x,unsigned nt) {
-    unsigned rows=nt<16 ? 16 : nt;
-    if (!slot && (rows>d->panel_rows || (rows==16 && d->panel_rows>=64))) {
+static bool ink_dspark_panels(ink_dspark *d,unsigned rows) {
+    if (rows>d->panel_rows || (rows==16 && d->panel_rows>=64)) {
         q36_gpu_tensor_free(d->taps); q36_gpu_tensor_free(d->mixed);
         q36_gpu_tensor_free(d->key); q36_gpu_tensor_free(d->value);
         d->taps=ink_dspark_alloc(4ull*rows*INK_D); d->mixed=ink_dspark_alloc((uint64_t)rows*INK_D);
         d->key=ink_dspark_alloc((uint64_t)rows*INK_K); d->value=ink_dspark_alloc((uint64_t)rows*INK_K);
         d->panel_rows=d->taps && d->mixed && d->key && d->value ? rows : 0;
     }
+    return d->panel_rows>=rows;
+}
+
+static bool ink_dspark_tap(ink_dspark *d,unsigned slot,q36_gpu_tensor *x,unsigned nt) {
+    if (!slot && !ink_dspark_panels(d,nt<16 ? 16 : nt)) return false;
     return d->pending+nt<=d->panel_rows &&
         q36_gpu_tensor_copy(d->taps,4ull*(slot*d->panel_rows+d->pending)*INK_D,x,0,4ull*nt*INK_D);
 }

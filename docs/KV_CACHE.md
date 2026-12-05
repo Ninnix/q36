@@ -217,12 +217,17 @@ buffer. They are saved immediately after the checkpoint tokens so a loaded
 snapshot can sample or continue from the exact next-token distribution
 without running one extra decode step.
 
-For Inkling 2 Mini on Vulkan without DSpark, `q36-server` stores version 6
-checkpoints in a KV-type-specific subdirectory of `--kv-disk-dir`. They store
-the live KV rows and convolution history, so loading a matching prefix skips
-inference. A checkpoint made during prefill can omit logits and still resume
-an extended prompt. At 30,720 tokens with Q8 K and Q4 V, a checkpoint is about
-460 MiB. Use an SSD-backed cache directory if `/tmp` is RAM-backed.
+Inkling 2 Mini on Vulkan stores live KV rows and convolution history in
+version 7 checkpoints. `q36-agent` also saves the DSpark state when enabled.
+Compatible sessions restore directly from disk. Older token-only sessions
+replay once and can be upgraded with `/save`. The token tape also allows
+replay when the saved KV layout or runtime settings differ.
+
+`q36-server` uses these checkpoints without DSpark in a KV-type-specific
+subdirectory of `--kv-disk-dir`. Version 6 files with incomplete KV pages
+load through token replay. A checkpoint made during prefill can omit logits
+and still resume an extended prompt. At 30,720 tokens with Q8 K and Q4 V,
+a checkpoint is about 460 MiB.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

@@ -871,9 +871,9 @@ enum {
     Q36_PAYLOAD_VERSION_MTP = 4,
     Q36_PAYLOAD_VERSION_INK_BATCHES = 5,
     Q36_PAYLOAD_VERSION_INK_VULKAN = 6,
+    Q36_PAYLOAD_VERSION_INK_STATE = 7,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
-    Q36_PAYLOAD_U32_FIELDS_INK_VULKAN = 6,
 };
 
 static void q36_session_reset_runtime(q36_session *s);
@@ -5610,6 +5610,19 @@ static bool q36_tensor_in_draft_layer(const q36_tensor *t) {
     char prefix[32];
     int n=snprintf(prefix,sizeof(prefix),"blk.%u.",Q36_N_LAYER);
     return n>0 && (uint64_t)n<=t->name.len && !memcmp(t->name.ptr,prefix,(size_t)n);
+}
+
+static uint64_t q36_model_fingerprint(const q36_model *m, bool skip_draft) {
+    uint64_t hash = hash_bytes(m->map, m->tensor_data_pos);
+    /* Sample the weights as well as the metadata without paging in the full model. */
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const q36_tensor *t = &m->tensors[i];
+        if (t->bytes < 32 || (skip_draft && q36_tensor_in_draft_layer(t))) continue;
+        hash ^= hash_bytes(m->map + t->abs_offset, 32);
+        hash *= UINT64_C(1099511628211);
+        hash ^= hash_bytes(m->map + t->abs_offset + t->bytes - 32, 32);
+    }
+    return hash;
 }
 
 static Q36_MAYBE_UNUSED bool q36_engine_owns_tensor(const q36_engine *e, const q36_tensor *t) {
@@ -13998,6 +14011,32 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
 
 enum { INK_TOKEN_BITS=18, INK_TOKEN_MASK=(1<<INK_TOKEN_BITS)-1, INK_FEATURE_END=1<<27 };
 
+static int ink_encoded_policy(const int *ids, unsigned n) {
+    return n ? ((ids[0]<0 ? ~ids[0] : ids[0]) & ~INK_FEATURE_END)>>INK_TOKEN_BITS : 0;
+}
+
+static bool ink_decode_prefix(const int *ids, unsigned n, q36_tokens *prompt) {
+    int policy=ink_encoded_policy(ids,n);
+    if ((n && ids[n-1]<0) || (policy&15)>8 || ((policy>>4)&15)>INK_DSPARK_MAX_PAUSE || (policy>>10)>4) return false;
+    for (unsigned i=0;i<n;i++) {
+        int id=(ids[i]<0 ? ~ids[i] : ids[i]) & ~INK_FEATURE_END;
+        if (!i) id&=INK_TOKEN_MASK;
+        if ((unsigned)id>=INK_VOCAB) return false;
+        q36_tokens_push(prompt,id);
+    }
+    return true;
+}
+
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static void ink_restore_draft_policy(ink_dspark *d, int policy) {
+    d->depth=policy&15;
+    d->pause=(policy>>4)&15;
+    if (d->pause>d->pause_tokens) d->pause=d->pause_tokens;
+    d->retry=(policy>>8)&1;
+    d->lookup_skip=policy>>10;
+}
+#endif
+
 static void ink_encode_prefix(const q36_session *s,int *ids,int n) {
     if (n) memcpy(ids,s->checkpoint.v,(size_t)n*sizeof(*ids));
     for (int i=0;i<s->ink_batches.len;i+=2) {
@@ -14297,44 +14336,132 @@ static int q36_payload_read_recurrent_state(q36_gpu_tensor *tensor, FILE *fp,
 }
 #endif
 
+enum {
+    INK_DISK_FMT, INK_DISK_RING, INK_DISK_LOGITS, INK_DISK_DRAFT_WINDOW,
+    INK_DISK_PENDING, INK_DISK_KEY_INTERLEAVED, INK_DISK_FIELDS
+};
+
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
 static bool ink_payload_has_logits(const q36_session *s) {
     return s->logits_host_valid || s->gpu_top2_valid;
 }
 
 static uint64_t ink_payload_kv_bytes(const ink_vk *g, unsigned slot, unsigned rows) {
-    return (uint64_t)ink_vk_ring(g, rows, (slot + 1) % 6 == 0) * g->kv_row_bytes;
+    /* Keys, values and scales occupy separate planes within each 32-row page. */
+    return ink_vk_rows(ink_vk_ring(g, rows, (slot + 1) % 6 == 0)) * g->kv_row_bytes;
 }
 
-static uint64_t ink_payload_data_bytes(const ink_vk *g, unsigned rows, bool logits) {
-    uint64_t bytes = (uint64_t)rows * sizeof(int32_t) + q36_gpu_tensor_bytes(g->history);
+static uint64_t ink_payload_target_bytes(const ink_vk *g, unsigned rows, bool logits) {
+    uint64_t bytes = q36_gpu_tensor_bytes(g->history);
     if (logits) bytes += INK_VOCAB * sizeof(float);
     for (unsigned i = 0; i < INK_SLOTS; i++) bytes += ink_payload_kv_bytes(g, i, rows);
     return bytes;
+}
+
+static ink_dspark *ink_payload_draft(const q36_session *s) {
+    ink_vk *g = s->runtime;
+    return s->engine->mtp_draft_tokens > 1 ? g->draft : NULL;
+}
+
+static uint64_t ink_payload_draft_bytes(const ink_dspark *d, unsigned rows, unsigned pending) {
+    if (!d) return 0;
+    unsigned injected = rows - pending;
+    uint64_t words = (injected < 8 ? injected : 8) * INK_D + 4ull * pending * INK_D;
+    for (unsigned i = 0; i < 3; i++) words += (uint64_t)ink_dspark_ring(d, i, injected) * INK_K;
+    return words * sizeof(float);
+}
+
+static int ink_payload_tensor(FILE *fp, q36_gpu_tensor *t, uint64_t bytes,
+                              uint64_t *remaining, char *err, size_t errlen) {
+    if (!bytes) return 0;
+    return remaining ? q36_payload_read_tensor(t, fp, bytes, remaining, err, errlen) :
+                       q36_payload_write_tensor(fp, t, bytes, err, errlen);
+}
+
+static int ink_payload_target(q36_session *s, FILE *fp, unsigned rows, bool logits,
+                              uint64_t *remaining, char *err, size_t errlen) {
+    ink_vk *g = s->runtime;
+    if (logits) {
+        uint64_t bytes = INK_VOCAB * sizeof(float);
+        int rc = remaining ? q36_payload_read_bytes(fp, s->logits, bytes, remaining, err, errlen) :
+                             q36_payload_write_bytes(fp, s->logits, bytes, err, errlen);
+        if (rc) return 1;
+    }
+    if (ink_payload_tensor(fp, g->history, q36_gpu_tensor_bytes(g->history), remaining, err, errlen)) return 1;
+    for (unsigned i = 0; i < INK_SLOTS; i++)
+        if (ink_payload_tensor(fp, g->kv[i], ink_payload_kv_bytes(g, i, rows), remaining, err, errlen)) return 1;
+    return 0;
+}
+
+static int ink_payload_draft_io(ink_dspark *d, FILE *fp, unsigned rows, unsigned pending,
+                                uint64_t *remaining, char *err, size_t errlen) {
+    if (!d) return 0;
+    unsigned injected = rows - pending;
+    if (remaining && ((injected && !ink_dspark_reserve(d, injected)) ||
+                      (pending && !ink_dspark_panels(d, 16)))) {
+        q36_payload_set_err(err, errlen, "failed to allocate Inkling draft cache for checkpoint");
+        return 1;
+    }
+    unsigned samples = injected < 8 ? injected : 8;
+    if (ink_payload_tensor(fp, d->buf[DS_CONTEXT], 4ull * samples * INK_D, remaining, err, errlen)) return 1;
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t bytes = 4ull * ink_dspark_ring(d, i, injected) * INK_K;
+        if (ink_payload_tensor(fp, d->kv[i], bytes, remaining, err, errlen)) return 1;
+    }
+    /* A save can land during a draft pause. Keep the unprojected taps so a
+     * reload resumes with the same projection batch and rounding. */
+    for (unsigned i = 0; pending && i < 4; i++) {
+        uint64_t bytes = 4ull * pending * INK_D;
+        q36_gpu_tensor *tap = q36_gpu_tensor_view(d->taps, 4ull * i * d->panel_rows * INK_D, bytes);
+        if (!tap) {
+            q36_payload_set_err(err, errlen, "invalid Inkling draft tap panel");
+            return 1;
+        }
+        int rc = ink_payload_tensor(fp, tap, bytes, remaining, err, errlen);
+        q36_gpu_tensor_free(tap);
+        if (rc) return 1;
+    }
+    if (remaining) {
+        d->pending = pending;
+        d->pending_pos = injected;
+    }
+    return 0;
+}
+
+static void ink_payload_keys(q36_session *s, uint64_t keys[3]) {
+    ink_vk *g = s->runtime;
+    ink_dspark *d = ink_payload_draft(s);
+    if (!g->model_key) g->model_key = q36_model_fingerprint(g->model, false);
+    if (d && !g->draft_key) g->draft_key = q36_model_fingerprint(&s->engine->mtp_model, false);
+    keys[0] = g->model_key;
+    keys[1] = d ? g->draft_key : 0;
+    keys[2] = q36_session_directional_steering_key(s);
 }
 
 static int ink_save_vk_payload(q36_session *s, FILE *fp, char *err, size_t errlen) {
     ink_vk *g = s->runtime;
     uint32_t rows = (uint32_t)s->checkpoint.len;
     bool logits = ink_payload_has_logits(s);
-    uint32_t h[Q36_PAYLOAD_U32_FIELDS_INK_VULKAN] = {
-        Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_INK_VULKAN, rows,
-        g->kv_format, ink_vk_ring(g, UINT32_MAX, false), logits,
-    };
+    ink_dspark *d = ink_payload_draft(s);
+    uint32_t h[INK_DISK_FIELDS] = {g->kv_format, ink_vk_ring(g, UINT32_MAX, false), logits,
+                                  d ? ink_dspark_window(d, 1) : 0, d ? d->pending : 0,
+                                  q36_gpu_inkling_tiled(g->kv_format)};
     if (logits && !q36_session_ensure_logits_host(s)) {
         q36_payload_set_err(err, errlen, "failed to read Inkling checkpoint logits");
         return 1;
     }
-    if (q36_payload_write_bytes(fp, h, sizeof(h), err, errlen) ||
-        q36_payload_write_bytes(fp, s->checkpoint.v, (uint64_t)rows * sizeof(int32_t), err, errlen) ||
-        (logits && q36_payload_write_bytes(fp, s->logits, INK_VOCAB * sizeof(float), err, errlen)) ||
-        q36_payload_write_tensor(fp, g->history, q36_gpu_tensor_bytes(g->history), err, errlen))
-        return 1;
-    for (unsigned i = 0; i < INK_SLOTS; i++) {
-        if (q36_payload_write_tensor(fp, g->kv[i], ink_payload_kv_bytes(g, i, rows), err, errlen))
-            return 1;
-    }
-    return 0;
+    uint64_t keys[3];
+    ink_payload_keys(s, keys);
+    int *encoded = xmalloc((size_t)rows * sizeof(*encoded));
+    ink_encode_prefix(s, encoded, rows);
+    q36_payload_header header = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_INK_STATE, rows};
+    int rc = q36_payload_write_bytes(fp, &header, sizeof(header), err, errlen) ||
+             q36_payload_write_bytes(fp, h, sizeof(h), err, errlen) ||
+             q36_payload_write_bytes(fp, keys, sizeof(keys), err, errlen) ||
+             q36_payload_write_bytes(fp, encoded, (uint64_t)rows * sizeof(*encoded), err, errlen);
+    free(encoded);
+    return rc || ink_payload_target(s, fp, rows, logits, NULL, err, errlen) ||
+                 ink_payload_draft_io(d, fp, rows, h[INK_DISK_PENDING], NULL, err, errlen);
 }
 
 static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
@@ -14347,10 +14474,35 @@ static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
     }
     ink_vk *g = s->runtime;
     if (q36_payload_read_bytes(fp, h, sizeof(h), &remaining, err, errlen)) return 1;
+    unsigned ring = ink_vk_ring(g, rows, false);
+    uint64_t legacy_bytes = (uint64_t)rows * sizeof(int32_t) + q36_gpu_tensor_bytes(g->history) +
+                            (8ull * rows + 40ull * ring) * g->kv_row_bytes +
+                            (h[2] ? INK_VOCAB * sizeof(float) : 0);
     if (h[0] != g->kv_format || h[1] != ink_vk_ring(g, UINT32_MAX, false) || h[2] > 1 ||
-        remaining != ink_payload_data_bytes(g, rows, h[2])) {
+        remaining != legacy_bytes) {
         q36_payload_set_err(err, errlen, "incompatible Inkling Vulkan KV layout");
         return 1;
+    }
+    if (rows % 32 || ring % 32) {
+        /* Older files cut the final page short and can omit live values or scales. */
+        q36_tokens prompt = {0};
+        int rc = 1;
+        for (unsigned i = 0; i < rows; i++) {
+            uint32_t tok;
+            if (q36_payload_read_u32(fp, &tok, &remaining, err, errlen)) goto replay_done;
+            if (tok >= INK_VOCAB) {
+                q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
+                goto replay_done;
+            }
+            q36_tokens_push(&prompt, (int)tok);
+        }
+        if (remaining > INT64_MAX || fseeko(fp, (off_t)remaining, SEEK_CUR))
+            q36_payload_set_err(err, errlen, "failed to skip partial Inkling cache pages");
+        else
+            rc = q36_session_sync(s, &prompt, err, errlen);
+replay_done:
+        q36_tokens_free(&prompt);
+        return rc;
     }
     q36_session_invalidate(s);
     q36_session_trim_inkling_kv(s, rows);
@@ -14367,22 +14519,132 @@ static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
         }
         q36_tokens_push(&s->checkpoint, (int)tok);
     }
-    if ((h[2] && q36_payload_read_bytes(fp, s->logits, INK_VOCAB * sizeof(float), &remaining, err, errlen)) ||
-        q36_payload_read_tensor(g->history, fp, q36_gpu_tensor_bytes(g->history), &remaining, err, errlen))
+    if (ink_payload_target(s, fp, rows, h[2], &remaining, err, errlen))
         return 1;
-    for (unsigned i = 0; i < INK_SLOTS; i++) {
-        if (q36_payload_read_tensor(g->kv[i], fp, ink_payload_kv_bytes(g, i, rows), &remaining, err, errlen))
-            return 1;
-    }
     s->logits_host_valid = h[2];
+    s->checkpoint_valid = true;
+    return 0;
+}
+
+static void ink_payload_restore_batches(q36_session *s, const int *encoded, unsigned rows) {
+    ink_vk *g = s->runtime;
+    if (!g->draft) return;
+    unsigned start = 0;
+    for (unsigned i = 0; i < rows; i++) {
+        int token = encoded[i];
+        if ((token < 0 ? ~token : token) & INK_FEATURE_END) q36_tokens_push(&g->draft->flushes, i);
+        if (token < 0) continue;
+        if (i > start) {
+            q36_tokens_push(&s->ink_batches, start);
+            q36_tokens_push(&s->ink_batches, i + 1 - start);
+        }
+        start = i + 1;
+    }
+    ink_restore_draft_policy(g->draft, ink_encoded_policy(encoded, rows));
+}
+
+static bool ink_payload_layout_matches(q36_session *s, unsigned rows, const uint32_t *h, const uint64_t *keys) {
+    ink_vk *g = s->runtime;
+    ink_dspark *d = ink_payload_draft(s);
+    unsigned window = h[INK_DISK_DRAFT_WINDOW], injected = rows - h[INK_DISK_PENDING];
+    if (h[INK_DISK_FMT] != g->kv_format || h[INK_DISK_RING] != ink_vk_ring(g, UINT32_MAX, false) ||
+        h[INK_DISK_KEY_INTERLEAVED] != (unsigned)q36_gpu_inkling_tiled(g->kv_format) ||
+        !!window != !!d || (d && ink_dspark_ring(d, 1, injected) != (injected < window + 16 ? injected : window + 16)))
+        return false;
+    uint64_t live[3];
+    ink_payload_keys(s, live);
+    return !memcmp(live, keys, sizeof(live));
+}
+
+static int ink_load_vk_state(q36_session *s, FILE *fp, unsigned rows, const uint32_t *h,
+                             const int *encoded, uint64_t remaining, char *err, size_t errlen) {
+    ink_vk *g = s->runtime;
+    ink_dspark *d = ink_payload_draft(s);
+    unsigned pending = h[INK_DISK_PENDING];
+    bool logits = h[INK_DISK_LOGITS];
+    if (remaining != ink_payload_target_bytes(g, rows, logits) + ink_payload_draft_bytes(d, rows, pending)) {
+        q36_payload_set_err(err, errlen, "incompatible Inkling checkpoint size");
+        return 1;
+    }
+    q36_tokens prompt = {0};
+    if (!ink_decode_prefix(encoded, rows, &prompt)) {
+        q36_tokens_free(&prompt);
+        q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
+        return 1;
+    }
+    q36_session_invalidate(s);
+    q36_session_trim_inkling_kv(s, rows);
+    if (d) ink_dspark_trim_kv(d, rows);
+    if (!ink_vk_reserve(s, rows)) {
+        q36_tokens_free(&prompt);
+        q36_payload_set_err(err, errlen, "failed to grow Inkling KV cache for checkpoint");
+        return 1;
+    }
+    if (ink_payload_target(s, fp, rows, logits, &remaining, err, errlen) ||
+        ink_payload_draft_io(d, fp, rows, pending, &remaining, err, errlen)) {
+        q36_tokens_free(&prompt);
+        return 1;
+    }
+    q36_tokens_free(&s->checkpoint);
+    s->checkpoint = prompt;
+    ink_payload_restore_batches(s, encoded, rows);
+    s->logits_host_valid = logits;
     s->checkpoint_valid = true;
     return 0;
 }
 #endif
 
+static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining, char *err, size_t errlen) {
+    uint32_t h[INK_DISK_FIELDS];
+    uint64_t keys[3];
+    if (!s->engine->ink || !rows || rows >= (unsigned)s->ctx_size) {
+        q36_payload_set_err(err, errlen, "incompatible Inkling checkpoint context");
+        return 1;
+    }
+    if (q36_payload_read_bytes(fp, h, sizeof(h), &remaining, err, errlen) ||
+        q36_payload_read_bytes(fp, keys, sizeof(keys), &remaining, err, errlen)) return 1;
+    uint64_t bytes = (uint64_t)rows * sizeof(int32_t);
+    if (h[INK_DISK_LOGITS] > 1 || h[INK_DISK_KEY_INTERLEAVED] > 1 || h[INK_DISK_DRAFT_WINDOW] > INT_MAX ||
+        h[INK_DISK_PENDING] > 16 || h[INK_DISK_PENDING] > rows ||
+        (h[INK_DISK_PENDING] && !h[INK_DISK_DRAFT_WINDOW]) || remaining < bytes) {
+        q36_payload_set_err(err, errlen, "invalid Inkling checkpoint header");
+        return 1;
+    }
+    int *encoded = xmalloc((size_t)bytes);
+    int rc = q36_payload_read_bytes(fp, encoded, bytes, &remaining, err, errlen);
+    if (!rc) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend == Q36_BACKEND_VULKAN && ink_payload_layout_matches(s, rows, h, keys))
+            rc = ink_load_vk_state(s, fp, rows, h, encoded, remaining, err, errlen);
+        else
+#endif
+        {
+            /* The token tape also keeps sessions usable after changing the
+             * backend, KV format, steering, or draft settings. */
+            if (remaining > INT64_MAX || fseeko(fp, (off_t)remaining, SEEK_CUR)) {
+                q36_payload_set_err(err, errlen, "failed to skip incompatible Inkling cache state");
+                rc = 1;
+            } else if (h[INK_DISK_DRAFT_WINDOW]) {
+                rc = ink_restore_batches(s, encoded, rows, err, errlen);
+            } else {
+                q36_tokens prompt = {0};
+                if (!ink_decode_prefix(encoded, rows, &prompt)) {
+                    q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
+                    rc = 1;
+                } else {
+                    rc = q36_session_sync(s, &prompt, err, errlen);
+                }
+                q36_tokens_free(&prompt);
+            }
+        }
+    }
+    free(encoded);
+    return rc;
+}
+
 bool q36_session_enable_inkling_disk_cache(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && s->engine->ink && s->engine->backend == Q36_BACKEND_VULKAN && !s->engine->dspark) {
+    if (s && s->engine->ink && s->engine->backend == Q36_BACKEND_VULKAN) {
         s->ink_disk_cache = true;
         return true;
     }
@@ -14396,9 +14658,12 @@ uint64_t q36_session_payload_bytes(q36_session *s) {
     if (!s || s->vision_state) return 0;
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (rows && s->ink_disk_cache)
-        return Q36_PAYLOAD_U32_FIELDS_INK_VULKAN * sizeof(uint32_t) +
-               ink_payload_data_bytes(s->runtime, rows, ink_payload_has_logits(s));
+    if (rows && s->ink_disk_cache) {
+        ink_dspark *d = ink_payload_draft(s);
+        return sizeof(q36_payload_header) + INK_DISK_FIELDS * sizeof(uint32_t) + 3 * sizeof(uint64_t) +
+               (uint64_t)rows * sizeof(int32_t) + ink_payload_target_bytes(s->runtime, rows, ink_payload_has_logits(s)) +
+               ink_payload_draft_bytes(d, rows, d ? d->pending : 0);
+    }
 #endif
     if (s->dist || s->engine->ink || q36_variant_is_qwen4(s->engine->variant))
         return sizeof(q36_payload_header) + (uint64_t)rows * sizeof(int32_t);
@@ -14655,21 +14920,15 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
  * batched prefill have different reduction orders; replay the original groups
  * to restore the same target logits and the drafter's context features. */
 static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char *err,size_t errlen) {
-    if (!s->engine->ink || n>(unsigned)s->ctx_size || (n && encoded[n-1]<0)) {
+    if (!s->engine->ink || n>(unsigned)s->ctx_size) {
         q36_payload_set_err(err,errlen,"incompatible Inkling checkpoint");
         return 1;
     }
     q36_tokens prompt={0};
-    int policy=0;
-    for (unsigned i=0;i<n;i++) {
-        int id=(encoded[i]<0 ? ~encoded[i] : encoded[i]) & ~INK_FEATURE_END;
-        if (!i) { policy=id>>INK_TOKEN_BITS; id&=INK_TOKEN_MASK; }
-        if ((unsigned)id>=INK_VOCAB || (policy&15)>8 || ((policy>>4)&15)>INK_DSPARK_MAX_PAUSE || (policy>>10)>4) {
-            q36_tokens_free(&prompt);
-            q36_payload_set_err(err,errlen,"invalid token in Inkling checkpoint");
-            return 1;
-        }
-        q36_tokens_push(&prompt,id);
+    if (!ink_decode_prefix(encoded,n,&prompt)) {
+        q36_tokens_free(&prompt);
+        q36_payload_set_err(err,errlen,"invalid token in Inkling checkpoint");
+        return 1;
     }
     q36_session_invalidate(s);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
@@ -14704,14 +14963,7 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
     }
     q36_tokens_free(&prompt);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s->engine->dspark) {
-        ink_dspark *d=((ink_vk *)s->runtime)->draft;
-        d->depth=policy&15;
-        d->pause=(policy>>4)&15;
-        if (d->pause>d->pause_tokens) d->pause=d->pause_tokens;
-        d->retry=(policy>>8)&1;
-        d->lookup_skip=policy>>10;
-    }
+    if (s->engine->dspark) ink_restore_draft_policy(((ink_vk *)s->runtime)->draft,ink_encoded_policy(encoded,n));
 #endif
     s->checkpoint_valid=true;
     return 0;
@@ -14739,6 +14991,8 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)
         return ink_load_vk_payload(s, fp, third, remaining, err, errlen);
 #endif
+    if (version == Q36_PAYLOAD_VERSION_INK_STATE)
+        return ink_load_state(s, fp, third, remaining, err, errlen);
     if (version==Q36_PAYLOAD_VERSION_INK_BATCHES) {
         if (!s->engine->ink || third>(unsigned)s->ctx_size || remaining!=sizeof(int32_t)*(uint64_t)third) {
             q36_payload_set_err(err,errlen,"invalid Inkling checkpoint size");
@@ -15076,16 +15330,7 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
         info->prefill_cap=q36_q4_gpu_prefill_cap(e);
 #endif
     }
-    info->fingerprint = hash_bytes(e->model.map, e->model.tensor_data_pos);
-    /* Metadata identifies the layout; bounded samples also distinguish weights
-     * with identical names and quantization, without paging in the whole model. */
-    for (uint64_t i = 0; i < e->model.n_tensors; i++) {
-        const q36_tensor *t = &e->model.tensors[i];
-        if (t->bytes < 32 || (e->variant == Q36_VARIANT_QWEN4_35B && q36_tensor_in_draft_layer(t))) continue;
-        info->fingerprint ^= hash_bytes(e->model.map + t->abs_offset, 32);
-        info->fingerprint *= UINT64_C(1099511628211);
-        info->fingerprint ^= hash_bytes(e->model.map + t->abs_offset + t->bytes - 32, 32);
-    }
+    info->fingerprint = q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
 }
 
 q36_dist_engine *q36_engine_distributed(q36_engine *e) { return e ? e->dist : NULL; }

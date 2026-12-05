@@ -10765,7 +10765,7 @@ int main(int argc, char **argv) {
         snprintf(name, sizeof(name), "steering-%016llx", (unsigned long long)key);
         const char *subdir = NULL;
         char inkling_dir[64];
-        if (q36_session_enable_inkling_disk_cache(s.session)) {
+        if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_inkling_disk_cache(s.slots[i].session);
             /* Keep token-only files out of the fast restore lookup. */

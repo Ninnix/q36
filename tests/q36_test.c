@@ -8586,6 +8586,32 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
         TEST_ASSERT(q36_session_load_payload(spec, payload, bytes, err, sizeof(err)) == 0);
         fclose(payload);
     }
+    bool ink_disk = q36_engine_is_inkling(engine) && q36_session_enable_inkling_disk_cache(spec);
+    if (ink_disk) {
+        /* Force a serial step so the next checkpoint must keep unprojected taps. */
+        int next = q36_session_argmax(spec);
+        TEST_ASSERT(q36_session_eval(spec, next, err, sizeof(err)) == 0);
+        TEST_ASSERT(q36_session_eval(plain, next, err, sizeof(err)) == 0);
+        FILE *saved = tmpfile();
+        TEST_ASSERT(saved != NULL);
+        if (!saved) goto done;
+        uint64_t bytes = q36_session_payload_bytes(spec);
+        int rows = q36_session_pos(spec);
+        TEST_ASSERT(bytes > sizeof(int32_t) * (uint64_t)rows + 1024);
+        TEST_ASSERT(q36_session_save_payload(spec, saved, err, sizeof(err)) == 0);
+        TEST_ASSERT((uint64_t)ftello(saved) == bytes);
+        rewind(saved);
+        q36_session_free(spec);
+        TEST_ASSERT(q36_session_create(&spec, engine, ctx) == 0);
+        if (!spec) { fclose(saved); goto done; }
+        TEST_ASSERT(q36_session_enable_inkling_disk_cache(spec));
+        test_progress_probe probe = {0};
+        q36_session_set_progress(spec, test_progress_probe_cb, &probe);
+        TEST_ASSERT(q36_session_load_payload(spec, saved, bytes, err, sizeof(err)) == 0);
+        q36_session_set_progress(spec, NULL, NULL);
+        fclose(saved);
+        TEST_ASSERT(probe.calls == 0 && q36_session_pos(spec) == rows);
+    }
     if (sampled) {
         int top = q36_session_argmax(spec);
         float saved = q36_session_logits(spec, NULL)[top];

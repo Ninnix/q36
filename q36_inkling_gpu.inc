@@ -92,7 +92,7 @@ typedef struct {
     q36_gpu_tensor *messages[12], *message_scale[12], *pair[3], *low[3];
     struct ink_dspark *draft;
     bool verify, reuse, cached_k, exact_k;
-    uint64_t score_bytes;
+    uint64_t score_bytes, model_key, draft_key;
 } ink_vk;
 
 static bool ink_vk_resize_scores(ink_vk *g,uint64_t bytes) {
@@ -101,6 +101,27 @@ static bool ink_vk_resize_scores(ink_vk *g,uint64_t bytes) {
     q36_gpu_tensor_free(g->scores);
     g->scores=scores;
     g->score_bytes=bytes;
+    return true;
+}
+
+static bool ink_vk_grow_kv(q36_gpu_tensor **slot, uint64_t bytes, bool preserve) {
+    uint64_t old=q36_gpu_tensor_bytes(*slot);
+    if (bytes<=old) return true;
+    if (!preserve && old) {
+        q36_gpu_tensor_free(*slot);
+        *slot=NULL;
+        if (!q36_gpu_synchronize()) return false;
+    }
+    q36_gpu_tensor *kv=q36_gpu_tensor_alloc_uninitialized(bytes);
+    if (!kv) return false;
+    /* A queued copy pins its source. Retire it before allocating the next
+     * layer so growth only needs one extra KV buffer at a time. */
+    if (preserve && old && (!q36_gpu_tensor_copy(kv,0,*slot,0,old) || !q36_gpu_synchronize())) {
+        q36_gpu_tensor_free(kv);
+        return false;
+    }
+    q36_gpu_tensor_free(*slot);
+    *slot=kv;
     return true;
 }
 
@@ -238,17 +259,8 @@ static bool ink_vk_reserve(q36_session *s, uint32_t need) {
     cap=(unsigned)ink_vk_rows(cap);
     if (cap>(unsigned)s->ctx_size) cap=s->ctx_size;
     for (int i=0;i<INK_SLOTS;i++) {
-        uint64_t old=q36_gpu_tensor_bytes(g->kv[i]);
         uint64_t bytes=ink_vk_rows(ink_vk_ring(g,cap,(i+1)%6==0))*g->kv_row_bytes;
-        if (bytes<=old) continue;
-        q36_gpu_tensor *kv=q36_gpu_tensor_alloc_uninitialized(bytes);
-        if (!kv) return false;
-        if (old && !q36_gpu_tensor_copy(kv,0,g->kv[i],0,old)) {
-            q36_gpu_tensor_free(kv);
-            return false;
-        }
-        q36_gpu_tensor_free(g->kv[i]);
-        g->kv[i]=kv;
+        if (!ink_vk_grow_kv(&g->kv[i],bytes,s->checkpoint.len!=0)) return false;
     }
     g->cap=cap;
     return true;

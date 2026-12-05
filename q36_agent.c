@@ -4609,16 +4609,13 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
         q36_kvstore_sha1_bytes_hex(text, text_len, sha);
     if (sha_out) memcpy(sha_out, sha, sizeof(sha));
 
-    q36_session_payload_file staged = {0};
     char save_err[160] = {0};
-    if (q36_session_stage_payload(w->session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
-        snprintf(err, err_len, "%s",
-                 save_err[0] ? save_err : "session has no valid KV payload");
+    uint64_t payload_bytes = q36_session_payload_bytes(w->session);
+    if (!payload_bytes) {
+        snprintf(err, err_len, "session has no valid KV payload");
         free(text);
         return false;
     }
-    uint64_t payload_bytes = staged.bytes;
 
     agent_buf tmpl = {0};
     agent_buf_puts(&tmpl, path);
@@ -4627,7 +4624,6 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     int fd = mkstemp(tmp);
     if (fd < 0) {
         snprintf(err, err_len, "%s", strerror(errno));
-        q36_session_payload_file_free(&staged);
         free(tmp);
         free(text);
         return false;
@@ -4638,7 +4634,6 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
         snprintf(err, err_len, "%s", strerror(errno));
         close(fd);
         unlink(tmp);
-        q36_session_payload_file_free(&staged);
         free(tmp);
         free(text);
         return false;
@@ -4657,13 +4652,14 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     errno = 0;
     bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
-              fwrite(text, 1, text_len, fp) == text_len &&
-              q36_session_write_staged_payload(&staged, fp,
-                                               save_err, sizeof(save_err)) == 0 &&
-              (!session_identity ||
-               agent_kv_write_title_trailer(fp, session_title,
-                                            save_err, sizeof(save_err))) &&
-              fflush(fp) == 0;
+              fwrite(text, 1, text_len, fp) == text_len;
+    off_t payload_start = ok ? ftello(fp) : -1;
+    ok = payload_start >= 0 &&
+         q36_session_save_payload(w->session, fp, save_err, sizeof(save_err)) == 0 &&
+         ftello(fp) - payload_start == (off_t)payload_bytes &&
+         (!session_identity ||
+          agent_kv_write_title_trailer(fp, session_title, save_err, sizeof(save_err))) &&
+         fflush(fp) == 0;
     int saved_errno = errno;
     if (fclose(fp) != 0) {
         if (!saved_errno) saved_errno = errno;
@@ -4680,7 +4676,6 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
         unlink(tmp);
     }
 
-    q36_session_payload_file_free(&staged);
     free(tmp);
     free(text);
     return ok;
@@ -12069,6 +12064,7 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
         fprintf(stderr, "q36-agent: session backend is required\n");
         return -1;
     }
+    q36_session_enable_inkling_disk_cache(w->session);
     w->cache_dir = agent_default_cache_dir();
     if (!agent_mkdir_p(w->cache_dir)) {
         fprintf(stderr, "q36-agent: failed to create %s: %s\n",
