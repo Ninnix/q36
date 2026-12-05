@@ -10783,10 +10783,15 @@ static void qwen4_effort_message(q36_engine *e, q36_tokens *tokens, const char *
     q36_tokenize_rendered_chat(e,text,tokens);
 }
 
-void q36_chat_begin(q36_engine *e, q36_tokens *tokens) {
-    if (e->vocab.qwen4_tokenizer) qwen4_effort_message(e,tokens,"high");
+void q36_chat_begin_mode(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
+    if (e->vocab.qwen4_tokenizer)
+        qwen4_effort_message(e,tokens,q36_qwen4_effort(think_mode));
     if (e->vocab.add_bos && e->vocab.bos_id >= 0)
         q36_tokens_push(tokens, e->vocab.bos_id);
+}
+
+void q36_chat_begin(q36_engine *e, q36_tokens *tokens) {
+    q36_chat_begin_mode(e, tokens, Q36_THINK_HIGH);
 }
 
 static void chat_append_open_role(q36_engine *e, token_vec *tokens, const char *role) {
@@ -12659,11 +12664,14 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
             bool vk=s->engine->backend==Q36_BACKEND_VULKAN;
             if (vk) {
                 n=s->engine->ink ? ink_vk_batch(s->engine->prefill_cap_override) : q36_q4_gpu_prefill_cap(s->engine);
-                if (n>(unsigned)(prompt->len-i)) n=prompt->len-i;
+                uint32_t remaining=prompt->len-i;
                 if (ple) {
-                    uint32_t next=prompt->len-i-n;
-                    if (next>ple->batch_cap) next=ple->batch_cap;
+                    uint32_t cap=n;
+                    n=q36_q4_gpu_prefill_chunk(remaining,cap);
+                    uint32_t next=q36_q4_gpu_prefill_chunk(remaining-n,cap);
                     q36_q4_gpu_ple_schedule(ple,&s->engine->model,prompt->v+i+n,next);
+                } else if (n>remaining) {
+                    n=remaining;
                 }
             }
 #endif

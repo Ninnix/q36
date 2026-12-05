@@ -1010,8 +1010,7 @@ static char *agent_chat_control_text(const char *text, bool *thinking) {
 
 static bool agent_initial_thinking_enabled(const agent_config *cfg) {
     bool thinking = q36_think_mode_enabled(effective_think_mode(cfg));
-    char *plain = agent_chat_control_text(cfg->gen.system, &thinking);
-    free(plain);
+    q36_chat_apply_thinking_control(cfg->gen.system, &thinking);
     return thinking;
 }
 
@@ -4688,8 +4687,9 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
 }
 
 static bool agent_worker_build_system_tokens(agent_worker *w, q36_tokens *out) {
-    bool thinking = q36_think_mode_enabled(effective_think_mode(w->cfg));
-    q36_chat_begin(w->engine, out);
+    bool thinking = agent_initial_thinking_enabled(w->cfg);
+    q36_think_mode mode = thinking ? enabled_think_mode(w->cfg) : Q36_THINK_NONE;
+    q36_chat_begin_mode(w->engine, out, mode);
     if (w->cfg->gen.think_mode == Q36_THINK_MAX &&
         effective_think_mode(w->cfg) == Q36_THINK_MAX)
         q36_chat_append_max_effort_prefix(w->engine, out);

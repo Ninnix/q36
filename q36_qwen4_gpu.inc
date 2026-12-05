@@ -41,6 +41,13 @@ static uint32_t q36_q4_gpu_prefill_cap(const q36_engine *e) {
     return cap;
 }
 
+static uint32_t q36_q4_gpu_prefill_chunk(uint32_t remaining, uint32_t cap) {
+    if (remaining>cap) return cap;
+    /* Keep the tiled projections on the bulk of a large unaligned tail. */
+    if (remaining>=64 && remaining%8) return remaining & ~15u;
+    return remaining;
+}
+
 static uint32_t q36_q4_gpu_stride(uint32_t buffer) {
     return buffer == Q4_BLOCK ? 131072 : 65536;
 }
