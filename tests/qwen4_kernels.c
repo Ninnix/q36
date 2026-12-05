@@ -770,8 +770,8 @@ static bool batched_ple(q36_model *m) {
             g->tokens=n; g->batch=false; q36_q4_gpu_row(g,0);
             for (unsigned t=0;ok && t<n;t++)
                 ok=q36_gpu_tensor_write(g->row[t][Q4_R],0,input+(i+t)*width,width*4);
-            if (ok) ok=n==1 ? q36_q4_gpu_ple(g,m,l,&st,tokens[i]) :
-                              q36_q4_gpu_ple_batch(g,m,l,&st,tokens+i);
+            if (ok) ok=n==1 ? q36_q4_gpu_ple(g,m,l,&st,tokens[i],false) :
+                    q36_q4_gpu_ple_batch(g,m,l,&st,tokens+i,false);
             for (unsigned t=0;ok && t<n;t++) {
                 float *want=ref+(i+t)*width;
                 ok=q36_gpu_tensor_read(g->row[t][Q4_R],0,cpu || pass ? out : want,width*4);

@@ -1,7 +1,7 @@
 /* Layer-major execution shares projections while recurrence and PLE retain
  * token order. The same kernels and buffers also serve single-token decode. */
 static bool q36_q4_gpu_ple_batch(q36_q4_gpu *g, const q36_model *m,
-    const q36_layer_weights *l, q36_q4_state *st, const int *tokens) {
+    const q36_layer_weights *l, q36_q4_state *st, const int *tokens, bool gathered) {
     unsigned input=g->cache.typed ? Q4_ALPHA : Q4_X;
     q36_gpu_tensor *checkpoint=NULL;
     if (g->mtp && g->mtp->verify) {
@@ -10,7 +10,7 @@ static bool q36_q4_gpu_ple_batch(q36_q4_gpu *g, const q36_model *m,
         q36_q4_ple_step(tokens[0],g->mtp->ple_prev,rows);
         checkpoint=g->mtp->ple_hist;
     }
-    if (!q36_q4_gpu_gather(g,m,st,tokens,g->tokens,input)) return false;
+    if (!gathered && !q36_q4_gpu_gather(g,m,st,tokens,g->tokens,input)) return false;
     q36_q4_gpu_row(g,0); g->batch=true;
     if (!Q4_MM(l->ple_key,Q4_TMP,input) || !Q4_MM(l->ple_value,Q4_BLOCK,input) ||
         !q36_q4_gpu_norm(g,m,l->ple_norm_key,g->v[Q4_TMP2],g->v[Q4_TMP],Q36_N_EMBD,4,false) ||
@@ -214,6 +214,8 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
     q36_q4_gpu_row(g,0);
     if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output);
     if (!g->resident || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
+    bool gathered=q36_q4_gpu_ple_ahead(s->engine,first,last) && !(g->mtp && g->mtp->verify);
+    if (gathered && !q36_q4_gpu_gather(g,m,st,tokens,n,Q4_ALPHA)) return false;
     uint32_t hc=4*Q36_N_EMBD;
     if (input) {
         float *mapped=q36_gpu_tensor_contents_named(g->base[Q4_R],"flash_input_gather");
@@ -232,7 +234,7 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         bool attention=q36_layer_is_full_attention(il);
         bool crop=g->cache.typed && attention && il+1==Q36_N_LAYER && !output && !g->mtp &&
             !q36_dist_enabled(&s->engine->distributed) && !q36_route_enabled(s) && !s->dump_active;
-        if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens)) return false;
+        if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens,gathered)) return false;
         q36_q4_gpu_row(g,0); g->batch=true;
         if (!q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
             !(attention ? q36_q4_gpu_attention_batch(g,m,l,il,pos,crop,logits) :

@@ -72,14 +72,13 @@ static bool q36_q4_gpu_rows(q36_q4_gpu *g, uint32_t n) {
     q36_gpu_tensor *base[Q4_NBUF]={0}, *row[Q36_GPU_QWEN4_BATCH_MAX][Q4_NBUF]={0};
     /* Short 35B projections occupy the tail of a 64 KiB row. QKV dies
      * before the block output, convolution before the expert temporaries,
-     * and normalized residuals before the PLE/FFN products. PLE can gather
-     * into the idle gate panel. Keep injection in the residual row while
-     * expert panels reuse the normalized row. */
+     * and normalized residuals before the PLE/FFN products. Keep injection
+     * and the PLE input in the residual row while experts use the gate panel. */
     static const struct { unsigned owner, offset; } sub[Q4_NBUF]={
         [Q4_O]    ={Q4_R,32768},  [Q4_BETA]={Q4_R,49152}, [Q4_GB]={Q4_R,49408},
         [Q4_LO]   ={Q4_XN,32768}, [Q4_INJ] ={Q4_R,50176}, [Q4_Z] ={Q4_XN,36864},
         [Q4_X]    ={Q4_GATE,32768},[Q4_K]  ={Q4_GATE,40960},
-        [Q4_QKV]  ={Q4_BLOCK,0},  [Q4_ALPHA]={Q4_GATE,0},
+        [Q4_QKV]  ={Q4_BLOCK,0},  [Q4_ALPHA]={Q4_R,57344},
         [Q4_TMP2] ={Q4_CONV,0},   [Q4_TMP3]={Q4_XN,0},
         [Q4_SEL]  ={Q4_CONV,32768}, [Q4_TMP]={Q4_Q,16384},
     };
@@ -323,11 +322,18 @@ static bool q36_q4_gpu_gather(q36_q4_gpu *g, const q36_model *m, q36_q4_state *s
     return true;
 }
 
+/* The combined beta/alpha projection leaves the PLE input free in layer zero.
+ * Gather before recording that layer so reading the disk rows needs no GPU wait. */
+static bool q36_q4_gpu_ple_ahead(const q36_engine *e, uint32_t first, uint32_t last) {
+    return first<=1 && last>=1 && e->variant==Q36_VARIANT_QWEN4_35B && !e->ssd_streaming &&
+        (first==1 || e->weights.layer[0].ssm_beta->parent);
+}
+
 static bool q36_q4_gpu_ple(q36_q4_gpu *g, const q36_model *m, const q36_layer_weights *l,
-                          q36_q4_state *st, int token) {
+                          q36_q4_state *st, int token, bool gathered) {
     const uint32_t E = Q36_N_EMBD;
     unsigned input=g->cache.typed ? Q4_ALPHA : Q4_X;
-    if (!q36_q4_gpu_gather(g,m,st,&token,1,input) ||
+    if ((!gathered && !q36_q4_gpu_gather(g,m,st,&token,1,input)) ||
         !Q4_MM(l->ple_key,Q4_TMP,input) || !Q4_MM(l->ple_value,Q4_BLOCK,input) ||
         !q36_q4_gpu_norm(g,m,l->ple_norm_key,g->v[Q4_TMP2],g->v[Q4_TMP],E,4,false) ||
         !q36_q4_gpu_norm(g,m,l->ple_norm_query,g->v[Q4_TMP3],g->v[Q4_R],E,4,false) ||
@@ -919,12 +925,14 @@ static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bo
     const uint32_t E = Q36_N_EMBD;
     if (!g || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
     g->input_q8 = false;
+    bool gathered=q36_q4_gpu_ple_ahead(s->engine,first,last);
+    if (gathered && !q36_q4_gpu_gather(g,m,st,&token,1,Q4_ALPHA)) return false;
     if (input) {
         if (!q36_gpu_tensor_write(g->v[Q4_R],0,input,4u*E*sizeof(float))) return false;
     } else if (!q36_q4_gpu_embed(g,m,w->token_embd,&token,1)) return false;
     for (uint32_t il = first; il <= last; il++) {
         const q36_layer_weights *l = w->layer + il;
-        if ((il == 1 && !q36_q4_gpu_ple(g,m,l,st,token)) ||
+        if ((il == 1 && !q36_q4_gpu_ple(g,m,l,st,token,gathered)) ||
             !q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
             !(q36_layer_is_full_attention(il) ? q36_q4_gpu_attention(g,m,l,il,pos,false) : q36_q4_gpu_linear(g,m,l,il)) ||
             !Q4_OP(4,E,(4*E+255)/256,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) ||

@@ -1434,11 +1434,12 @@ void main() {
         uint desc=base+2+9*tile, step=p.k!=0 ? 8 : 1, stride=p.k!=0 ? 74 : 9;
         uint block=g/step, groups=p.n/(32*step), pair=l/32, j=l%8, k=(l/8)%4;
         uint at=(tile*groups+block)*(8+128*step+(p.k==2 ? 64 : 0));
+        uint input_stride=p.v==16384u ? p.v : groups*stride;
         ivec2 val;
         for (uint side=0;side<2;side++) {
             uint id=p.j==0 ? min(8*tile+2*pair+side,p.u-1) : floatBitsToUint(c[desc+2*pair+side]);
             if (id==~0u) id=floatBitsToUint(c[desc]);
-            uint src=((p.j==1 ? id/8 : id)*groups+block)*stride;
+            uint src=(p.j==1 ? id/8 : id)*input_stride+block*stride;
             int word=floatBitsToInt(b[src+(p.k!=0 ? 2 : 1)+8*(g%step)+j]);
             val[side]=bitfieldExtract(word,int(8*k),8);
             if (p.k==2 && l%32==0) {
