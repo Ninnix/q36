@@ -1707,22 +1707,8 @@ void k_verify_pair() {
         [[unroll]] for (uint g=0;g<8;g++) {
             uvec2 code=uvec2(k_codes(base,row,off,g,lane),k_codes(ob,other,oo,g,lane));
             uint act=x[xb+2+8*g+lane], act1=x[next+2+8*g+lane];
-            ivec4 d;
-#ifdef INK_IQ_TILE_I16
-            if (TYPE!=14) {
-                i16vec4 narrow=i16vec4(0);
-                [[unroll]] for (uint k=0;k<4;k++) {
-                    i16vec2 wq=i16vec2((code>>(8*k))&255u);
-                    narrow+=wq.xyxy*i16vec4(ivec2(bitfieldExtract(int(act),int(8*k),8)),
-                                           ivec2(bitfieldExtract(int(act1),int(8*k),8)));
-                }
-                d=ivec4(narrow);
-            } else
-#endif
-            {
-                d=ivec4(dot4(int(code.x),act),dot4(int(code.y),act),
-                        dot4(int(code.x),act1),dot4(int(code.y),act1));
-            }
+            ivec4 d=ivec4(dot4(int(code.x),act),dot4(int(code.y),act),
+                          dot4(int(code.x),act1),dot4(int(code.y),act1));
             ivec2 f=k_factors(base,row,off,g,lane),h=k_factors(ob,other,oo,g,lane);
             dot+=ivec2(f.x,h.x).xyxy*d;
             if ((TYPE==12 && lane==g/2) || (TYPE==13 && lane==0)) {
@@ -1760,43 +1746,67 @@ void k_verify_pair() {
 }
 
 #ifdef INK_IQ_TILE_I16
-void q5_pair() {
-    uint id=gl_LocalInvocationID.x,lane=id%8;
-    uint row=16*gl_WorkGroupID.x+id/8, other=row+8;
-    wbase=0;
-    vec2 acc=vec2(0),minimum=vec2(0);
-    for (uint b=0;b<WIDTH/256;b++) {
-        uint xb=b*74,base=k_base(row,b),ob=k_base(other,b);
-        uint off=row*p.stride+b*k_bytes,oo=other*p.stride+b*k_bytes;
-        ivec2 dot=ivec2(0),minsum=ivec2(0);
-        [[unroll]] for (uint g=0;g<8;g++) {
-            uvec2 code=uvec2(k_codes(base,row,off,g,lane),k_codes(ob,other,oo,g,lane));
-            int act=int(x[xb+2+8*g+lane]);
-            i16vec2 d=i16vec2(0);
-            [[unroll]] for (uint k=0;k<4;k++)
-                d+=i16vec2((code>>(8*k))&255u)*int16_t(bitfieldExtract(act,int(8*k),8));
-            ivec2 f=k_factors(base,row,off,g,lane),h=k_factors(ob,other,oo,g,lane);
-            dot+=ivec2(f.x,h.x)*ivec2(d);
-            if (lane==0) {
-                int bs=int(x[xb+66+g]);
-                minsum+=ivec2(f.y,h.y)*(bitfieldExtract(bs,0,16)+(bs>>16));
-            }
-        }
-        float xd=uintBitsToFloat(x[xb]);
-        vec2 a=unpackHalf2x16(k_word(base,row,off,0)),c=unpackHalf2x16(k_word(ob,other,oo,0));
-        acc=ink_fma(vec4(vec2(a.x,c.x)*xd,0,0),vec4(vec2(dot),0,0),vec4(acc,0,0)).xy;
-        minimum=ink_fma(vec4(-vec2(a.y,c.y)*xd,0,0),vec4(vec2(minsum),0,0),vec4(minimum,0,0)).xy;
-    }
-    precise vec2 v=acc+subgroupShuffleXor(acc,4);
-    v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-    precise vec2 m=minimum+subgroupShuffleXor(minimum,2);
-    m+=subgroupShuffleXor(m,1); v+=m;
-    if (lane==0) { y[row]=v.x; y[other]=v.y; }
-}
 uvec2 pair_k_word(uint base,uint row,uint j) { return wp[base/2+4*(j/4)+(row%8)/2]; }
+
+// Load neighboring weight rows together and reuse them for both verifier inputs.
+void q4_q5_pair() {
+    const bool verify=KEY>=4*64*8192;
+    uint id=gl_LocalInvocationID.x,lane=id%8;
+    uint row=16*gl_WorkGroupID.x+2*(id/8);
+    wbase=0;
+    vec4 acc=vec4(0),minimum=vec4(0);
+    for (uint b=0;b<WIDTH/256;b++) {
+        uint xb=b*74, next=xb+(WIDTH/256)*74;
+        uint base=k_base(row,b);
+        uvec2 lo=pair_k_word(base,row,4),hi=pair_k_word(base,row,8),top=pair_k_word(base,row,12);
+        uvec2 scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
+        uvec2 mins[2]={hi&0x3f3f3f3fu,((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u)};
+        uvec2 high=TYPE==13 ? pair_k_word(base,row,16+4*lane) : uvec2(0);
+        ivec4 dot=ivec4(0),minsum=ivec4(0);
+        [[unroll]] for (uint g=0;g<8;g++) {
+            uvec2 low=pair_k_word(base,row,(TYPE==13 ? 48 : 16)+(g/2)*32+4*lane)>>(4*(g%2));
+            uvec2 code=(low&0x0f0f0f0fu)|(((high>>g)&0x01010101u)<<4);
+            uint a=x[xb+2+8*g+lane], c=verify ? x[next+2+8*g+lane] : 0;
+            uint shift=8*(g%4);
+            ivec2 f=ivec2((scales[g/4]>>shift)&63u);
+            ivec4 products=ivec4(dot4(int(code.x),a),dot4(int(code.y),a),
+                                  dot4(int(code.x),c),dot4(int(code.y),c));
+            dot+=f.xyxy*products;
+        }
+        if (TYPE==12 && lane<4) {
+            uvec2 m=mins[lane/2]>>(16*(lane%2));
+            [[unroll]] for (uint i=0;i<2;i++) {
+                int a=int(x[xb+66+2*lane+i]), c=int(x[next+66+2*lane+i]);
+                minsum+=ivec2((m>>(8*i))&63u).xyxy*
+                    ivec4(ivec2(bitfieldExtract(a,0,16)+(a>>16)),
+                          ivec2(bitfieldExtract(c,0,16)+(c>>16)));
+            }
+        } else if (TYPE==13 && lane==0) [[unroll]] for (uint g=0;g<8;g++) {
+            int a=int(x[xb+66+g]), c=verify ? int(x[next+66+g]) : 0;
+            ivec2 m=ivec2((mins[g/4]>>(8*(g%4)))&63u);
+            minsum+=m.xyxy*ivec4(ivec2(bitfieldExtract(a,0,16)+(a>>16)),
+                                ivec2(bitfieldExtract(c,0,16)+(c>>16)));
+        }
+        vec4 xd=vec4(vec2(uintBitsToFloat(x[xb])),
+                     vec2(verify ? uintBitsToFloat(x[next]) : 0.0));
+        uvec2 ds=pair_k_word(base,row,0);
+        vec2 a=unpackHalf2x16(ds.x),c=unpackHalf2x16(ds.y);
+        acc=ink_fma(vec2(a.x,c.x).xyxy*xd,vec4(dot),acc);
+        minimum=ink_fma(-vec2(a.y,c.y).xyxy*xd,vec4(minsum),minimum);
+    }
+    precise vec4 v=acc+subgroupShuffleXor(acc,4);
+    v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+    precise vec4 m=minimum+subgroupShuffleXor(minimum,2);
+    m+=subgroupShuffleXor(m,1); v+=m;
+    if (lane==0) {
+        y[row]=v.x; y[row+1]=v.y;
+        if (verify) { y[p.route+row]=v.z; y[p.route+row+1]=v.w; }
+    }
+}
+
 void main() {
+    if (TYPE==13 || (TYPE==12 && KEY>=4*64*8192)) { q4_q5_pair(); return; }
     if (KEY>=4*64*8192) { k_verify_pair(); return; }
-    if (TYPE==13) { q5_pair(); return; }
     uint id=gl_LocalInvocationID.x, lane=id%8, row=16*gl_WorkGroupID.x+2*(id/8);
     wbase=0;
     vec2 acc=vec2(0), minimum=vec2(0);

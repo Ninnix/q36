@@ -274,7 +274,7 @@ artifact_identity() {
             ;;
         "$QWEN4_FILE")
             expected_bytes=11876524128
-            expected_sha=514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295
+            expected_sha=a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b
             ;;
         "$QWEN4_EXTRA_FILE")
             expected_bytes=11520258240
