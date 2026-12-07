@@ -4,6 +4,9 @@
 #ifdef INK_EXPERT_PAIRS
 #extension GL_KHR_shader_subgroup_ballot : require
 #endif
+#ifdef Q36_QWEN4_ROUTED_PAIR
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 #ifdef INK_HALF_WEIGHT
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #endif
@@ -1931,14 +1934,88 @@ void main() {
     if (lane==0) { y[row0]=v.x; y[row0+1]=v.y; }
 }
 #endif
+#elif defined(Q36_QWEN4_ROUTED_PAIR)
+uint input_row(uint token,uint rank) {
+    return token*16384+(p.route==6 ? rank*(WIDTH/256)*74 : 0);
+}
+uint output_row(uint token,uint rank) {
+    return token*(p.route==6 ? 32768 : 16384)+rank*p.rows;
+}
+
+// Reuse the decoded weights when both tokens select the expert. Each
+// accumulator keeps the same block and lane order as the single-row path.
+void shared_expert(uint row,uint lane,uint src,uint dst,uint other_dst) {
+    vec2 acc=vec2(0), mins=vec2(0);
+    for (uint b=0;b<WIDTH/256;b++) {
+        uint off=row*p.stride+b*k_bytes, base=k_base(row,b);
+        uint a=xbase+b*74, c=src+b*74;
+        ivec2 dot=ivec2(0), minsum=ivec2(0);
+        [[unroll]] for (uint g=0;g<8;g++) {
+            ivec2 f=k_factors(base,row,off,g,lane);
+            int code=int(k_codes(base,row,off,g,lane));
+            dot+=f.x*ivec2(dot4(code,x[a+2+8*g+lane]),dot4(code,x[c+2+8*g+lane]));
+            if ((TYPE==12 && lane==g/2) || (TYPE==13 && lane==0)) {
+                ivec2 v=ivec2(x[a+66+g],x[c+66+g]);
+                minsum+=f.y*(ivec2(bitfieldExtract(v.x,0,16),bitfieldExtract(v.y,0,16))+(v>>16));
+            }
+        }
+        vec2 xd=vec2(uintBitsToFloat(x[a]),uintBitsToFloat(x[c]));
+        if (TYPE==14) {
+            ivec2 v=ivec2(x[a+66+lane],x[c+66+lane]);
+            dot-=32*(q6_scale(base,row,off,2*lane)*ivec2(bitfieldExtract(v.x,0,16),bitfieldExtract(v.y,0,16))+
+                     q6_scale(base,row,off,2*lane+1)*(v>>16));
+        }
+        vec2 scale=unpackHalf2x16(k_half(base,row,off,TYPE==14 ? 208 : 0)).x*xd;
+        acc=ink_fma(scale.xyxy,vec2(dot).xyxy,acc.xyxy).xy;
+        if (k_min) {
+            scale=-unpackHalf2x16(k_half(base,row,off,2)).x*xd;
+            mins=ink_fma(scale.xyxy,vec2(minsum).xyxy,mins.xyxy).xy;
+        }
+    }
+    precise vec2 v=acc+subgroupShuffleXor(acc,4);
+    v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+    if (k_min) {
+        precise vec2 m=mins+subgroupShuffleXor(mins,2);
+        m+=subgroupShuffleXor(m,1); v+=m;
+    }
+    if (lane==0) { y[dst+row]=v.x; y[other_dst+row]=v.y; }
+}
+
+void main() {
+    uint id=gl_LocalInvocationID.x, lane=id%8, row=8*gl_WorkGroupID.x+id/8;
+    uint token=gl_WorkGroupID.z, rank=gl_WorkGroupID.y;
+    uint expert=ids[16384*token+rank], i=gl_SubgroupInvocationID;
+    int partner=findLSB(subgroupBallot(i<8 && ids[16384*(1-token)+i]==expert).x);
+    if (token==1 && partner>=0) return;
+    wbase=expert*p.rows*p.stride;
+    xbase=input_row(token,rank);
+    uint dst=output_row(token,rank);
+    if (partner>=0) {
+        shared_expert(row,lane,input_row(1,uint(partner)),dst,output_row(1,uint(partner)));
+        return;
+    }
+    float minimum;
+    precise float v=k_row(row,lane,minimum);
+    v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+    if (k_min) {
+        precise float m=minimum+subgroupShuffleXor(minimum,2);
+        m+=subgroupShuffleXor(m,1); v+=m;
+    }
+    if (lane==0) y[dst+row]=v;
+}
 #else
 void main() {
     uint lane=gl_LocalInvocationID.x, j=lane%8, row=8*gl_WorkGroupID.x+lane/8;
     uint token=gl_WorkGroupID.z, rank=gl_WorkGroupID.y, ranks=p.route==0 ? 1 : 8;
-    uint input_row=token*(p.route==2 ? 8 : 1)+(p.route==2 ? rank : 0);
+    // Qwen4's routed projections share the 64 KiB activation and route
+    // rows. The down projection writes into the 128 KiB residual scratch.
+    bool strided=(p.route&4u)!=0, down=(p.route&3u)==2;
+    uint input_row=token*(down ? 8 : 1)+(down ? rank : 0);
+    uint out_base=strided ? token*(down ? 32768u : 16384u)+rank*p.rows : (token*ranks+rank)*p.rows;
     bool q8=TYPE==8 || TYPE==20 || TYPE==40 || TYPE==42;
     xbase=input_row*(q8 ? (WIDTH/32)*9 : (TYPE==0 || TYPE==30) ? WIDTH : (WIDTH/256)*74);
-    wbase=p.route==0 ? 0 : ids[token*16+rank]*p.rows*p.stride;
+    if (strided) xbase=token*16384u+(down ? rank*(WIDTH/256)*74 : 0);
+    wbase=p.route==0 ? 0 : ids[token*(strided ? 16384u : 16u)+rank]*p.rows*p.stride;
     if ((TYPE==0 || TYPE==30) && WIDTH>=1024 &&
         (p.rows<=128 || (TYPE==30 && WIDTH==2304 && p.rows==384))) {
         uint row=gl_WorkGroupID.x*2+lane/32, j=lane%32;
@@ -2036,7 +2113,7 @@ void main() {
     sum+=subgroupShuffleXor(sum,TYPE==0 ? 1 : 2); sum+=subgroupShuffleXor(sum,TYPE==0 ? 2 : 1);
     if (TYPE==12 || TYPE==13) { precise float m=minimum+subgroupShuffleXor(minimum,2); m+=subgroupShuffleXor(m,1); sum+=m; }
     if (TYPE==19) sum+=0.125*minimum;
-    if (j==0 && row<p.rows) y[(token*ranks+rank)*p.rows+row]=TYPE==18 ? sum*0.25 : sum;
+    if (j==0 && row<p.rows) y[out_base+row]=TYPE==18 ? sum*0.25 : sum;
 #else
     sums[lane]=sum; mins[lane]=minimum; barrier();
     if (j<4) sums[lane]+=sums[lane+4];
@@ -2047,7 +2124,7 @@ void main() {
         if (TYPE==18) result*=0.25;
         if (TYPE==19) result+=0.125*mins[lane];
         if (TYPE==12 || TYPE==13) result+=(mins[lane]+mins[lane+2])+(mins[lane+1]+mins[lane+3]);
-        y[(token*ranks+rank)*p.rows+row]=result;
+        y[out_base+row]=result;
     }
 #endif
 }

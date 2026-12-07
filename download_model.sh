@@ -17,6 +17,8 @@ DENSE_Q6_FILE="Qwen3.8-27B-UD-Q6_K.gguf"
 DENSE_SMALL_FILE="Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf"
 QWEN4_FILE="Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
 QWEN4_EXTRA_FILE="Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"
+QWEN4_Q4_FILE="Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+QWEN4_Q4_EXTRA_FILE="Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
 FLASH_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf"
 FLASH_NGRAM_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00002-of-00002.gguf"
 INKLING_FILE="Inkling-2-Mini-UD-IQ3_XXS.gguf"
@@ -47,6 +49,7 @@ Usage:
   ./download_model.sh 27b-gsq [--token TOKEN]
   ./download_model.sh 27b-q6 [--token TOKEN]
   ./download_model.sh qwen4-35b [--token TOKEN]
+  ./download_model.sh qwen4-35b-q4 [--token TOKEN]
   ./download_model.sh qwen4-vision [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
@@ -84,6 +87,11 @@ Targets:
   qwen4-35b
        Qwen4-35B-A3B UD-IQ2_XXS from $QWEN4_REPO.
        Downloads both shards (23.4 GB). Pass the first shard with -m.
+
+  qwen4-35b-q4
+       Qwen4-35B-A3B UD-Q4_K_M from $QWEN4_REPO.
+       Downloads both shards (35.2 GB) for CPU, Vulkan SSD streaming,
+       or a distributed coordinator. Pass the first shard with -m.
 
   qwen4-vision
        Qwen4-35B-A3B F16 vision projector from $QWEN4_REPO.
@@ -183,6 +191,12 @@ case "$MODEL" in
         MODEL_FILE=$QWEN4_FILE
         MODEL_EXTRA_FILE=$QWEN4_EXTRA_FILE
         ;;
+    qwen4-35b-q4)
+        MODEL_REPO=$QWEN4_REPO
+        MODEL_PREFIX=UD-Q4_K_M/
+        MODEL_FILE=$QWEN4_Q4_FILE
+        MODEL_EXTRA_FILE=$QWEN4_Q4_EXTRA_FILE
+        ;;
     qwen4-vision)
         MODEL_REPO=$QWEN4_REPO
         MODEL_REMOTE=$VISION_REMOTE
@@ -276,7 +290,11 @@ artifact_identity() {
             expected_bytes=11876524128
             expected_sha=a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b
             ;;
-        "$QWEN4_EXTRA_FILE")
+        "$QWEN4_Q4_FILE")
+            expected_bytes=23664328800
+            expected_sha=d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433
+            ;;
+        "$QWEN4_EXTRA_FILE"|"$QWEN4_Q4_EXTRA_FILE")
             expected_bytes=11520258240
             expected_sha=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
             ;;

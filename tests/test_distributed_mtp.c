@@ -39,6 +39,7 @@ int main(int argc, char **argv) {
         .session_count=2, .prefill_chunk=32, .mtp_draft_tokens=4, .mtp_margin=0,
         .cache_type_k=Q36_KV_CACHE_Q8_0, .cache_type_v=Q36_KV_CACHE_Q4_0};
     int fill = 0;
+    bool qwen4 = false;
     for (int i = 1; i < argc; i++) {
         int rc = q36_dist_parse_cli_arg(argv[i], &i, argc, argv, &opt.distributed, error, sizeof(error));
         if (rc < 0) check(1);
@@ -48,10 +49,16 @@ int main(int argc, char **argv) {
             opt.prefill_chunk = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefill-tokens") && i+1 < argc)
             fill = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--qwen4"))
+            qwen4 = true;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     assert(opt.model_path && opt.distributed.role == Q36_DISTRIBUTED_COORDINATOR);
     assert(fill >= 0 && fill < opt.context_size);
+    if (qwen4) {
+        opt.mtp_draft_tokens = 2;
+        opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_F16;
+    }
     opt.mtp_path = opt.model_path;
     q36_engine *e = NULL;
     q36_session *spec = NULL, *plain = NULL;
@@ -98,7 +105,7 @@ int main(int argc, char **argv) {
     int draft[4] = {top(spec, eos), 0, 0, 0};
     check(q36_session_eval(plain, draft[0], error, sizeof(error)));
     draft[1] = (top(plain, eos) + 1) % q36_qwen35_n_vocab();
-    int n = q36_session_verify_pipeline(spec, draft, 4, -1, eos, error, sizeof(error));
+    int n = q36_session_verify_pipeline(spec, draft, opt.mtp_draft_tokens, -1, eos, error, sizeof(error));
     if (n < 1) check(1);
     assert(n == 1); same(spec, plain);
     q36_session_snapshot snapshot = {0};

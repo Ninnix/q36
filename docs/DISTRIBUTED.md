@@ -83,9 +83,9 @@ fit. The two stages may use different residency modes.
 ## Distributed MTP
 
 For models with an implemented MTP head, add `--mtp` to the coordinator
-command. Leave it off on the worker. Both stages must use resident Vulkan.
-The coordinator owns the head and shares the target embeddings and output
-weights with it.
+command. Both stages must use resident Vulkan. By default, the coordinator
+owns the head and shares the target embeddings and output weights with it.
+Qwen4 also supports running the head on the worker, as shown below.
 
 Draft verification can overlap work on the two boards. Accepted tokens are
 committed on both stages; rejected tails restore recurrent state. Speed
@@ -105,6 +105,50 @@ coordinator reads n-grams from SSD. Flash Next has no implemented MTP head.
 
 See the [recorded pipeline measurements](../speed-bench/qwen38-flash-next/README.md#resident-distributed-pipeline)
 for context sweeps and memory use.
+
+## Qwen4-35B-A3B UD-Q4_K_M
+
+Run `./download_model.sh qwen4-35b-q4` on the coordinator. Keep both
+shards together there and place only shard 1 in the worker's `gguf/`
+directory. Both stages open shard 1. The coordinator computes PLE at
+`blk.1` and reads its n-gram table from shard 2.
+
+On two BC-250s, use `0:20` on the coordinator and `21:output` on the worker.
+The stages have about 11.23 GiB and 10.25 GiB of resident target weights
+respectively, before runtime buffers. Each stage keeps five attention layers'
+KV caches. The example uses Q8_0 K and Q4_0 V with a 128K context limit.
+Run these commands from the repository root on each machine.
+
+```sh
+model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+
+# Worker
+./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role worker --layers 21:output \
+  --coordinator 192.168.1.10 9911 --ctx 131072
+
+# Coordinator
+./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role coordinator --layers 0:20 \
+  --listen 192.168.1.10 9911 --ctx 131072
+```
+
+For a single board, keep both shards locally and use `--cpu` or
+`--vulkan --ssd-streaming`.
+
+For distributed MTP, add `--mtp-worker` to both commands above and
+`--mtp --mtp-draft 2` to the coordinator command. The worker loads the
+embedded predictor from shard 1 and returns one draft activation row. The
+coordinator reuses the target output weights to score the full vocabulary
+when drafting and when verifying the seed and proposal.
+During prefill the worker builds the predictor cache and returns only the
+final normalized row. On the `0:22` / `23:output` split with a 4K context,
+worker placement reduced the coordinator's extra peak Vulkan memory from
+624 MiB to 40 MiB. The predictor weighs 566 MiB, of which 528 MiB are its
+three routed-expert banks. The remaining coordinator allocations support
+target verification and rollback.
+
+To place the head on the coordinator, pass `--mtp --mtp-draft 2` to the
+coordinator and omit `--mtp-worker` on both boards. This keeps the original
+weight placement and sends the wider residuals back for the predictor.
 
 ## Qwen3.8-27B Q6_K
 

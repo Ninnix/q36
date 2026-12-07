@@ -103,7 +103,7 @@ typedef struct {
     const char *coordinator_host;
     int coordinator_port;
     uint32_t prefill_chunk, prefill_window;
-    bool debug;
+    bool debug, mtp_worker;
 } q36_distributed_options;
 
 typedef struct {

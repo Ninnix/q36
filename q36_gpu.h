@@ -35,6 +35,7 @@ q36_gpu_tensor *q36_gpu_cached_tensor(const void *model_map, uint64_t model_size
 /* Resident Flash Next experts, using the existing query/gate scratch buffers. */
 int q36_gpu_qwen4_shared_q8(q36_gpu_tensor *out, q36_gpu_tensor *in, q36_gpu_tensor *packed,
     const void *map, uint64_t size, uint64_t gate, uint64_t up, uint32_t tokens);
+bool q36_gpu_qwen4_experts_supported(uint32_t gate, uint32_t up, uint32_t down, uint32_t width);
 int q36_gpu_qwen4_experts(q36_gpu_tensor *const tensors[7], const void *model_map,
     uint64_t model_size, const uint64_t offsets[3], const uint64_t bytes[3],
     const uint32_t types[3], uint32_t tokens, uint32_t width);

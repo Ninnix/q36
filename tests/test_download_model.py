@@ -19,6 +19,7 @@ TARGETS = {
     '27b-gsq': ['DENSE_SMALL_FILE'],
     '27b-q6': ['DENSE_Q6_FILE'],
     'qwen4-35b': ['QWEN4_FILE', 'QWEN4_EXTRA_FILE'],
+    'qwen4-35b-q4': ['QWEN4_Q4_FILE', 'QWEN4_Q4_EXTRA_FILE'],
     'qwen4-vision': ['QWEN4_VISION_FILE'],
     'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
@@ -94,7 +95,8 @@ with out.open('ab') as dst:
         result = self.run_model('--help')
         self.assertEqual(result.returncode, 0, result.stderr)
         targets = (
-            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-vision', 'flash-next', 'inkling-2-mini',
+            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-35b-q4',
+            'qwen4-vision', 'flash-next', 'inkling-2-mini',
             'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
             'qwen36-vision', 'qwen38-vision',
         )
@@ -129,8 +131,9 @@ with out.open('ab') as dst:
                                      '/resolve/main/Inkling-2-Mini-DSpark-333M.gguf')
                 else:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
-                    if target == 'qwen4-35b':
-                        base = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/'
+                    if target in ('qwen4-35b', 'qwen4-35b-q4'):
+                        folder = 'UD-IQ2_XXS' if target == 'qwen4-35b' else 'UD-Q4_K_M'
+                        base = f'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/{folder}/'
                         self.assertEqual(self.log.read_text().splitlines()[-2:],
                                          [base + FILES[key] for key in keys])
                     elif keys[0] == 'DENSE_SMALL_FILE':

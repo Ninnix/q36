@@ -16,11 +16,7 @@ enum {
     DS_JOINT_WEIGHT, DS_JOINT_BIAS, DS_MASK, DS_EMBED_NORM, DS_OUTPUT_NORM, DS_SHARED_WEIGHTS
 };
 
-enum { DS_VOCAB_CANDIDATES=61440, DS_VOCAB_RECENT=4096, DS_VOCAB_MAP_OFFSET=DS_VOCAB_CANDIDATES+DS_VOCAB_RECENT };
 typedef struct ink_dspark_weights {
-    uint8_t vocab_mask[(INK_VOCAB+7)/8];
-    unsigned vocab_count;
-
     const q36_tensor *layer[3][DS_LAYER_WEIGHTS], *shared[DS_SHARED_WEIGHTS];
 } ink_dspark_weights;
 
@@ -41,38 +37,6 @@ static bool ink_dspark_weights_bind(q36_model *m,int layer,const ink_dspark_spec
         out[i]=t;
     }
     return true;
-}
-
-typedef struct { float bias; uint32_t id; } ink_dspark_vocab_row;
-
-static int ink_dspark_compare_bias(const void *a,const void *b) {
-    const ink_dspark_vocab_row *x=a,*y=b;
-    if (x->bias>y->bias) return -1;
-    if (x->bias<y->bias) return 1;
-    return (x->id>y->id)-(x->id<y->id);
-}
-
-/* The Markov bias supplies a model-derived vocabulary prior. The live prefix
- * fills in names, literals and other tokens specific to the request. */
-static void ink_dspark_vocab_prepare(q36_engine *e) {
-    ink_dspark_weights *w=e->dspark;
-    if (e->mtp_margin>0) return;
-    const float *bias=(const float *)(e->mtp_model.map+w->shared[DS_MARKOV_BIAS]->abs_offset);
-    ink_dspark_vocab_row *rows=xmalloc(INK_VOCAB*sizeof(*rows));
-    for (unsigned i=0;i<INK_VOCAB;i++)
-        rows[i]=(ink_dspark_vocab_row){e->vocab.token[i].len<=1 ? INFINITY :
-                                                     isfinite(bias[i]) ? bias[i] : -INFINITY,i};
-    for (int i=0;i<e->vocab.n_special;i++) {
-        unsigned id=e->vocab.special[i].id;
-        if (id<INK_VOCAB) rows[id].bias=INFINITY;
-    }
-    qsort(rows,INK_VOCAB,sizeof(*rows),ink_dspark_compare_bias);
-    for (unsigned i=0;i<DS_VOCAB_CANDIDATES;i++) {
-        unsigned id=rows[i].id;
-        w->vocab_mask[id/8]|=1u<<(id%8);
-    }
-    w->vocab_count=DS_VOCAB_CANDIDATES;
-    free(rows);
 }
 
 static bool ink_dspark_bind(q36_engine *e,const char *path) {
@@ -127,7 +91,6 @@ static bool ink_dspark_bind(q36_engine *e,const char *path) {
     for (int i=0;i<3;i++)
         if (!ink_dspark_weights_bind(m,i,layer,e->dspark->layer[i],DS_LAYER_WEIGHTS)) return false;
     if (!ink_dspark_weights_bind(m,-1,shared,e->dspark->shared,DS_SHARED_WEIGHTS)) return false;
-    ink_dspark_vocab_prepare(e);
     return true;
 }
 
@@ -163,8 +126,6 @@ typedef struct ink_dspark {
     unsigned panel_rows, cap, max_rows;
     unsigned pending, pending_pos, pause, pause_tokens, depth, lookup_skip;
     bool retry;
-    q36_gpu_tensor *vocab_ids,*bias_scores;
-    unsigned vocab_rows;
     int top[8][2];
 } ink_dspark;
 
@@ -178,8 +139,6 @@ static void ink_dspark_free(ink_dspark *d) {
         fprintf(stderr,"q36: DSpark single-token steps low_confidence=%" PRIu64 " paused=%" PRIu64 "\n",
                 d->low_confidence_tokens,d->paused_tokens);
     q36_gpu_tensor_free(d->mark);
-    q36_gpu_tensor_free(d->vocab_ids);
-    q36_gpu_tensor_free(d->bias_scores);
     for (unsigned i=0;i<DS_BUFFERS;i++) q36_gpu_tensor_free(d->buf[i]);
     for (unsigned i=0;i<3;i++) q36_gpu_tensor_free(d->kv[i]);
     q36_gpu_tensor_free(d->taps); q36_gpu_tensor_free(d->mixed);
@@ -207,20 +166,8 @@ static ink_dspark *ink_dspark_create(q36_engine *e,unsigned context) {
         if (end!=pause && !*end && n>=0 && n<=INK_DSPARK_MAX_PAUSE) d->pause_tokens=(unsigned)n;
     }
     d->max_rows=context+8;
-    for (unsigned i=0;i<DS_BUFFERS;i++) {
-        unsigned n=i==DS_BIAS && e->dspark->vocab_count ? 2*DS_VOCAB_MAP_OFFSET : words[i];
-        if (!(d->buf[i]=ink_dspark_alloc(n))) goto fail;
-    }
-    if (e->dspark->vocab_count) {
-        uint64_t bytes=4ull*DS_VOCAB_MAP_OFFSET;
-        d->bias_scores=q36_gpu_tensor_view(d->buf[DS_BIAS],0,bytes);
-        d->vocab_ids=q36_gpu_tensor_view(d->buf[DS_BIAS],bytes,bytes);
-        if (!d->bias_scores || !d->vocab_ids) goto fail;
-        uint32_t *ids=q36_gpu_tensor_contents(d->vocab_ids);
-        if (!ids) goto fail;
-        for (unsigned id=0,n=0;id<INK_VOCAB;id++)
-            if (e->dspark->vocab_mask[id/8]&(1u<<(id%8))) ids[n++]=id;
-    }
+    for (unsigned i=0;i<DS_BUFFERS;i++)
+        if (!(d->buf[i]=ink_dspark_alloc(words[i]))) goto fail;
     d->mark=q36_gpu_tensor_view(d->buf[DS_JOINT],5120*4,256*4);
     if (!d->mark) goto fail;
     for (int i=0;i<7;i++) {
@@ -236,7 +183,7 @@ fail:
 
 static unsigned ink_dspark_window(const ink_dspark *d,unsigned layer) {
     if (layer!=1) return 1024;
-    return d->vocab_ids && d->max_rows>8192 ? 4096 : d->max_rows;
+    return d->engine->mtp_margin<=0 && d->max_rows>8192 ? 4096 : d->max_rows;
 }
 
 /* Reserve space beyond the window for the draft block's uncommitted rows. */
@@ -363,36 +310,6 @@ static bool ink_dspark_project(q36_session *s,q36_gpu_tensor *in,unsigned nt) {
             q36_gpu_cached_tensor(m->map,m->size,t->abs_offset,t->bytes),t->type,INK_D,INK_PADDED,nt);
 }
 
-static bool ink_dspark_vocab_recent(ink_dspark *d,const q36_tokens *ch,int anchor) {
-    if (!d->vocab_ids) return true;
-    unsigned len=0;
-    uint32_t ids[DS_VOCAB_RECENT];
-    uint8_t visited[sizeof(d->engine->dspark->vocab_mask)];
-    const ink_dspark_weights *w=d->engine->dspark;
-    memcpy(visited,w->vocab_mask,sizeof(visited));
-    int start=ch->len>=DS_VOCAB_RECENT ? ch->len-DS_VOCAB_RECENT+1 : 0;
-    for (int i=ch->len;i>=start;i--) {
-        unsigned id=i==ch->len ? (unsigned)anchor : (unsigned)ch->v[i];
-        if (id>=INK_VOCAB) continue;
-        unsigned bit=1u<<(id%8);
-        if (visited[id/8]&bit) continue;
-        visited[id/8]|=bit;
-        ids[len++]=id;
-    }
-    while (len%4) ids[len++]=UINT32_MAX;
-    d->vocab_rows=w->vocab_count+len;
-    return !len || q36_gpu_tensor_write(d->vocab_ids,4ull*w->vocab_count,ids,4ull*len);
-}
-
-static bool ink_dspark_vocab_project(ink_dspark *d,q36_gpu_tensor *out,q36_gpu_tensor *in,
-         const q36_model *m,const q36_tensor *t,unsigned n) {
-    unsigned width=t->dim[0];
-    return q36_gpu_quantize_q8_k_tensor(d->buf[DS_QUANT],in,width,n) &&
-           q36_gpu_inkling_draft_vocab(out,d->buf[DS_QUANT],
-                   q36_gpu_cached_tensor(m->map,m->size,t->abs_offset,t->bytes),d->vocab_ids,
-                   t->type,width,INK_PADDED,d->vocab_rows,n);
-}
-
 /* The anchor and active mask positions attend as one noncausal draft block. */
 static bool ink_dspark_propose(q36_session *s,int *ids,int *length,int excluded,float threshold,bool probe,float *margins) {
     ink_vk *g=s->runtime;
@@ -402,10 +319,9 @@ static bool ink_dspark_propose(q36_session *s,int *ids,int *length,int excluded,
     const q36_tensor **w=e->dspark->shared;
     unsigned pos=s->checkpoint.len, count=*length;
     /* A second mask can inform the first proposal in the noncausal block. */
-    unsigned width=count+(d->vocab_ids && count==2);
+    unsigned width=count+(e->mtp_margin<=0 && count==2);
     float embedding[INK_D];
     if (!q36_gpu_tensor_write(b[DS_RESULT],0,ids,sizeof(*ids)) ||
-        !ink_dspark_vocab_recent(d,&s->checkpoint,ids[0]) ||
         !ink_dspark_reserve(d,pos+width) ||
         !q36_tensor_row_to_float(&e->model,e->ink->embd,ids[0],embedding,INK_D) ||
         !q36_gpu_tensor_write(b[DS_NOISE],0,embedding,sizeof(embedding)) ||
@@ -439,16 +355,13 @@ static bool ink_dspark_propose(q36_session *s,int *ids,int *length,int excluded,
     }
     if (!ink_dspark_norm(d,b[DS_HIDDEN],b[DS_NOISE],w[DS_OUTPUT_NORM],count)) return false;
     q36_gpu_tensor *pred=q36_gpu_tensor_view(b[DS_HIDDEN],4*INK_D,4ull*(count-1)*INK_D);
-    bool ok=pred && (d->vocab_ids ?
-        ink_dspark_vocab_project(d,b[DS_VOCAB],pred,&e->model,e->ink->output,count-1) :
-        ink_dspark_project(s,pred,count-1));
+    bool ok=pred && ink_dspark_project(s,pred,count-1);
     q36_gpu_tensor_free(pred);
     if (!ok ||
         !q36_gpu_tensor_copy(b[DS_JOINT],4*2816,b[DS_CONTEXT],4ull*((pos-1)%8)*INK_D,4*INK_D)) return false;
 
     const q36_tensor *out=w[DS_MARKOV_OUT];
-    unsigned vocab=d->vocab_ids ? d->vocab_rows : INK_VOCAB;
-    unsigned tiles=(vocab+511)/512;
+    unsigned tiles=(INK_VOCAB+511)/512;
     q36_model *m=&e->mtp_model;
     for (unsigned i=1;i<count;i++) {
         q36_gpu_tensor *row=q36_gpu_tensor_view(b[DS_VOCAB],4ull*(i-1)*INK_PADDED,4ull*INK_VOCAB);
@@ -457,11 +370,10 @@ static bool ink_dspark_propose(q36_session *s,int *ids,int *length,int excluded,
             q36_gpu_tensor_copy(b[DS_JOINT],4*512,b[DS_HIDDEN],4ull*i*INK_D,4*INK_D) &&
             ink_dspark_mm(d,b[DS_Z],w[DS_JOINT_WEIGHT],b[DS_JOINT],1) &&
             q36_gpu_dspark_op(DS_MARKOV_UPDATE,b[DS_JOINT],b[DS_Z],ink_dspark_weight(d,w[DS_JOINT_BIAS]),NULL,0,0,0,0,0,1,4,1,1) &&
-            (d->vocab_ids ? ink_dspark_vocab_project(d,d->bias_scores,d->mark,m,out,1) :
-             q36_gpu_cached_matvec(b[DS_BIAS],d->mark,m->map,m->size,out->abs_offset,out->bytes,0,out->type,
-                                  256,INK_VOCAB,out->bytes/INK_VOCAB,NULL)) &&
+            q36_gpu_cached_matvec(b[DS_BIAS],d->mark,m->map,m->size,out->abs_offset,out->bytes,0,out->type,
+                                  256,INK_VOCAB,out->bytes/INK_VOCAB,NULL) &&
             q36_gpu_dspark_op(DS_SELECT_TILE,b[DS_TOP_TILES],row,b[DS_BIAS],ink_dspark_weight(d,w[DS_MARKOV_BIAS]),
-                              vocab,d->vocab_ids ? DS_VOCAB_MAP_OFFSET : 0,0,0,0,1,tiles,1,1) &&
+                              INK_VOCAB,0,0,0,0,1,tiles,1,1) &&
             q36_gpu_dspark_op(DS_SELECT_FINAL,b[DS_RESULT],b[DS_TOP_TILES],NULL,NULL,tiles,0,i,0,0,1,1,1,1);
         q36_gpu_tensor_free(row);
         if (!ok) return false;

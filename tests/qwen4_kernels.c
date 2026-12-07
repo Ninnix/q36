@@ -940,7 +940,7 @@ static bool gpu_router(void) {
 }
 
 static bool routed_experts(q36_model *m) {
-    q36_engine engine = {0};
+    q36_engine engine = {.variant=g_q36_shape.variant};
     q36_session session = {0};
     session.engine = &engine;
     q36_q4_gpu *g = xcalloc(1,sizeof(*g));
@@ -964,7 +964,7 @@ static bool routed_experts(q36_model *m) {
             char name[128]; snprintf(name,sizeof(name),"blk.%u.%s.weight",layers[j],names[i]);
             *fields[i] = model_find_tensor(m,name);
             const q36_tensor *t = *fields[i];
-            if (t && i<3 && qwen4 && q36_gpu_inkling_tiled(0))
+            if (t && i<3 && q36_vulkan_pack_weight(&engine,t))
                 ok=q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,t->bytes,t->type,t->dim[0]);
             else ok=t && q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,t->bytes,NULL);
         }

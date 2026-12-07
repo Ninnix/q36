@@ -17,6 +17,7 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
 | `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 23.4 GB, two shards | CPU or single-board Vulkan with disk-backed n-grams |
+| `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 35.2 GB, two shards | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
 
 For a first run on the BC-250:

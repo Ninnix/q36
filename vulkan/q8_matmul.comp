@@ -51,6 +51,46 @@ void operand(uint block,uint blocks,uint tile,uint row,uint lane,bool second,out
 }
 
 #ifdef Q36_RAW_Q8
+#ifdef Q36_Q8_VERIFY_PAIR
+void main() {
+    uint lid=gl_LocalInvocationID.x, lane=lid%8, blocks=p.width/32;
+#ifdef Q36_SHARED_PAIR
+    uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/16)+lid/16;
+    bool up_side=(lid&8u)!=0;
+#else
+    uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/8)+lid/8;
+    const bool up_side=false;
+#endif
+    if (row>=p.rows) return;
+    float seed=0, proposal=0;
+    for (uint b=0;b<blocks;b++) {
+        int w;
+        float scale;
+        operand(b,blocks,row/8,row%8,lane,up_side,w,scale);
+        uint a=b*9;
+        float da=scale*unpackHalf2x16(x[a]).x;
+        seed=ink_fma(da,float(dotPacked4x8EXT(w,int(x[a+1+lane]))),seed);
+        if (NT==2) {
+            uint c=(blocks+b)*9;
+            float dc=scale*unpackHalf2x16(x[c]).x;
+            proposal=ink_fma(dc,float(dotPacked4x8EXT(w,int(x[c+1+lane]))),proposal);
+        }
+    }
+    precise vec2 v=vec2(seed,proposal);
+    v+=subgroupShuffleXor(v,4);
+    v+=subgroupShuffleXor(v,2);
+    v+=subgroupShuffleXor(v,1);
+#ifdef Q36_SHARED_PAIR
+    vec2 other=subgroupShuffleXor(v,8);
+    if (lane==0 && !up_side) { y[row]=swiglu(v.x,other.x); y[p.route+row]=swiglu(v.y,other.y); }
+#else
+    if (lane==0) {
+        y[row]=v.x;
+        if (NT==2) y[p.route+row]=v.y;
+    }
+#endif
+}
+#else
 // Share each weight across the prompt tile. Only the eight ordered FMA
 // chains per token are serial. Other lanes prepare the next block panel.
 #ifdef Q36_Q8_DECODE
@@ -177,6 +217,7 @@ void main() {
     if (lid%8==0) y[(first+lid/8)*p.route+row]=v;
 #endif
 }
+#endif
 #else
 void addBlock(uint block,uint blocks,uint tile,uint row,uint lane,inout float acc[NT]) {
     int weight; float scale;

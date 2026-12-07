@@ -49,8 +49,8 @@ The verifier uses up to eight tokens per pass. Draft rejection restores the
 accepted recurrent state without replaying target matrices. The MTP cache
 is populated during prefill and corrected from accepted target hidden states.
 Verification shares quantized weights across rows and keeps token selection
-on the GPU. The draft output head uses a small mask of recent target
-alternatives; target verification always scores the full vocabulary.
+on the GPU. The draft output head and target verifier score the full
+vocabulary.
 
 Resident Vulkan chooses recursive MTP lengths between two and four rows from
 the current draft's confidence. With `--mtp-draft 8`,
@@ -69,8 +69,9 @@ Download `inkling-2-mini` and `inkling-2-mini-dspark` with
 `download_model.sh`. In `q36`, `q36-server`, or `q36-agent`, pass the target
 GGUF with `-m` and the 333 MB draft GGUF with `--mtp FILE`. The three-layer
 head shares Inkling's token embedding and output projection. Each block begins
-with a target token and can propose up to seven more. The target checks the
-proposals and commits their matching prefix.
+with a target token and can propose up to seven more from the full vocabulary.
+The target checks the proposals and commits their matching prefix. Inkling
+DSpark runs on single-board Vulkan.
 
 ## Qwen4 35B A3B on Vulkan
 
@@ -80,15 +81,17 @@ The predictor builds its attention cache from the trunk residuals of the
 committed prefix. The verifier retains the seed's recurrent state when it
 rejects a proposal. Plain runs leave the predictor weights out of GPU memory.
 
+On a [two-stage Vulkan pipeline](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m),
+pass `--mtp --mtp-draft 2` on the coordinator. Add `--mtp-worker` on both
+boards to place the predictor on the worker. The coordinator reuses its
+output weights to score the full vocabulary for drafting and verification.
+It commits the accepted prefix on both boards.
+
 ```sh
 ./q36-bench --vulkan -m q36moe.gguf --mtp --mtp-draft 2 --mtp-margin 0 \
   --prompt-file tests/long_context_story_prompt.txt \
   --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
 ```
-
-For draft vocabulary experiments, set `Q36_QWEN4_MTP_DRAFT_ROWS=65536` to
-score a leading slice of the vocabulary. The target verifier scores the
-full vocabulary on every row.
 
 ## Sampling
 

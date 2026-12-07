@@ -707,7 +707,9 @@ void main() {
                 double v=0;
                 for (uint tap=0;tap<4;tap++) {
                     uint back=(3-tap)*3;
-                    v+=double(w[tap])*(t>=back ? C((t-back)*16384+i) : D((9+t-back)*p.n+i));
+                    float x=t>=back ? C((t-back)*16384+i) : D((9+t-back)*p.n+i);
+                    // Use the CPU product for F16 KV and retain compact KV rounding.
+                    v+=p.type!=0 ? double(w[tap]*x) : double(w[tap])*x;
                 }
                 A(t*16384+i)+=B(t*16384+i)+silu(q36_ple_float(v));
             }

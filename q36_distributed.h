@@ -19,7 +19,7 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp;
+    bool speculation, mtp, mtp_worker;
     uint64_t fingerprint;
 } q36_dist_model_info;
 
@@ -45,6 +45,9 @@ int q36_dist_session_eval(q36_dist_session *d, q36_session *owner,
 int q36_dist_session_speculate(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, const int *tokens, uint32_t count,
         int eos, int excluded, float *logits, char *err, size_t errlen);
+int q36_dist_session_draft(q36_dist_session *d, q36_session *owner,
+        const q36_tokens *checkpoint, int token, float *hidden,
+        char *err, size_t errlen);
 
 /* Each stage owns its recurrent and attention history. Slice input/output is
  * the raw residual stream; normalization belongs to the receiving layer. */
@@ -59,13 +62,19 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
         float *logits, char *err, size_t errlen);
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen);
+/* A verified Qwen4 pair already has its residual rows on the coordinator GPU. */
 int q36_session_pipeline_mtp_catchup(q36_session *s, const int *tokens,
         uint32_t count, uint32_t pos, const float *hidden, char *err, size_t errlen);
 int q36_session_pipeline_spec_begin(q36_session *s, char *err, size_t errlen);
+int q36_session_pipeline_spec_draft_history(q36_session *s, char *err, size_t errlen);
 int q36_session_pipeline_spec_commit(q36_session *s, uint32_t count,
         char *err, size_t errlen);
+int q36_session_pipeline_draft(q36_session *s, uint32_t pos, int token,
+        float *hidden, char *err, size_t errlen);
 int q36_session_pipeline_project(q36_session *s, const float *hidden,
         int excluded, int *top, char *err, size_t errlen);
+int q36_session_pipeline_verify_pair(q36_session *s, const int *tokens,
+        const float *hidden, int eos, int excluded, char *err, size_t errlen);
 int q36_session_pipeline_read_logits(q36_session *s, float *logits,
         char *err, size_t errlen);
 int q36_session_verify_pipeline(q36_session *s, const int *tokens, uint32_t count,

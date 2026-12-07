@@ -663,6 +663,7 @@ struct q36_engine {
 struct q36_session {
     q36_dist_session *dist;
     uint32_t slice_pos, slice_spec_pos, slice_spec_n;
+    int slice_spec_tokens[2];
     bool slice_spec_active;
     q36_engine *engine;
     int ctx_size;
@@ -855,7 +856,6 @@ typedef struct {
     q36_gpu_tensor *mtp_concat;
     q36_gpu_tensor *mtp_cur;
     q36_gpu_tensor *mtp_logits;
-    q36_gpu_tensor *mtp_head_mask;
     q36_gpu_tensor *mtp_target_h;
     uint32_t spec_row;
     bool mtp_enabled;
@@ -5643,6 +5643,9 @@ static Q36_MAYBE_UNUSED bool q36_engine_owns_tensor(const q36_engine *e, const q
      * carries one hidden row instead of the much larger logits vector. */
     if (t == e->weights.output || t == e->weights.output_scale)
         return e->distributed.role == Q36_DISTRIBUTED_COORDINATOR;
+    if (e->q4_mtp && (t == e->weights.output_hc_norm ||
+                     t == e->weights.output_hc_down || t == e->weights.output_hc_up))
+        return true;
     return e->distributed.layers.has_output;
 }
 
@@ -6924,7 +6927,6 @@ static bool q36_vulkan_runtime_reset(q36_vulkan_runtime *rt) {
     state_bytes = state_dim * (rt->recur_state_f16 ? sizeof(uint16_t) : sizeof(float));
     if (!q36_gpu_tensor_zero(rt->hidden) || !q36_gpu_tensor_zero(rt->next_hidden)) return false;
     if (rt->last_h && !q36_gpu_tensor_zero(rt->last_h)) return false;
-    if (rt->mtp_head_mask && !q36_gpu_tensor_zero(rt->mtp_head_mask)) return false;
     for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
         if (rt->recurrent[il].conv && !q36_gpu_tensor_zero(rt->recurrent[il].conv)) return false;
         if (rt->recurrent[il].state && !q36_gpu_tensor_zero(rt->recurrent[il].state)) return false;
@@ -6984,7 +6986,6 @@ static void q36_vulkan_runtime_free(q36_vulkan_runtime *rt) {
     q36_gpu_tensor_free(rt->mtp_concat);
     q36_gpu_tensor_free(rt->mtp_cur);
     q36_gpu_tensor_free(rt->mtp_logits);
-    q36_gpu_tensor_free(rt->mtp_head_mask);
     q36_gpu_tensor_free(rt->mtp_target_h);
     free(rt);
 }
@@ -7295,8 +7296,6 @@ static q36_vulkan_runtime *q36_vulkan_runtime_create(int ctx_size,
         if (!rt->mtp_target_h) goto fail;
         Q36_GPU_ALLOC_MTP_F32(mtp_cur, Q36_N_EMBD);
         Q36_GPU_ALLOC_MTP_F32(mtp_logits, Q36_N_VOCAB);
-        rt->mtp_head_mask = q36_gpu_tensor_alloc(((uint64_t)Q36_N_VOCAB + 63u) / 64u * sizeof(uint32_t));
-        if (!rt->mtp_head_mask) goto fail;
     }
     for (uint32_t il = layer_start; il <= layer_end; il++) {
         if (q36_layer_is_full_attention(il)) {
@@ -9797,9 +9796,6 @@ static bool q36_forward_tokens_vulkan(q36_session *s, const int *tokens, uint32_
         s->gpu_top2_valid = false;
         s->logits_host_valid = false;
         if (q36_gpu_top2_tensor(rt->top2, rt->logits, Q36_N_VOCAB)) {
-            if (rt->mtp_head_mask)
-                q36_gpu_mtp_head_mask_tensor(rt->mtp_head_mask, rt->logits,
-                                              rt->top2, Q36_N_VOCAB, 1u);
             int32_t ids[2] = {-1, -1};
             if (!q36_gpu_tensor_read(rt->top2, 0, ids, sizeof(ids)))
                 return false;
@@ -10111,19 +10107,9 @@ static bool q36_mtp_forward(q36_session *s, const int *tokens,
                                              Q36_RMS_EPS)) return false;
     if (!q36_gpu_tensor_copy(rt->mtp_cur, 0, rt->norm, 0,
                              (uint64_t)Q36_N_EMBD * sizeof(float))) return false;
-    if (!q36_gpu_mtp_head_tensor(rt->mtp_logits, e->model.map, e->model.size,
-                                  e->weights.output->abs_offset, e->weights.output->type,
-                                  Q36_N_EMBD, Q36_N_VOCAB, rt->norm, rt->mtp_head_mask,
-                                  q36_tensor_scalar_or(&e->model, e->weights.output_scale, 1.0f)) &&
-        !q36_gpu_tensor_matmul_scaled(&e->model,
-                                      e->weights.output,
-                                      rt->norm,
-                                      rt->mtp_logits,
-                                      Q36_N_EMBD,
-                                      Q36_N_VOCAB,
-                                      1,
-                                      q36_tensor_scalar_or(&e->model, e->weights.output_scale, 1.0f))) return false;
-    return true;
+    return q36_gpu_tensor_matmul_scaled(&e->model, e->weights.output, rt->norm, rt->mtp_logits,
+                                       Q36_N_EMBD, Q36_N_VOCAB, 1,
+                                       q36_tensor_scalar_or(&e->model, e->weights.output_scale, 1.0f));
 }
 
 /* MTP pairs x[p] with the target's normalized h[p-1]. Rebuild its cache
@@ -11950,29 +11936,41 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         q36_engine_close(e);
         return 1;
     }
+    if (e->distributed.mtp_worker &&
+        (e->variant!=Q36_VARIANT_QWEN4_35B || e->backend!=Q36_BACKEND_VULKAN ||
+         e->ssd_streaming || getenv("Q36_RESIDENT_WEIGHT_FD") ||
+         (e->distributed.role==Q36_DISTRIBUTED_COORDINATOR &&
+          (!opt->mtp_path || e->mtp_draft_tokens<2)))) {
+        fprintf(stderr,"q36: --mtp-worker requires resident Qwen4 Vulkan, both model slices, and --mtp on the coordinator\n");
+        q36_engine_close(e);
+        return 1;
+    }
     if (q36_variant_is_qwen4(e->variant)) {
         if (e->backend == Q36_BACKEND_METAL || opt->directional_steering_file) {
             fprintf(stderr, "q36: %s requires CPU or Vulkan and does not support steering\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
-        if (opt->mtp_path) {
+        if (opt->mtp_path || e->distributed.mtp_worker) {
             uint32_t layers = 0;
             model_get_u32(&e->model,"qwen4exp.nextn_predict_layers",&layers);
             if (e->variant != Q36_VARIANT_QWEN4_35B || layers != 1 ||
-                strcmp(opt->mtp_path,opt->model_path) || e->backend != Q36_BACKEND_VULKAN ||
-                e->ssd_streaming || q36_dist_enabled(&e->distributed)) {
+                (opt->mtp_path && strcmp(opt->mtp_path,opt->model_path)) || e->backend != Q36_BACKEND_VULKAN ||
+                e->ssd_streaming) {
                 fprintf(stderr,"q36: Qwen4 MTP requires its embedded head and resident Vulkan\n");
                 q36_engine_close(e);
                 return 1;
             }
             if (e->mtp_draft_tokens > 2) e->mtp_draft_tokens = 2;
-            if (e->mtp_draft_tokens > 1) {
-                e->q4_mtp=xcalloc(1,sizeof(*e->q4_mtp));
-                e->mtp_ready=e->mtp_embedded=true;
-                for (uint64_t i=0; i<e->model.n_tensors; i++)
-                    if (q36_tensor_in_draft_layer(e->model.tensors+i))
-                        e->mtp_embedded_bytes+=e->model.tensors[i].bytes;
+            if (e->mtp_draft_tokens > 1 || e->distributed.mtp_worker) {
+                e->mtp_ready=true;
+                if (!e->distributed.mtp_worker || e->distributed.role==Q36_DISTRIBUTED_WORKER) {
+                    e->q4_mtp=xcalloc(1,sizeof(*e->q4_mtp));
+                    e->mtp_embedded=true;
+                    for (uint64_t i=0; i<e->model.n_tensors; i++)
+                        if (q36_tensor_in_draft_layer(e->model.tensors+i))
+                            e->mtp_embedded_bytes+=e->model.tensors[i].bytes;
+                }
             }
         }
         if (q36_dist_enabled(&e->distributed) &&
@@ -12527,7 +12525,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         free(s);
         return 1;
     }
-    if (e->mtp_ready && !e->dspark && !e->q4_mtp) {
+    if (e->mtp_ready && !e->dspark && !e->q4_mtp && !e->distributed.mtp_worker) {
         s->mtp_logits = xmalloc((size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
         memset(s->mtp_logits, 0, (size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
 
@@ -13550,13 +13548,30 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (s->checkpoint_valid && pos && (uint32_t)first<Q36_N_VOCAB && budget>1 && capacity>1 &&
         pos+1<(uint32_t)s->ctx_size && first!=eos && !(boundary && boundary(ud,first))) {
         q36_q4_gpu_row(g,0);
-        if (!q36_q4_gpu_mtp_row(s,g->mtp->hidden,first,pos-1,excluded,&proposal)) {
+        bool ok;
+        if (s->engine->distributed.mtp_worker) {
+            float hidden[Q36_N_EMBD];
+            ok=q36_dist_session_draft(s->dist,s,&s->checkpoint,first,hidden,err,errlen)==0 &&
+               q36_gpu_tensor_write(g->v[Q4_X],0,hidden,Q36_N_EMBD*sizeof(float));
+        } else {
+            ok=q36_q4_gpu_mtp_row(s,g->mtp->hidden,first,pos-1,true);
+        }
+        ok=ok && q36_q4_gpu_mtp_proposal(s,excluded,&proposal);
+        if (!ok) {
             if (err && errlen) snprintf(err,errlen,"Qwen4 MTP draft failed at pos %u",pos);
             q36_session_invalidate(s);
             return -1;
         }
     }
     if (proposal>=0 && boundary && boundary(ud,proposal)) proposal=-1;
+    if (s->dist && proposal>=0) {
+        int tokens[2]={first,proposal};
+        int keep=q36_session_verify_pipeline(s,tokens,2,eos,excluded,err,errlen);
+        if (keep<1) return -1;
+        memcpy(accepted,tokens,(size_t)keep*sizeof(*accepted));
+        q36_mtp_stats_add(1,keep-1,keep==2,2,0);
+        return keep;
+    }
     uint32_t out_type=s->engine->weights.output->type;
     if (proposal>=0 && g->batch_cap>=2 && q36_gpu_inkling_tiled(0) &&
         out_type>=Q36_TENSOR_Q4_K && out_type<=Q36_TENSOR_Q6_K) {
@@ -13715,7 +13730,7 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (e && e->q4_mtp && !s->vision_state) {
+    if (e && (e->q4_mtp || e->distributed.mtp_worker) && !s->vision_state) {
         uint32_t previous=q36_gpu_submit_limit(128);
         int n=q36_q4_mtp_step(s,first_token,max_tokens,eos_token,excluded_id,
                              accepted,accepted_cap,boundary,ud,err,errlen);
@@ -13869,9 +13884,6 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
         /* The seed's draft KV already used the true preceding target hidden. */
         bool seed_only = commit_n == 1 && !target_saved;
         uint64_t logits_bytes = (uint64_t)Q36_N_VOCAB * sizeof(float);
-        if (rt->mtp_head_mask)
-            q36_gpu_mtp_head_mask_tensor(rt->mtp_head_mask, rt->spec_logits,
-                                          rt->top2, Q36_N_VOCAB, (uint32_t)commit_n);
         if (!q36_gpu_tensor_copy(rt->logits, 0, rt->spec_logits,
                                   (uint64_t)(commit_n - 1) * logits_bytes, logits_bytes) ||
             !(seed_only ? q36_vulkan_update_last_h(rt, 0) :
@@ -14235,6 +14247,15 @@ static int q36_payload_read_u32(FILE *fp, uint32_t *v, uint64_t *remaining,
 }
 
 #ifndef Q36_NO_GPU
+/* Version 4 reserves one word per 64 vocabulary rows for its old output
+ * mask. Preserve the format and mark every row eligible for older readers. */
+static int q36_payload_mtp_legacy_mask(FILE *fp, uint64_t *remaining, char *err, size_t errlen) {
+    uint32_t mask[(Q36_N_VOCAB + 63u) / 64u];
+    if (remaining) return q36_payload_read_bytes(fp, mask, sizeof(mask), remaining, err, errlen);
+    memset(mask, 0xff, sizeof(mask));
+    return q36_payload_write_bytes(fp, mask, sizeof(mask), err, errlen);
+}
+
 static int q36_payload_write_tensor(FILE *fp, const q36_gpu_tensor *tensor,
                                     uint64_t bytes, char *err, size_t errlen) {
     unsigned char buf[64 * 1024];
@@ -14911,7 +14932,7 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
     if (mtp && (q36_payload_write_tensor(fp, rt->mtp_full.k, q36_full_k_bytes(rows, rt->mtp_full.type_k), err, errlen) ||
                 q36_payload_write_tensor(fp, rt->mtp_full.v, q36_full_v_bytes(rows, rt->mtp_full.type_v), err, errlen) ||
                 q36_payload_write_tensor(fp, rt->last_h, (uint64_t)Q36_N_EMBD * sizeof(float), err, errlen) ||
-                q36_payload_write_tensor(fp, rt->mtp_head_mask, ((uint64_t)Q36_N_VOCAB + 63u) / 64u * sizeof(uint32_t), err, errlen))) return 1;
+                q36_payload_mtp_legacy_mask(fp, NULL, err, errlen))) return 1;
     return 0;
 #endif
 }
@@ -15162,7 +15183,7 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
             (q36_payload_read_tensor(rt->mtp_full.k, fp, q36_full_k_bytes(n_tokens, rt->mtp_full.type_k), &remaining, err, errlen) ||
              q36_payload_read_tensor(rt->mtp_full.v, fp, q36_full_v_bytes(n_tokens, rt->mtp_full.type_v), &remaining, err, errlen) ||
              q36_payload_read_tensor(rt->last_h, fp, (uint64_t)Q36_N_EMBD * sizeof(float), &remaining, err, errlen) ||
-             q36_payload_read_tensor(rt->mtp_head_mask, fp, ((uint64_t)Q36_N_VOCAB + 63u) / 64u * sizeof(uint32_t), &remaining, err, errlen))) return 1;
+             q36_payload_mtp_legacy_mask(fp, &remaining, err, errlen))) return 1;
 #endif
     }
     if (remaining != 0) {
@@ -15321,13 +15342,16 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
 #endif
     if (e->ink && e->backend==Q36_BACKEND_VULKAN) info->prefill_cap=ink_vk_batch(e->prefill_cap_override);
     info->context_size = e->context_size;
-    info->mtp = e->mtp_ready;
+    info->mtp = e->mtp_ready && e->distributed.role!=Q36_DISTRIBUTED_WORKER;
+    info->mtp_worker = e->distributed.mtp_worker;
     info->speculation = !e->ink && !q36_variant_is_qwen4(e->variant) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
     if (q36_variant_is_qwen4(e->variant)) {
         info->prefill_cap=1;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         info->prefill_cap=q36_q4_gpu_prefill_cap(e);
+        info->speculation=e->variant==Q36_VARIANT_QWEN4_35B &&
+            info->prefill_cap>=2 && q36_gpu_inkling_tiled(0);
 #endif
     }
     info->fingerprint = q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
@@ -15366,7 +15390,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         if (tokens[i] < 0 || tokens[i] >= (int)Q36_N_VOCAB) goto fail;
     if (!q36_session_reserve_kv(s, pos0 + n_tokens, pos0)) goto fail;
     if (q36_variant_is_qwen4(s->engine->variant)) {
-        if (s->slice_spec_active) goto fail;
+        if (s->slice_spec_active && (n_tokens != 2u || s->slice_spec_n)) goto fail;
         q36_engine *e = s->engine;
         q36_q4_state *st = s->runtime;
         bool ok;
@@ -15394,6 +15418,10 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         }
         if (!ok) goto fail;
         s->slice_pos+=n_tokens;
+        if (s->slice_spec_active) {
+            s->slice_spec_n=n_tokens;
+            if (s->engine->distributed.mtp_worker) memcpy(s->slice_spec_tokens,tokens,sizeof(s->slice_spec_tokens));
+        }
         return 0;
     }
     bool ok = false;
@@ -15483,8 +15511,14 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
             q36_q4_gpu *g = ((q36_q4_state *)s->runtime)->gpu;
             s->logits_host_valid=false;
             s->gpu_top2_valid=false;
-            if (!q36_gpu_tensor_write(g->v[Q4_X],0,hidden,Q36_N_EMBD*sizeof(float)) ||
-                !q36_q4_gpu_mm(g,m,e->weights.output,0,Q36_N_VOCAB,g->v[Q4_LOGITS],g->v[Q4_X])) goto fail;
+            g->batch=false;
+            q36_q4_gpu_row(g,0);
+            if (e->q4_mtp) {
+                const q36_weights *w=&e->weights;
+                if (!q36_gpu_tensor_write(g->v[Q4_R],0,hidden,4u*Q36_N_EMBD*sizeof(float)) ||
+                    !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) goto fail;
+            } else if (!q36_gpu_tensor_write(g->v[Q4_X],0,hidden,Q36_N_EMBD*sizeof(float))) goto fail;
+            if (!q36_q4_gpu_mm(g,m,e->weights.output,0,Q36_N_VOCAB,g->v[Q4_LOGITS],g->v[Q4_X])) goto fail;
             if (logits==s->logits && q36_gpu_top2_tensor(g->v[Q4_GATE],g->v[Q4_LOGITS],Q36_N_VOCAB)) {
                 int32_t ids[2];
                 if (!q36_gpu_tensor_read(g->v[Q4_GATE],0,ids,sizeof(ids))) goto fail;
@@ -15531,6 +15565,22 @@ fail:
 
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->distributed.mtp_worker && s->slice_spec_active && count==2 && hidden) {
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        const q36_weights *w=&s->engine->weights;
+        const q36_model *m=&s->engine->model;
+        g->batch=false;
+        for (uint32_t t=0; t<count; t++) {
+            q36_q4_gpu_row(g,t);
+            if (!q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return 1;
+        }
+        for (uint32_t t=0; t<count; t++)
+            if (!q36_gpu_tensor_read(g->row[t][Q4_X],0,hidden+(uint64_t)t*Q36_N_EMBD,
+                                     Q36_N_EMBD*sizeof(float))) return 1;
+        return 0;
+    }
+#endif
     if (s && q36_variant_is_qwen4(s->engine->variant) && count == 1)
         return q36_session_read_final_hidden(s,1,hidden,err,errlen);
 #ifndef Q36_NO_GPU
@@ -15552,6 +15602,24 @@ int q36_session_read_final_rows(q36_session *s, uint32_t count,
 
 int q36_session_pipeline_mtp_catchup(q36_session *s, const int *tokens,
         uint32_t count, uint32_t pos, const float *hidden, char *err, size_t errlen) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->q4_mtp && tokens && count) {
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        if (count>g->batch_cap) goto fail;
+        if (hidden) {
+            uint32_t bytes=4u*Q36_N_EMBD*sizeof(float);
+            if (!q36_q4_gpu_rows(g,count)) goto fail;
+            for (uint32_t t=0; t<count; t++)
+                if (!q36_gpu_tensor_write(g->row[t][Q4_R],0,hidden+(uint64_t)t*4u*Q36_N_EMBD,bytes))
+                    goto fail;
+        } else if (count>g->row_cap) goto fail;
+        g->batch=false;
+        g->tokens=count;
+        g->input_q8=false;
+        if (q36_q4_gpu_mtp_prefill(s,tokens,count,pos)) return 0;
+        goto fail;
+    }
+#endif
 #ifndef Q36_NO_GPU
     if (s && s->engine->mtp_ready && hidden && tokens && count) {
         q36_vulkan_runtime *rt = s->runtime;
@@ -15564,15 +15632,28 @@ int q36_session_pipeline_mtp_catchup(q36_session *s, const int *tokens,
 #else
     (void)s; (void)tokens; (void)count; (void)pos; (void)hidden;
 #endif
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+fail:
+#endif
     if (err && errlen) snprintf(err, errlen, "pipeline MTP catchup failed");
     return 1;
 }
 
 int q36_session_pipeline_spec_begin(q36_session *s, char *err, size_t errlen) {
 #ifndef Q36_NO_GPU
-    if (!s || !q36_engine_uses_vulkan_runtime(s->engine) ||
-        s->slice_spec_active || s->engine->backend != Q36_BACKEND_VULKAN ||
+    if (!s || s->slice_spec_active || s->engine->backend != Q36_BACKEND_VULKAN ||
         s->engine->ssd_streaming) goto fail;
+#ifndef Q36_METAL
+    if (s->engine->variant==Q36_VARIANT_QWEN4_35B) {
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        if (g->batch_cap<2 || !q36_q4_gpu_verify_begin(g)) goto fail;
+        s->slice_spec_pos=s->slice_pos;
+        s->slice_spec_n=0;
+        s->slice_spec_active=true;
+        return 0;
+    }
+#endif
+    if (!q36_engine_uses_vulkan_runtime(s->engine)) goto fail;
     q36_vulkan_runtime *rt = s->runtime;
     for (uint32_t il = s->engine->layer_start; il <= s->engine->layer_end; il++) {
         if (q36_layer_is_full_attention(il)) continue;
@@ -15598,12 +15679,44 @@ fail:
     return 1;
 }
 
+int q36_session_pipeline_spec_draft_history(q36_session *s, char *err, size_t errlen) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+    uint32_t pos=s->slice_spec_pos;
+    if (g->mtp->cached==pos+1u) {
+        /* Fill the proposal's draft cache while the coordinator checks the
+         * target logits. A rejection leaves the extra slot beyond the frontier. */
+        q36_q4_gpu_row(g,0);
+        if (!q36_q4_gpu_mtp_row(s,g->v[Q4_R],s->slice_spec_tokens[1],pos,false) ||
+            !q36_gpu_synchronize()) {
+            if (err && errlen) snprintf(err,errlen,"worker speculative draft cache update failed");
+            return 1;
+        }
+    }
+#else
+    (void)s; (void)err; (void)errlen;
+#endif
+    return 0;
+}
+
 int q36_session_pipeline_spec_commit(q36_session *s, uint32_t count,
         char *err, size_t errlen) {
 #ifndef Q36_NO_GPU
-    if (!s || q36_variant_is_qwen4(s->engine->variant) ||
-        !s->slice_spec_active || !count || count > s->slice_spec_n) goto fail;
-    if (count < s->slice_spec_n && !q36_vulkan_replay_recurrent(s, count)) goto fail;
+    if (!s || !s->slice_spec_active || !count || count > s->slice_spec_n) goto fail;
+    if (q36_variant_is_qwen4(s->engine->variant)) {
+#ifndef Q36_METAL
+        if (s->slice_spec_n!=2u) goto fail;
+        q36_q4_gpu_verify_commit(s->runtime,count);
+        if (s->engine->distributed.mtp_worker && s->engine->q4_mtp) {
+            q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+            uint32_t end=s->slice_spec_pos+count;
+            if (g->mtp->cached>end) g->mtp->cached=end;
+            if (!q36_q4_gpu_mtp_history(s,s->slice_spec_tokens,count,s->slice_spec_pos)) goto fail;
+        }
+#else
+        goto fail;
+#endif
+    } else if (count < s->slice_spec_n && !q36_vulkan_replay_recurrent(s, count)) goto fail;
     s->slice_pos = s->slice_spec_pos + count;
     s->slice_spec_active = false;
     s->slice_spec_n = 0;
@@ -15614,6 +15727,49 @@ fail:
 #endif
     if (err && errlen) snprintf(err, errlen, "pipeline speculative commit failed");
     return 1;
+}
+
+int q36_session_pipeline_draft(q36_session *s, uint32_t pos, int token,
+        float *hidden, char *err, size_t errlen) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->distributed.mtp_worker && s->engine->q4_mtp && hidden &&
+        pos && pos==s->slice_pos && (uint32_t)token<Q36_N_VOCAB) {
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        q36_q4_gpu_row(g,0);
+        if (q36_q4_gpu_mtp_row(s,g->mtp->hidden,token,pos-1,true) &&
+            q36_gpu_tensor_read(g->v[Q4_X],0,hidden,Q36_N_EMBD*sizeof(float))) return 0;
+    }
+#else
+    (void)s; (void)pos; (void)token; (void)hidden;
+#endif
+    if (err && errlen) snprintf(err,errlen,"worker Qwen4 draft failed at position %u",pos);
+    return 1;
+}
+
+int q36_session_pipeline_verify_pair(q36_session *s, const int *tokens,
+        const float *hidden, int eos, int excluded, char *err, size_t errlen) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && (s->engine->q4_mtp || s->engine->distributed.mtp_worker) &&
+        s->slice_spec_active && s->slice_spec_n==2u && hidden && tokens) {
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        bool normalized=s->engine->distributed.mtp_worker;
+        uint32_t width=(normalized ? 1u : 4u)*Q36_N_EMBD;
+        uint32_t slot=normalized ? Q4_X : Q4_R;
+        int top[4];
+        if (q36_gpu_tensor_write(g->row[0][slot],0,hidden,width*sizeof(float)) &&
+            q36_gpu_tensor_write(g->row[1][slot],0,hidden+width,width*sizeof(float)) &&
+            q36_q4_gpu_mtp_project_pair(s,g,top,normalized)) {
+            int keep=q36_mtp_accepted_prefix(tokens,top,2,eos,excluded);
+            if (s->engine->distributed.debug && keep==1)
+                fprintf(stderr,"q36: pipeline target at %u token=%d\n",s->slice_spec_pos,top[0]==excluded ? top[1] : top[0]);
+            if (q36_q4_gpu_mtp_select(s,g,top,keep)) return keep;
+        }
+    }
+#else
+    (void)s; (void)tokens; (void)hidden; (void)eos; (void)excluded;
+#endif
+    if (err && errlen) snprintf(err,errlen,"Qwen4 pipeline candidate projection failed");
+    return -1;
 }
 
 /* Once a continuation fails, the transport drains its tail without projecting
@@ -15646,8 +15802,10 @@ fail:
 int q36_session_pipeline_read_logits(q36_session *s, float *logits,
         char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && logits && q36_variant_is_qwen4(s->engine->variant) &&
-        s->engine->backend==Q36_BACKEND_VULKAN && !q36_session_ensure_logits_host(s)) goto fail;
+    if (s && logits && q36_variant_is_qwen4(s->engine->variant) && s->engine->backend==Q36_BACKEND_VULKAN) {
+        if (logits==s->logits && s->gpu_top2_valid) return 0;
+        if (!q36_session_ensure_logits_host(s)) goto fail;
+    }
 #endif
     if (s && q36_variant_is_qwen4(s->engine->variant) && logits && s->logits_host_valid) {
         if (logits != s->logits) memcpy(logits,s->logits,Q36_N_VOCAB*sizeof(float));
@@ -15660,8 +15818,6 @@ int q36_session_pipeline_read_logits(q36_session *s, float *logits,
         uint64_t bytes = (uint64_t)Q36_N_VOCAB * sizeof(float);
         bool gpu_top = q36_gpu_top2_tensor(rt->top2, rt->logits, Q36_N_VOCAB);
         if (gpu_top) {
-            if (s->engine->mtp_ready) q36_gpu_mtp_head_mask_tensor(rt->mtp_head_mask,
-                rt->logits, rt->top2, Q36_N_VOCAB, 1u);
             if (!q36_gpu_tensor_read(rt->top2, 0, s->gpu_top2, sizeof(s->gpu_top2))) goto fail;
             if (logits != s->logits && !q36_gpu_tensor_read(rt->logits, 0, logits, bytes)) goto fail;
             s->logits_host_valid = false;
@@ -15669,10 +15825,6 @@ int q36_session_pipeline_read_logits(q36_session *s, float *logits,
             if (!q36_gpu_tensor_read(rt->logits, 0, logits, bytes)) goto fail;
             s->gpu_top2[0] = sample_argmax_margin(logits, Q36_N_VOCAB, -1, NULL);
             s->gpu_top2[1] = sample_argmax_margin(logits, Q36_N_VOCAB, s->gpu_top2[0], NULL);
-            if (s->engine->mtp_ready) {
-                if (!q36_gpu_tensor_write(rt->top2, 0, s->gpu_top2, sizeof(s->gpu_top2))) goto fail;
-                q36_gpu_mtp_head_mask_tensor(rt->mtp_head_mask, rt->logits, rt->top2, Q36_N_VOCAB, 1u);
-            }
             s->logits_host_valid = true;
         }
         s->gpu_top2_valid = s->gpu_top2[0] >= 0 && s->gpu_top2[1] >= 0;

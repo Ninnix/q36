@@ -288,7 +288,7 @@ static void q36_q4_ple(const q36_model *m, const q36_layer_weights *l,
     q36_q4_dump("ple_gated_value",1,gated,hc_dim);
     q36_q4_grouped_rms(normed, gated, q36_q4_f32(m, l->ple_norm_conv), hc, E, Q36_RMS_EPS);
 
-    /* depthwise conv, kernel K dilated by the n-gram size: tap k reads (K-1-k)*dil back */
+    /* Each dilated tap rounds its product to FP32 before the FP64 sum. */
     float *cw_f16 = NULL;
     const float *cw;
     if (l->ple_conv->type == Q36_TENSOR_F16) {
@@ -303,7 +303,7 @@ static void q36_q4_ple(const q36_model *m, const q36_layer_weights *l,
         for (uint32_t k = 0; k < 4u; k++) {
             const uint32_t back = (4u - 1u - k) * 3u;
             const float xk = back == 0 ? normed[c] : st->ple_hist[(uint64_t)(hist_rows - back) * hc_dim + c];
-            acc += (double)cw[(uint64_t)c * 4u + k] * xk;
+            acc += (double)(cw[(uint64_t)c * 4u + k] * xk);
         }
         R[c] += gated[c] + q36_siluf((float)acc);
     }
