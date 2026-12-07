@@ -1611,12 +1611,12 @@ static uint32_t q36_q4_index_rows(uint32_t tokens) { return 3+tokens/4; }
 
 enum { Q36_Q4_SPAN_BATCH = 256 };
 
-static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool typed,
+static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool qwen4,
                                    uint32_t *score_stride, uint32_t *span_stride) {
-    uint32_t score=(ctx/4+1)*sizeof(float), span=0;
-    if (typed) {
-        uint32_t selected=ctx<2051 ? ctx : 2051;
-        span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+    uint32_t selected=ctx<2051 ? ctx : 2051;
+    uint32_t score=(ctx/4+1)*sizeof(float);
+    uint32_t span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+    if (qwen4) {
         score=(score+15u)&~15u;
         uint32_t limit=score>span ? score : span;
         /* QSA refinement needs a score and an error bound per block. */
@@ -1671,9 +1671,9 @@ q36_context_memory q36_context_memory_estimate_configured(
             if (m.prefill_cap > (uint32_t)ctx_size) m.prefill_cap = ctx_size;
         }
         m.raw_cap = ctx_size;
-        uint32_t kv = backend == Q36_BACKEND_VULKAN && g_q36_shape.variant == Q36_VARIANT_QWEN4_35B ?
+        uint32_t kv = backend == Q36_BACKEND_VULKAN ?
             q36_kv_cache_row_bytes(cache_type_k,512) + q36_kv_cache_row_bytes(cache_type_v,512) :
-            1024*(backend == Q36_BACKEND_CPU ? sizeof(uint16_t) : sizeof(float));
+            1024*sizeof(uint16_t);
         uint32_t index_rows=ctx_size;
         if (backend==Q36_BACKEND_VULKAN && g_q36_shape.variant==Q36_VARIANT_QWEN4_35B) {
             const char *cache=getenv("Q36_VK_FLASH_QSA_CACHE");
@@ -1687,10 +1687,10 @@ q36_context_memory q36_context_memory_estimate_configured(
         if (backend==Q36_BACKEND_VULKAN) {
             uint32_t cap=m.prefill_cap>1 ? 8 : 1;
             while (cap<m.prefill_cap) cap*=2;
-            bool typed=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
-            uint32_t buffers=typed && cap>1 ? 8 : 21;
+            bool qwen4=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
+            uint32_t buffers=qwen4 && cap>1 ? 8 : 21;
             m.scratch_bytes=2ull*248320*sizeof(float)+(16u<<20)+(uint64_t)cap*buffers*65536+
-                q36_q4_score_bytes(ctx_size,cap,typed,NULL,NULL);
+                q36_q4_score_bytes(ctx_size,cap,qwen4,NULL,NULL);
         }
         m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
         return m;

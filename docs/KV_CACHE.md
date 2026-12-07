@@ -12,22 +12,21 @@ independently with `-ctk` and `-ctv`:
 ./q36-server -ctk f16 -ctv f16
 ```
 
-Qwen4-35B-A3B uses F16 keys and values on CPU. On Vulkan it supports F16,
-Q8_0 and Q4_0 independently for K and V. Before packing a quantized cache
-row, Quarkstar applies a normalized Hadamard rotation over 256 channels
-for K or 64 for V. Each Q4_0 block stores 32 four-bit codes and one FP16
-scale. For values, the encoder fits that scale to preserve the block's
-projection onto the original value vector. Flash Next uses F16 on CPU
-and F32 on Vulkan.
+Qwen4-35B-A3B and Qwen3.8 Flash Next use F16 keys and values on CPU.
+On Vulkan both support F16, Q8_0 and Q4_0 independently for K and V.
+QuarkStar applies a normalized Hadamard rotation over 256 channels for K
+or 64 for V before packing a quantized row. Each Q4_0 block stores 32
+four-bit codes and one FP16 scale. For values, the encoder fits that scale
+to preserve the block's projection onto the original value vector.
 
 On the BC-250 Vulkan path, Qwen4 stores the FP16 scales together at the
 start of each Q8_0 key and Q4_0 value row. This gives attention aligned
 loads within the same 544-byte key and 288-byte value rows.
 
-For the other Qwen models, resident Metal and Vulkan frontends default to Q8_0 keys and Q4_0 values. CPU
-and SSD streaming default to F16 for both. Explicit flags always override
-these defaults. KV quantization reduces context memory; it does not change
-model weight quantization or extend Qwen3.6's 262144-token native context.
+Resident Metal and Vulkan frontends default to Q8_0 keys and Q4_0 values.
+CPU and SSD streaming default to F16 for both. Explicit flags select any
+types supported by the model and backend. KV quantization reduces context
+memory. Qwen3.6 retains its 262144-token native context.
 
 ## Server disk cache
 

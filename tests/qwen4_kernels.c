@@ -12,7 +12,7 @@ static bool context_scores(void) {
         uint64_t key_bytes=(uint64_t)n*512*4, score_bytes=(uint64_t)3*stride;
         float *data=xmalloc(key_bytes), *got=xmalloc(score_bytes), *want=xmalloc(n*4);
         for (uint64_t i=0; i<key_bytes/4; i++) data[i]=(int)(i%97)*.003f-.1f;
-        q36_q4_gpu g={.batch=true,.tokens=3,.score_stride=stride,.cache.typed=test>=3};
+        q36_q4_gpu g={.batch=true,.tokens=3,.score_stride=stride,.qwen4=test>=3};
         q36_gpu_tensor *keys=q36_gpu_tensor_alloc(key_bytes), *single=q36_gpu_tensor_alloc(n*4);
         g.base[Q4_Q]=g.v[Q4_Q]=q36_gpu_tensor_alloc(3*65536);
         g.scores=q36_gpu_tensor_alloc(score_bytes);
@@ -71,9 +71,10 @@ static bool resident_stream_errors(void) {
 static bool suffix_cache_growth(void) {
     q36_q4_gpu *g = xcalloc(1,sizeof(*g));
     g->first = 26; g->last = Q36_N_LAYER - 1;
+    g->cache=(q36_q4_cache){Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false};
     bool ok = q36_q4_gpu_reserve(g,2,0);
-    float want[1024], got[2560];
-    uint32_t widths[] = {512,512,128};
+    uint8_t want[1088], got[1088];
+    const uint32_t row_bytes[] = {544,288,128*sizeof(float)};
     for (uint32_t il = 3; ok && il < Q36_N_LAYER; il += 4) {
         if (il < g->first) {
             ok = !g->k[il] && !g->value[il] && !g->index[il];
@@ -81,20 +82,18 @@ static bool suffix_cache_growth(void) {
         }
         q36_gpu_tensor *buffers[] = {g->k[il],g->value[il],g->index[il]};
         for (uint32_t b = 0; ok && b < 3; b++) {
-            for (uint32_t i = 0; i < 2*widths[b]; i++) want[i] = il+b+i*.125f;
-            ok = q36_gpu_tensor_write(buffers[b],0,want,2*widths[b]*4);
+            for (uint32_t i = 0; i < 2*row_bytes[b]; i++) want[i] = il+b+i;
+            ok = q36_gpu_tensor_write(buffers[b],0,want,2*row_bytes[b]);
         }
     }
     ok = ok && q36_q4_gpu_reserve(g,5,2);
     for (uint32_t il = 27; ok && il < Q36_N_LAYER; il += 4) {
         q36_gpu_tensor *buffers[] = {g->k[il],g->value[il],g->index[il]};
         for (uint32_t b = 0; ok && b < 3; b++) {
-            for (uint32_t i = 0; i < 2*widths[b]; i++) want[i] = il+b+i*.125f;
-            ok = q36_gpu_tensor_read(buffers[b],0,got,(b==0 ? 5 : 2)*widths[b]*4);
-            if (b==0) {
-                for (uint32_t j=0; ok && j<512; j++) for (uint32_t t=0; ok && t<2; t++)
-                    ok=!memcmp(want+j*2+t,got+j*5+t,4);
-            } else ok=ok && !memcmp(want,got,2*widths[b]*4);
+            for (uint32_t i = 0; i < 2*row_bytes[b]; i++) want[i] = il+b+i;
+            ok = q36_gpu_tensor_bytes(buffers[b])==5*row_bytes[b] &&
+                 q36_gpu_tensor_read(buffers[b],0,got,2*row_bytes[b]) &&
+                 !memcmp(want,got,2*row_bytes[b]);
         }
     }
     q36_q4_gpu_free(g);
@@ -131,7 +130,8 @@ static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool alig
     const uint32_t selected[]={7,1,4};
     q36_q4_gpu *g=xcalloc(1,sizeof(*g));
     g->first=g->last=3;
-    g->cache=(q36_q4_cache){true,k,v,aligned};
+    g->qwen4=true;
+    g->cache=(q36_q4_cache){k,v,aligned};
     uint32_t layout=aligned ? Q36_GPU_QWEN4_KV_ALIGNED : 0;
     bool ok=q36_q4_gpu_reserve(g,rows,0);
     uint32_t bytes[]={sizeof(got),sizeof(q),sizeof(gate),sizeof(selected)};
@@ -304,7 +304,7 @@ static bool sparse_scores(void) {
         q36_q4_gpu_op(NULL,24,128,13,k,k,NULL,norm,NULL,NULL,blocks,0,500,0) &&
         q36_q4_gpu_op(NULL,16,128,blocks,score,k,q,norm,NULL,NULL,blocks,0,0,1) &&
         q36_gpu_tensor_read(score,0,cached,sizeof(cached)) && !memcmp(got,cached,sizeof(got));
-    q36_q4_gpu gpu={.cache.typed=true};
+    q36_q4_gpu gpu={.qwen4=true};
     if (ok) ok=q36_q4_gpu_op(&gpu,16,128,blocks,score,k,q,norm,NULL,NULL,blocks,0,0,1) &&
         q36_gpu_tensor_read(score,0,cached,sizeof(cached)) && !memcmp(got,cached,sizeof(got));
     fprintf(stderr,"QSA pooled keys cached in place preserve all score bits: %s\n",ok ? "OK" : "FAIL");
@@ -348,7 +348,7 @@ static bool compact_index_chunks(const q36_model *m) {
     const q36_tensor *norm=l.indexer_k_norm;
     if (!norm || !q36_gpu_cache_model_range(m->map,m->size,norm->abs_offset,norm->bytes,NULL)) return false;
     q36_q4_gpu *g=xcalloc(1,sizeof(*g));
-    g->first=g->last=3; g->cache.typed=g->cache_index=g->resident=true;
+    g->first=g->last=3; g->qwen4=g->cache_index=g->resident=true;
     q36_gpu_tensor *raw=q36_gpu_tensor_alloc(length*width*4);
     q36_gpu_tensor *input=q36_gpu_tensor_alloc(128*65536);
     g->base[Q4_TMP]=g->v[Q4_TMP]=input;
@@ -446,7 +446,7 @@ static bool sparse_selection(void) {
 static bool sparse_refinement(void) {
     if (!q36_gpu_inkling_tiled(0)) return true;
     enum { rows=17, max_blocks=16384 };
-    q36_q4_gpu g={.batch=true,.tokens=rows,.cache.typed=true,
+    q36_q4_gpu g={.batch=true,.tokens=rows,.qwen4=true,
                  .score_stride=2*max_blocks*sizeof(float)};
     q36_gpu_tensor *keys=q36_gpu_tensor_alloc((max_blocks+3)*128u*4u);
     g.scores=q36_gpu_tensor_alloc(rows*g.score_stride);
@@ -726,7 +726,7 @@ static bool qwen4_residual(void) {
     float x=0x1.000002p0f, gain[4], residual[4], got[4];
     for (unsigned i=0;i<4;i++) { gain[i]=0x1.fffffcp-1f; residual[i]=-1; }
     q36_gpu_tensor *v=q36_gpu_tensor_alloc(4), *w=q36_gpu_tensor_alloc(16), *r=q36_gpu_tensor_alloc(16);
-    q36_q4_gpu g={.cache.typed=true};
+    q36_q4_gpu g={.qwen4=true};
     bool ok=v && w && r && q36_gpu_tensor_write(v,0,&x,4) && q36_gpu_tensor_write(w,0,gain,16) &&
             q36_gpu_tensor_write(r,0,residual,16) && q36_q4_gpu_op(&g,4,1,1,r,v,w,NULL,NULL,NULL,0,0,0,0) &&
             q36_gpu_tensor_read(r,0,got,16);
@@ -746,7 +746,7 @@ static bool qwen4_norm(const q36_model *m) {
     bool ok=in && out && scale && embedding && weight &&
             q36_gpu_tensor_write(scale,0,q36_q4_f32(m,weight),width*4);
     const int tokens[]={248045,8948,11,198};
-    q36_q4_gpu g={.cache.typed=true};
+    q36_q4_gpu g={.qwen4=true};
     for (unsigned i=0;ok && i<sizeof(tokens)/sizeof(*tokens);i++) {
         q36_q4_row(m,embedding,tokens[i],x);
         q36_ref_rms_norm(want,x,q36_q4_f32(m,weight),width,Q36_RMS_EPS);
@@ -949,7 +949,7 @@ static bool routed_experts(q36_model *m) {
         g->v[i] = q36_gpu_tensor_alloc(i == Q4_BLOCK ? 131072 : 65536);
     float x[2560], before[2560], after[2560];
     bool qwen4=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
-    g->cache.typed=qwen4;
+    g->qwen4=qwen4;
     const uint32_t flash_layers[]={0,4,15,11,19,24}, qwen4_layers[]={0,24,33};
     const uint32_t *layers=qwen4 ? qwen4_layers : flash_layers;
     uint32_t width=Q36_N_EMBD;

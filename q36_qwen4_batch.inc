@@ -2,7 +2,7 @@
  * token order. The same kernels and buffers also serve single-token decode. */
 static bool q36_q4_gpu_ple_batch(q36_q4_gpu *g, const q36_model *m,
     const q36_layer_weights *l, q36_q4_state *st, const int *tokens, bool gathered) {
-    unsigned input=g->cache.typed ? Q4_ALPHA : Q4_X;
+    unsigned input=g->qwen4 ? Q4_ALPHA : Q4_X;
     q36_gpu_tensor *checkpoint=NULL;
     if (g->mtp && g->mtp->verify) {
         uint32_t rows[16];
@@ -32,7 +32,7 @@ static bool q36_q4_gpu_linear_batch(q36_q4_gpu *g, const q36_model *m,
         !q36_q4_gpu_weight(g,m,l->ssm_conv1d)) return false;
     const uint32_t conv=Q36_N_SSM_CONV_DIM, repeat=Q36_N_SSM_DT_RANK/16;
     bool verify=g->mtp && g->mtp->verify;
-    bool fused=g->cache.typed && g->tokens>=3 && q36_gpu_inkling_tiled(0);
+    bool fused=g->qwen4 && g->tokens>=3 && q36_gpu_inkling_tiled(0);
     if (fused && !q36_q4_gpu_op(g,7,conv,16+(conv-4096)/256,g->v[Q4_CONV],g->v[Q4_QKV],
             g->weight,g->hist[il],g->v[Q4_Q],g->v[Q4_K],repeat,0,0,65536)) return false;
     g->batch=false;
@@ -59,16 +59,9 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     g->input_q8=false;
     if (!projected ||
         !q36_q4_gpu_weight(g,m,l->attn_k_norm) ||
-        !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1)) return false;
-    if (g->cache.typed) {
-        if (g->cache.k!=Q36_KV_CACHE_F16 && !q36_q4_gpu_rotate(g,g->v[Q4_TMP],256,Q36_N_HEAD_KV)) return false;
-        if (g->cache.v!=Q36_KV_CACHE_F16 && !q36_q4_gpu_rotate(g,g->v[Q4_Z],64,Q36_N_HEAD_KV)) return false;
-        if (!q36_gpu_qwen4_kv_store(g->k[il],g->value[il],g->base[Q4_TMP],g->base[Q4_Z],
-                pos,g->cap,g->cache.k,g->cache.v,g->tokens,q36_q4_gpu_stride(Q4_TMP)/sizeof(float),
-                g->cache.aligned)) return false;
-    } else if (!q36_q4_gpu_op(g,25,512,2,g->k[il],g->v[Q4_TMP],NULL,NULL,NULL,NULL,0,pos,g->cap,0) ||
-        !q36_q4_gpu_op(g,17,512,2,g->value[il],g->v[Q4_Z],NULL,NULL,NULL,NULL,0,pos,0,0)) return false;
-    if (!q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP2)) return false;
+        !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1) ||
+        !q36_q4_gpu_store_kv(g,il,pos) ||
+        !q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP2)) return false;
     if (g->mtp && g->mtp->verify && g->cache_index && pos%4==2) {
         /* The proposal closed this group. Keep the seed's raw key in
          * case the next committed token has to pool the group again. */
@@ -101,10 +94,10 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
         /* A bound on score error places the true cutoff within radius of
          * the approximate cutoff. Only rows within twice that distance
          * can cross it, so recompute those rows before selecting. */
-        bool refine=g->batch && g->cache.typed && g->cache_index && g->radix_select &&
+        bool refine=g->batch && g->qwen4 && g->cache_index && g->radix_select &&
             n>=16 && blocks<=g->score_stride/(2*sizeof(float)) &&
             q36_gpu_inkling_tiled(0);
-        uint32_t mode=g->cache_index ? (g->cache.typed ? 2 : 1) : 0;
+        uint32_t mode=g->cache_index ? (g->qwen4 ? 2 : 1) : 0;
         if (!q36_q4_gpu_op(g,16,128,blocks,g->scores,g->index[il],g->v[Q4_TMP2],g->weight,
                            NULL,NULL,blocks,pos,0,refine ? 3 : mode)) return false;
         if (refine && (
@@ -112,10 +105,8 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
             !q36_q4_gpu_op(g,16,128,blocks,g->scores,g->index[il],g->v[Q4_TMP2],g->weight,
                            g->v[Q4_SEL],NULL,blocks,pos,0,4))) return false;
     }
-    if ((blocks<=2048 || (g->cache.typed && g->radix_select)) && (sparse || !g->cache.typed)) {
-        uint32_t count=pos+n;
-        if (!q36_q4_gpu_op(g,sparse ? 28 : 27,sparse ? blocks : count,sparse ? 1 : (count+255)/256,
-            g->v[Q4_SEL],sparse ? g->scores : NULL,NULL,NULL,NULL,NULL,0,pos,0,g->radix_select)) return false;
+    if (sparse && (blocks<=2048 || (g->qwen4 && g->radix_select))) {
+        if (!q36_q4_gpu_op(g,28,blocks,1,g->v[Q4_SEL],g->scores,NULL,NULL,NULL,NULL,0,pos,0,g->radix_select)) return false;
     } else if (blocks>2048) {
         float *score=xmalloc(blocks*sizeof(float));
         bool *taken=xmalloc(blocks*sizeof(bool));
@@ -235,7 +226,7 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         /* Following tokens only read this layer's caches. Its final residual
          * is needed once, for the row that supplies the prompt logits. */
         bool attention=q36_layer_is_full_attention(il);
-        bool crop=g->cache.typed && attention && il+1==Q36_N_LAYER && !output && !g->mtp &&
+        bool crop=g->qwen4 && attention && il+1==Q36_N_LAYER && !output && !g->mtp &&
             !q36_dist_enabled(&s->engine->distributed) && !q36_route_enabled(s) && !s->dump_active;
         if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens,gathered)) return false;
         q36_q4_gpu_row(g,0); g->batch=true;
