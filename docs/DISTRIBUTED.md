@@ -64,6 +64,27 @@ For the server, `--listen` is the pipeline socket; `--host` and `--port`
 select the separate HTTP socket. Set the worker's `--ctx` at least as large
 as the coordinator's session context.
 
+## Vision
+
+Use the normal Vulkan layer split and add the matching `--vision` argument
+to the coordinator command. Both boards need a Quarkstar build with pipeline
+vision support.
+
+| Model | Coordinator argument |
+|---|---|
+| Qwen3.6-35B-A3B Q4 | `--vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf` |
+| Qwen3.8-27B dense Q6 | `--vision gguf/Qwen3.8-27B-mmproj-F16.gguf` |
+| Qwen4-35B-A3B Q4 | `--vision gguf/Qwen4-35B-A3B-mmproj-F16.gguf` |
+
+The projector stays on the coordinator's disk. Encoding streams one weight
+tensor at a time through a reusable Vulkan buffer, then releases the buffer.
+The worker receives FP32 layer activations and image-grid coordinates. Image
+turns use plain decode. Text-only sessions can still use distributed MTP.
+
+Use `/read photo.jpg What is in this image?` in the CLI or send an image to
+the [server image API](SERVER.md#images). See [Vision](MODELS.md#vision) for
+the projector download targets.
+
 ## Tuning and memory
 
 Start with the default prefill sizes. `--dist-prefill-chunk N` caps the
@@ -257,7 +278,7 @@ Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 A route has one coordinator and one worker. CPU stages are available for
 reference use; distributed MTP requires resident Vulkan. Multi-machine Metal
-has not been validated. Vision, directional steering, full-layer streaming,
-and whole-model diagnostic flags are unavailable in pipeline mode.
+has not been validated. Directional steering, full-layer streaming, and
+whole-model diagnostic flags are unavailable in pipeline mode.
 
 For protocol details, see [q36_distributed.c](../q36_distributed.c).

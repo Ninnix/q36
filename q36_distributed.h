@@ -19,9 +19,15 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp, mtp_worker;
+    bool speculation, mtp, mtp_worker, vision;
     uint64_t fingerprint;
 } q36_dist_model_info;
+
+typedef struct {
+    uint32_t image_start, grid_width, grid_height;
+    int32_t rope_delta;
+    const float *embeddings;
+} q36_dist_vision;
 
 bool q36_dist_enabled(const q36_dist_options *opt);
 void q36_dist_usage(FILE *fp);
@@ -37,6 +43,9 @@ int q36_dist_session_create(q36_dist_session **out, q36_dist_engine *engine, int
 void q36_dist_session_free(q36_dist_session *d);
 void q36_dist_session_lock(q36_dist_session *d);
 void q36_dist_session_unlock(q36_dist_session *d);
+int q36_dist_session_set_vision(q36_dist_session *d, const q36_vision_span *images,
+        size_t count, char *err, size_t errlen);
+void q36_dist_session_clear_vision(q36_dist_session *d);
 int q36_dist_session_sync(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, const q36_tokens *prompt, float *logits,
         char *err, size_t errlen);
@@ -55,7 +64,7 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen);
 int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         uint32_t n_tokens, uint32_t pos0, uint32_t layer_start, uint32_t layer_end,
         const float *input_hidden, float *output_hidden, bool output_logits,
-        float *logits, char *err, size_t errlen);
+        float *logits, const q36_dist_vision *vision, char *err, size_t errlen);
 int q36_session_read_final_hidden(q36_session *s, uint32_t n_tokens,
         float *hidden, char *err, size_t errlen);
 int q36_session_project_logits(q36_session *s, const float *hidden,

@@ -38,6 +38,9 @@
 #define DIST_ROWS 4u
 #define DIST_SPEC 8u
 #define DIST_BEGIN 16u
+#define DIST_VISION 32u
+#define DIST_HELLO_VISION 4u
+#define DIST_VISION_BYTES 16u
 
 struct q36_dist_engine {
     q36_engine *engine;
@@ -51,6 +54,9 @@ struct q36_dist_engine {
 struct q36_dist_session {
     q36_dist_engine *engine;
     uint32_t id, generation, ctx;
+    q36_vision_span *images;
+    size_t image_count;
+    int32_t rope_delta;
 };
 
 typedef struct dist_worker_session {
@@ -219,19 +225,21 @@ static void dist_disconnect(q36_dist_engine *d) {
 static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
                       char *err, size_t errlen) {
     q36_dist_model_info *i = &d->info;
+    bool coordinator = d->opt.role == Q36_DISTRIBUTED_COORDINATOR;
     uint32_t words[] = {DIST_VERSION, i->n_layers, i->n_embd, i->n_vocab,
         i->layer_start, i->layer_end, i->context_size, i->prefill_cap,
         (uint32_t)(i->fingerprint >> 32), (uint32_t)i->fingerprint,
         i->speculation | (i->mtp_worker ? 2u : 0u), i->mtp, dist_hidden_width(i)};
     uint8_t hello[sizeof(words)];
+    if (coordinator && i->vision) words[10] |= DIST_HELLO_VISION;
     for (size_t k = 0; k < sizeof(words)/sizeof(*words); k++) dist_put(hello + 4*k, words[k]);
-    if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
+    if (coordinator && dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
         dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
         return DIST_TRANSPORT_ERROR;
     }
     /* A coordinator accepts the route on its first inference request. An idle
      * REPL may wait arbitrarily long before that request, so workers wait too. */
-    if (d->opt.role == Q36_DISTRIBUTED_WORKER) {
+    if (!coordinator) {
         struct pollfd p = {fd, POLLIN, 0};
         int ready;
         do { ready = poll(&p, 1, -1); } while (ready < 0 && errno == EINTR);
@@ -251,14 +259,23 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     }
     uint32_t peer[13];
     for (int k = 0; k < 13; k++) peer[k] = dist_get(data + 4*k);
+    if (!coordinator) {
+        /* Workers advertise the extension only to coordinators that request it. */
+        if (i->vision && (peer[10] & DIST_HELLO_VISION))
+            dist_put(hello + 4*10, words[10] | DIST_HELLO_VISION);
+        if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), NULL)) {
+            dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
+            rc = DIST_TRANSPORT_ERROR;
+            goto done;
+        }
+    }
     if (peer[0] != DIST_VERSION || peer[1] != i->n_layers || peer[2] != i->n_embd ||
         peer[3] != i->n_vocab || peer[8] != words[8] || peer[9] != words[9] ||
         !peer[6] || peer[6] > Q36_CONTEXT_ALLOC_MAX || !peer[7] || peer[7] > 8192 ||
-        peer[10] > 3u || peer[11] > 1u || peer[12] != words[12]) {
+        peer[10] > (3u | DIST_HELLO_VISION) || peer[11] > 1u || peer[12] != words[12]) {
         dist_error(err, errlen, "pipeline model, protocol, context or batch mismatch");
         goto done;
     }
-    bool coordinator = d->opt.role == Q36_DISTRIBUTED_COORDINATOR;
     if ((coordinator && (peer[4] != i->layer_end + 1u || peer[5] + 1u != i->n_layers)) ||
         (!coordinator && (peer[4] != 0 || peer[5] + 1u != i->layer_start))) {
         dist_error(err, errlen, "pipeline layer ranges have a gap or overlap");
@@ -275,7 +292,8 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     d->peer = (q36_dist_model_info){.n_layers=peer[1], .n_embd=peer[2],
         .n_vocab=peer[3], .layer_start=peer[4], .layer_end=peer[5],
         .context_size=peer[6], .prefill_cap=peer[7], .speculation=(peer[10]&1u)!=0,
-        .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12]};
+        .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12],
+        .vision=(peer[10]&DIST_HELLO_VISION)!=0};
     rc = 0;
 done:
     free(data);
@@ -313,7 +331,7 @@ static int dist_result_rows(q36_dist_session *s, q36_session *owner, uint32_t po
     uint8_t *data;
     q36_dist_engine *d = s->engine;
     if (dist_recv(d->fd, &type, &data, &bytes, owner, err, errlen)) return 1;
-    uint32_t width = dist_result_width(&d->info);
+    uint32_t width = s->image_count ? d->info.n_embd : dist_result_width(&d->info);
     uint64_t values = (uint64_t)rows * width;
     uint64_t expected = 8u + values * sizeof(float);
     int rc = 0;
@@ -346,6 +364,8 @@ static int dist_session_ready(q36_dist_session *s, q36_session *owner,
                               char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
     if (dist_route(d, owner, err, errlen)) return 1;
+    if (s->image_count && !d->peer.vision)
+        return dist_error(err, errlen, "pipeline vision requires an updated Vulkan worker");
     if (s->generation == d->generation) return 0;
     if (s->ctx > d->peer.context_size)
         return dist_error(err, errlen, "worker --ctx is smaller than the coordinator session");
@@ -413,6 +433,41 @@ int q36_dist_session_create(q36_dist_session **out, q36_dist_engine *engine, int
 void q36_dist_session_lock(q36_dist_session *s) { pthread_mutex_lock(&s->engine->mutex); }
 void q36_dist_session_unlock(q36_dist_session *s) { pthread_mutex_unlock(&s->engine->mutex); }
 
+void q36_dist_session_clear_vision(q36_dist_session *s) {
+    if (!s) return;
+    for (size_t i = 0; i < s->image_count; i++) free(s->images[i].embedding.data);
+    free(s->images);
+    s->images = NULL;
+    s->image_count = 0;
+    s->rope_delta = 0;
+}
+
+static int32_t dist_image_delta(const q36_vision_embedding *image) {
+    uint32_t extent = image->grid_width > image->grid_height ? image->grid_width : image->grid_height;
+    return (int32_t)extent - (int32_t)image->token_count;
+}
+
+int q36_dist_session_set_vision(q36_dist_session *s, const q36_vision_span *images,
+        size_t count, char *err, size_t errlen) {
+    if (count == s->image_count) return 0;
+    q36_vision_span *spans = realloc(s->images, count * sizeof(*spans));
+    if (!spans) return dist_error(err, errlen, "pipeline image allocation failed");
+    s->images = spans;
+    /* A replacement worker needs the same activations even after the caller
+     * has released the encoded image. The sidecar stays on the coordinator. */
+    for (size_t i = s->image_count; i < count; i++) {
+        size_t bytes = (size_t)images[i].embedding.token_count * s->engine->info.n_embd * sizeof(float);
+        float *data = malloc(bytes);
+        if (!data) return dist_error(err, errlen, "pipeline image allocation failed");
+        memcpy(data, images[i].embedding.data, bytes);
+        spans[i] = images[i];
+        spans[i].embedding.data = data;
+        s->rope_delta += dist_image_delta(&spans[i].embedding);
+        s->image_count++;
+    }
+    return 0;
+}
+
 void q36_dist_session_free(q36_dist_session *s) {
     if (!s) return;
     q36_dist_engine *d = s->engine;
@@ -424,6 +479,7 @@ void q36_dist_session_free(q36_dist_session *s) {
             dist_result(s, NULL, 0, NULL, NULL, 0)) dist_disconnect(d);
     }
     pthread_mutex_unlock(&d->mutex);
+    q36_dist_session_clear_vision(s);
     free(s);
 }
 
@@ -450,6 +506,7 @@ static void *dist_writer(void *opaque) {
 typedef struct {
     q36_dist_session *session;
     const int *tokens;
+    const q36_dist_vision *vision;
     float *input, *target;
     uint32_t count, pos;
     bool final, done;
@@ -460,13 +517,13 @@ typedef struct {
 } dist_prefill;
 
 static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
-        const int *tokens, uint32_t count, uint32_t pos0, bool report_progress,
+        const int *tokens, uint32_t count, uint32_t pos0, uint32_t progress_total,
         float *logits, dist_verify *verify, dist_prefill *prepared,
-        char *err, size_t errlen) {
+        const q36_dist_vision *vision, char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
-    uint32_t result_width = dist_result_width(&d->info);
+    uint32_t result_width = vision ? d->info.n_embd : dist_result_width(&d->info);
     bool pair = verify && (result_width > d->info.n_embd || d->info.mtp_worker);
-    bool catchup = d->info.mtp && !d->info.mtp_worker;
+    bool catchup = !vision && d->info.mtp && !d->info.mtp_worker;
     uint32_t cap = verify ? (pair ? 2u : 1u) : d->info.prefill_cap;
     if (cap > count) cap = count;
     if (cap > d->peer.prefill_cap) cap = d->peer.prefill_cap;
@@ -474,11 +531,12 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
     /* A short initial prompt can keep both boards busy after its first tile. */
     if (!verify && d->info.mtp_worker && !d->opt.prefill_chunk && !pos0 && count<=128 && cap>64)
         cap=64;
-    uint32_t frame_cap = (DIST_MAX_FRAME - 16u) / ((1u + dist_hidden_width(&d->info)) * 4u);
+    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t frame_cap = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (cap > frame_cap) cap = frame_cap;
     uint32_t local_cap = prepared ? count : cap;
     uint32_t window = d->opt.prefill_window ? d->opt.prefill_window : 2;
-    uint64_t max_bytes = 16u + (uint64_t)cap * (1u + dist_hidden_width(&d->info)) * 4u;
+    uint64_t max_bytes = header + (uint64_t)cap * (1u + dist_hidden_width(&d->info)) * 4u;
     if (max_bytes > DIST_MAX_FRAME) return dist_error(err, errlen, "pipeline chunk exceeds frame limit");
     uint8_t *data = malloc((size_t)max_bytes);
     float *hidden = prepared ? prepared->input : malloc((size_t)local_cap * dist_hidden_width(&d->info) * sizeof(float));
@@ -492,6 +550,7 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
     int rc = 0;
     double started = dist_now(), local_seconds = 0, wire_seconds = 0;
     double local_started, wire_started;
+    bool final = prepared ? prepared->final : !vision || logits;
     while (i < count || head != tail) {
         if (owner && q36_session_distributed_cancelled(owner)) {
             rc = Q36_SESSION_SYNC_INTERRUPTED;
@@ -511,29 +570,36 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 local_started = dist_now();
                 if (q36_session_eval_layer_slice(owner, tokens + i, batch, pos0 + i,
                         d->info.layer_start, d->info.layer_end, NULL, hidden,
-                        false, NULL, err, errlen)) { rc = 1; break; }
+                        false, NULL, vision, err, errlen)) { rc = 1; break; }
                 local_seconds += dist_now() - local_started;
                 local_start = i;
                 local_end = i + batch;
             }
             uint32_t n = local_end - i;
             if (n > cap) n = cap;
-            bool last = i + n == count && (!prepared || prepared->final);
+            bool last = i + n == count && final;
             dist_put(data, s->id);
             dist_put(data + 4, pos0 + i);
             dist_put(data + 8, n);
             uint32_t flags = (pos0 + i == 0 ? DIST_RESET : 0) | (last || verify ? DIST_LOGITS : 0);
             if (catchup || verify) flags |= DIST_ROWS;
             if (verify) flags |= DIST_SPEC | (i == 0 ? DIST_BEGIN : 0);
+            if (vision) {
+                flags |= DIST_VISION;
+                dist_put(data + 16, vision->image_start);
+                dist_put(data + 20, vision->grid_width);
+                dist_put(data + 24, vision->grid_height);
+                dist_put(data + 28, (uint32_t)vision->rope_delta);
+            }
             dist_put(data + 12, flags);
-            for (uint32_t j = 0; j < n; j++) dist_put(data + 16u + 4u*j, (uint32_t)tokens[i+j]);
+            for (uint32_t j = 0; j < n; j++) dist_put(data + header + 4u*j, (uint32_t)tokens[i+j]);
             uint64_t values = (uint64_t)n * dist_hidden_width(&d->info);
             for (uint64_t j = 0; j < values; j++) {
                 uint32_t bits;
                 memcpy(&bits, hidden + (uint64_t)(i - local_start) * dist_hidden_width(&d->info) + j, 4);
-                dist_put(data + 16u + 4u*n + 4u*j, bits);
+                dist_put(data + header + 4u*n + 4u*j, bits);
             }
-            uint32_t bytes = 16u + n * (1u + dist_hidden_width(&d->info)) * 4u;
+            uint32_t bytes = header + n * (1u + dist_hidden_width(&d->info)) * 4u;
             if (catchup && head != tail) {
                 /* Large target-row replies must drain while the next frame
                  * is sent, including when the link has small TCP buffers. */
@@ -555,7 +621,7 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
         if (receive) {
             uint32_t slot = head++ % 64;
             uint32_t end = pending[slot].end, n = pending[slot].count, index = pending[slot].index;
-            bool last = end == pos0 + count && (!prepared || prepared->final);
+            bool last = end == pos0 + count && final;
             float *out = !verify && last ? logits : NULL;
             float *rows = prepared ? prepared->target + (catchup ? (uint64_t)index * result_width : 0) :
                 verify ? verify->hidden + (uint64_t)index * result_width : hidden;
@@ -584,8 +650,8 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 }
             }
             wire_seconds += dist_now() - wire_started;
-            if (!rc && report_progress)
-                q36_session_distributed_progress(owner, (int)end, (int)(pos0 + count));
+            if (!rc && progress_total)
+                q36_session_distributed_progress(owner, (int)end, (int)progress_total);
         }
         if (writing) {
             if (rc) shutdown(d->fd, SHUT_RDWR);
@@ -606,7 +672,7 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
 static void *dist_prefill_exchange(void *opaque) {
     dist_prefill *p = opaque;
     p->result = dist_eval_span_body(p->session, NULL, p->tokens, p->count,
-        p->pos, false, NULL, NULL, p, p->error, sizeof(p->error));
+        p->pos, 0, NULL, NULL, p, p->vision, p->error, sizeof(p->error));
     pthread_mutex_lock(&p->mutex);
     p->done = true;
     pthread_cond_signal(&p->ready);
@@ -618,18 +684,20 @@ static void *dist_prefill_exchange(void *opaque) {
  * after the next prefix batch has been saved in its other host buffer. */
 static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
         const int *tokens, uint32_t count, uint32_t pos0, uint32_t cap,
-        bool progress, float *logits, char *err, size_t errlen) {
+        uint32_t progress_total, float *logits, const q36_dist_vision *vision,
+        char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
     uint32_t wire = d->peer.prefill_cap;
     if (d->opt.prefill_chunk && wire > d->opt.prefill_chunk) wire = d->opt.prefill_chunk;
-    uint32_t frame = (DIST_MAX_FRAME - 16u) / ((1u + dist_hidden_width(&d->info)) * 4u);
+    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t frame = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (wire > frame) wire = frame;
     uint64_t bytes = (uint64_t)cap * dist_hidden_width(&d->info) * sizeof(float);
     float *current = malloc(bytes), *next = malloc(bytes);
-    uint32_t result_width = dist_result_width(&d->info);
-    bool catchup = d->info.mtp && !d->info.mtp_worker;
+    uint32_t result_width = vision ? d->info.n_embd : dist_result_width(&d->info);
+    bool catchup = !vision && d->info.mtp && !d->info.mtp_worker;
     float *target = malloc((uint64_t)(catchup ? cap : 1u) * result_width * sizeof(float));
-    dist_prefill job = {.session=s, .target=target};
+    dist_prefill job = {.session=s, .target=target, .vision=vision};
     int rc = 1;
     if (!current || !next || !target) { dist_error(err, errlen, "pipeline allocation failed"); goto done; }
     if (pthread_mutex_init(&job.mutex, NULL)) { dist_error(err, errlen, "pipeline mutex failed"); goto done; }
@@ -642,7 +710,7 @@ static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
     if (!pos0 && q36_session_layer_slice_reset(owner, err, errlen)) goto destroy;
     t = dist_now();
     if (q36_session_eval_layer_slice(owner, tokens, cap, pos0,
-            d->info.layer_start, d->info.layer_end, NULL, current, false, NULL, err, errlen)) goto destroy;
+            d->info.layer_start, d->info.layer_end, NULL, current, false, NULL, vision, err, errlen)) goto destroy;
     local += dist_now() - t;
     rc = 0;
     for (uint32_t i = 0; i < count;) {
@@ -652,7 +720,7 @@ static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
             dist_error(err, errlen, "interrupted"); rc = Q36_SESSION_SYNC_INTERRUPTED; break;
         }
         job.tokens = tokens + i; job.input = current;
-        job.count = n; job.pos = pos0 + i; job.final = i + n == count; job.done = false;
+        job.count = n; job.pos = pos0 + i; job.final = i + n == count && (!vision || logits); job.done = false;
         pthread_t io;
         int created = pthread_create(&io, NULL, dist_prefill_exchange, &job);
         if (created) { rc = dist_error(err, errlen, "pipeline exchange: %s", strerror(created)); break; }
@@ -660,7 +728,7 @@ static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
         if (following > cap) following = cap;
         t = dist_now();
         if (following) rc = q36_session_eval_layer_slice(owner, tokens + i + n, following, pos0 + i + n,
-            d->info.layer_start, d->info.layer_end, NULL, next, false, NULL, err, errlen);
+            d->info.layer_start, d->info.layer_end, NULL, next, false, NULL, vision, err, errlen);
         local += dist_now() - t;
         t = dist_now();
         pthread_mutex_lock(&job.mutex);
@@ -697,7 +765,7 @@ static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
         wait += dist_now() - t;
         if (rc) break;
         i += n;
-        if (progress) q36_session_distributed_progress(owner, (int)(pos0 + i), (int)(pos0 + count));
+        if (progress_total) q36_session_distributed_progress(owner, (int)(pos0 + i), (int)progress_total);
         float *swap = current; current = next; next = swap;
     }
     if (d->opt.debug) fprintf(stderr, "q36: pipeline %u tokens at %u, local_batch=%u wire_batch=%u, overlapped, %.3f s local=%.3f s remote_wait=%.3f s\n",
@@ -711,16 +779,51 @@ done:
 }
 
 static int dist_eval_span(q36_dist_session *s, q36_session *owner,
-        const int *tokens, uint32_t count, uint32_t pos0, bool progress,
-        float *logits, dist_verify *verify, char *err, size_t errlen) {
+        const int *tokens, uint32_t count, uint32_t pos0, uint32_t progress_total,
+        float *logits, dist_verify *verify, const q36_dist_vision *vision,
+        char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
     uint32_t cap = d->info.prefill_cap, wire = d->peer.prefill_cap;
     if (d->opt.prefill_chunk && wire > d->opt.prefill_chunk) wire = d->opt.prefill_chunk;
-    uint32_t frame = (DIST_MAX_FRAME - 16u) / ((1u + dist_hidden_width(&d->info)) * 4u);
+    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t frame = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (wire > frame) wire = frame;
     if (!verify && count > cap && cap > wire)
-        return dist_prefill_span(s, owner, tokens, count, pos0, cap, progress, logits, err, errlen);
-    return dist_eval_span_body(s, owner, tokens, count, pos0, progress, logits, verify, NULL, err, errlen);
+        return dist_prefill_span(s, owner, tokens, count, pos0, cap, progress_total, logits, vision, err, errlen);
+    return dist_eval_span_body(s, owner, tokens, count, pos0, progress_total, logits, verify, NULL, vision, err, errlen);
+}
+
+static int dist_prompt(q36_dist_session *s, q36_session *owner,
+        const q36_tokens *prompt, uint32_t start, float *logits,
+        char *err, size_t errlen) {
+    uint32_t total = (uint32_t)prompt->len;
+    if (start >= total) return 0;
+    if (!s->image_count)
+        return dist_eval_span(s, owner, prompt->v + start, total - start,
+            start, total, logits, NULL, NULL, err, errlen);
+    q36_dist_vision text = {0};
+    for (size_t i = 0; i < s->image_count; i++) {
+        const q36_vision_span *span = &s->images[i];
+        const q36_vision_embedding *image = &span->embedding;
+        uint32_t begin = span->token_start, end = begin + image->token_count;
+        if (start < begin) {
+            int rc = dist_eval_span(s, owner, prompt->v + start, begin - start,
+                start, total, NULL, NULL, &text, err, errlen);
+            if (rc) return rc;
+            start = begin;
+        }
+        if (start < end) {
+            q36_dist_vision vision = {.image_start=begin, .grid_width=image->grid_width,
+                .grid_height=image->grid_height, .rope_delta=text.rope_delta, .embeddings=image->data};
+            int rc = dist_eval_span(s, owner, prompt->v + start, end - start,
+                start, total, NULL, NULL, &vision, err, errlen);
+            if (rc) return rc;
+            start = end;
+        }
+        text.rope_delta += dist_image_delta(image);
+    }
+    return dist_eval_span(s, owner, prompt->v + start, total - start,
+        start, total, logits, NULL, &text, err, errlen);
 }
 
 int q36_dist_session_sync(q36_dist_session *s, q36_session *owner,
@@ -731,9 +834,7 @@ int q36_dist_session_sync(q36_dist_session *s, q36_session *owner,
     bool replay = d->fd < 0 || s->generation != d->generation;
     int rc = dist_session_ready(s, owner, err, errlen);
     uint32_t start = replay ? 0 : (uint32_t)checkpoint->len;
-    if (!rc && start < (uint32_t)prompt->len)
-        rc = dist_eval_span(s, owner, prompt->v + start, (uint32_t)prompt->len - start,
-                            start, true, logits, NULL, err, errlen);
+    if (!rc) rc = dist_prompt(s, owner, prompt, start, logits, err, errlen);
     if (rc) {
         dist_disconnect(d);
         if (q36_session_distributed_cancelled(owner)) rc = Q36_SESSION_SYNC_INTERRUPTED;
@@ -748,9 +849,10 @@ int q36_dist_session_eval(q36_dist_session *s, q36_session *owner,
     pthread_mutex_lock(&d->mutex);
     bool replay = d->fd < 0 || s->generation != d->generation;
     int rc = dist_session_ready(s, owner, err, errlen);
-    if (!rc && replay && checkpoint->len)
-        rc = dist_eval_span(s, owner, checkpoint->v, (uint32_t)checkpoint->len, 0, true, logits, NULL, err, errlen);
-    if (!rc) rc = dist_eval_span(s, owner, &token, 1, (uint32_t)checkpoint->len, false, logits, NULL, err, errlen);
+    if (!rc && replay) rc = dist_prompt(s, owner, checkpoint, 0, logits, err, errlen);
+    q36_dist_vision text = {.rope_delta=s->rope_delta};
+    if (!rc) rc = dist_eval_span(s, owner, &token, 1, (uint32_t)checkpoint->len,
+        0, logits, NULL, s->image_count ? &text : NULL, err, errlen);
     if (rc) {
         dist_disconnect(d);
         if (q36_session_distributed_cancelled(owner)) rc = Q36_SESSION_SYNC_INTERRUPTED;
@@ -787,10 +889,10 @@ int q36_dist_session_speculate(q36_dist_session *s, q36_session *owner,
     int rc = dist_session_ready(s, owner, err, errlen);
     uint32_t pos = (uint32_t)checkpoint->len;
     if (!rc && replay)
-        rc = dist_eval_span(s, owner, checkpoint->v, pos, 0, false, logits, NULL, err, errlen);
+        rc = dist_eval_span(s, owner, checkpoint->v, pos, 0, 0, logits, NULL, NULL, err, errlen);
     if (!rc) rc = q36_session_pipeline_spec_begin(owner, err, errlen);
     double started = d->opt.debug ? dist_now() : 0;
-    if (!rc) rc = dist_eval_span(s, owner, tokens, count, pos, false, NULL, &verify, err, errlen);
+    if (!rc) rc = dist_eval_span(s, owner, tokens, count, pos, 0, NULL, &verify, NULL, err, errlen);
     double verified = d->opt.debug ? dist_now() : 0;
     uint32_t commit = pair ? verify.keep : 1u;
     if (!rc && !pair) {
@@ -826,7 +928,7 @@ int q36_dist_session_draft(q36_dist_session *s, q36_session *owner,
     bool replay = d->fd < 0 || s->generation != d->generation;
     int rc = dist_session_ready(s, owner, err, errlen);
     if (!rc && replay)
-        rc = dist_eval_span(s, owner, checkpoint->v, checkpoint->len, 0, false, NULL, NULL, err, errlen);
+        rc = dist_eval_span(s, owner, checkpoint->v, checkpoint->len, 0, 0, NULL, NULL, NULL, err, errlen);
     uint8_t request[12];
     dist_put(request, s->id);
     dist_put(request + 4, (uint32_t)checkpoint->len);
@@ -913,13 +1015,29 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             free(hidden);
         } else if (type == DIST_WORK && bytes >= 16 && s) {
             uint32_t pos = dist_get(data + 4), n = dist_get(data + 8), flags = dist_get(data + 12);
+            bool has_vision = (flags & DIST_VISION) != 0;
+            uint32_t header = 16u + (has_vision ? DIST_VISION_BYTES : 0u);
+            q36_dist_vision vision = {0};
+            if (has_vision && bytes >= header) {
+                vision.image_start = dist_get(data + 16);
+                vision.grid_width = dist_get(data + 20);
+                vision.grid_height = dist_get(data + 24);
+                vision.rope_delta = (int32_t)dist_get(data + 28);
+            }
+            uint64_t image_end = vision.image_start + (uint64_t)vision.grid_width * vision.grid_height;
             bool raw = !d->info.mtp_worker && (flags & DIST_ROWS) &&
                 dist_hidden_width(&d->info) > d->info.n_embd;
             bool pair = raw || d->info.mtp_worker;
-            uint64_t expected = 16u + (uint64_t)n * (1u + dist_hidden_width(&d->info)) * 4u;
+            uint64_t expected = header + (uint64_t)n * (1u + dist_hidden_width(&d->info)) * 4u;
             if (!n || n > d->info.prefill_cap || expected != bytes ||
                 pos > s->ctx || n > s->ctx - pos ||
-                flags & ~(DIST_RESET | DIST_LOGITS | DIST_ROWS | DIST_SPEC | DIST_BEGIN) ||
+                flags & ~(DIST_RESET | DIST_LOGITS | DIST_ROWS | DIST_SPEC | DIST_BEGIN | DIST_VISION) ||
+                (has_vision && (!d->info.vision || !d->peer.vision || (flags & (DIST_ROWS | DIST_SPEC)) ||
+                    vision.rope_delta > 0 || vision.rope_delta < -(int32_t)pos ||
+                    (vision.image_start ? (!vision.grid_width || !vision.grid_height ||
+                        vision.image_start > pos || vision.rope_delta < -(int32_t)vision.image_start ||
+                        image_end > s->ctx || pos + n > image_end) :
+                        (vision.grid_width || vision.grid_height)))) ||
                 ((flags & DIST_RESET) && pos) ||
                 ((flags & DIST_ROWS) && !d->peer.mtp) ||
                 ((flags & DIST_BEGIN) && (!(flags & DIST_SPEC) || s->spec || !pos)) ||
@@ -935,9 +1053,9 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 float *result = returned ? malloc((size_t)returned * width * sizeof(float)) : NULL;
                 if (!tokens || !hidden || (returned && !result)) rc = dist_error(err, errlen, "worker allocation failed");
                 else {
-                    for (uint32_t j = 0; j < n; j++) tokens[j] = (int)dist_get(data + 16u + 4u*j);
+                    for (uint32_t j = 0; j < n; j++) tokens[j] = (int)dist_get(data + header + 4u*j);
                     for (uint64_t j = 0; j < (uint64_t)n * dist_hidden_width(&d->info); j++) {
-                        uint32_t bits = dist_get(data + 16u + 4u*n + 4u*j);
+                        uint32_t bits = dist_get(data + header + 4u*n + 4u*j);
                         memcpy(hidden + j, &bits, 4);
                     }
                     if (flags & DIST_RESET) rc = q36_session_layer_slice_reset(s->session, err, errlen);
@@ -947,7 +1065,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                     }
                     if (!rc) rc = q36_session_eval_layer_slice(s->session, tokens, n, pos,
                             d->info.layer_start, d->info.layer_end, hidden, raw ? result : NULL,
-                            false, NULL, err, errlen);
+                            false, NULL, has_vision ? &vision : NULL, err, errlen);
                     if (!rc && result && !raw) rc = flags & DIST_ROWS ?
                         q36_session_read_final_rows(s->session, n, result, err, errlen) :
                         q36_session_read_final_hidden(s->session, n, result, err, errlen);

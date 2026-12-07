@@ -202,7 +202,7 @@ static bool q36_q4_gpu_mtp_prefill(q36_session *s, const int *tokens, uint32_t n
 
 static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t n,
     uint32_t pos, bool logits, uint32_t first, uint32_t last, const float *input, float *output,
-    const float *image) {
+    const float *image, const uint32_t *positions) {
     q36_q4_state *st=s->runtime;
     q36_q4_gpu *g=st->gpu;
     const q36_model *m=&s->engine->model;
@@ -210,9 +210,9 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
     if (!g || !n || n>g->batch_cap || !q36_q4_gpu_rows(g,n)) return false;
     g->tokens=n; g->batch=false; g->input_q8=false;
     q36_q4_gpu_row(g,0);
-    if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output,image);
+    if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output,image,positions);
     if (!g->resident || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
-    if (!image && !q36_q4_gpu_positions(s,pos,n,NULL)) return false;
+    if (!q36_q4_gpu_positions(s,pos,n,positions)) return false;
     if (g->verify.active && first<=1 && last>=1) {
         uint32_t rows[16];
         memcpy(g->verify.ple_prev,st->ple_prev,sizeof(st->ple_prev));
@@ -327,7 +327,7 @@ static int q36_q4_gpu_mtp_verify(q36_session *s, const int *tokens, uint32_t pos
     q36_q4_gpu *g=st->gpu;
     int top[4];
     if (!q36_q4_gpu_verify_begin(g) ||
-        !q36_q4_gpu_forward_batch(s,tokens,2,pos,false,0,Q36_N_LAYER-1,NULL,NULL,NULL) ||
+        !q36_q4_gpu_forward_batch(s,tokens,2,pos,false,0,Q36_N_LAYER-1,NULL,NULL,NULL,NULL) ||
         !q36_q4_gpu_mtp_project_pair(s,g,top,false)) return 0;
     int keep=q36_mtp_accepted_prefix(tokens,top,2,eos,excluded);
     q36_q4_gpu_verify_commit(st,keep);

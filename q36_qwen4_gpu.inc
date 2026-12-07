@@ -1102,14 +1102,15 @@ static bool q36_q4_gpu_first_layer(q36_session *s, q36_q4_gpu *g, int token, uin
 }
 
 static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bool logits,
-    uint32_t first, uint32_t last, const float *input, float *output, const float *image) {
+    uint32_t first, uint32_t last, const float *input, float *output, const float *image,
+    const uint32_t *positions) {
     q36_q4_state *st = s->runtime;
     q36_q4_gpu *g = st->gpu;
     const q36_model *m = &s->engine->model;
     const q36_weights *w = &s->engine->weights;
     const uint32_t E = Q36_N_EMBD;
     if (!g || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
-    if (!image && !q36_q4_gpu_positions(s,pos,1,NULL)) return false;
+    if (!q36_q4_gpu_positions(s,pos,1,positions)) return false;
     g->input_q8 = false;
     bool gathered=q36_q4_gpu_ple_ahead(s->engine,first,last);
     const char *overlap=getenv("Q36_VK_QWEN4_PLE_OVERLAP");
@@ -1145,7 +1146,7 @@ static bool q36_q4_gpu_forward(q36_session *s, int token, uint32_t pos, bool log
     if (!g) return false;
     g->tokens=1; g->batch=false;
     q36_q4_gpu_row(g,0);
-    return q36_q4_gpu_forward_slice(s,token,pos,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL);
+    return q36_q4_gpu_forward_slice(s,token,pos,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL,NULL);
 }
 #include "q36_qwen4_batch.inc"
 #undef Q4_MM

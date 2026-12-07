@@ -11642,7 +11642,8 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
         }
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (!qwen4 && e->backend == Q36_BACKEND_VULKAN && !q36_gpu_vision_stream_init(m->max_tensor_bytes)) {
+    if (!qwen4 && !q36_dist_enabled(&e->distributed) && e->backend == Q36_BACKEND_VULKAN &&
+        !q36_gpu_vision_stream_init(m->max_tensor_bytes)) {
         fprintf(stderr, "q36: unable to allocate streamed vision weight buffer\n");
         return false;
     }
@@ -11847,9 +11848,11 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
              (e->layer_start == 0 || !e->distributed.layers.has_output)) ||
             (opt->mtp_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN || opt->ssd_streaming)) ||
-            opt->vision_path || opt->directional_steering_file ||
+            (opt->vision_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
+                opt->backend != Q36_BACKEND_VULKAN)) ||
+            opt->directional_steering_file ||
             opt->ssd_streaming_full_layers) {
-            fprintf(stderr, "q36: pipeline requires a prefix coordinator and suffix/output worker; MTP requires a resident Vulkan coordinator; vision, steering and full-layer streaming are unavailable\n");
+            fprintf(stderr, "q36: pipeline requires a prefix coordinator and suffix/output worker; MTP requires a resident Vulkan coordinator, vision requires a Vulkan coordinator, and steering and full-layer streaming are unavailable\n");
             q36_engine_close(e);
             return 1;
         }
@@ -12189,7 +12192,7 @@ static int q36_engine_vision_encode(q36_engine *e, q36_image *image,
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (qwen4) {
+    if (qwen4 || q36_dist_enabled(&e->distributed)) {
         if (!q36_gpu_vision_stream_init(e->vision_model.max_tensor_bytes)) {
             if (err && errlen) snprintf(err, errlen, "unable to allocate streamed vision weight buffer");
             return 0;
@@ -12755,7 +12758,7 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
                 }
                 ok=q36_session_reserve_kv(s,reserve,i) && (s->engine->ink ?
                    ink_vk_forward(s,prompt->v+i,NULL,n,i,logits) :
-                   q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL));
+                   q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL,NULL));
             } else
 #endif
             ok=q36_session_reserve_kv(s,i+1,i) &&
@@ -12887,6 +12890,7 @@ int q36_session_sync(q36_session *s, const q36_tokens *prompt, char *err, size_t
     q36_session_reset_runtime(s);
     q36_session_trim_inkling_kv(s, prompt->len);
     s->vision_state = false;
+    q36_dist_session_clear_vision(s->dist);
     free(s->vision_spans);
     s->vision_spans = NULL;
     s->vision_count = 0;
@@ -12962,6 +12966,20 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     s->vision_spans = identities;
     s->vision_state = true;
 
+    if (s->dist) {
+        int rc = q36_dist_session_set_vision(s->dist, images, image_count, err, errlen);
+        if (!rc) rc = q36_session_prefill_range(s, prompt, pos, err, errlen);
+        if (rc) {
+            q36_session_invalidate(s);
+            return rc;
+        }
+        for (size_t k = first_image; k < image_count; k++) {
+            identities[k] = images[k];
+            identities[k].embedding.data = NULL;
+        }
+        s->vision_count = image_count;
+        return 0;
+    }
 
 #ifndef Q36_NO_GPU
     uint32_t cap;
@@ -13014,9 +13032,9 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
                 } else if (qwen4) {
                     int tokens[Q36_GPU_QWEN4_BATCH_MAX];
                     for (uint32_t t = 0; t < n; t++) tokens[t] = s->engine->vision_ple_token;
-                    ok = q36_q4_gpu_positions(s, pos, n, positions + 3u*done) &&
-                         q36_q4_gpu_forward_batch(s, tokens, n, pos, logits,
-                                                   0, Q36_N_LAYER-1, NULL, NULL, embedding);
+                    ok = q36_q4_gpu_forward_batch(s, tokens, n, pos, logits,
+                                                   0, Q36_N_LAYER-1, NULL, NULL, embedding,
+                                                   positions + 3u*done);
                 }
                 else
 #endif
@@ -14013,6 +14031,7 @@ void q36_session_invalidate(q36_session *s) {
     s->checkpoint_valid = false;
     s->checkpoint.len = 0;
     s->vision_state = false;
+    q36_dist_session_clear_vision(s->dist);
     free(s->vision_spans);
     s->vision_spans = NULL;
     s->vision_count = 0;
@@ -15344,6 +15363,9 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     info->context_size = e->context_size;
     info->mtp = e->mtp_ready && e->distributed.role!=Q36_DISTRIBUTED_WORKER;
     info->mtp_worker = e->distributed.mtp_worker;
+    info->vision = e->backend == Q36_BACKEND_VULKAN &&
+        (e->distributed.role == Q36_DISTRIBUTED_WORKER ?
+            e->variant != Q36_VARIANT_FLASH_NEXT : e->vision_ready);
     info->speculation = !e->ink && !q36_variant_is_qwen4(e->variant) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
     if (q36_variant_is_qwen4(e->variant)) {
@@ -15380,7 +15402,8 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
 int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         uint32_t n_tokens, uint32_t pos0, uint32_t layer_start, uint32_t layer_end,
         const float *input_hidden, float *output_hidden, bool output_logits,
-        float *logits, char *err, size_t errlen) {
+        float *logits, const q36_dist_vision *vision, char *err, size_t errlen) {
+    uint32_t *positions = NULL;
     if (!s || s->engine->ink || !tokens || !n_tokens || layer_start != s->engine->layer_start ||
         layer_end != s->engine->layer_end || pos0 != s->slice_pos ||
         pos0 > (uint32_t)s->ctx_size || n_tokens > (uint32_t)s->ctx_size - pos0 ||
@@ -15389,6 +15412,23 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     for (uint32_t i = 0; i < n_tokens; i++)
         if (tokens[i] < 0 || tokens[i] >= (int)Q36_N_VOCAB) goto fail;
     if (!q36_session_reserve_kv(s, pos0 + n_tokens, pos0)) goto fail;
+    s->vision_state = vision != NULL;
+    s->rope_delta = vision ? vision->rope_delta : 0;
+#ifndef Q36_NO_GPU
+    const float *embeddings = NULL;
+    if (vision && vision->grid_width) {
+        uint32_t base = (uint32_t)((int32_t)vision->image_start + vision->rope_delta);
+        uint32_t offset = pos0 - vision->image_start;
+        positions = malloc((size_t)n_tokens * 3u * sizeof(*positions));
+        if (!positions) goto fail;
+        for (uint32_t i = 0; i < n_tokens; i++) {
+            positions[3u*i] = base;
+            positions[3u*i + 1u] = base + (offset + i) / vision->grid_width;
+            positions[3u*i + 2u] = base + (offset + i) % vision->grid_width;
+        }
+        if (vision->embeddings) embeddings = vision->embeddings + (uint64_t)offset * Q36_N_EMBD;
+    }
+#endif
     if (q36_variant_is_qwen4(s->engine->variant)) {
         if (s->slice_spec_active && (n_tokens != 2u || s->slice_spec_n)) goto fail;
         q36_engine *e = s->engine;
@@ -15397,12 +15437,16 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend == Q36_BACKEND_VULKAN) {
             if (n_tokens > q36_q4_gpu_prefill_cap(e)) goto fail;
+            int ple_tokens[Q36_GPU_QWEN4_BATCH_MAX];
+            if (embeddings)
+                for (uint32_t i = 0; i < n_tokens; i++) ple_tokens[i] = e->vision_ple_token;
             q36_q4_gpu *g=st->gpu;
             const char *setting=getenv("Q36_VK_FLASH_SUBMIT");
             uint32_t limit=g && g->resident ? (setting ? (uint32_t)atoi(setting) : n_tokens>1 ? 128u : 32u) : 32;
             uint32_t previous=q36_gpu_submit_limit(limit);
-            ok = q36_q4_gpu_forward_batch(s,tokens,n_tokens,pos0,output_logits,
-                                          layer_start,layer_end,input_hidden,output_hidden,NULL);
+            ok = q36_q4_gpu_forward_batch(s,embeddings ? ple_tokens : tokens,n_tokens,pos0,output_logits,
+                                          layer_start,layer_end,input_hidden,output_hidden,
+                                          embeddings,positions);
             q36_gpu_submit_limit(previous);
             if (ok && output_logits) {
                 ok=q36_session_ensure_logits_host(s);
@@ -15422,6 +15466,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             s->slice_spec_n=n_tokens;
             if (s->engine->distributed.mtp_worker) memcpy(s->slice_spec_tokens,tokens,sizeof(s->slice_spec_tokens));
         }
+        free(positions);
         return 0;
     }
     bool ok = false;
@@ -15432,7 +15477,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         if (s->slice_spec_active && (n_tokens != 1u || s->slice_spec_n >= Q36_MTP_VERIFY_MAX)) goto fail;
         rt->spec_verifying = s->slice_spec_active;
         rt->spec_row = s->slice_spec_n;
-        ok = q36_forward_tokens_vulkan_into(s, tokens, input_hidden, NULL,
+        ok = q36_forward_tokens_vulkan_into(s, tokens, embeddings ? embeddings : input_hidden, positions,
                 n_tokens, pos0, output_logits ? rt->logits : NULL, false);
         rt->spec_verifying = false;
         rt->spec_row = 0;
@@ -15450,8 +15495,10 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     if (!ok) goto fail;
     s->slice_pos += n_tokens;
     if (s->slice_spec_active) s->slice_spec_n += n_tokens;
+    free(positions);
     return 0;
 fail:
+    free(positions);
     if (err && errlen) snprintf(err, errlen, "layer slice failed at position %u", pos0);
     return 1;
 }
@@ -15513,7 +15560,7 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
             s->gpu_top2_valid=false;
             g->batch=false;
             q36_q4_gpu_row(g,0);
-            if (e->q4_mtp) {
+            if (e->q4_mtp && !s->vision_state) {
                 const q36_weights *w=&e->weights;
                 if (!q36_gpu_tensor_write(g->v[Q4_R],0,hidden,4u*Q36_N_EMBD*sizeof(float)) ||
                     !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) goto fail;

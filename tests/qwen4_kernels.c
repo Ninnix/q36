@@ -853,7 +853,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
                 uint32_t n=nt-t<count ? nt-t : count;
                 if (n>1 && t+n==nt) n--;
                 ok=q36_q4_gpu_forward_batch(&session,tokens+t,n,t,false,il,il,
-                        input+(uint64_t)t*width,(mode ? after : before)+(uint64_t)t*width,NULL);
+                        input+(uint64_t)t*width,(mode ? after : before)+(uint64_t)t*width,NULL,NULL);
                 t+=n;
             }
             q36_q4_gpu_free(state.gpu); state.gpu=NULL;

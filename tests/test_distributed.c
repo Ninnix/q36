@@ -46,7 +46,7 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
 int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         uint32_t n, uint32_t pos, uint32_t first, uint32_t last,
         const float *input, float *output, bool output_logits,
-        float *logits, char *err, size_t errlen) {
+        float *logits, const q36_dist_vision *vision, char *err, size_t errlen) {
     (void)last;
     assert(!output_logits);
     if (pos != s->pos || !n || pos + n > s->ctx)
@@ -59,6 +59,16 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         float value = first ? input[i * width] : (float)tokens[i];
         if (first) for (uint32_t j = 1; j < width; j++)
             assert(input[i*width+j] == -value*j);
+        if (vision) {
+            if (vision->grid_width) {
+                uint32_t offset = pos + i - vision->image_start;
+                assert(offset < vision->grid_width * vision->grid_height);
+                assert((vision->embeddings == NULL) == (first != 0));
+                if (!first) value = vision->embeddings[2u*offset];
+                value += offset % vision->grid_width + 2u*(offset / vision->grid_width);
+            }
+            value += vision->rope_delta;
+        }
         s->state += value;
         s->rows[2u*i] = s->state;
         s->rows[2u*i + 1u] = -s->state;
@@ -261,6 +271,49 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     pthread_mutex_destroy(&coord.mutex);
 }
 
+static void test_vision(void) {
+    int fds[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    q36_dist_engine coord = {.fd=fds[0], .listener=-1, .next_id=1, .generation=1,
+        .info={.n_embd=2, .n_hidden=8, .mtp=true, .vision=true, .prefill_cap=3, .layer_end=1},
+        .peer={.vision=true, .prefill_cap=2, .context_size=32}};
+    assert(!pthread_mutex_init(&coord.mutex, NULL));
+    q36_engine engine = {0};
+    q36_dist_engine worker = {.fd=fds[1], .engine=&engine, .peer={.vision=true, .mtp=true},
+        .info={.n_embd=2, .n_hidden=8, .vision=true, .prefill_cap=2, .context_size=32,
+               .layer_start=2, .layer_end=3}};
+    engine.dist = &worker;
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, worker_main, &worker));
+    q36_dist_session *s;
+    assert(!q36_dist_session_create(&s, &coord, 32));
+    q36_session owner = {.ctx=32, .width=8};
+    int tokens[] = {1, 2, 0, 0, 0, 0, 3};
+    q36_tokens empty = {0}, prompt = {.v=tokens, .len=7};
+    float data[] = {1, 0, 2, 0, 3, 0, 4, 0};
+    q36_vision_span span = {.token_start=2, .embedding={.data=data, .token_count=4,
+        .grid_width=2, .grid_height=2}};
+    float logits[3];
+    char err[256];
+    assert(!q36_dist_session_set_vision(s, &span, 1, err, sizeof(err)));
+    memset(data, 0, sizeof(data));
+    assert(!q36_dist_session_sync(s, &owner, &empty, &prompt, logits, err, sizeof(err)));
+    assert(logits[0] == 70 && owner.progress == 7 && !owner.mtp_pos);
+    dist_disconnect(&coord);
+    pthread_join(thread, NULL);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    coord.fd = fds[0];
+    coord.generation++;
+    worker.fd = fds[1];
+    assert(!pthread_create(&thread, NULL, worker_main, &worker));
+    assert(!q36_dist_session_eval(s, &owner, &prompt, 4, logits, err, sizeof(err)));
+    assert(logits[0] == 90 && owner.pos == 8);
+    q36_dist_session_free(s);
+    dist_disconnect(&coord);
+    pthread_join(thread, NULL);
+    pthread_mutex_destroy(&coord.mutex);
+}
+
 static void test_speculation(uint32_t window, uint32_t width) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
@@ -380,7 +433,7 @@ static void *hello_main(void *opaque) {
 }
 
 static void test_hello(void) {
-    for (int variant = 0; variant < 9; variant++) {
+    for (int variant = 0; variant < 12; variant++) {
         int fds[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         q36_dist_engine coord = {.opt={.role=Q36_DISTRIBUTED_COORDINATOR},
@@ -398,17 +451,21 @@ static void test_hello(void) {
             coord.info.speculation = variant != 6;
             worker.info.speculation = variant != 4;
         }
-        if (variant >= 7) coord.info.n_hidden = 8;
+        if (variant == 7 || variant == 8) coord.info.n_hidden = 8;
         if (variant == 8) worker.info.n_hidden = 8;
+        if (variant == 9 || variant == 11) worker.info.vision = true;
+        if (variant == 10 || variant == 11) coord.info.vision = true;
         hello_job job = {&worker, fds[1], -1};
         pthread_t thread;
         assert(!pthread_create(&thread, NULL, hello_main, &job));
         char err[256];
         int result = dist_hello(&coord, fds[0], NULL, err, sizeof(err));
         pthread_join(thread, NULL);
-        bool bad = variant != 0 && variant != 5 && variant != 8;
+        bool bad = variant > 0 && variant < 8 && variant != 5;
         assert((result != 0) == bad);
         assert((job.result != 0) == bad);
+        assert(coord.peer.vision == (variant == 11));
+        assert(worker.peer.vision == (variant == 10 || variant == 11));
         close(fds[0]); close(fds[1]);
     }
 }
@@ -486,16 +543,9 @@ static void test_retry_pacing(void) {
     if (first) {
         int peer = accept(listener, NULL, NULL);
         assert(peer >= 0);
-        uint32_t type, bytes;
-        uint8_t *data;
-        char err[256];
-        int rc = dist_recv(peer, &type, &data, &bytes, NULL, err, sizeof(err));
-        free(data);
         close(peer);
-        if (!rc && type == DIST_HELLO) {
-            premature = poll(&p, 1, 100) > 0;
-            if (!premature) retried = poll(&p, 1, 5000) > 0;
-        }
+        premature = poll(&p, 1, 100) > 0;
+        if (!premature) retried = poll(&p, 1, 5000) > 0;
     }
     kill(child, SIGTERM);
     int status;
@@ -518,6 +568,7 @@ int main(void) {
     test_pipeline(3,2);
     test_pipeline(1,8);
     test_pipeline(3,8);
+    test_vision();
     test_speculation(1,2);
     test_speculation(2,2);
     test_speculation(3,2);
