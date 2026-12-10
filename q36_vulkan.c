@@ -7738,8 +7738,10 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     bool serial=verify && (mode || ((type==0 || type==30) && width>=1024 && rows<=128));
     bool k=type==12 || type==13 || type==14 || type==Q36_VK_TENSOR_IQ4_XS;
     bool packed_k=exact_k && k && rows%8==0 && q36_vk.have_int_dot;
+    /* Share packed weights across short verifier blocks without padding dot products. */
+    bool short_k_verify=verify && !mode && packed_k && !paired && tokens>=2 && tokens<=4;
     bool wide=rows%16==0 && (type==8 || type==20 || type==40 || type==16 || type==17 || type==18 || type==22 || iq13);
-    bool tile=!serial && q36_vk.have_int_dot && tokens>=4 && rows%8==0 &&
+    bool tile=!serial && q36_vk.have_int_dot && (tokens>=4 || short_k_verify) && rows%8==0 &&
         (type==0 || type==30 || type==8 || (type==20 && width==1152 && wide) || type==40 || type==42 ||
          k || type==16 || type==17 || type==18 || type==22 || (iq13 && wide));
     unsigned wi=width==64 ? 0 : width==1152 ? 1 : width==2304 ? 2 : width==3072 ? 3 : 4;
@@ -7756,7 +7758,7 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
                        iq_i16 ? 32 : paired16 && !dense_q8 ? 24 : paired ? 32 : wide ? 16 : 8;
     unsigned paths=paired16 && !mode ? 16 : wide || type==20 || type==42 ? 8 : 4;
     if (!mode && k) {
-        paths=(paired ? tokens%16==0 : type==14) ? 16 : 8;
+        paths=short_k_verify ? tokens : (paired ? tokens%16==0 : type==14) ? 16 : 8;
         tile_rows=type==14 && packed_k && paired && rows%16==0 ? 16 : 8;
     }
     bool wide_float=exact_k && !verify && !mode && q36_vk.inkling_float_tile[0][wi].path && tokens>=128 &&
@@ -7765,7 +7767,7 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     if (wide_float) paths=width==64 ? 8 : 16;
     unsigned groups=tokens;
     if (tile) {
-        p[3]=mode+16*paired+32*paired16+64*dense_q8+(tokens<<8);
+        p[3]=mode+16*paired+32*paired16+64*dense_q8+128*short_k_verify+(tokens<<8);
         groups=mode ? tokens+112 : (tokens+paths-1)/paths;
         if (mode && groups>8*tokens) groups=8*tokens;
         if (mode && paths==4) groups*=2;

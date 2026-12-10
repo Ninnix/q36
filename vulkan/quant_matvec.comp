@@ -1309,7 +1309,11 @@ void main() {
         bool dual=TYPE==14 && packed_k && (p.route&16u)!=0 && p.rows%16==0;
         uint row=(gl_WorkGroupID.y*8+gl_WorkGroupID.x%8)*(dual ? 16 : 8)+gl_LocalInvocationID.x/8;
         if (row>=p.rows) return;
-        if (dual) {
+        if ((p.route&128u)!=0) {
+            if (nt==2) k_tile(2,tile,row,lane,nt,0,false);
+            else if (nt==3) k_tile(3,tile,row,lane,nt,0,false);
+            else k_tile(4,tile,row,lane,nt,0,false);
+        } else if (dual) {
             if (nt%16==0) k_dual_tile(16,tile,row,lane,nt);
             else k_dual_tile(8,tile,row,lane,nt);
         } else if ((p.route&16u)!=0) {
