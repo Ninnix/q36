@@ -509,6 +509,7 @@ typedef struct {
     size_t continuation_count;
     int qwen4_tool_suffix;
     char *tool_schema_key;
+    char *repeated_inkling_call;
     tool_schema_orders tool_orders;
     int max_tokens;
     int cached_tokens;
@@ -694,6 +695,7 @@ static void request_free(request *r) {
     for (size_t i = 0; i < r->continuation_count; i++) free(r->continuation_ids[i]);
     free(r->continuation_ids);
     free(r->tool_schema_key);
+    free(r->repeated_inkling_call);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
 }
@@ -2575,6 +2577,42 @@ static void request_note_tool_continuation(request *r, const chat_msgs *msgs,
     }
 }
 
+static void append_inkling_call_json(buf *out, const tool_call *tc) {
+    buf_puts(out, "{\"name\":");
+    json_escape(out, tc->name ? tc->name : "");
+    buf_puts(out, ",\"args\":");
+    append_json_object_or_empty(out, tc->arguments);
+    buf_putc(out, '}');
+}
+
+static const char *inkling_single_result(const chat_msg *m, const char *id) {
+    if (!id || !*id || m->images.len) return NULL;
+    if (!strcmp(m->role, "tool") && m->tool_call_id && !strcmp(m->tool_call_id, id))
+        return m->content;
+    if (!strcmp(m->role, "user") && !m->other_content && m->result_count == 1 &&
+        m->results[0].id && !strcmp(m->results[0].id, id)) return m->results[0].text;
+    return NULL;
+}
+
+static char *inkling_repeated_tool(const chat_msgs *msgs) {
+    if (msgs->len < 4) return NULL;
+    const chat_msg *m = msgs->v + msgs->len - 4;
+    if (strcmp(m[0].role, "assistant") || strcmp(m[2].role, "assistant") ||
+        m[0].calls.len != 1 || m[2].calls.len != 1) return NULL;
+    const tool_call *a = &m[0].calls.v[0], *b = &m[2].calls.v[0];
+    if (!a->name || !b->name || strcmp(a->name, b->name)) return NULL;
+    const char *first = inkling_single_result(&m[1], a->id);
+    const char *last = inkling_single_result(&m[3], b->id);
+    if (!first || !last || strcmp(first, last)) return NULL;
+    buf aj = {0}, bj = {0};
+    append_inkling_call_json(&aj, a);
+    append_inkling_call_json(&bj, b);
+    char *call = !strcmp(aj.ptr, bj.ptr) ? inkling_call_xml(b->name, bj.ptr) : NULL;
+    buf_free(&aj);
+    buf_free(&bj);
+    return call;
+}
+
 static void append_inkling_assistant(buf *out, const char *content, const char *reasoning,
                                      const tool_calls *calls) {
     if (reasoning && *reasoning)
@@ -2584,11 +2622,9 @@ static void append_inkling_assistant(buf *out, const char *content, const char *
     for (int i = 0; i < calls->len; i++) {
         const tool_call *tc = &calls->v[i];
         const char *name = tc->name ? tc->name : "";
-        buf_printf(out, "<|message_model|>%s<|content_invoke_tool_json|>{\"name\":", name);
-        json_escape(out, name);
-        buf_puts(out, ",\"args\":");
-        append_json_object_or_empty(out, tc->arguments);
-        buf_puts(out, "}<|end_message|>");
+        buf_printf(out, "<|message_model|>%s<|content_invoke_tool_json|>", name);
+        append_inkling_call_json(out, tc);
+        buf_puts(out, "<|end_message|>");
     }
     buf_puts(out, "<|content_model_end_sampling|>");
 }
@@ -2787,6 +2823,12 @@ static char *render_request_chat(q36_engine *e, request *r,
             q36_chat_append_message(e, &tokens, m->role, m->content);
         }
     }
+    if (r->has_tools) r->repeated_inkling_call = inkling_repeated_tool(msgs);
+    if (r->repeated_inkling_call)
+        q36_chat_append_message(e, &tokens, "system",
+            "The last two identical tool calls returned the same result. "
+            "Repeating that call is blocked for this reply. "
+            "Use a different call if it can make progress, or report the result.");
     q36_chat_append_assistant_prefix(e,&tokens,r->think_mode);
     char *text = render_tokens_text(e,&tokens,NULL);
     q36_tokens_free(&tokens);
@@ -9310,7 +9352,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool show_thinking = q36_think_mode_enabled(j->req.think_mode);
     bool native_thinking = false;
     inkling_tool_stream native_tools = {0};
-    int think_close_id = j->req.thinking_budget > 0 ? q36_token_think_end(s->engine) : -1;
+    bool inkling = q36_engine_is_inkling(s->engine);
+    bool guard_reasoning = inkling && !j->req.ignore_eos;
+    int generation_start = q36_session_pos(slot->session);
+    int excluded_token = -1;
+    int think_close_id = guard_reasoning || j->req.thinking_budget > 0 ?
+        q36_token_think_end(s->engine) : -1;
     const bool thinking_gates_tool_markers = q36_think_mode_enabled(j->req.think_mode);
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
@@ -9340,8 +9387,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             presence_penalty = 0.0f;
             frequency_penalty = 0.0f;
         }
+        bool in_think = inkling ? (j->req.has_tools ? native_tools.thinking : native_thinking) :
+            think_close_id >= 0 && q36_session_in_think(slot->session);
+        bool reasoning_loop = guard_reasoning && in_think &&
+            q36_session_inkling_reasoning_loop(slot->session, generation_start);
         int close_rank = 0;
-        if (think_close_id >= 0 && q36_session_in_think(slot->session)) {
+        if (!reasoning_loop && in_think && j->req.thinking_budget > 0) {
             int limit = q36_think_close_rank_limit(completion, j->req.thinking_budget);
             if (limit > 0 && completion == j->req.thinking_budget)
                 trace_event(s, trace_id, "thinking closure ranking starts at token=%d",
@@ -9349,9 +9400,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             if (limit > 0)
                 close_rank = q36_session_token_rank(slot->session, think_close_id, limit);
         }
-        int token = close_rank > 0 ? think_close_id :
-            q36_session_sample_penalized(
-                slot->session, temperature, top_k, top_p, min_p,
+        if (reasoning_loop)
+            trace_event(s, trace_id, "closing repeated Inkling reasoning at token=%d", completion);
+        bool close_thinking = close_rank > 0 || reasoning_loop;
+        if (guard_reasoning && close_thinking) excluded_token = q36_token_think_start(s->engine);
+        int token = close_thinking ? think_close_id :
+            q36_session_sample_penalized_excluding(
+                slot->session, excluded_token, temperature, top_k, top_p, min_p,
                 generated_tokens.v, generated_tokens.len,
                 presence_penalty, frequency_penalty, &rng);
         if (close_rank > 0)
@@ -9376,7 +9431,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         const int block_start = q36_session_pos(slot->session);
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if (!multimodal && !s->batched_mode &&
+        if (!multimodal && !s->batched_mode && excluded_token < 0 &&
             !j->req.has_tools &&
             (temperature <= 0.0f || s->mtp_opportunistic) &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
@@ -9422,10 +9477,18 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece;
-            if (j->req.has_tools && q36_engine_is_inkling(s->engine))
+            if (j->req.has_tools && inkling)
                 piece = inkling_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
             else
                 piece = q36_chat_token_text(s->engine, token, show_thinking, &native_thinking, &piece_len);
+            bool repeated_tool = j->req.repeated_inkling_call &&
+                !strcmp(piece, j->req.repeated_inkling_call);
+            if (repeated_tool) {
+                free(piece);
+                piece = xstrdup("\nStopped because the same tool call kept returning unchanged results.");
+                piece_len = strlen(piece);
+                trace_event(s, trace_id, "blocked repeated Inkling tool call");
+            }
             completion++;
             kept++;
             q36_tokens_push(&generated_tokens, token);
@@ -9502,6 +9565,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
+                q36_session_invalidate(slot->session);
+                text_stop = true;
+                stop_decode = true;
+                break;
+            }
+            if (repeated_tool) {
+                finish = "stop";
                 q36_session_invalidate(slot->session);
                 text_stop = true;
                 stop_decode = true;
@@ -11877,6 +11947,26 @@ static void test_render_non_thinking_prompt_closes_think(void) {
     TEST_ASSERT(strstr(prompt, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") != NULL);
     free(prompt);
     chat_msgs_free(&msgs);
+}
+
+static void test_inkling_repeated_tool(void) {
+    tool_call first = {.id = "first", .name = "read", .arguments = "{\"path\": \"x\"}"};
+    tool_call second = {.id = "second", .name = "read", .arguments = "{\"path\":\"x\"}"};
+    chat_msg history[] = {
+        {.role = "assistant", .calls = {.v = &first, .len = 1}},
+        {.role = "tool", .content = "access denied", .tool_call_id = "first"},
+        {.role = "assistant", .calls = {.v = &second, .len = 1}},
+        {.role = "tool", .content = "access denied", .tool_call_id = "second"},
+    };
+    chat_msgs msgs = {.v = history, .len = 4};
+    char *call = inkling_repeated_tool(&msgs);
+    TEST_ASSERT(call && strstr(call, "<function=read>"));
+    free(call);
+    history[3].content = "file now available";
+    TEST_ASSERT(!inkling_repeated_tool(&msgs));
+    history[3].content = "access denied";
+    second.arguments = "{\"path\":\"y\"}";
+    TEST_ASSERT(!inkling_repeated_tool(&msgs));
 }
 
 static void test_inkling_tool_frames(void) {
@@ -14457,6 +14547,7 @@ static void q36_server_unit_tests_run(void) {
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();
     test_inkling_tool_frames();
+    test_inkling_repeated_tool();
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();
     test_tool_schema_order_from_anthropic_schema();

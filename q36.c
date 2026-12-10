@@ -11135,6 +11135,7 @@ char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *th
 }
 
 bool q36_engine_is_inkling(q36_engine *e) { return e && e->ink; }
+int q36_token_think_start(q36_engine *e) { return e ? e->vocab.think_start_id : -1; }
 int q36_token_think_end(q36_engine *e) { return e ? e->vocab.think_end_id : -1; }
 
 int q36_token_eos(q36_engine *e) {
@@ -13216,18 +13217,32 @@ int q36_session_sample_penalized(q36_session *s,
         rng, s->sample_probs);
 }
 
+int q36_session_sample_penalized_excluding(q36_session *s, int excluded_id,
+                                           float temperature, int top_k, float top_p, float min_p,
+                                           const int *tokens, int n_tokens,
+                                           float presence, float frequency, uint64_t *rng) {
+    if (excluded_id < 0)
+        return q36_session_sample_penalized(s, temperature, top_k, top_p, min_p,
+                                             tokens, n_tokens, presence, frequency, rng);
+    if (!s || excluded_id >= (int)Q36_N_VOCAB || !rng) return -1;
+    if (!tokens || n_tokens <= 0 || (presence == 0.0f && frequency == 0.0f))
+        return q36_session_sample_excluding(s, excluded_id, temperature, top_k, top_p, min_p, rng);
+    if (!q36_session_ensure_logits_host(s)) return -1;
+    float saved = s->logits[excluded_id];
+    s->logits[excluded_id] = -INFINITY;
+    int token = q36_sample_logits_penalized(s->logits, Q36_N_VOCAB,
+        temperature, top_k, top_p, min_p, tokens, n_tokens, presence, frequency, rng, s->sample_probs);
+    s->logits[excluded_id] = saved;
+    return token;
+}
+
 int q36_session_argmax_penalized_excluding(q36_session *s, int excluded_id,
                                            const int *tokens, int n_tokens,
                                            float presence, float frequency) {
-    if (!s || excluded_id < 0 || excluded_id >= (int)Q36_N_VOCAB ||
-        !q36_session_ensure_logits_host(s)) return -1;
-    float saved = s->logits[excluded_id];
-    s->logits[excluded_id] = -INFINITY;
+    if (excluded_id < 0) return -1;
     uint64_t rng = 1;
-    int token = q36_sample_logits_penalized(s->logits, Q36_N_VOCAB,
-        0, 0, 1, 0, tokens, n_tokens, presence, frequency, &rng, s->sample_probs);
-    s->logits[excluded_id] = saved;
-    return token;
+    return q36_session_sample_penalized_excluding(s, excluded_id, 0, 0, 1, 0,
+                                                  tokens, n_tokens, presence, frequency, &rng);
 }
 
 bool q36_session_in_think(q36_session *s) {
@@ -13240,6 +13255,33 @@ bool q36_session_in_think(q36_session *s) {
     }
     return false;
 }
+
+static bool repeated_token_suffix(const int *tokens, int len) {
+    if (len < 48) return false;
+    const int *end = tokens + len;
+    /* Confirm a periodic suffix in the current generation. Short phrases
+     * must repeat for at least 48 tokens before interrupting reasoning. */
+    for (int period = 1; period <= 128 && 3 * period <= len; period++) {
+        if (end[-1] != end[-1 - period] || end[-1] != end[-1 - 2 * period]) continue;
+        int span = period * 3;
+        if (span < 48) span = 48;
+        if (!memcmp(end - span, end - span + period, (size_t)(span - period) * sizeof(int)))
+            return true;
+    }
+    return false;
+}
+
+bool q36_session_inkling_reasoning_loop(q36_session *s, int start) {
+    if (!s || !s->engine->ink || !s->checkpoint_valid || start < 0 || start >= s->checkpoint.len)
+        return false;
+    return repeated_token_suffix(s->checkpoint.v + start, s->checkpoint.len - start);
+}
+
+#ifdef Q36_TEST_HOOKS
+bool q36_test_repeated_token_suffix(const int *tokens, int len) {
+    return repeated_token_suffix(tokens, len);
+}
+#endif
 
 /* An EOS while the transcript's <think> block is still unclosed would end the
  * reply with no visible text at all: quantized models near-tie </think> and

@@ -7,6 +7,34 @@ static void test_tool_arg(agent_tool_call *call, const char *name, const char *v
     agent_tool_call_add_arg(call, name, value, strlen(value));
 }
 
+static void test_inkling_tool_loop(void) {
+    agent_tool_step recent[6] = {0}, read = {0}, search = {0};
+    agent_tool_call call = {.name = "read"};
+    agent_tool_step_key(&read, &call);
+    agent_tool_step_result(&read, "Release code: XS9");
+    recent[5] = read;
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
+    recent[4] = read;
+    AGENT_TEST_ASSERT(agent_tool_loop(recent, &read));
+    agent_tool_step_result(&recent[5], "Release code: XS10");
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
+
+    call.name = "search";
+    agent_tool_step_key(&search, &call);
+    agent_tool_step_result(&search, "No matches");
+    recent[2] = recent[4] = read;
+    recent[3] = recent[5] = search;
+    AGENT_TEST_ASSERT(agent_tool_loop(recent, &read));
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &search));
+
+    agent_tool_step a = {0}, b = {0};
+    agent_tool_step_result(&a, "Tool result 1 (bash):\nbash job=1 pid=10 status=done elapsed_sec=0.1 timed_out=0\nexit_status=1\n");
+    agent_tool_step_result(&b, "Tool result 1 (bash):\nbash job=2 pid=11 status=done elapsed_sec=0.2 timed_out=0\nexit_status=1\n");
+    AGENT_TEST_ASSERT(a.result[0] && !strcmp(a.result, b.result));
+    agent_tool_step_result(&b, "Tool result 1 (bash):\nbash job=3 pid=12 status=done elapsed_sec=0.3 timed_out=1\nexit_status=1\n");
+    AGENT_TEST_ASSERT(strcmp(a.result, b.result));
+}
+
 static int test_write_file(const char *path, const char *data, size_t len,
                            char *err, size_t errlen) {
     return agent_replace_file(path, data, len, NULL, 0, err, errlen);
@@ -1032,6 +1060,19 @@ static void test_inkling_tool_preview(void) {
     agent_token_renderer renderer = {.capture = &capture, .last_output_newline = true};
     agent_qwen_tool_parser parser = {0};
     agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser};
+    const char reasoning[] = "The sample contains <tool_call> and </think> as text.";
+    agent_stream_inkling_text(&stream, "<think>", strlen("<think>"), false);
+    for (size_t i = 0; i < sizeof(reasoning) - 1; i++)
+        agent_stream_inkling_text(&stream, reasoning + i, 1, true);
+    AGENT_TEST_ASSERT(stream.in_think && !stream.qwen_tool_in_think);
+    AGENT_TEST_ASSERT(parser.state == AGENT_QWEN_TOOL_SEARCH && parser.calls.len == 0);
+    agent_stream_inkling_text(&stream, "</think>", strlen("</think>"), false);
+    AGENT_TEST_ASSERT(!stream.in_think);
+    char *thought = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(strstr(thought, reasoning));
+    free(thought);
+    capture.cap = 4096;
+
     buf body = {0};
     const char json[] = "{\"args\":{\"path\":\"/tmp/game.js\",\"content\":"
         "\"'use strict';\\nconst str = \\\"</script> </parameter> \\uD83D\\uDE80\\\";"
@@ -1138,6 +1179,7 @@ int main(int argc, char **argv) {
     test_compaction_boundaries();
     test_tool_preamble();
     test_inkling_tool_preview();
+    test_inkling_tool_loop();
     test_mtp_boundaries();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();

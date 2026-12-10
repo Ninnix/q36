@@ -350,6 +350,16 @@ int main(void) {
     CHECK(fabsf(penalty_logits[0]) < 1.0e-6f && penalty_logits[1] == -0.5f,
           "frequency penalty did not restore logits");
 
+    int repeated[288];
+    for (int i = 0; i < 288; i++) repeated[i] = i % 96;
+    CHECK(q36_test_repeated_token_suffix(repeated, 288), "three long repeated thoughts");
+    CHECK(!q36_test_repeated_token_suffix(repeated, 287), "two repeated thoughts can be intentional");
+    for (int i = 0; i < 48; i++) repeated[i] = i % 3;
+    CHECK(q36_test_repeated_token_suffix(repeated, 48), "persistent short repetition");
+    CHECK(!q36_test_repeated_token_suffix(repeated, 47), "wait for a sustained repeat");
+    repeated[47] = 4;
+    CHECK(!q36_test_repeated_token_suffix(repeated, 48), "reasoning resumed making progress");
+
     free(logits);
     free(scratch);
 

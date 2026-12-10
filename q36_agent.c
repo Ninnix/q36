@@ -4013,6 +4013,17 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
     }
 }
 
+static void agent_stream_inkling_text(agent_stream_renderer *sr, const char *text,
+                                      size_t len, bool reasoning) {
+    if (!reasoning) {
+        agent_stream_text(sr, text, len, false);
+        return;
+    }
+    /* Native channel tokens delimit reasoning. XML quoted inside it is literal. */
+    if (len) renderer_restore_text_attrs(sr->renderer);
+    for (size_t i = 0; i < len; i++) renderer_write_char(sr->renderer, text[i]);
+}
+
 static void agent_inkling_preview_value(agent_stream_renderer *sr, const char *value) {
     for (const unsigned char *p = (const unsigned char *)value; *p; p++)
         if ((*p >= ' ' && *p != 0x7f) || *p == '\n' || *p == '\r' || *p == '\t')
@@ -9124,6 +9135,51 @@ static agent_tool_observation agent_execute_tool_observation(
     return obs;
 }
 
+typedef struct {
+    char call[41];
+    char result[41];
+} agent_tool_step;
+
+static void agent_tool_step_key(agent_tool_step *step, const agent_tool_call *call) {
+    /* These tools advance a cursor or wait for an existing job. */
+    if (!call->name || !strcmp(call->name, "more") || !strcmp(call->name, "bash_status")) return;
+    agent_buf key = {0};
+    agent_buf_append(&key, call->name, strlen(call->name) + 1);
+    for (int i = 0; i < call->argc; i++) {
+        agent_buf_append(&key, call->args[i].name, strlen(call->args[i].name) + 1);
+        agent_buf_append(&key, call->args[i].value, strlen(call->args[i].value) + 1);
+    }
+    q36_kvstore_sha1_bytes_hex(key.ptr, key.len, step->call);
+    free(key.ptr);
+}
+
+static void agent_tool_step_result(agent_tool_step *step, const char *result) {
+    const char *body = "Tool result 1 (bash):\nbash job=";
+    if (!strncmp(result, body, strlen(body))) {
+        const char *header_end = strchr(result + strlen(body), '\n');
+        const char *done = strstr(result + strlen(body), " status=done ");
+        if (!header_end || !done || done > header_end) return;
+        /* Job IDs, PIDs and elapsed time change even when a command does not. */
+        const char *timeout = strstr(done, " timed_out=");
+        if (!timeout || timeout > header_end) return;
+        result = timeout;
+    }
+    q36_kvstore_sha1_bytes_hex(result, strlen(result), step->result);
+}
+
+static bool agent_tool_loop(const agent_tool_step recent[6], const agent_tool_step *next) {
+    if (!next->call[0]) return false;
+    for (int period = 1; period <= 3; period++) {
+        const agent_tool_step *cycle = recent + 6 - period * 2;
+        if (strcmp(cycle[0].call, next->call)) continue;
+        int i = 0;
+        while (i < period && cycle[i].result[0] &&
+               !memcmp(&cycle[i], &cycle[i + period], sizeof(*cycle))) i++;
+        if (i == period) return true;
+    }
+    return false;
+}
+
 static void agent_vision_spans_free(q36_vision_span *spans, size_t count) {
     if (!spans) return;
     for (size_t i = 0; i < count; i++)
@@ -9859,6 +9915,7 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     agent_trace_token(w, token, text, text_len, *generated + 1);
     if (q36_engine_is_inkling(w->engine)) {
         inkling_tool_stream *native = &stream->parser->native;
+        bool was_thinking = native->thinking;
         free(text);
         text = inkling_tool_piece(native, w->engine, token,
                                   stream->renderer->format_thinking, &text_len);
@@ -9871,7 +9928,9 @@ static void worker_emit_generated_token(agent_worker *w, int token,
             if (native->in_body) agent_inkling_preview_feed(stream, &native->body);
             else agent_inkling_preview_finish(stream, text, text_len);
         } else {
-            agent_stream_text(stream, text, text_len, false);
+            bool reasoning = was_thinking && native->thinking &&
+                token != q36_token_think_start(w->engine);
+            agent_stream_inkling_text(stream, text, text_len, reasoning);
         }
     } else {
         agent_stream_text(stream, text, text_len, false);
@@ -9969,13 +10028,15 @@ static bool agent_stream_compaction_needs_lookahead(const agent_stream_renderer 
 }
 
 static int worker_sample_with_mode(agent_worker *w, const agent_config *cfg,
-                                   bool greedy, uint64_t *rng) {
-    return q36_session_sample(w->session,
-                              greedy ? 0.0f : cfg->gen.temperature,
-                              greedy ? 0 : cfg->gen.top_k,
-                              greedy ? 1.0f : cfg->gen.top_p,
-                              greedy ? 0.0f : cfg->gen.min_p,
-                              rng);
+                                   bool greedy, int excluded_token, uint64_t *rng) {
+    float temperature = greedy ? 0.0f : cfg->gen.temperature;
+    int top_k = greedy ? 0 : cfg->gen.top_k;
+    float top_p = greedy ? 1.0f : cfg->gen.top_p;
+    float min_p = greedy ? 0.0f : cfg->gen.min_p;
+    if (excluded_token >= 0)
+        return q36_session_sample_excluding(w->session, excluded_token, temperature,
+                                             top_k, top_p, min_p, rng);
+    return q36_session_sample(w->session, temperature, top_k, top_p, min_p, rng);
 }
 
 static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
@@ -10074,6 +10135,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * the tool result as a tool message, then ask the model to continue. */
     int consecutive_failures = 0;
     int carried_generation = 0;
+    bool inkling = q36_engine_is_inkling(w->engine);
+    int excluded_token = -1;
+    agent_tool_step recent_tools[6] = {0};
+    bool warned_tool_loop = false;
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
@@ -10090,6 +10155,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             return 1;
         }
         if (!resume_assistant) {
+            excluded_token = -1;
             agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
@@ -10183,6 +10249,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool status_greedy_sampling = false;
         int think_close_id = q36_token_think_end(w->engine);
         int think_close_start = cfg->gen.thinking_budget;
+        int generation_start = q36_session_pos(w->session);
         while (generated < max_tokens && !worker_should_interrupt(w)) {
             worker_apply_pending_power(w);
             bool greedy_sampling = agent_stream_wants_greedy_sampling(&stream);
@@ -10192,9 +10259,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             int close_rank = 0;
             int close_rank_limit = 0;
-            bool in_think = think_close_id >= 0 &&
-                            q36_session_in_think(w->session);
-            if (in_think) {
+            bool in_think = inkling ? qwen_tool.native.thinking :
+                think_close_id >= 0 && q36_session_in_think(w->session);
+            bool reasoning_loop = inkling && in_think &&
+                q36_session_inkling_reasoning_loop(w->session, generation_start);
+            if (in_think && !reasoning_loop) {
                 close_rank_limit = agent_think_close_rank_limit(carried_generation + generated,
                                                                 think_close_start);
                 if (close_rank_limit > 0 && carried_generation + generated == think_close_start)
@@ -10205,8 +10274,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         w->session, think_close_id, close_rank_limit);
             }
             bool hard_close = in_think && !context_limited && generated + 1 >= max_tokens;
-            int token = close_rank > 0 || hard_close ? think_close_id :
-                worker_sample_with_mode(w, cfg, greedy_sampling, &rng);
+            bool close_thinking = close_rank > 0 || hard_close || reasoning_loop;
+            if (inkling && close_thinking) excluded_token = q36_token_think_start(w->engine);
+            int token = close_thinking ? think_close_id :
+                worker_sample_with_mode(w, cfg, greedy_sampling, excluded_token, &rng);
             if (close_rank > 0)
                 agent_trace(w,
                     "closing thinking at token=%d rank=%d accepted_rank=%d",
@@ -10214,6 +10285,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             else if (hard_close)
                 agent_trace(w, "closing thinking at hard token budget=%d",
                             max_tokens);
+            else if (reasoning_loop)
+                agent_trace(w, "closing repeated Inkling reasoning at token=%d", generated);
             token = q36_session_eos_to_think_close(w->session, token);
             if (token == q36_token_eos(w->engine)) {
                 model_stopped = true;
@@ -10239,7 +10312,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             } else {
                 free(text);
                 int tokens[17];
-                int limit = agent_mtp_block_limit(cfg, &stream, in_think,
+                int limit = excluded_token >= 0 ? 1 : agent_mtp_block_limit(cfg, &stream, in_think,
                     carried_generation + generated, max_tokens - generated,
                     context_limited);
                 int n = worker_eval_generated_tokens(w, token, limit,
@@ -10373,7 +10446,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
-        if (early_tool_error) {
+        agent_tool_step step = {0};
+        if (inkling && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
+            agent_tool_step_key(&step, &qwen_tool.calls.v[0]);
+        bool tool_loop = agent_tool_loop(recent_tools, &step);
+        bool stop_tool_loop = tool_loop && warned_tool_loop;
+        if (tool_loop) {
+            observation.name = qwen_tool.calls.v[0].name;
+            agent_tool_observation_puts(&observation,
+                "Tool skipped because these calls keep returning the same results. "
+                "Try a different approach or explain what is blocking progress.\n");
+            agent_trace(w, "skipped repeated tool call name=%s", observation.name);
+            warned_tool_loop = true;
+        } else if (early_tool_error) {
             agent_tool_observation_puts(&observation, "Tool error: ");
             agent_tool_observation_puts(
                 &observation, stream.tool_preflight_error_msg[0] ?
@@ -10400,6 +10485,13 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_buf observed_text = {0};
         for (size_t i = 0; i < observation.part_count; i++)
             agent_buf_puts(&observed_text, observation.parts[i].text ? observation.parts[i].text : "");
+        if (inkling && !tool_loop) {
+            if (step.call[0] && !observation.image_count)
+                agent_tool_step_result(&step, observed_text.ptr ? observed_text.ptr : "");
+            memmove(recent_tools, recent_tools + 1, 5 * sizeof(*recent_tools));
+            recent_tools[5] = step;
+            if (step.result[0]) warned_tool_loop = false;
+        }
         char *warning = agent_tool_response_add_warning(agent_buf_take(&observed_text),
                                                        &consecutive_failures);
         if (consecutive_failures > 0) {
@@ -10478,6 +10570,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             free(content);
             consecutive_failures = 0;
+            memset(recent_tools, 0, sizeof(recent_tools));
+            warned_tool_loop = false;
+            stop_tool_loop = false;
             pthread_mutex_lock(&w->mu);
             w->user_activity = true;
             w->session_dirty = true;
@@ -10485,6 +10580,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             pthread_mutex_unlock(&w->mu);
         }
         free(queued_user);
+        if (stop_tool_loop) {
+            agent_publish_system_status(w, "Stopped after repeated tool calls returned unchanged results");
+            agent_set_status(w, AGENT_WORKER_IDLE);
+            return 0;
+        }
         continue;
 observation_error:
         agent_tool_observation_free(&observation);

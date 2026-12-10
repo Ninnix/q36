@@ -551,6 +551,18 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
+static int cli_sample(q36_session *session, const cli_generation_options *gen,
+                      const token_printer *printer, int start, int *excluded_token, uint64_t *rng) {
+    if (printer->native_thinking && q36_session_inkling_reasoning_loop(session, start)) {
+        *excluded_token = q36_token_think_start(printer->engine);
+        return q36_token_think_end(printer->engine);
+    }
+    if (*excluded_token >= 0)
+        return q36_session_sample_excluding(session, *excluded_token, gen->temperature,
+                                             gen->top_k, gen->top_p, gen->min_p, rng);
+    return q36_session_sample(session, gen->temperature, gen->top_k, gen->top_p, gen->min_p, rng);
+}
+
 static void build_prompt(q36_engine *engine, const cli_generation_options *gen, q36_tokens *out) {
     bool inkling = q36_engine_is_inkling(engine);
     const char *prompt = gen->prompt;
@@ -611,6 +623,7 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
         return 1;
     }
     q36_session_set_progress(session, NULL, NULL);
+    if (q36_engine_is_inkling(engine)) printer.native_thinking = q36_session_in_think(session);
     const double t_prefill1 = cli_now_sec();
 
     int max_tokens = cfg->gen.n_predict;
@@ -621,20 +634,16 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    int start = q36_session_pos(session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = q36_session_sample(session,
-                                       cfg->gen.temperature,
-                                       cfg->gen.top_k,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
-                                       &rng);
+        int token = cli_sample(session, &cfg->gen, &printer, start, &excluded_token, &rng);
         token = q36_session_eos_to_think_close(session, token);
         if (token == q36_token_eos(engine)) break;
 
         int toks[17];
         int ntok = 0;
-        if ((cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
             ntok = q36_session_eval_speculative_argmax(session,
@@ -880,7 +889,8 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             fprintf(stderr, "q36: diagnostic run completed on the %s path.\n",
                     q36_backend_name(cfg->engine.backend));
         }
-    } else if (cfg->gen.temperature > 0.0f || q36_engine_mtp_draft_tokens(engine) > 1) {
+    } else if (cfg->gen.temperature > 0.0f || q36_engine_mtp_draft_tokens(engine) > 1 ||
+               q36_engine_is_inkling(engine)) {
         rc = run_sampled_generation(engine, cfg, &prompt);
     } else {
         token_printer printer = {
@@ -1196,20 +1206,16 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    int start = q36_session_pos(chat->session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = q36_session_sample(chat->session,
-                                       cfg->gen.temperature,
-                                       cfg->gen.top_k,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
-                                       &rng);
+        int token = cli_sample(chat->session, &cfg->gen, &printer, start, &excluded_token, &rng);
         token = q36_session_eos_to_think_close(chat->session, token);
         if (token == q36_token_eos(engine)) break;
 
         int toks[17];
         int ntok = 0;
-        if ((cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
             ntok = q36_session_eval_speculative_argmax(chat->session,

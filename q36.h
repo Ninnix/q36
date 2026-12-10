@@ -276,6 +276,7 @@ void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thi
 char *q36_token_text(q36_engine *e, int token, size_t *len);
 char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len);
 bool q36_engine_is_inkling(q36_engine *e);
+int q36_token_think_start(q36_engine *e);
 int q36_token_think_end(q36_engine *e);
 
 int q36_token_eos(q36_engine *e);
@@ -311,6 +312,10 @@ bool q36_session_vision_prefix_matches(const q36_session *s,
 int q36_session_argmax_penalized_excluding(q36_session *s, int excluded_id,
                                            const int *tokens, int n_tokens,
                                            float presence, float frequency);
+int q36_session_sample_penalized_excluding(q36_session *s, int excluded_id,
+                                           float temperature, int top_k, float top_p, float min_p,
+                                           const int *tokens, int n_tokens,
+                                           float presence, float frequency, uint64_t *rng);
 bool q36_session_has_vision_state(const q36_session *s);
 /* Identity metadata only; embedding data is NULL. Valid until the next sync. */
 const q36_vision_span *q36_session_vision_spans(const q36_session *s, size_t *count);
@@ -345,8 +350,10 @@ int q36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
                                      float frequency_penalty,
                                      uint64_t *rng, float *prob_scratch);
 uint32_t q36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
+bool q36_test_repeated_token_suffix(const int *tokens, int len);
 #endif
 bool q36_session_in_think(q36_session *s);
+bool q36_session_inkling_reasoning_loop(q36_session *s, int start);
 int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k);
