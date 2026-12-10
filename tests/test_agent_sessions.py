@@ -46,7 +46,7 @@ def decode_trace(part, generated_only=False):
 
 
 class Agent:
-    def __init__(self, name):
+    def __init__(self, name, vision=None):
         self.log = out / name
         self.log.mkdir()
         self.trace_path = self.log / 'trace'
@@ -63,8 +63,8 @@ class Agent:
             cmd.append('--ssd-streaming')
         if args.mtp:
             cmd.append('--mtp')
-        if args.vision:
-            cmd += ['--vision', str(args.vision.resolve())]
+        if vision:
+            cmd += ['--vision', str(vision.resolve())]
         (self.log / 'command.json').write_text(json.dumps(cmd))
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdin=slave, stdout=slave,
                                      stderr=slave, start_new_session=True,
@@ -210,7 +210,7 @@ try:
 finally:
     agent.close()
 
-agent = Agent('restore')
+agent = Agent('restore', args.vision)
 try:
     agent.ready()
     start = len(agent.raw)
@@ -220,8 +220,8 @@ try:
     assert 'SESSION_ORCHID_42' in decode_trace(part, True)
     assert agent.save() == sha
     if args.vision:
-        part = agent.turn('Use view_image to read ' + str(ROOT / 'tests/vision-fixtures/text.png') +
-                          '. Report the ticket code, seat, and gate. Do not use other tools.', 'image chat')
+        part = agent.turn('Use your image tool to inspect ' + str(ROOT / 'tests/vision-fixtures/text.png') +
+                          '. Report the ticket code, seat, and gate.', 'image chat after enabling vision')
         assert '<function=view_image>' in decode_trace(part, True)
         assert all(word in decode_trace(part, True) for word in ('MINT', '731', '14A', 'C7'))
         start = agent.exit_prompt()

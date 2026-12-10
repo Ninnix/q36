@@ -181,6 +181,7 @@ typedef struct {
     int progress_base;
     double progress_started_at;
     int last_system_prompt_reminder_at;
+    bool refresh_tools;
     char *cmd_text;
     agent_status status;
     char *out;
@@ -422,6 +423,8 @@ static int agent_worker_sync_tokens(agent_worker *w, const q36_tokens *tokens,
 static int agent_compact_reserve_tokens(agent_worker *w);
 static void agent_format_welcome_banner(const agent_config *cfg,
                                         char *buf, size_t len);
+static const char *agent_memmem(const char *hay, size_t hay_len,
+                                const char *needle, size_t needle_len);
 
 /* ============================================================================
  * Small Utilities And Command-Line Parsing
@@ -1368,6 +1371,9 @@ static const char agent_tools_prompt_vision[] =
     "  }\n"
     "}\n\n";
 
+static const char agent_vision_unavailable[] =
+    "The view_image tool is unavailable in this run because vision is disabled.";
+
 static char *agent_build_tools_prompt(bool edit_upto, bool vision) {
     const char *edit = edit_upto ? agent_tools_prompt_edit_upto : agent_tools_prompt_edit_exact;
     const char *tail = strstr(agent_tools_prompt_after_edit, "</tools>");
@@ -1515,6 +1521,30 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
 
 static void agent_worker_note_system_prompt_seen(agent_worker *w) {
     w->last_system_prompt_reminder_at = w->transcript.len;
+    w->refresh_tools = false;
+}
+
+/* A tool update extends the restored KV prefix. Replacing the leading system
+ * prompt would require prefilling the entire saved conversation again. */
+static void agent_worker_refresh_tools(agent_worker *w) {
+    bool vision = q36_engine_has_vision(w->engine);
+    if (q36_engine_is_inkling(w->engine)) {
+        char *tools = agent_build_tools_prompt(w->cfg->edit_upto, vision);
+        inkling_append_tools(w->engine, &w->transcript,
+                             strstr(tools, "<tools>") + strlen("<tools>"));
+        free(tools);
+    } else if (vision) {
+        buf note = {0};
+        buf_puts(&note, "Vision is enabled in this run. The following tool is available "
+                        "in addition to the tools already declared.\n\n<tools>\n");
+        buf_puts(&note, agent_tools_prompt_vision);
+        buf_puts(&note, "</tools>");
+        q36_chat_append_message(w->engine, &w->transcript, "system", note.ptr);
+        buf_free(&note);
+    } else {
+        q36_chat_append_message(w->engine, &w->transcript, "system", agent_vision_unavailable);
+    }
+    agent_worker_note_system_prompt_seen(w);
 }
 
 static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
@@ -4332,6 +4362,7 @@ static void agent_worker_clear_session_identity(agent_worker *w) {
 typedef struct {
     bool has_title_trailer;
     bool legacy_identity;
+    bool has_vision_tool;
     char *title;
     uint64_t created_at;
     char sha[41];
@@ -4462,6 +4493,36 @@ static void agent_kv_identity_sha(const q36_kvstore_entry *hdr,
     }
 }
 
+/* The latest system tool declaration is authoritative. A tool name quoted in
+ * a user message or an earlier invocation does not declare the tool. */
+static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, size_t len) {
+    bool inkling = q36_engine_is_inkling(engine);
+    const char *role = inkling ? "<|message_system|>tool_declare<|content_xml|>" :
+                                "<|im_start|>system\n";
+    const char *close = inkling ? "<|end_message|>" : "<|im_end|>";
+    const char *name = inkling ? "\"name\":\"view_image\"" : "\"name\": \"view_image\"";
+    bool vision = false;
+    const char *p = text, *limit = text + len;
+    while ((p = agent_memmem(p, (size_t)(limit - p), role, strlen(role)))) {
+        p += strlen(role);
+        const char *end = agent_memmem(p, (size_t)(limit - p), close, strlen(close));
+        if (!end) break;
+        const char *schemas = p, *schemas_end = end;
+        if (!inkling) {
+            if ((size_t)(end - p) == sizeof(agent_vision_unavailable) - 1 &&
+                !memcmp(p, agent_vision_unavailable, sizeof(agent_vision_unavailable) - 1))
+                vision = false;
+            schemas = agent_memmem(p, (size_t)(end - p), "<tools>\n", sizeof("<tools>\n") - 1);
+            schemas_end = schemas ? agent_memmem(schemas, (size_t)(end - schemas),
+                                                  "</tools>", sizeof("</tools>") - 1) : NULL;
+        }
+        if (schemas_end)
+            vision = agent_memmem(schemas, (size_t)(schemas_end - schemas), name, strlen(name)) != NULL;
+        p = end + strlen(close);
+    }
+    return vision;
+}
+
 /* Load a KV file and optionally verify either its session identity or exact
  * rendered text.  sysprompt.kv uses exact text because the file name is fixed;
  * saved sessions use their filename SHA: modern agent sessions hash the title
@@ -4554,6 +4615,7 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
             agent_kv_session_meta_free(meta_out);
             meta_out->has_title_trailer = has_title;
             meta_out->legacy_identity = !has_title;
+            meta_out->has_vision_tool = agent_saved_tools_have_vision(w->engine, text, text_bytes);
             meta_out->created_at = hdr.created_at;
             agent_kv_identity_sha(&hdr, text, text_bytes, title, meta_out->sha);
             meta_out->title = has_title ?
@@ -6156,6 +6218,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         free(w->legacy_session_path_to_delete);
         w->legacy_session_path_to_delete = meta.legacy_identity ? xstrdup(path) : NULL;
         agent_worker_note_system_prompt_seen(w);
+        w->refresh_tools = meta.has_vision_tool != q36_engine_has_vision(w->engine);
         w->datetime_context_injected = true;
         w->thinking_enabled = agent_initial_thinking_enabled(w->cfg);
         pthread_mutex_lock(&w->mu);
@@ -9955,6 +10018,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_set_error(w, compact_err);
         return 1;
     }
+    if (w->refresh_tools) agent_worker_refresh_tools(w);
     if (!agent_worker_compact_if_needed(w, "soft limit before user turn",
                                         compact_err, sizeof(compact_err)))
     {
