@@ -6751,6 +6751,15 @@ static void test_llama_quant_kernels(void) {
     q36_engine_close(engine);
 }
 
+static struct llama_model *test_llama_load_model(q36_engine *engine, struct llama_model_params params) {
+    const char *path = test_model_path();
+    const char *ngram = q36_engine_external_ngram_path(engine);
+    if (!ngram) return llama_model_load_from_file(path, params);
+    char resolved[PATH_MAX];
+    const char *splits[] = {realpath(path, resolved) ? resolved : path, ngram};
+    return llama_model_load_from_splits(splits, 2, params);
+}
+
 static void test_llama_parity_seq(void) {
     static const test_llama_case cases[] = {
         {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096},
@@ -6777,7 +6786,7 @@ static void test_llama_parity_seq(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
     if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
@@ -6831,7 +6840,7 @@ static void test_llama_parity_seq_long(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -6872,7 +6881,7 @@ static void test_llama_parity_batch_loose(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

@@ -704,14 +704,15 @@ void main() {
                 w[tap]=p.mode!=0 ? unpackHalf2x16(floatBitsToUint(E(j/2)))[j%2] : E(j);
             }
             for (uint t=0;t<nt;t++) {
+                precise float fused=0;
                 double v=0;
                 for (uint tap=0;tap<4;tap++) {
                     uint back=(3-tap)*3;
                     float x=t>=back ? C((t-back)*16384+i) : D((9+t-back)*p.n+i);
-                    // Use the CPU product for F16 KV and retain compact KV rounding.
-                    v+=p.type!=0 ? double(w[tap]*x) : double(w[tap])*x;
+                    if (p.type==2) fused=q36_router_fma(w[tap],x,fused);
+                    else v+=p.type!=0 ? double(w[tap]*x) : double(w[tap])*x;
                 }
-                A(t*16384+i)+=B(t*16384+i)+silu(q36_ple_float(v));
+                A(t*16384+i)+=B(t*16384+i)+silu(p.type==2 ? fused : q36_ple_float(v));
             }
             for (uint j=0;j<9;j++) {
                 if (p.aux!=0) F(j*p.n+i)=j==8 ? C(i) : D((j+1)*p.n+i);

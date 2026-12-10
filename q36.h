@@ -187,6 +187,7 @@ int q36_engine_vocab_size(q36_engine *e);
 int q36_engine_power(q36_engine *e);
 int q36_engine_set_power(q36_engine *e, int power_percent);
 const char *q36_engine_model_name(q36_engine *e);
+const char *q36_engine_external_ngram_path(const q36_engine *e);
 int q36_engine_model_id(q36_engine *e);
 bool q36_engine_is_qwen38(q36_engine *e);
 const char *q36_qwen4_effort(q36_think_mode mode);
@@ -356,6 +357,7 @@ bool q36_session_in_think(q36_session *s);
 bool q36_session_inkling_reasoning_loop(q36_session *s, int start);
 int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
+bool q36_session_token_logprob(q36_session *s, int token, double *logprob);
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k);
 int q36_session_eval(q36_session *s, int token, char *err, size_t errlen);
 int q36_sessions_eval_batch(q36_decode_item *items, int count,

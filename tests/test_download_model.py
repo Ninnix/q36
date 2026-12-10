@@ -18,8 +18,8 @@ TARGETS = {
     '27b': ['DENSE_FILE'],
     '27b-gsq': ['DENSE_SMALL_FILE'],
     '27b-q6': ['DENSE_Q6_FILE'],
-    'qwen4-35b': ['QWEN4_FILE', 'QWEN4_EXTRA_FILE'],
-    'qwen4-35b-q4': ['QWEN4_Q4_FILE', 'QWEN4_Q4_EXTRA_FILE'],
+    'qwen4-35b': ['QWEN4_FILE', 'QWEN4_ENGRAM_FILE'],
+    'qwen4-35b-q4': ['QWEN4_Q4_FILE', 'QWEN4_ENGRAM_FILE'],
     'qwen4-vision': ['QWEN4_VISION_FILE'],
     'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
@@ -133,9 +133,10 @@ with out.open('ab') as dst:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
                     if target in ('qwen4-35b', 'qwen4-35b-q4'):
                         folder = 'UD-IQ2_XXS' if target == 'qwen4-35b' else 'UD-Q4_K_M'
-                        base = f'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/{folder}/'
+                        base = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/'
                         self.assertEqual(self.log.read_text().splitlines()[-2:],
-                                         [base + FILES[key] for key in keys])
+                                         [f'{base}{folder}/{FILES[keys[0]]}',
+                                          f'{base}engram/{FILES[keys[1]]}'])
                     elif keys[0] == 'DENSE_SMALL_FILE':
                         self.assertIn('Enable the embedded MTP head with:', result.stdout)
                         self.assertEqual(self.log.read_text().splitlines()[-1],
@@ -150,6 +151,14 @@ with out.open('ab') as dst:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count('Verifying SHA-256:'), len(keys))
                 self.assertEqual(self.log.read_text(), calls)
+
+    def test_qwen4_targets_share_engram(self):
+        self.assertEqual(self.run_model('qwen4-35b').returncode, 0)
+        first = self.log.read_text().splitlines()
+        result = self.run_model('qwen4-35b-q4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.log.read_text().splitlines()), len(first) + 1)
+        self.assertEqual(self.link.resolve(), self.out / FILES['QWEN4_Q4_FILE'])
 
     def test_bad_existing_files(self):
         out = self.out / FILES['Q2_FILE']

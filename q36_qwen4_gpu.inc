@@ -3,7 +3,7 @@
  * history, GDN state and attention caches remain Vulkan tensors. */
 typedef struct {
     q36_kv_cache_type k, v;
-    bool aligned, ple_fp32;
+    bool aligned;
 } q36_q4_cache;
 
 enum {
@@ -130,7 +130,7 @@ static bool q36_q4_gpu_op(q36_q4_gpu *g, uint32_t op, uint32_t n, uint32_t group
     }
     if (g && g->qwen4 && (op==0 || op==4 || (op==7 && mode==65536) ||
                               op==8 || op==10 || op==11 || op==31)) p[6]=1;
-    if (g && op==6) p[6]=g->cache.ple_fp32;
+    if (g && op==6) p[6]=g->qwen4 ? 2 : 1;
     if (g && g->batch) {
         for (uint32_t j = 0; j < 6; j++) {
             if (t[j] == g->scores) {
@@ -807,8 +807,6 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
         .k=e->cache_type_k, .v=e->cache_type_v,
         .aligned=g->qwen4 && e->cache_type_k==Q36_KV_CACHE_Q8_0 &&
                  e->cache_type_v==Q36_KV_CACHE_Q4_0 && q36_gpu_inkling_tiled(0),
-        .ple_fp32=!g->qwen4 || q36_dist_enabled(&e->distributed) ||
-                  (e->cache_type_k==Q36_KV_CACHE_F16 && e->cache_type_v==Q36_KV_CACHE_F16),
     };
     g->first = e->layer_start;
     g->last = e->layer_end;

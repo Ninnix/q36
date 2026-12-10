@@ -339,6 +339,7 @@ typedef struct {
     int fd;
     int ngram_fd;
     bool ngram_dontcache;
+    char *ngram_path;
     q36_tensor ngram;
     q36_tensor (*projection_views)[8];
     const uint8_t *map;
@@ -4294,6 +4295,7 @@ static bool model_get_array(const q36_model *m, const char *key, q36_array_ref *
 
 static void model_close(q36_model *m) {
     if (!m) return;
+    free(m->ngram_path);
     free(m->projection_views);
     free(m->kv);
     free(m->tensors);
@@ -12274,6 +12276,10 @@ const char *q36_engine_model_name(q36_engine *e) {
     return "qwen3.6-35b-a3b";
 }
 
+const char *q36_engine_external_ngram_path(const q36_engine *e) {
+    return e ? e->model.ngram_path : NULL;
+}
+
 int q36_engine_model_id(q36_engine *e) {
     /* Different dense weights must never restore each other's KV state. */
     if (e && e->variant == Q36_VARIANT_QWEN4_35B) return 7;
@@ -13317,9 +13323,32 @@ int q36_session_token_rank(q36_session *s, int token, int max_rank) {
     return rank;
 }
 
+static double q36_logits_exp_sum(const float *logits, float max_logit) {
+    double sum = 0.0;
+    for (uint32_t i = 0; i < Q36_N_VOCAB; i++) {
+        float v = logits[i];
+        if (isfinite(v)) sum += exp((double)v - (double)max_logit);
+    }
+    return sum;
+}
+
+bool q36_session_token_logprob(q36_session *s, int token, double *logprob) {
+    if (!s || !s->checkpoint_valid || !s->checkpoint.len || !logprob ||
+        token < 0 || token >= (int)Q36_N_VOCAB) return false;
+    const float *logits = q36_session_logits(s, NULL);
+    if (!logits) return false;
+    float max_logit = -INFINITY;
+    for (uint32_t i = 0; i < Q36_N_VOCAB; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) return false;
+        if (v > max_logit) max_logit = v;
+    }
+    *logprob = (double)logits[token] - max_logit - log(q36_logits_exp_sum(logits, max_logit));
+    return true;
+}
+
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k) {
     float max_logit = Q36_NEG_INF;
-    double sum = 0.0;
     if (!s || !out || !s->logits || k <= 0 ||
         !q36_session_ensure_logits_host(s)) return 0;
     if (k > (int)Q36_N_VOCAB) k = (int)Q36_N_VOCAB;
@@ -13342,12 +13371,8 @@ int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k) {
         }
     }
     if (!isfinite(max_logit)) return 0;
-    for (uint32_t i = 0; i < Q36_N_VOCAB; i++) {
-        float v = s->logits[i];
-        if (isfinite(v)) sum += exp((double)v - (double)max_logit);
-    }
     {
-        double logsum = (double)max_logit + log(sum);
+        double logsum = (double)max_logit + log(q36_logits_exp_sum(s->logits, max_logit));
         for (int i = 0; i < k && out[i].id >= 0; i++) {
             out[i].logprob = (float)((double)out[i].logit - logsum);
         }

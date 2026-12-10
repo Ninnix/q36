@@ -262,6 +262,23 @@ static void test_ngram(void) {
     check(!q36_q4_ngram_read(&m,&id,1,result),"n-gram row bounds");
     m.ngram.dim[1] = 2;
     check(!q36_q4_ngram_read(&m,&id,1,result),"truncated n-gram read");
+    q36_block_q8_0 blocks[2][4];
+    for (uint32_t r = 0; r < 2; r++) {
+        for (uint32_t b = 0; b < 4; b++) {
+            blocks[r][b].d = q36_f32_to_f16((float)(b + 1) / 8);
+            for (int j = 0; j < 32; j++) blocks[r][b].qs[j] = j - 16 + (int)r;
+        }
+    }
+    check(fwrite(blocks,sizeof(blocks),1,fp) == 1 && fflush(fp) == 0,"Q8_0 engram fixture write");
+    m.ngram = (q36_tensor){.type=Q36_TENSOR_Q8_0,.ndim=2,.dim={128,2},
+                           .abs_offset=sizeof(values),.bytes=sizeof(blocks)};
+    float gathered[256];
+    const uint32_t ids[] = {1,0};
+    check(q36_q4_ngram_read(&m,ids,2,gathered),"disk Q8_0 engram gather");
+    for (uint32_t r = 0; r < 2; r++)
+        for (int j = 0; j < 128; j++)
+            check(gathered[r * 128 + j] == (float)(j % 32 - 16 + (int)ids[r]) * (j / 32 + 1) / 8,
+                  "Q8_0 engram signed values, scale and row stride");
     fclose(fp);
 }
 
