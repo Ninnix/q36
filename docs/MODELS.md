@@ -16,8 +16,8 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
-| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 23.4 GB, two shards | CPU or single-board Vulkan with disk-backed n-grams |
-| `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 35.2 GB, two shards | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
+| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | CPU or single-board Vulkan with disk-backed n-grams |
+| `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
 
 For a first run on the BC-250:
@@ -103,6 +103,27 @@ steering, and Metal are unavailable.
 
 The shards come from
 [Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf](https://huggingface.co/Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf).
+
+## Qwen4-35B-A3B
+
+Both Qwen4 download targets share the 21.76 GB
+`Qwen4-35B-A3B-engram-Q8_0.gguf_file`. Keep it beside the model weights
+and pass the first shard to `-m`. CPU and Vulkan read the engram rows from
+disk on demand. In a layer pipeline, the coordinator reads them at layer 1.
+
+An existing installation with the matching IQ4_NL second shard still works.
+When both files are present, the standalone Q8_0 engram takes precedence.
+Set `Q36_QWEN4_ENGRAM` to an explicit file to use the 11.52 GB IQ4_NL table
+or to keep the shared Q8_0 file in a different directory.
+
+```sh
+Q36_QWEN4_ENGRAM=gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf \
+  ./q36 --vulkan -m gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+```
+
+The original [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XXS)
+and [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
+directories contain the legacy IQ4_NL shards.
 
 ## Vision
 

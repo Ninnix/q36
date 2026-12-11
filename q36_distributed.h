@@ -19,7 +19,7 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp, mtp_worker, vision;
+    bool speculation, mtp, mtp_worker, vision, short_prefill;
     uint64_t fingerprint;
 } q36_dist_model_info;
 

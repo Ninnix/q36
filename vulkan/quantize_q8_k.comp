@@ -74,6 +74,46 @@ void main(void) {
         out_base=tok*16384u+block*Q8K_WORDS;
     }
 #endif
+#ifdef Q36_QWEN4_HC_PRECISE
+    if (ROUTED==0) {
+        if (lid<4 && pc.n_tok!=0) {
+            precise float den=1.0+q36_router_exp(-x[256+lid]*0.25);
+            aux[lid]=2.0*q36_router_div(1.0,den);
+        }
+
+        vec4 a;
+        for (uint j=0;j<4;j++) {
+            float xv=x[xbase+elem0+j]*0.25;
+            precise float den=1.0+q36_router_vector_exp(-xv);
+            a[j]=q36_router_div(xv,den);
+        }
+        vec4 magnitudes=abs(a);
+        float m=max(max(magnitudes.x,magnitudes.y),max(magnitudes.z,magnitudes.w));
+        m=max(m,subgroupShuffleXor(m,1));
+        m=max(m,subgroupShuffleXor(m,2));
+        m=max(m,subgroupShuffleXor(m,4));
+        uint scale=packHalf2x16(vec2(m*(1.0/127.0),0));
+        float d=unpackHalf2x16(scale).x;
+        vec4 value=d==0.0 ? vec4(0) : a/d;
+        vec4 coarse=clamp(roundEven(value),-127.0,127.0);
+        ivec4 q=ivec4(coarse), r=ivec4(clamp(roundEven((value-coarse)*256.0),-128.0,127.0));
+        q8[out_base+16+lid]=pack_i8x4(q.x,q.y,q.z,q.w);
+        q8[out_base+80+lid]=pack_i8x4(r.x,r.y,r.z,r.w);
+        int sum=q.x+q.y+q.z+q.w;
+        int rem=r.x+r.y+r.z+r.w;
+        sum+=subgroupShuffleXor(sum,1);
+        sum+=subgroupShuffleXor(sum,2);
+        sum+=subgroupShuffleXor(sum,4);
+        rem+=subgroupShuffleXor(rem,1);
+        rem+=subgroupShuffleXor(rem,2);
+        rem+=subgroupShuffleXor(rem,4);
+        if (lid%8==0) {
+            q8[out_base+lid/8]=scale;
+            q8[out_base+8+lid/8]=uint(256*sum+rem);
+        }
+        return;
+    }
+#endif
     float best_abs = 0.0f;
     float best_val = 0.0f;
     uint best_idx = elem0;

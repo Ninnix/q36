@@ -129,10 +129,10 @@ for context sweeps and memory use.
 
 ## Qwen4-35B-A3B UD-Q4_K_M
 
-Run `./download_model.sh qwen4-35b-q4` on the coordinator. Keep both
-shards together there and place only shard 1 in the worker's `gguf/`
-directory. Both stages open shard 1. The coordinator computes PLE at
-`blk.1` and reads its n-gram table from shard 2.
+Run `./download_model.sh qwen4-35b-q4` on the coordinator. Both stages open
+shard 1. The coordinator computes PLE at `blk.1` and reads rows from the shared
+`Qwen4-35B-A3B-engram-Q8_0.gguf_file` beside shard 1. Copy only shard 1 to
+the worker. The coordinator also supports the [legacy IQ4_NL engram](MODELS.md#qwen4-35b-a3b).
 
 On two BC-250s, use `0:20` on the coordinator and `21:output` on the worker.
 The stages have about 11.23 GiB and 10.25 GiB of resident target weights
@@ -152,8 +152,21 @@ model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
   --listen 192.168.1.10 9911 --ctx 131072
 ```
 
-For a single board, keep both shards locally and use `--cpu` or
+For a single board, keep the model and engram locally and use `--cpu` or
 `--vulkan --ssd-streaming`.
+
+The Q8_0 and IQ4_NL engrams were exercised with the `bc250-orange` worker
+over an SSH tunnel, using the split above and a 4,352-token allocation.
+Each format ran one warmed sweep with 96 greedy decode tokens per frontier.
+
+| Frontier | IQ4_NL prefill tok/s | Q8_0 prefill tok/s | IQ4_NL decode tok/s | Q8_0 decode tok/s |
+|---|---:|---:|---:|---:|
+| 128 tokens | 126.13 | 125.17 | 34.13 | 31.22 |
+| 4,096 tokens, extending the 128-token prefix | 230.30 | 229.40 | 32.35 | 32.01 |
+
+The Q8_0 pipeline passed the four steps of the short Italian-fact parity
+fixture against the F16 KV CPU reference. Top-1 matched at every step and
+top-64 overlap ranged from 55/64 to 60/64. The worker used shard 1 alone.
 
 For distributed MTP, add `--mtp-worker` to both commands above and
 `--mtp --mtp-draft 2` to the coordinator command. The worker loads the

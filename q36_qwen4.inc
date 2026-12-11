@@ -288,7 +288,8 @@ static void q36_q4_ple(const q36_model *m, const q36_layer_weights *l,
     q36_q4_dump("ple_gated_value",1,gated,hc_dim);
     q36_q4_grouped_rms(normed, gated, q36_q4_f32(m, l->ple_norm_conv), hc, E, Q36_RMS_EPS);
 
-    /* Each dilated tap rounds its product to FP32 before the FP64 sum. */
+    /* Qwen4's depthwise convolution fuses each tap into the FP32 sum. */
+    const bool fused = g_q36_shape.variant == Q36_VARIANT_QWEN4_35B;
     float *cw_f16 = NULL;
     const float *cw;
     if (l->ple_conv->type == Q36_TENSOR_F16) {
@@ -299,13 +300,16 @@ static void q36_q4_ple(const q36_model *m, const q36_layer_weights *l,
         cw = q36_q4_f32(m, l->ple_conv);
     }
     for (uint32_t c = 0; c < hc_dim; c++) {
-        double acc = 0.0;
+        float acc = 0.0f;
+        double legacy = 0.0;
         for (uint32_t k = 0; k < 4u; k++) {
             const uint32_t back = (4u - 1u - k) * 3u;
             const float xk = back == 0 ? normed[c] : st->ple_hist[(uint64_t)(hist_rows - back) * hc_dim + c];
-            acc += (double)(cw[(uint64_t)c * 4u + k] * xk);
+            const float weight = cw[(uint64_t)c * 4u + k];
+            if (fused) acc = fmaf(weight, xk, acc);
+            else legacy += (double)(weight * xk);
         }
-        R[c] += gated[c] + q36_siluf((float)acc);
+        R[c] += gated[c] + q36_siluf(fused ? acc : (float)legacy);
     }
     q36_q4_dump("ple_output",1,R,hc_dim);
     free(cw_f16);

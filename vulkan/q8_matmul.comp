@@ -38,7 +38,7 @@ uint weight_word(uint j,bool second) { return w[j]; }
 #endif
 
 void operand(uint block,uint blocks,uint tile,uint row,uint lane,bool second,out int weight,out float scale) {
-#ifdef Q36_RAW_Q8
+#if defined(Q36_RAW_Q8) && !defined(Q36_Q8_PACKED_WEIGHTS)
     uint off=(tile*8+row)*p.stride+block*34, wi=(off+2)/4+lane;
     uint lo=weight_word(wi,second);
     weight=int((off&2u)!=0 ? lo : (lo>>16)|(weight_word(wi+1,second)<<16));
@@ -102,13 +102,60 @@ const uint tokens=NT, panel=32;
 shared int terms[1024];
 shared float scales[128];
 #else
+#ifdef Q36_Q8_WIDE
+shared int terms[2560];
+shared float scales[320];
+#else
 shared int terms[8*panel*tokens];
 shared float scales[panel*tokens];
+#endif
 #endif
 
 #ifndef Q36_Q8_DECODE
 // Eight rows share eight packed inputs. Four lanes keep the two halves of
 // each CPU dot product live until its original horizontal reduction.
+#ifdef Q36_Q8_WIDE
+void matrix8() {
+    uint lid=gl_LocalInvocationID.x, r=(lid/4)%8, t=lid/32, lane=lid%4;
+    uint row0=gl_WorkGroupID.x*8, first=gl_WorkGroupID.y*32, blocks=p.width/32;
+    vec4 lo=vec4(0), hi=vec4(0);
+    for (uint base=0;base<blocks;base+=8) {
+        for (uint i=lid;i<512;i+=256) {
+            uint k=i%8, row=i/8%8, b=i/64;
+            uint index=row0+row;
+            int word=0;
+            float d=0;
+            if (index<p.rows) operand(base+b,blocks,index/8,index%8,k,false,word,d);
+            terms[(b*8+k)*8+row]=word;
+            if (k==0) scales[b*40+row]=d;
+        }
+        for (uint i=lid;i<2048;i+=256) {
+            uint k=i%8, token=i/8%32, b=i/256;
+            uint at=((first+token)*blocks+base+b)*9;
+            // Keep a token's dot operands in different shared-memory banks.
+            terms[512+i]=int(x[at+1+k]);
+            if (k==0) scales[b*40+8+token]=unpackHalf2x16(x[at]).x;
+        }
+        barrier();
+        [[unroll]] for (uint b=0;b<8;b++) {
+            uint word=(b*8+lane)*8+r, at=512+(b*32+t)*8+lane;
+            float d=scales[b*40+r];
+            int a=terms[word], c=terms[word+32];
+            [[unroll]] for (uint h=0;h<4;h++) {
+                float factor=d*scales[b*40+8+8*h+t];
+                lo[h]=ink_fma(factor,float(dotPacked4x8EXT(a,terms[at+64*h])),lo[h]);
+                hi[h]=ink_fma(factor,float(dotPacked4x8EXT(c,terms[at+64*h+4])),hi[h]);
+            }
+        }
+        barrier();
+    }
+    precise vec4 v=lo+hi;
+    v+=subgroupShuffleXor(v,2);
+    v+=subgroupShuffleXor(v,1);
+    if (lane==0 && row0+r<p.rows)
+        [[unroll]] for (uint h=0;h<4;h++) y[(first+t+8*h)*p.route+row0+r]=v[h];
+}
+#else
 void matrix8() {
     uint lid=gl_LocalInvocationID.x, r=(lid/4)%8, t=lid/32, lane=lid%4;
 #ifdef Q36_SHARED_PAIR
@@ -148,6 +195,7 @@ void matrix8() {
     if (lane==0 && row0+r<p.rows) y[(first+t)*p.route+row0+r]=v;
 #endif
 }
+#endif
 #endif
 
 void main() {
@@ -191,9 +239,16 @@ void main() {
             int weight; float d;
             operand(b,blocks,row/8,row%8,lane,false,weight,d);
             [[unroll]] for (uint t=0;t<tokens;t++) {
+#ifdef Q36_Q8_RESIDUAL
+                uint src=((first+t)*blocks+b)*17, at=(i/8)*tokens+t;
+                terms[at*8+lane]=256*dotPacked4x8EXT(weight,int(x[src+1+lane]))+
+                    dotPacked4x8EXT(weight,int(x[src+9+lane]));
+                if (lane==0) scales[at]=d*unpackHalf2x16(x[src]).x*(1.0/256.0);
+#else
                 uint src=((first+t)*blocks+b)*9, at=(i/8)*tokens+t;
                 terms[at*8+lane]=dotPacked4x8EXT(weight,int(x[src+1+lane]));
                 if (lane==0) scales[at]=d*unpackHalf2x16(x[src]).x;
+#endif
             }
         }
         barrier();

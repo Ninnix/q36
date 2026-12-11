@@ -308,19 +308,24 @@ static void q36_q4_ngram_fd(q36_model *m, int fd, const char *path) {
 #endif
 }
 
+static bool q36_q4_ngram_valid(const q36_tensor *t) {
+    return t && t->ndim == 2 && t->dim[0] == Q36_N_EMBD / 16 &&
+              t->dim[1] >= g_q36_q4_ple.n_rows &&
+              (t->type == Q36_TENSOR_Q8_0 || t->type == Q36_TENSOR_IQ4_NL || t->type == Q36_TENSOR_BF16 ||
+               t->type == Q36_TENSOR_F16 || t->type == Q36_TENSOR_F32);
+}
+
 static bool q36_q4_ngram_candidate(q36_model *m, const char *path) {
     q36_model other;
     model_open(&other, path, false);
     q36_tensor *t = model_find_tensor(&other, "per_layer_token_embd.weight");
-    bool ok = t && t->ndim == 2 && t->dim[0] == Q36_N_EMBD / 16 &&
-              t->dim[1] >= g_q36_q4_ple.n_rows &&
-              (t->type == Q36_TENSOR_IQ4_NL || t->type == Q36_TENSOR_BF16 ||
-               t->type == Q36_TENSOR_F16 || t->type == Q36_TENSOR_F32);
+    bool ok = q36_q4_ngram_valid(t);
     if (ok) {
         if (m->ngram_fd >= 0) q36_die("ambiguous n-gram shards; use matching split filenames");
         m->ngram = *t;
         m->ngram.name = (q36_str){0};
         q36_q4_ngram_fd(m,other.fd,path);
+        m->ngram_path = q36_strdup(path);
         fprintf(stderr, "q36: disk-only n-grams: %s (%s)\n", path, tensor_type_name(t->type));
     }
     model_close(&other);
@@ -328,24 +333,46 @@ static bool q36_q4_ngram_candidate(q36_model *m, const char *path) {
 }
 
 static void q36_q4_open_ngrams(q36_model *m, const char *path) {
+    bool qwen4 = g_q36_shape.variant == Q36_VARIANT_QWEN4_35B;
+    const char *engram = qwen4 ? getenv("Q36_QWEN4_ENGRAM") : NULL;
+    if (engram && *engram) {
+        if (q36_q4_ngram_candidate(m,engram)) return;
+        fprintf(stderr,"q36: incompatible Qwen4 engram: %s\n",engram);
+        exit(1);
+    }
     q36_tensor *t = model_find_tensor(m, "per_layer_token_embd.weight");
     if (t) {
+        if (!q36_q4_ngram_valid(t)) q36_die("incompatible embedded n-gram tensor");
         m->ngram = *t;
         q36_q4_ngram_fd(m,m->fd,path);
         return;
     }
     char resolved[PATH_MAX];
     if (realpath(path,resolved)) path = resolved;
+    if (qwen4) {
+        char sidecar[PATH_MAX];
+        const char *slash = strrchr(path,'/');
+        int len = snprintf(sidecar,sizeof(sidecar),"%.*sQwen4-35B-A3B-engram-Q8_0.gguf_file",
+                           slash ? (int)(slash - path + 1) : 0,path);
+        if (len >= 0 && (size_t)len < sizeof(sidecar) && access(sidecar,F_OK) == 0) {
+            if (q36_q4_ngram_candidate(m,sidecar)) return;
+            fprintf(stderr,"q36: incompatible Qwen4 engram: %s\n",sidecar);
+            exit(1);
+        }
+    }
     const char *split = strstr(path, "-00001-of-00002.gguf");
-    if (!split || split[20]) q36_die("qwen4exp requires its n-gram GGUF shard");
+    if (!split || split[20]) {
+        if (qwen4) q36_die("Qwen4 requires an engram GGUF. Set Q36_QWEN4_ENGRAM to its path");
+        q36_die("qwen4exp requires its n-gram GGUF shard");
+    }
     char *next = q36_strdup(path);
     next[split - path + 5] = '2';
     if (access(next, R_OK) == 0 && q36_q4_ngram_candidate(m, next)) {
         free(next);
         return;
     }
-    if (g_q36_shape.variant == Q36_VARIANT_QWEN4_35B) {
-        fprintf(stderr,"q36: missing or incompatible Qwen4 n-gram shard: %s\n",next);
+    if (qwen4) {
+        fprintf(stderr,"q36: Qwen4 needs a compatible engram. Download the Q8_0 engram or set Q36_QWEN4_ENGRAM (legacy shard: %s)\n",next);
         exit(1);
     }
     free(next);

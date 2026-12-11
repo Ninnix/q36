@@ -1,0 +1,30 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=8) in;
+layout(binding=0) readonly buffer Input { float x[]; };
+layout(binding=1) writeonly buffer Output { uint y[]; };
+layout(push_constant) uniform Push { uint width, blocks, tokens; } p;
+
+uint bytes4(ivec4 q) {
+    uvec4 u=uvec4(q)&255u;
+    return u.x|(u.y<<8)|(u.z<<16)|(u.w<<24);
+}
+
+void main() {
+    uint g=gl_WorkGroupID.x, j=gl_LocalInvocationID.x;
+    uint i=32*g+4*j;
+    vec4 a=vec4(x[i],x[i+1],x[i+2],x[i+3]), abs_a=abs(a);
+    float m=max(max(abs_a.x,abs_a.y),max(abs_a.z,abs_a.w));
+    m=max(m,subgroupShuffleXor(m,1));
+    m=max(m,subgroupShuffleXor(m,2));
+    m=max(m,subgroupShuffleXor(m,4));
+    uint packed=packHalf2x16(vec2(m*(1.0/127.0),0));
+    float d=unpackHalf2x16(packed).x;
+    vec4 z=d!=0.0 ? a/d : vec4(0);
+    vec4 high=clamp(roundEven(z),-127.0,127.0);
+    vec4 low=clamp(roundEven((z-high)*256.0),-128.0,127.0);
+    if (j==0) y[17*g]=packed;
+    y[17*g+1+j]=bytes4(ivec4(high));
+    y[17*g+9+j]=bytes4(ivec4(low));
+}

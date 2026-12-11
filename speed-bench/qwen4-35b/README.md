@@ -1,5 +1,147 @@
 # Qwen4-35B-A3B UD-IQ2_XXS on BC-250
 
+## Engram Q8_0 and IQ4_NL
+
+The Q8_0 engram occupies 21.76 GB on disk. The legacy IQ4_NL shard occupies
+11.52 GB. Both are read on demand from SSD. The
+[model guide](../../docs/MODELS.md#qwen4-35b-a3b) shows how to select either file.
+
+### OpenRouter reference
+
+Quarkstar with the PLE fix and llama.cpp at `39e0748` scored both engrams
+on the BC-250 with Vulkan and F16 KV. The UD-IQ2_XXS transformer weights,
+rendered prompts, continuation token IDs, and scoring code were identical.
+The saved reference was `qwen/qwen4-35b-a3b` on Alibaba through OpenRouter,
+with reasoning disabled, temperature zero, a 24-token limit, and up to
+five alternative token logprobs. The scorer evaluated 2,312 continuation
+tokens across all 100 prompts in the
+[quality corpus](../../gguf-tools/quality-testing/prompts.jsonl).
+
+| Runtime | Engram | Mean NLL | First-token matches | API top-1 agreement | API top-N recall |
+|---|---|---:|---:|---:|---:|
+| llama.cpp Vulkan | IQ4_NL | 0.33677 | 91/100 | 89.82% | 74.98% |
+| llama.cpp Vulkan | Q8_0 | 0.33426 | 92/100 | 89.91% | 75.34% |
+| Quarkstar Vulkan | IQ4_NL | 0.33755 | 94/100 | 89.95% | 74.96% |
+| Quarkstar Vulkan | Q8_0 | 0.34156 | 91/100 | 89.82% | 75.04% |
+
+API agreement covers the 99 cases with matching token boundaries, or 2,289
+tokens. Both aligned comparisons passed `validate_scores.py`. Q8_0 lowered
+NLL on 51 prompts in llama.cpp and 47 in Quarkstar. The paired 95% bootstrap
+intervals for the Q8_0 minus IQ4_NL NLL difference were
+[`-0.00811`, `+0.00289`] for llama.cpp and [`-0.00279`, `+0.01117`] for
+Quarkstar, using 10,000 resamples of the prompts. Both intervals include zero.
+
+Before the PLE fix, the same Quarkstar quality run gave mean NLL of 0.33967
+with IQ4_NL and 0.34140 with Q8_0.
+
+Both runtimes also scored the same 2,312 tokens with Q8_0 keys and Q4_0
+values. This is Quarkstar's default Vulkan cache.
+
+| Runtime | IQ4_NL mean NLL | Q8_0 mean NLL |
+|---|---:|---:|
+| llama.cpp Vulkan `39e0748` | 0.334504114 | 0.336725672 |
+| Quarkstar Vulkan | 0.341411451 | 0.343168607 |
+
+The paired 95% intervals for Q8_0 minus IQ4_NL were
+[`-0.00329`, `+0.00772`] for llama.cpp and [`-0.00679`, `+0.00987`]
+for Quarkstar. API agreement again covered 99 cases with matching token
+boundaries. At a 4,096-token allocation, llama.cpp's logged KV buffers
+totaled 43.1 MiB with Q8_0 K and Q4_0 V and 100 MiB with F16 K/V.
+The [OpenRouter scorer](../../gguf-tools/quality-testing/README.md)
+accepts `-ctk q8_0 -ctv q4_0` for this comparison.
+
+### FP32 projection experiment
+
+This Q8_0 experiment kept FP32 activations in most dense and routed
+expert projections on resident BC-250 Vulkan.
+The GGUF weights retain their original quantization. The same 100
+saved OpenRouter continuations were scored with F16 K/V on Vulkan.
+
+| Runtime and path | Engram | Mean NLL |
+|---|---|---:|
+| Quarkstar integer-dot path | IQ4_NL | 0.337548588 |
+| Quarkstar integer-dot path | Q8_0 | 0.341562102 |
+| Quarkstar FP32 projection control | IQ4_NL | 0.339781908 |
+| Quarkstar FP32 projections | Q8_0 | 0.335483742 |
+| llama.cpp `39e0748` | Q8_0 | 0.334257918 |
+
+FP32 reduced Q8_0 NLL by 1.78% on this corpus. It ran at 18.58 prefill
+and 8.92 decode tokens/s at 128 tokens. The generic dense projections
+accounted for 94% of prefill GPU time and 84% of decode GPU time. Those
+kernels unpack each weight and accumulate in FP64. Q8_0 uses the packed
+integer-dot projections by default.
+
+An isolated llama.cpp projection with the same weights and input showed
+a 1.64% relative L2 difference between the CPU's Q8_K activation path
+and the dequantized reference for the first HC up projection. Vulkan
+matched the dequantized reference within `2.5e-7` relative L2. This
+identifies an early precision difference. The effect on corpus NLL depends
+on the rest of the graph.
+
+Fitting activation scales while preserving the packed integer layout
+gave Q8_0 mean NLL of 0.344561 for Q8_K blocks, 0.342236 for Q8_0 blocks,
+0.341486 for both, and 0.343362 for the HC gate alone. These trials used
+the same 2,312 continuation tokens and F16 K/V. The IQ4_NL baseline was
+0.337549.
+
+### Throughput
+
+The local runs kept the UD-IQ2_XXS transformer weights fixed and swapped the
+engram on one BC-250 with 16 host threads and the
+[story prompt](../../tests/long_context_story_prompt.txt). Vulkan results are
+the medians of three warmed runs with alternating arm order, Q8_0 K, Q4_0 V,
+and 96 greedy decode tokens per run. CPU used F16 KV and one warmed run per
+format with 16 greedy decode tokens. The CPU timings include demand paging.
+These throughput measurements predate the PLE rounding change below.
+
+| Backend | Prompt tokens | IQ4_NL prefill tok/s | Q8_0 prefill tok/s | IQ4_NL decode tok/s | Q8_0 decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| CPU | 32 | 0.87 | 1.73 | 1.50 | 1.47 |
+| Vulkan | 128 | 446.18 | 454.54 | 61.44 | 64.60 |
+| Vulkan | 4,096 | 468.44 | 467.25 | 62.22 | 62.33 |
+
+The [distributed Q4_K_M measurements](../../docs/DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m)
+use the same engram files with a two-board Vulkan pipeline.
+
+Serial F16 K/V comparisons used a 128-token prefill batch, 32 greedy
+decode tokens, and a 4,352-token allocation on the same board. The
+prefill column counts the new tokens evaluated at each frontier.
+
+| Runtime | Engram | Context | New prefill tokens | Prefill tok/s | Decode tok/s |
+|---|---|---:|---:|---:|---:|
+| Quarkstar | IQ4_NL | 128 | 128 | 238.53 | 63.51 |
+| Quarkstar | Q8_0 | 128 | 128 | 268.56 | 63.83 |
+| llama.cpp `39e0748` | Q8_0 | 128 | 128 | 182.45 | 62.99 |
+| Quarkstar | IQ4_NL | 2,048 | 1,920 | 457.04 | 60.24 |
+| Quarkstar | Q8_0 | 2,048 | 1,920 | 461.68 | 61.69 |
+| Quarkstar | IQ4_NL | 4,096 | 2,048 | 426.40 | 60.84 |
+| Quarkstar | Q8_0 | 4,096 | 2,048 | 425.76 | 61.34 |
+| llama.cpp `39e0748` | Q8_0 | 4,096 | 3,968 | 282.94 | 52.97 |
+
+The Q8_0 run's GPU edge temperature went from 38 to 46 °C. Both Quarkstar
+engram runs used 85 MiB of populated K/V at 4,096 tokens. The llama.cpp
+4,096-token row timed a longer prefill span. The decode columns use the
+same populated context.
+
+### Logit parity
+
+The first difference on the code-completion fixture appeared in the PLE
+convolution at zero-based token position 3. Both runtimes read identical
+engram rows. Quarkstar summed rounded products in FP64. The llama.cpp
+depthwise convolution fused each multiply-add into its FP32 accumulator.
+The layer 1 residual differed by up to `5.96e-8`, and the difference grew
+through later layers. Qwen4 now uses the fused recurrence on CPU and Vulkan.
+
+| Comparison with Quarkstar CPU | Engram | Steps | Top-64 before | Top-64 after | Max logit error after |
+|---|---|---:|---:|---:|---:|
+| Quarkstar Vulkan, F16 KV | Q8_0 | 9 | 64/64 | 64/64 | 0 |
+| llama.cpp CPU, F16 KV | Q8_0 | 9 | 53–62/64 | 64/64 | 0 |
+| llama.cpp CPU, code-completion fixture | IQ4_NL | 2 | 52–56/64 | 64/64 | 0 |
+
+Both llama.cpp comparisons passed strict parity after the change. The
+Vulkan PLE kernel test also matched CPU exactly across prompt chunks and
+single-token decode. [llama.cpp 39e0748](https://github.com/ggml-org/llama.cpp/commit/39e0748777b8a47d1cf513f5f094fe7fc27f62df)
+
 ## Q8/Q4 prefill tuning
 
 The 2,048-input Q4_K projection now shares each weight load across 16

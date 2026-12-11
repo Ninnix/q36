@@ -26,6 +26,8 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { CLI_PERPLEXITY_PREFIX = 32 };
+
 typedef struct {
     const char *prompt;
     const char *system;
@@ -41,6 +43,7 @@ typedef struct {
     bool dump_tokens;
     const char *dump_logprobs_path;
     int dump_logprobs_top_k;
+    const char *perplexity_file;
     q36_think_mode think_mode;
     bool temperature_set;
     bool top_k_set;
@@ -86,6 +89,9 @@ static void usage(FILE *fp) {
         "      Run one prompt and exit.\n"
         "  q36 --prompt-file FILE\n"
         "      Run one prompt read from FILE and exit. Useful for long prompts.\n"
+        "  q36 --perplexity-file FILE\n"
+        "      Score raw text and print log perplexity (avg_nll) and perplexity (ppl).\n"
+        "      Use the first 32 tokens as context, then score up to -n more within --ctx.\n"
         "\n"
         "Model and runtime:\n"
         "  -m, --model FILE\n"
@@ -843,6 +849,67 @@ static int run_logprob_dump(q36_engine *engine, const cli_config *cfg, const q36
     free(scores);
     q36_session_free(session);
     return 0;
+}
+
+static int run_perplexity_file(q36_engine *engine, const cli_config *cfg) {
+    char *text = read_prompt_file(cfg->gen.perplexity_file, false);
+    if (!text) return 1;
+    q36_tokens tokens = {0};
+    q36_tokenize_text(engine, text, &tokens);
+    free(text);
+
+    q36_session *session = NULL;
+    int rc = 1;
+    const int prefix_len = CLI_PERPLEXITY_PREFIX;
+    if (tokens.len <= prefix_len) {
+        fprintf(stderr, "q36: --perplexity-file needs more than %d tokens\n", prefix_len);
+        goto done;
+    }
+    int available = tokens.len - prefix_len;
+    int scored = available;
+    if (scored > cfg->gen.n_predict) scored = cfg->gen.n_predict;
+    if (scored > cfg->gen.ctx_size - prefix_len) scored = cfg->gen.ctx_size - prefix_len;
+    if (scored < available) {
+        fprintf(stderr, "q36: scoring %d of %d tokens after the %d-token prefix "
+                        "(limited by -n or --ctx)\n", scored, available, prefix_len);
+    }
+
+    if (q36_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "q36: failed to create a perplexity scoring session\n");
+        goto done;
+    }
+    q36_tokens prefix = {.v = tokens.v, .len = prefix_len, .cap = prefix_len};
+    char err[160] = {0};
+    if (q36_session_sync(session, &prefix, err, sizeof(err)) != 0) {
+        fprintf(stderr, "q36: perplexity prefill failed: %s\n", err);
+        goto done;
+    }
+
+    double nll = 0.0;
+    for (int j = 0; j < scored; j++) {
+        int i = prefix_len + j;
+        double logprob;
+        if (!q36_session_token_logprob(session, tokens.v[i], &logprob)) {
+            fprintf(stderr, "q36: failed to score token %d\n", i);
+            goto done;
+        }
+        nll -= logprob;
+        if ((j + 1) % 256 == 0 || j + 1 == scored)
+            fprintf(stderr, "q36: perplexity scored %d/%d\n", j + 1, scored);
+        if (j + 1 < scored && q36_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) {
+            fprintf(stderr, "q36: perplexity decode failed at token %d: %s\n", i, err);
+            goto done;
+        }
+    }
+    double avg_nll = nll / scored;
+    printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f\n",
+           tokens.len, scored, nll, avg_nll, exp(avg_nll));
+    rc = 0;
+
+done:
+    q36_session_free(session);
+    q36_tokens_free(&tokens);
+    return rc;
 }
 
 static int run_generation(q36_engine *engine, const cli_config *cfg) {
@@ -1675,6 +1742,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.dump_tokens = true;
         } else if (!strcmp(arg, "--dump-logprobs")) {
             c.gen.dump_logprobs_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--perplexity-file")) {
+            c.gen.perplexity_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--logprobs-top-k")) {
             c.gen.dump_logprobs_top_k = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strncmp(arg, "--", 2) && q36_parse_think_option(arg + 2, &c.gen.think_mode)) {
@@ -1761,6 +1830,26 @@ static cli_config parse_options(int argc, char **argv) {
         fprintf(stderr, "q36: --ctx must not exceed %d\n", Q36_CONTEXT_MAX);
         exit(2);
     }
+    if (c.gen.perplexity_file) {
+        if (c.gen.prompt || c.gen.prefix.count) {
+            fprintf(stderr, "q36: --perplexity-file does not use -p, --prompt-file, or --prefix-file\n");
+            exit(2);
+        }
+        if (c.gen.ctx_size <= CLI_PERPLEXITY_PREFIX) {
+            fprintf(stderr, "q36: --perplexity-file requires --ctx greater than %d\n", CLI_PERPLEXITY_PREFIX);
+            exit(2);
+        }
+        if (c.inspect || c.gen.dump_tokens || c.gen.dump_logprobs_path ||
+            c.gen.head_test || c.gen.first_token_test || c.gen.vulkan_graph_test ||
+            c.gen.vulkan_graph_full_test || c.gen.vulkan_graph_prompt_test) {
+            fprintf(stderr, "q36: use --perplexity-file as the only diagnostic mode\n");
+            exit(2);
+        }
+        if (c.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {
+            fprintf(stderr, "q36: pass --perplexity-file to the pipeline coordinator\n");
+            exit(2);
+        }
+    }
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -1841,6 +1930,8 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (cfg.inspect) {
         q36_engine_summary(engine);
+    } else if (cfg.gen.perplexity_file) {
+        rc = run_perplexity_file(engine, &cfg);
     } else if (cfg.gen.prompt == NULL) {
         rc = run_repl(engine, &cfg);
     } else {

@@ -282,6 +282,22 @@ non-interactive output, and `--regrade-trace FILE` scores a saved trace
 without generating again. Sources and licenses are in [EVAL_DATA.md](EVAL_DATA.md).
 See [testing](docs/TESTING.md) for regression and release checks.
 
+### Raw-text perplexity
+
+```sh
+./q36 --perplexity-file q36.c -n 1000 --ctx 2048
+```
+
+The scorer uses the first 32 tokens of the file as context. It then scores
+each following token against the model's next-token probabilities and feeds
+that token back in as context for the next step. It reads the text without
+chat formatting and warns when `-n` or `--ctx` shortens the scored range.
+
+`avg_nll` is log perplexity in nats per token, also called cross-entropy
+loss. `ppl` is `exp(avg_nll)`. Lower values indicate better prediction on
+the scored text. Compare runs with the same file, tokenizer, and number of
+scored tokens.
+
 ## Speed
 
 The recorded BC-250 sweeps use resident Qwen3.6 Q2 and Qwen3.8 IQ3 models
