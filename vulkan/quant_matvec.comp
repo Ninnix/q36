@@ -1954,6 +1954,107 @@ void main() {
     if (lane==0) { y[row0]=v.x; y[row0+1]=v.y; }
 }
 #endif
+#elif defined(Q36_QWEN4_ROUTED_TILE)
+uint tile_input(uint path) {
+    return (path/8)*16384+(p.route==6 ? (path%8)*(WIDTH/256)*74 : 0);
+}
+uint tile_output(uint path,uint row) {
+    return (path/8)*(p.route==6 ? 32768 : 16384)+(path%8)*p.rows+row;
+}
+
+shared uint panel[4*74];
+
+// Stage each activation block once for the 16 output rows sharing it.
+void routed_tile(uint desc,uint row,uint lane,uint count) {
+    uint path[4], start[4];
+    vec2 acc[4], mins[4];
+    [[unroll]] for (uint t=0;t<count;t++) {
+        path[t]=t<p.width ? ids[desc+1+t] : ~0u;
+        start[t]=tile_input(path[t]==~0u ? ids[desc+1] : path[t]);
+        acc[t]=vec2(0); mins[t]=vec2(0);
+    }
+    uint other=row+8;
+    for (uint b=0;b<WIDTH/256;b++) {
+        for (uint i=gl_LocalInvocationID.x;i<count*74;i+=64) {
+            uint word=x[start[i/74]+74*b+i%74];
+            if (k_min && i%74>=66) {
+                int v=int(word);
+                word=uint(bitfieldExtract(v,0,16)+(v>>16));
+            }
+            panel[i]=word;
+        }
+        barrier();
+        uint off=row*p.stride+b*k_bytes, off2=other*p.stride+b*k_bytes;
+        uint base=k_base(row,b), base2=k_base(other,b);
+        ivec2 dot[4], minsum[4];
+        [[unroll]] for (uint t=0;t<count;t++) { dot[t]=ivec2(0); minsum[t]=ivec2(0); }
+        [[unroll]] for (uint g=0;g<8;g++) {
+            ivec2 f=k_factors(base,row,off,g,lane), h=k_factors(base2,other,off2,g,lane);
+            int code=int(k_codes(base,row,off,g,lane)), code2=int(k_codes(base2,other,off2,g,lane));
+            [[unroll]] for (uint t=0;t<count;t++) {
+                uint at=t*74, a=panel[at+2+8*g+lane];
+                dot[t]+=ivec2(f.x,h.x)*ivec2(dot4(code,a),dot4(code2,a));
+                if ((TYPE==12 && lane==g/2) || (TYPE==13 && lane==0)) {
+                    minsum[t]+=ivec2(f.y,h.y)*int(panel[at+66+g]);
+                }
+            }
+        }
+        uint d_off=TYPE==14 ? 208 : 0;
+        vec2 d=vec2(unpackHalf2x16(k_half(base,row,off,d_off)).x,
+                    unpackHalf2x16(k_half(base2,other,off2,d_off)).x);
+        vec2 md=k_min ? -vec2(unpackHalf2x16(k_half(base,row,off,2)).x,
+                              unpackHalf2x16(k_half(base2,other,off2,2)).x) : vec2(0);
+        [[unroll]] for (uint t=0;t<count;t++) {
+            uint at=t*74;
+            float xd=uintBitsToFloat(panel[at]);
+            if (TYPE==14) {
+                int v=int(panel[at+66+lane]);
+                ivec2 a=ivec2(q6_scale(base,row,off,2*lane),q6_scale(base2,other,off2,2*lane));
+                ivec2 c=ivec2(q6_scale(base,row,off,2*lane+1),q6_scale(base2,other,off2,2*lane+1));
+                dot[t]-=32*(a*bitfieldExtract(v,0,16)+c*(v>>16));
+            }
+            acc[t]=ink_fma(vec4(d*xd,0,0),vec4(vec2(dot[t]),0,0),vec4(acc[t],0,0)).xy;
+            if (k_min) mins[t]=ink_fma(vec4(md*xd,0,0),vec4(vec2(minsum[t]),0,0),vec4(mins[t],0,0)).xy;
+        }
+        if (b+1<WIDTH/256) barrier();
+    }
+    [[unroll]] for (uint t=0;t<count;t++) {
+        precise vec2 v=acc[t];
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+        if (k_min) {
+            precise vec2 m=mins[t]+subgroupShuffleXor(mins[t],2);
+            m+=subgroupShuffleXor(m,1); v+=m;
+        }
+        if (lane==0 && path[t]!=~0u) {
+            y[tile_output(path[t],row)]=v.x;
+            y[tile_output(path[t],other)]=v.y;
+        }
+    }
+}
+
+void main() {
+    uint desc=gl_WorkGroupID.y*(p.width+1), expert=ids[desc];
+    if (expert==~0u) return;
+    wbase=expert*p.rows*p.stride;
+    uint id=gl_LocalInvocationID.x, row=16*gl_WorkGroupID.x+id/8, lane=id%8;
+    if (ids[desc+2]==~0u) {
+        uint path=ids[desc+1];
+        xbase=tile_input(path);
+        [[unroll]] for (uint r=0;r<2;r++) {
+            uint at=row+8*r;
+            float minimum;
+            precise float v=k_row(at,lane,minimum);
+            v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+            if (k_min) {
+                precise float m=minimum+subgroupShuffleXor(minimum,2);
+                m+=subgroupShuffleXor(m,1); v+=m;
+            }
+            if (lane==0) y[tile_output(path,at)]=v;
+        }
+    } else if (ids[desc+3]==~0u) routed_tile(desc,row,lane,2);
+    else if (ids[desc+4]==~0u) routed_tile(desc,row,lane,3);
+    else routed_tile(desc,row,lane,4);
+}
 #elif defined(Q36_QWEN4_ROUTED_PAIR)
 uint input_row(uint token,uint rank) {
     return token*16384+(p.route==6 ? rank*(WIDTH/256)*74 : 0);

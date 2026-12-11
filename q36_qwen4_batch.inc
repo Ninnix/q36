@@ -277,8 +277,13 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         if ((logits || (!output && q36_dist_enabled(&s->engine->distributed))) &&
             !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
     }
-    if (output) for (uint32_t t=0; t<n; t++)
-        if (!q36_gpu_tensor_read(g->row[t][Q4_R],0,output+(uint64_t)t*hc,hc*4)) return false;
+    if (output) {
+        const float *mapped=q36_gpu_tensor_contents_named(g->base[Q4_R],"flash_output_gather");
+        if (!mapped) return false;
+        uint32_t stride=q36_q4_gpu_stride(Q4_R)/sizeof(float);
+        for (uint32_t t=0;t<n;t++)
+            memcpy(output+(uint64_t)t*hc,mapped+(uint64_t)t*stride,hc*sizeof(float));
+    }
     if (logits) return q36_q4_gpu_logits(g,s);
     return q36_gpu_synchronize()!=0;
 failed_layer:

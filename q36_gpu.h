@@ -45,10 +45,16 @@ int q36_gpu_cache_model_range_from_fd(const void *model_map, uint64_t model_size
     uint64_t offset, uint64_t bytes, int fd);
 int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6],
     const uint32_t params[8], uint32_t groups, uint32_t rows, bool qwen4);
+enum {
+    Q36_GPU_MATMUL_QWEN4 = 1u,
+    Q36_GPU_MATMUL_WIDE_Q8 = 2u,
+    Q36_GPU_MATMUL_HC_RESIDUAL = 4u,
+    Q36_GPU_MATMUL_VERIFY_HC = 8u,
+};
 int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes,
     uint64_t row_offset, uint32_t type, uint32_t width, uint32_t rows,
-    uint32_t row_bytes, uint32_t tokens, uint32_t out_stride, const q36_gpu_tensor *prepared_q8, bool qwen4);
+    uint32_t row_bytes, uint32_t tokens, uint32_t out_stride, const q36_gpu_tensor *prepared_q8, uint32_t mode);
 int q36_gpu_dspark_supported(void);
 int q36_gpu_plan_extra_weights(const uint64_t *sizes, unsigned count);
 int q36_gpu_dspark_op(unsigned op, q36_gpu_tensor *out, const q36_gpu_tensor *b,
@@ -75,6 +81,7 @@ enum { Q36_GPU_QWEN4_BATCH_DEFAULT = 128, Q36_GPU_QWEN4_BATCH_MAX = 512 };
 enum { Q36_GPU_QWEN4_KV_ALIGNED = 1024 };
 int q36_gpu_qwen4_native(void);
 int q36_gpu_qwen4_k_shape(unsigned type,unsigned width);
+bool q36_gpu_qwen4_q8_pack_supported(unsigned width);
 uint32_t q36_gpu_submit_limit(uint32_t count);
 int q36_gpu_qwen4_kv_store(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
         const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,

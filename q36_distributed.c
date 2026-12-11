@@ -159,6 +159,9 @@ static int dist_endpoint(const char *host, int port, bool listen_socket) {
         if (listen_socket) {
             int one = 1;
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            /* Queue a prefill frame while the worker finishes the previous batch. */
+            int send_bytes = 4 * 1024 * 1024;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes));
             if (!bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 8)) break;
         } else if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
         close(fd);
@@ -529,7 +532,8 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
     if (cap > d->peer.prefill_cap) cap = d->peer.prefill_cap;
     if (!verify && d->opt.prefill_chunk && cap > d->opt.prefill_chunk) cap = d->opt.prefill_chunk;
     /* A short initial prompt can keep both boards busy after its first tile. */
-    if (!verify && d->info.mtp_worker && !d->opt.prefill_chunk && !pos0 && count<=128 && cap>64)
+    if (!verify && (d->info.mtp_worker || d->info.short_prefill) &&
+        !d->opt.prefill_chunk && !pos0 && count<=128 && cap>64)
         cap=64;
     uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
     uint32_t frame_cap = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
@@ -1047,16 +1051,20 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 (s->spec && !(flags & DIST_SPEC))) rc = dist_error(err, errlen, "invalid pipeline work shape");
             else {
                 int *tokens = malloc((size_t)n * sizeof(int));
-                float *hidden = malloc((size_t)n * dist_hidden_width(&d->info) * sizeof(float));
+                uint8_t *payload = data + header + 4u*n;
+                float *hidden = (float *)(void *)payload;
                 uint32_t returned = flags & DIST_ROWS ? n : flags & DIST_LOGITS ? 1u : 0u;
                 uint32_t width = raw ? dist_hidden_width(&d->info) : d->info.n_embd;
                 float *result = returned ? malloc((size_t)returned * width * sizeof(float)) : NULL;
-                if (!tokens || !hidden || (returned && !result)) rc = dist_error(err, errlen, "worker allocation failed");
+                if (!tokens || (returned && !result)) rc = dist_error(err, errlen, "worker allocation failed");
                 else {
                     for (uint32_t j = 0; j < n; j++) tokens[j] = (int)dist_get(data + header + 4u*j);
+                    /* The frame owns the aligned activation rows through slice evaluation. */
                     for (uint64_t j = 0; j < (uint64_t)n * dist_hidden_width(&d->info); j++) {
-                        uint32_t bits = dist_get(data + header + 4u*n + 4u*j);
-                        memcpy(hidden + j, &bits, 4);
+                        uint32_t bits = dist_get(payload + 4u*j);
+                        float value;
+                        memcpy(&value, &bits, sizeof(value));
+                        memcpy(hidden + j, &value, sizeof(value));
                     }
                     if (flags & DIST_RESET) rc = q36_session_layer_slice_reset(s->session, err, errlen);
                     if (!rc && (flags & DIST_BEGIN)) {
@@ -1074,7 +1082,6 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                         rc = q36_session_pipeline_spec_draft_history(s->session, err, errlen);
                 }
                 free(result);
-                free(hidden);
                 free(tokens);
             }
         } else rc = dist_error(err, errlen, "invalid pipeline operation or session");

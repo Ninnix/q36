@@ -6177,6 +6177,10 @@ static bool q36_vulkan_prewarm_skip_tensor(const q36_engine *e, const q36_tensor
         (e->backend==Q36_BACKEND_VULKAN && e->routed_quant_bits==2 &&
          (e->model.ngram.type==Q36_TENSOR_Q8_0 || e->model.ngram.type==Q36_TENSOR_IQ4_NL) &&
          !q36_dist_enabled(&e->distributed)));
+    if (t==e->weights.token_embd && t->type==Q36_TENSOR_Q5_K &&
+        e->variant==Q36_VARIANT_QWEN4_35B && e->backend==Q36_BACKEND_VULKAN &&
+        e->routed_quant_bits==4 && q36_dist_enabled(&e->distributed))
+        host_embed=true;
     /* An unused MTP block must not consume the resident model arena. */
     if (!q36_engine_owns_tensor(e, t) || host_embed ||
         (q36_variant_is_qwen4(e->variant) && q36_streq(t->name,"per_layer_token_embd.weight")) || t->bytes == 0 ||
@@ -6227,6 +6231,26 @@ static void q36_streaming_lock_static_weights(q36_engine *e) {
 static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t);
 
 static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
+    bool pipeline_q4=e->variant==Q36_VARIANT_QWEN4_35B && e->routed_quant_bits==4 &&
+        !e->ssd_streaming && q36_dist_enabled(&e->distributed) && q36_gpu_qwen4_native();
+    if (pipeline_q4 && !q36_tensor_in_draft_layer(t)) {
+        if (t->ndim==2 && t->type==Q36_TENSOR_Q8_0 &&
+            (t->dim[0]==2048 || t->dim[0]==4096) && t->dim[1]>=512 && t->dim[1]%8==0 &&
+            q36_gpu_qwen4_q8_pack_supported(t->dim[0]) &&
+            (q36_str_contains(t->name,".attn_qkv_gate.weight") || q36_str_contains(t->name,".ssm_out.weight") ||
+             q36_str_contains(t->name,".attn_output.weight") || q36_str_contains(t->name,".attn_q.weight") ||
+             q36_str_contains(t->name,".attn_k.weight") || q36_str_contains(t->name,".attn_v.weight")))
+            return true;
+        if (t->ndim==3 && t->type>=Q36_TENSOR_Q4_K && t->type<=Q36_TENSOR_Q6_K) {
+            const char *enabled=getenv("Q36_VK_FLASH_EXPERTS");
+            int il=q36_weights_tensor_routed_layer(&e->weights,t);
+            if (il>=0 && (!enabled || strcmp(enabled,"0"))) {
+                const q36_layer_weights *l=&e->weights.layer[il];
+                return q36_gpu_qwen4_experts_supported(l->ffn_gate_exps->type,
+                    l->ffn_up_exps->type,l->ffn_down_exps->type,Q36_N_EMBD);
+            }
+        }
+    }
     if (e->variant==Q36_VARIANT_QWEN4_35B && !q36_dist_enabled(&e->distributed) && q36_gpu_qwen4_native()) {
         if (t->type==Q36_TENSOR_F32 && t->ndim==2 && t->dim[0]==2048 && t->dim[1]==256) return true;
         if (t->type==Q36_TENSOR_BF16 && t->ndim==2 && t->dim[0]==2048 &&
@@ -15443,6 +15467,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
         info->prefill_cap=1;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         info->prefill_cap=q36_q4_gpu_prefill_cap(e);
+        info->short_prefill=e->variant==Q36_VARIANT_QWEN4_35B && e->routed_quant_bits==4 &&
+            e->cache_type_k==Q36_KV_CACHE_F16 && e->cache_type_v==Q36_KV_CACHE_F16;
         info->speculation=e->variant==Q36_VARIANT_QWEN4_35B &&
             info->prefill_cap>=2 && q36_gpu_inkling_tiled(0);
 #endif
