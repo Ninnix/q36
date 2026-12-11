@@ -192,6 +192,7 @@ typedef struct {
     q36_vk_kernel flash_bf16_pair, flash_hc_down_pair, qwen4_router, qwen4_qsa_coarse;
     q36_vk_kernel flash_iq4_nl_tile, stream_q8_tile[2];
     q36_vk_kernel qwen4_k_pair_i16[3], qwen4_k_tile_pair[3], qwen4_k_tile_q6[2], qwen4_k_verify[5], qwen4_mtp_down;
+    q36_vk_kernel qwen4_hc_precise_quant, qwen4_hc_precise_up, hc_batch_quant, hc_batch_projection;
     q36_vk_kernel qwen4_iq_raw[2][4], qwen4_iq_tile[2][4][3], qwen4_expert_raw[3], qwen4_routed_pair[5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
     q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][4], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_pair, qwen4_q8_shortlist, qwen4_shared_q8[2], qwen4_shared_q8_pair, qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][9];
     q36_gpu_tensor *stream_weight, *stream_input, *flash_batch_input, *flash_batch_output;
@@ -1658,7 +1659,7 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         .requiredSubgroupSize = ink_wave64 ? 64u : 32u,
     };
     if (q36_vk.subgroup_size_control &&
-        (ink_wave64 || (q36_vk.bc250 && (k==&q36_vk.qwen4_hc_up ||
+        (ink_wave64 || (q36_vk.bc250 && (k==&q36_vk.qwen4_hc_up || k==&q36_vk.qwen4_hc_precise_up ||
                            k==&q36_vk.qwen4_kv_span[0] || k==&q36_vk.qwen4_kv_span[1] ||
                            (k->tokens>16 && strstr(k->path,"qwen4_router_proj")) || strstr(k->path,"quant_matvec") || strstr(k->path,"tensor_ops") ||
                            (k->tokens>=Q36_VK_QWEN4_IQ_PATHS && strstr(k->path,"qwen4_iq_tile")) ||
@@ -3344,6 +3345,11 @@ int q36_gpu_init(void) {
     q36_vk.qwen4_routed_quant.tokens=1;
     q36_vk.qwen4_hc_up=Q36_VK_KERNEL("vulkan/qwen4_hc_up.spv",5,16,4);
     q36_vk.qwen4_hc_up.tokens=Q36_VK_INK_ALT_WEIGHT+64*256+12;
+    q36_vk.qwen4_hc_precise_quant=Q36_VK_KERNEL("vulkan/qwen4_hc_precise_quant.spv",3,12,6);
+    q36_vk.qwen4_hc_precise_up=Q36_VK_KERNEL("vulkan/qwen4_hc_precise_up.spv",5,16,4);
+    q36_vk.qwen4_hc_precise_up.tokens=q36_vk.qwen4_hc_up.tokens;
+    q36_vk.hc_batch_quant=Q36_VK_KERNEL("vulkan/hc_batch_quant.spv",2,0,2);
+    q36_vk.hc_batch_projection=Q36_VK_KERNEL("vulkan/hc_batch_projection.spv",3,8,4);
     q36_vk.qwen4_expert_pack=Q36_VK_KERNEL("vulkan/qwen4_expert_pack.spv",3,12,1u<<2);
     q36_vk.flash_copy = Q36_VK_KERNEL("vulkan/flash_copy.spv",2,12,1u<<1);
     q36_vk.flash_quantize_compact = Q36_VK_KERNEL("vulkan/flash_quantize_compact.spv",2,12,1u<<1);
@@ -4518,6 +4524,10 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.qwen4_routed_quant);
     q36_vk_kernel_destroy(&q36_vk.qwen4_norm64);
     q36_vk_kernel_destroy(&q36_vk.qwen4_hc_up);
+    q36_vk_kernel_destroy(&q36_vk.qwen4_hc_precise_up);
+    q36_vk_kernel_destroy(&q36_vk.qwen4_hc_precise_quant);
+    q36_vk_kernel_destroy(&q36_vk.hc_batch_quant);
+    q36_vk_kernel_destroy(&q36_vk.hc_batch_projection);
     q36_vk_kernel_destroy(&q36_vk.qwen4_expert_pack);
     q36_vk_kernel_destroy(&q36_vk.flash_quantize_compact);
     for (uint32_t i = 0; i < 32; i++) q36_vk_kernel_destroy(&q36_vk.flash_bf16_batch[i]);
@@ -7815,18 +7825,40 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
  * launch. Keep its 32 FMA chains in scratch until the HC gate is ready. */
 int q36_gpu_qwen4_hc_up(q36_gpu_tensor *out,q36_gpu_tensor *inject,
         const q36_gpu_tensor *normalized,const q36_gpu_tensor *low,q36_gpu_tensor *packed,
-        const void *map,uint64_t size,uint64_t up) {
+        const void *map,uint64_t size,uint64_t up,bool refine) {
     if (!q36_vk.ink_tiled || !q36_vk.subgroup_arithmetic || !q36_vk.subgroup_shuffle || q36_vk.subgroup_size!=64 ||
         !q36_gpu_tensor_range_ok(low,0,(inject ? 260u : 256u)*4) ||
-        !q36_gpu_tensor_range_ok(packed,0,296) || !q36_gpu_tensor_range_ok(normalized,0,8192*4) ||
+        !q36_gpu_tensor_range_ok(packed,0,refine ? 576 : 296) || !q36_gpu_tensor_range_ok(normalized,0,8192*4) ||
         !q36_gpu_tensor_range_ok(out,0,2048*4) || (inject && !q36_gpu_tensor_range_ok(inject,0,16))) return 0;
     const q36_gpu_tensor *w=q36_vk_cached_range(map,size,up,8192*144);
     if (!w || !w->interleaved_rows) return 0;
     const q36_gpu_tensor *quant[3]={low,packed,inject ? inject : out}, *mix[5]={w,packed,out,normalized,packed};
     uint32_t q[3]={256,1,inject!=NULL}, p[4]={256,8192,144,0};
     pthread_mutex_lock(&q36_vk_mu);
-    int ok=q36_vk_run_unlocked("qwen4_hc_quant",&q36_vk.qwen4_hc_quant,quant,q,12,1,1,1) &&
-           q36_vk_run_unlocked("qwen4_hc_up",&q36_vk.qwen4_hc_up,mix,p,16,256,1,1);
+    q36_vk_kernel *qk=refine ? &q36_vk.qwen4_hc_precise_quant : &q36_vk.qwen4_hc_quant;
+    q36_vk_kernel *uk=refine ? &q36_vk.qwen4_hc_precise_up : &q36_vk.qwen4_hc_up;
+    int ok=q36_vk_run_unlocked("qwen4_hc_quant",qk,quant,q,12,1,1,1) &&
+           q36_vk_run_unlocked("qwen4_hc_up",uk,mix,p,16,256,1,1);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+
+int q36_gpu_qwen4_hc_batch_up(q36_gpu_tensor *out,const q36_gpu_tensor *x,
+        const void *map,uint64_t size,uint64_t up,uint32_t tokens) {
+    if (!q36_gpu_qwen4_native() || q36_vk.subgroup_size!=64 || !tokens ||
+        tokens>Q36_GPU_QWEN4_BATCH_MAX ||
+        !q36_gpu_tensor_range_ok(x,(uint64_t)(tokens-1)*65536,256*4) ||
+        !q36_gpu_tensor_range_ok(out,(uint64_t)(tokens-1)*65536,8192*4)) return 0;
+    const q36_gpu_tensor *w=q36_vk_cached_range(map,size,up,8192*144);
+    if (!w || !w->interleaved_rows) return 0;
+    pthread_mutex_lock(&q36_vk_mu);
+    if (!q36_vk.flash_batch_input) q36_vk.flash_batch_input=q36_vk_tensor_alloc_kind_unlocked(2304u<<10,false,false);
+    const q36_gpu_tensor *scratch=q36_vk.flash_batch_input;
+    const q36_gpu_tensor *quant[]={x,scratch}, *project[]={w,scratch,out};
+    uint32_t p[]={tokens,16384};
+    int ok=q36_gpu_tensor_range_ok(scratch,0,576*tokens) &&
+           q36_vk_run_unlocked("hc_batch_quant",&q36_vk.hc_batch_quant,quant,NULL,0,1,tokens,1) &&
+           q36_vk_run_unlocked("hc_batch_projection",&q36_vk.hc_batch_projection,project,p,8,1024,(tokens+7)/8,1);
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
 }

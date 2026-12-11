@@ -6173,8 +6173,12 @@ static bool q36_metal_q5_output_cache_candidate(const q36_engine *e,
 #endif
 
 static bool q36_vulkan_prewarm_skip_tensor(const q36_engine *e, const q36_tensor *t) {
+    bool host_embed=t==e->weights.token_embd && (e->variant!=Q36_VARIANT_QWEN4_35B ||
+        (e->backend==Q36_BACKEND_VULKAN && e->routed_quant_bits==2 &&
+         (e->model.ngram.type==Q36_TENSOR_Q8_0 || e->model.ngram.type==Q36_TENSOR_IQ4_NL) &&
+         !q36_dist_enabled(&e->distributed)));
     /* An unused MTP block must not consume the resident model arena. */
-    if (!q36_engine_owns_tensor(e, t) || (t == e->weights.token_embd && e->variant != Q36_VARIANT_QWEN4_35B) ||
+    if (!q36_engine_owns_tensor(e, t) || host_embed ||
         (q36_variant_is_qwen4(e->variant) && q36_streq(t->name,"per_layer_token_embd.weight")) || t->bytes == 0 ||
         q36_tensor_is_disabled_embedded_mtp(e, t)) return true;
 #ifdef Q36_METAL

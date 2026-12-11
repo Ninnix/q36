@@ -26,13 +26,14 @@ typedef struct {
     q36_gpu_tensor *v[Q4_NBUF], *base[Q4_NBUF], *row[Q36_GPU_QWEN4_BATCH_MAX][Q4_NBUF];
     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
     q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
+    q36_gpu_tensor *prompt_k, *prompt_v;
     struct q36_q4_ple_prefetch *ple_prefetch;
     struct q36_q4_ple_reader *ple_reader;
     q36_q4_mtp_gpu *mtp;
     q36_q4_verify_gpu verify;
     uint32_t cap, first, last, row_cap, tokens, batch_cap, score_stride, span_stride;
     q36_q4_cache cache;
-    bool qwen4, resident, input_q8, batch, cache_index, radix_select;
+    bool qwen4, resident, input_q8, batch, cache_index, radix_select, refine_hc, prompt_kv;
 } q36_q4_gpu;
 
 static uint32_t q36_q4_gpu_prefill_cap(const q36_engine *e) {
@@ -217,11 +218,18 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
     bool projected=fused ? q36_gpu_qwen4_hc_down(g->v[Q4_LO],g->v[Q4_INJ],g->v[Q4_TMP3],m->map,m->size,
         down->abs_offset,down->bytes,inject->abs_offset,inject->bytes) : Q4_MM(projection,Q4_LO,Q4_XN);
     if (!projected) return false;
+    bool refine_attention=g->prompt_kv && g->cache.k==Q36_KV_CACHE_Q8_0;
+    bool refine=g->refine_hc && (!g->batch || !g->prompt_kv) &&
+        up->type==Q36_TENSOR_Q4_K && rank==256 && up->dim[1]==8192 &&
+        (refine_attention || (q36_str_contains(up->name,"blk.") &&
+                             q36_str_contains(up->name,".hc_ffn_up.weight")));
     if (g->qwen4 && !g->batch && (packed || !inject) && up->type==Q36_TENSOR_Q4_K &&
         rank==256 && up->dim[1]==8192 && q36_gpu_qwen4_hc_up(g->v[Q4_X],inject ? g->v[Q4_INJ] : NULL,
-            g->v[Q4_XN],g->v[Q4_LO],g->v[Q4_Q],m->map,m->size,up->abs_offset)) return true;
-    if (!q36_q4_gpu_op(g,1,rank,(rank+255)/256,g->v[Q4_LO],g->v[Q4_INJ],NULL,NULL,NULL,NULL,packed ? 4 : 0,0,0,0) ||
-        !Q4_MM(up,Q4_GATE,Q4_LO) || !q36_q4_gpu_op(g,2,E,(E+255)/256,g->v[Q4_X],g->v[Q4_XN],
+            g->v[Q4_XN],g->v[Q4_LO],g->v[Q4_Q],m->map,m->size,up->abs_offset,refine)) return true;
+    if (!q36_q4_gpu_op(g,1,rank,(rank+255)/256,g->v[Q4_LO],g->v[Q4_INJ],NULL,NULL,NULL,NULL,packed ? 4 : 0,0,0,0)) return false;
+    bool precise=refine && g->batch && q36_gpu_qwen4_hc_batch_up(g->base[Q4_GATE],g->base[Q4_LO],
+                                                                  m->map,m->size,up->abs_offset,g->tokens);
+    if ((!precise && !Q4_MM(up,Q4_GATE,Q4_LO)) || !q36_q4_gpu_op(g,2,E,(E+255)/256,g->v[Q4_X],g->v[Q4_XN],
             g->v[Q4_GATE],NULL,NULL,NULL,0,0,0,g->qwen4)) return false;
     return !inject || packed || (fused ? Q4_OP(29,4,4,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ) :
         Q4_MM(inject,Q4_INJ,Q4_XN) && Q4_OP(3,4,1,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ));
@@ -783,6 +791,7 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
         q36_gpu_tensor_free(g->k[i]); q36_gpu_tensor_free(g->value[i]); q36_gpu_tensor_free(g->index[i]);
     }
     q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
+    q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
     q36_gpu_tensor_free(g->rope_positions);
     for (uint32_t i=0; i<Q36_N_LAYER; i++) {
         q36_gpu_tensor_free(g->verify.state[i]);
@@ -811,6 +820,13 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
     g->first = e->layer_start;
     g->last = e->layer_end;
     g->resident = q36_q4_resident(e);
+    bool q8_engram=e->model.ngram.type==Q36_TENSOR_Q8_0;
+    bool iq4_engram=e->model.ngram.type==Q36_TENSOR_IQ4_NL;
+    bool quality=g->qwen4 && g->resident && e->routed_quant_bits==2 &&
+        (q8_engram || iq4_engram) && !q36_dist_enabled(&e->distributed);
+    g->prompt_kv=quality && g->cache.v==Q36_KV_CACHE_Q4_0 && g->cache.k!=Q36_KV_CACHE_F16;
+    q36_kv_cache_type ffn_cache=q8_engram ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q8_0;
+    g->refine_hc=g->prompt_kv || (quality && g->cache.k==ffn_cache && g->cache.v==ffn_cache);
     const char *cache=getenv("Q36_VK_FLASH_QSA_CACHE"), *radix=getenv("Q36_VK_FLASH_QSA_RADIX");
     g->cache_index=!cache || strcmp(cache,"0");
     g->radix_select=!radix || strcmp(radix,"0");

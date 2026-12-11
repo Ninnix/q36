@@ -6377,6 +6377,7 @@ typedef struct {
     int top64_overlap;
     int nonfinite;
     float rms;
+    double centered_rel_rmse;
     float max_abs;
     float top15_max_abs;
     float top20_max_abs;
@@ -6493,6 +6494,7 @@ static float test_topk_ref_max_abs(const float *ref, const float *cand, int n, i
 
 static test_logit_comparison test_compare_logits(const float *cand, const float *ref, int n_vocab) {
     double sumsq = 0.0;
+    double ref_sum = 0.0, diff_sum = 0.0;
     float max_abs = 0.0f;
     int nonfinite = 0;
     for (int i = 0; i < n_vocab; i++) {
@@ -6504,6 +6506,25 @@ static test_logit_comparison test_compare_logits(const float *cand, const float 
         d = cand[i] - ref[i];
         if (fabsf(d) > max_abs) max_abs = fabsf(d);
         sumsq += (double)d * (double)d;
+        ref_sum += ref[i];
+        diff_sum += (double)cand[i] - ref[i];
+    }
+
+    /* A constant shift of the logits leaves the token probabilities unchanged. */
+    double centered_rel_rmse = NAN;
+    int n_finite = n_vocab - nonfinite;
+    if (n_finite > 0) {
+        double ref_mean = ref_sum / n_finite, diff_mean = diff_sum / n_finite;
+        double ref_energy = 0.0, error_energy = 0.0;
+        for (int i = 0; i < n_vocab; i++) {
+            if (!isfinite(ref[i]) || !isfinite(cand[i])) continue;
+            double r = (double)ref[i] - ref_mean;
+            double d = (double)cand[i] - ref[i] - diff_mean;
+            ref_energy += r * r;
+            error_energy += d * d;
+        }
+        centered_rel_rmse = error_energy ? INFINITY : 0.0;
+        if (ref_energy > 0.0) centered_rel_rmse = sqrt(error_energy / ref_energy);
     }
     {
         int ref_top5[5], cand_top5[5];
@@ -6533,6 +6554,7 @@ static test_logit_comparison test_compare_logits(const float *cand, const float 
         result.overlap = result.top20_overlap;
         result.nonfinite = nonfinite;
         result.rms = (float)sqrt(sumsq / (double)n_vocab);
+        result.centered_rel_rmse = centered_rel_rmse;
         result.max_abs = max_abs;
         result.top15_max_abs = test_topk_ref_max_abs(ref, cand, n_vocab, 15);
         result.top20_max_abs = test_topk_ref_max_abs(ref, cand, n_vocab, 20);
@@ -6545,7 +6567,8 @@ static void test_logit_comparison_print(const char *name, const char *case_id, i
                                 const test_logit_comparison *result) {
     fprintf(stderr,
             "q36-test: %s %s step %d top1 ref=%d cand=%d top5_overlap=%d/5 "
-            "top15_overlap=%d/15 top20_overlap=%d/20 top64_overlap=%d/64 rms=%g max_abs=%g top15_max_abs=%g top20_max_abs=%g\n",
+            "top15_overlap=%d/15 top20_overlap=%d/20 top64_overlap=%d/64 rms=%g max_abs=%g "
+            "top15_max_abs=%g top20_max_abs=%g centered_rel_rmse=%g\n",
             name, case_id, step,
             result->ref_top1, result->cand_top1,
             result->top5_overlap,
@@ -6555,7 +6578,8 @@ static void test_logit_comparison_print(const char *name, const char *case_id, i
             result->rms,
             result->max_abs,
             result->top15_max_abs,
-            result->top20_max_abs);
+            result->top20_max_abs,
+            result->centered_rel_rmse);
 }
 
 static void test_logit_comparison_assert_strict(const char *name, const char *case_id, int step,

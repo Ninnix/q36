@@ -1652,6 +1652,22 @@ float hc_q4_row(uint row,uint lane,out float minimum) {
     uint off=row*p.stride,base=k_base(row,0);
     uint lo=k_word(base,row,off,4),hi=k_word(base,row,off,8),top=k_word(base,row,off,12);
     uint scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
+#ifdef Q36_QWEN4_HC_PRECISE
+    vec2 d=unpackHalf2x16(k_word(base,row,off,0));
+    float acc=0.0;
+    [[unroll]] for (uint g=0;g<8;g++) {
+        uint f=(scales[g/4]>>(8*(g%4)))&63u;
+        float dx=unpackHalf2x16(x[g]).x*(1.0/256.0);
+        int code=int(k_codes(base,row,off,g,lane));
+        int ip=256*dot4(code,x[16+8*g+lane])+dot4(code,x[80+8*g+lane]);
+        acc=ink_fma(dx*float(f),float(ip),acc);
+    }
+    uint mins=lane<4 ? hi&0x3f3f3f3fu : ((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
+    uint m=(mins>>(8*(lane%4)))&63u;
+    float dx=unpackHalf2x16(x[lane]).x*(1.0/256.0);
+    minimum=(-d.y*dx)*float(int(m)*int(x[8+lane]));
+    return d.x*acc;
+#else
     int acc=0;
     [[unroll]] for (uint g=0;g<8;g++) {
         int f=int((scales[g/4]>>(8*(g%4)))&63u);
@@ -1669,6 +1685,7 @@ float hc_q4_row(uint row,uint lane,out float minimum) {
     vec2 d=unpackHalf2x16(k_word(base,row,off,0));
     minimum=ink_fma(-d.y*xd,float(mins),0.0);
     return ink_fma(d.x*xd,float(acc),0.0);
+#endif
 }
 
 shared float hc_gate[32];
@@ -1681,6 +1698,9 @@ void main() {
     float minimum;
     precise float v=hc_q4_row(row,lane,minimum), m=minimum;
     v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+#ifdef Q36_QWEN4_HC_PRECISE
+    m+=subgroupShuffleXor(m,4);
+#endif
     m+=subgroupShuffleXor(m,2); m+=subgroupShuffleXor(m,1);
     if (lane==0) hc_gate[(channel%8)*4+stream]=v+m;
     barrier();

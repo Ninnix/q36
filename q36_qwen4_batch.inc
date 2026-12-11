@@ -44,6 +44,22 @@ static bool q36_q4_gpu_linear_batch(q36_q4_gpu *g, const q36_model *m,
         Q4_MM(l->ssm_out,Q4_BLOCK,Q4_TMP);
 }
 
+/* Reuse one FP16 tile across attention layers. The cache for later tokens
+ * keeps the requested K/V types. */
+static bool q36_q4_gpu_prompt_kv(q36_q4_gpu *g) {
+    uint64_t bytes=(uint64_t)g->tokens*512*sizeof(uint16_t);
+    if (q36_gpu_tensor_bytes(g->prompt_k)<bytes ||
+        q36_gpu_tensor_bytes(g->prompt_v)<bytes) {
+        q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
+        g->prompt_k=q36_gpu_tensor_alloc_uninitialized(bytes);
+        g->prompt_v=q36_gpu_tensor_alloc_uninitialized(bytes);
+    }
+    return g->prompt_k && g->prompt_v &&
+        q36_gpu_qwen4_kv_store(g->prompt_k,g->prompt_v,g->base[Q4_TMP],g->base[Q4_Z],
+            0,g->tokens,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,g->tokens,
+            q36_q4_gpu_stride(Q4_TMP)/sizeof(float),false);
+}
+
 static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     const q36_layer_weights *l, uint32_t il, uint32_t pos, bool crop, bool logits) {
     if (!q36_q4_gpu_prepare_input(g)) return false;
@@ -53,8 +69,9 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     g->input_q8=false;
     if (!projected ||
         !q36_q4_gpu_weight(g,m,l->attn_k_norm) ||
-        !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1) ||
-        !q36_q4_gpu_store_kv(g,il,pos) ||
+        !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1)) return false;
+    bool prompt_kv=g->prompt_kv && pos==0 && g->tokens<=128 && q36_q4_gpu_prompt_kv(g);
+    if (!q36_q4_gpu_store_kv(g,il,pos) ||
         !q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP2)) return false;
     if (g->verify.active && g->cache_index && pos%4==2) {
         /* The proposal closed this group. Keep the seed's raw key in
@@ -123,8 +140,11 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     }
     uint32_t count=pos+n;
     if (sparse) count=g->batch ? (count>2051 ? 2051 : count) : 2048+count%4;
-    return q36_q4_gpu_attend(g,il,count,!sparse) &&
-           Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
+    bool attended=prompt_kv ?
+        q36_q4_gpu_op(g,12,256,Q36_N_HEAD,g->v[Q4_O],g->v[Q4_Q],g->prompt_k,g->prompt_v,
+            g->v[Q4_QKV],g->v[Q4_SEL],count,1,g->cap,256|Q36_N_HEAD/Q36_N_HEAD_KV) :
+        q36_q4_gpu_attend(g,il,count,!sparse);
+    return attended && Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
 }
 
 static bool q36_q4_gpu_moe_batch(q36_q4_gpu *g, const q36_model *m,

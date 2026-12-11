@@ -63,6 +63,8 @@ typedef struct {
     long target_count;
     double target_abs_delta;
     double target_signed_delta;
+    double target_squared_delta;
+    double target_ref_energy;
 
     long top_items;
     long top_mapped;
@@ -551,6 +553,8 @@ static void api_metrics_accum(api_metrics *dst, const api_metrics *src) {
     dst->target_count += src->target_count;
     dst->target_abs_delta += src->target_abs_delta;
     dst->target_signed_delta += src->target_signed_delta;
+    dst->target_squared_delta += src->target_squared_delta;
+    dst->target_ref_energy += src->target_ref_energy;
     dst->top_items += src->top_items;
     dst->top_mapped += src->top_mapped;
     dst->top_logprob_count += src->top_logprob_count;
@@ -781,6 +785,8 @@ int main(int argc, char **argv) {
                     cm.target_count++;
                     cm.target_abs_delta += fabs(delta);
                     cm.target_signed_delta += delta;
+                    cm.target_squared_delta += delta * delta;
+                    cm.target_ref_energy += ap->logprob * ap->logprob;
                 }
                 if (ap->n_alts > 0) {
                     int top_ids[64];
@@ -897,12 +903,16 @@ int main(int argc, char **argv) {
             total_tokens ? total_nll / (double)total_tokens : 0.0,
             first_matches,
             case_n ? (double)total_lcp / (double)case_n : 0.0);
+    double target_rel_rmse = total_api.target_squared_delta ? INFINITY : 0.0;
+    if (total_api.target_ref_energy > 0.0)
+        target_rel_rmse = sqrt(total_api.target_squared_delta / total_api.target_ref_energy);
     fprintf(stderr,
             "api_summary ref_tokens=%ld target_tokens=%ld target_mae=%.9f "
             "target_mean_delta=%.9f top_items=%ld top_mapped=%ld "
             "top_coverage=%.9f top1_match=%ld/%ld top1_rate=%.9f "
             "topn_hit=%ld/%ld topn_recall=%.9f top_logprob_count=%ld "
-            "top_mae=%.9f top_mean_delta=%.9f pair_agree=%ld/%ld pair_rate=%.9f\n",
+            "top_mae=%.9f top_mean_delta=%.9f pair_agree=%ld/%ld pair_rate=%.9f "
+            "target_rmse=%.9f target_rel_rmse=%.9f\n",
             total_api_ref_tokens,
             total_api.target_count,
             safe_avg(total_api.target_abs_delta, total_api.target_count),
@@ -921,7 +931,9 @@ int main(int argc, char **argv) {
             safe_avg(total_api.top_signed_delta, total_api.top_logprob_count),
             total_api.pair_agree,
             total_api.pair_total,
-            safe_ratio(total_api.pair_agree, total_api.pair_total));
+            safe_ratio(total_api.pair_agree, total_api.pair_total),
+            sqrt(safe_avg(total_api.target_squared_delta, total_api.target_count)),
+            target_rel_rmse);
 
     fclose(out);
     fclose(mf);

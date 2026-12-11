@@ -83,7 +83,9 @@ int q36_gpu_qwen4_delta(q36_gpu_tensor *const tensors[6], uint32_t heads, uint32
 int q36_gpu_qwen4_delta_verify(q36_gpu_tensor *const tensors[6], q36_gpu_tensor *candidate);
 int q36_gpu_qwen4_hc_up(q36_gpu_tensor *out,q36_gpu_tensor *inject,
     const q36_gpu_tensor *normalized,const q36_gpu_tensor *low,q36_gpu_tensor *packed,
-    const void *map,uint64_t size,uint64_t up);
+    const void *map,uint64_t size,uint64_t up,bool refine);
+int q36_gpu_qwen4_hc_batch_up(q36_gpu_tensor *out,const q36_gpu_tensor *x,
+    const void *map,uint64_t size,uint64_t up,uint32_t tokens);
 int q36_gpu_qwen4_hc_down(q36_gpu_tensor *out, q36_gpu_tensor *inject,
     const q36_gpu_tensor *x, const void *model_map, uint64_t model_size,
     uint64_t down_offset, uint64_t down_bytes, uint64_t inject_offset, uint64_t inject_bytes);
