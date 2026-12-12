@@ -794,7 +794,7 @@ metal: q36_cli_metal.o q36_server.o q36_bench.o q36_agent.o q36_eval.o q36_eval_
 	$(CC) $(METAL_LDFLAGS) -o q36-bench q36_bench.o q36_ssd.o q36_prompt_prefix.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36-agent q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36-eval q36_eval.o q36_eval_cases.o q36_help.o q36_ssd.o q36_prompt_prefix.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
-	$(CC) $(METAL_LDFLAGS) -o q36_test q36_test_metal.o rax.o q36_ssd.o q36_prompt_prefix.o q36_image.o q36_gpu_core_metal_test.o q36_metal.o $(METAL_LDLIBS)
+	$(CC) $(METAL_LDFLAGS) -o q36_test q36_test_metal.o rax.o q36_ssd.o q36_prompt_prefix.o q36_image.o q36_distributed.o q36_gpu_core_metal_test.o q36_metal.o $(METAL_LDLIBS)
 
 q36: q36_cli.o q36_ssd.o q36_prompt_prefix.o linenoise.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ q36_cli.o q36_ssd.o q36_prompt_prefix.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
@@ -1093,7 +1093,14 @@ dir-steering/tools/probe: dir-steering/tools/probe.c q36.h q36_ssd.o q36_prompt_
 
 test-unit: test
 
-test-metal: metal q36_agent_test_metal $(SAMPLING_TEST)
+tests/test_mrope_metal: tests/q36_mrope_metal_test.c q36_gpu_core_metal.o q36_metal.o q36_ssd.o q36_distributed.o q36_image.o q36_prompt_prefix.o
+	$(CC) $(filter-out -ffast-math,$(GPU_CFLAGS)) $(METAL_LDFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-metal-mrope
+test-metal-mrope: tests/test_mrope_metal
+	./tests/test_mrope_metal
+
+test-metal: metal q36_agent_test_metal $(SAMPLING_TEST) test-metal-mrope
 	./q36-eval --self-test-extractors
 	./q36_agent_test_metal
 	python3 tests/test_agent_password.py ./q36_agent_test_metal
@@ -1317,7 +1324,7 @@ q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o 
 
 clean:
 	rm -f speed-bench/session_concurrency_bench
-	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal tests/test_mrope_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 q36_prompt_prefix.o: q36_prompt_prefix.c q36_prompt_prefix.h q36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_prompt_prefix.c
