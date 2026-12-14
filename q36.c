@@ -13677,6 +13677,10 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
         }
     }
     if (proposal>=0 && boundary && boundary(ud,proposal)) proposal=-1;
+    /* Callers drop a committed EOS by rewinding, and a Qwen4 rewind rebuilds
+     * the recurrent state from the whole prefix. Leave EOS to the next plain
+     * step, which ends generation without evaluating it. */
+    if (proposal==eos) proposal=-1;
     if (s->dist && proposal>=0) {
         int tokens[2]={first,proposal};
         int keep=q36_session_verify_pipeline(s,tokens,2,eos,excluded,err,errlen);
