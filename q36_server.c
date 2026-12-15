@@ -9470,6 +9470,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             token = toks[ti];
             if (token == q36_token_eos(s->engine)) {
                 if (j->req.ignore_eos) break;
+                /* Qwen4 chat replays <|im_end|> on the next turn. Keep it in
+                 * the checkpoint without emitting it or charging a token. */
+                if (j->req.kind == REQ_CHAT &&
+                    !strcmp(q36_engine_model_name(s->engine), "qwen4-35b-a3b")) kept++;
                 finish = "stop";
                 stop_decode = true;
                 break;
