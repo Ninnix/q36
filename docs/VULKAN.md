@@ -11,7 +11,7 @@ From the repository root:
 
 ```sh
 make vulkan-bc250
-./download_model.sh q2
+./download_model.sh qwen4-35b
 ./q36
 ```
 

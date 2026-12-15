@@ -168,11 +168,20 @@ The Q8_0 pipeline passed the four steps of the short Italian-fact parity
 fixture against the F16 KV CPU reference. Top-1 matched at every step and
 top-64 overlap ranged from 55/64 to 60/64. The worker used shard 1 alone.
 
-For distributed MTP, add `--mtp-worker` to both commands above and
-`--mtp --mtp-draft 2` to the coordinator command. The worker loads the
-embedded predictor from shard 1 and returns one draft activation row. The
-coordinator reuses the target output weights to score the full vocabulary
-when drafting and when verifying the seed and proposal.
+### Adaptive MTP on two BC-250s
+
+Use the same build on both boards. Add `--mtp-worker` to both commands
+above and `--mtp` to the coordinator. The worker loads the embedded
+predictor from shard 1 and returns one draft activation row. The
+coordinator scores the full vocabulary with the target output weights.
+
+The usual block contains the seed and one prediction. When the latest
+12–16 tokens match a passage with a unique continuation, the coordinator
+can send up to eight tokens in one block. Both boards commit the prefix
+that agrees with the target. On a partial match each stage restores its
+own state and replays the accepted prefix locally. Use `--mtp-draft 2`
+on the coordinator for pairs only, or `--mtp-draft 4` to cap blocks at four.
+
 During prefill the worker builds the predictor cache and returns only the
 final normalized row. On the `0:22` / `23:output` split with a 4K context,
 worker placement reduced the coordinator's extra peak Vulkan memory from
@@ -180,9 +189,54 @@ worker placement reduced the coordinator's extra peak Vulkan memory from
 three routed-expert banks. The remaining coordinator allocations support
 target verification and rollback.
 
-To place the head on the coordinator, pass `--mtp --mtp-draft 2` to the
+To place the head on the coordinator, pass `--mtp` to the
 coordinator and omit `--mtp-worker` on both boards. This keeps the original
 weight placement and sends the wider residuals back for the predictor.
+
+The following Q4_K_M measurements used two BC-250s with the split above,
+the Q8_0 engram, Q8_0 keys and Q4_0 values. The worker hosted the predictor
+for all MTP runs. Plain decode ran with the predictor unloaded. Each row
+shows tokens per second for 96 greedy tokens after warm-up over the same
+SSH tunnel, with a 4,352-token allocation.
+
+| Context | Plain decode | Pairs | Adaptive 2–4 | Adaptive 2–8 | Full eight-token blocks |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 33.48 | 35.16 | 36.23 | 36.30 | 0 of 58 |
+| 2,048 | 33.34 | 39.70 | 62.10 | 87.62 | 10 of 16 |
+| 4,096 | 33.54 | 39.18 | 54.70 | 62.78 | 7 of 27 |
+
+The story fixture repeats passages. At 2,048 tokens the adaptive verifier
+committed six tokens per call on average. At 128 it found no long matches.
+These are single sweeps, so small differences can be noise.
+
+On three short chat prompts, the verifier only used pairs. Each result
+below combines one greedy and one sampled run of 96 tokens per prompt,
+dividing total tokens by total decode time. Sampling used temperature 1,
+top-k 20, top-p 0.95 and seed 42. MTP sampled the first token of each
+block and checked a greedy tail. Ordinary sampling drew every token.
+
+| Chat decode, tokens/s | Plain | Pairs | Adaptive 2–8 |
+|---|---:|---:|---:|
+| Code | 33.64 | 39.70 | 41.56 |
+| Reasoning | 32.79 | 40.42 | 40.54 |
+| Prose | 33.15 | 34.52 | 33.97 |
+| All six runs | 33.19 | 38.02 | 38.38 |
+
+Sampled prose was slower with adaptive MTP (31.43 tokens/s) than with
+ordinary sampling (32.10). All three greedy outputs matched across modes.
+Keep prefill chunk sizes equal when checking outputs. With quantized KV,
+changing the first chunk can change the prompt logits.
+
+To reproduce the adaptive column, start the worker above with `--mtp-worker`
+and run the coordinator with the same model and listen address as before.
+
+```sh
+Q36_BENCH_SPEC_TRACE=1 ./q36-bench -m "$model" --vulkan -ctk q8_0 -ctv q4_0 \
+  --role coordinator --layers 0:20 --listen 192.168.1.10 9911 \
+  --mtp-worker --mtp --mtp-draft 8 --mtp-margin 0 --threads 16 \
+  --prompt-file tests/long_context_story_prompt.txt --warmup \
+  --ctx-start 128 --ctx-max 4096 --step-mul 16 --ctx-alloc 4352 --gen-tokens 96
+```
 
 ## Qwen3.8-27B Q6_K
 

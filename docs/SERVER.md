@@ -47,10 +47,10 @@ strip reasoning before the latest user query. System and user messages may also
 contain `<|think_on|>` or `<|think_off|>`; Q36 removes the control marker before
 rendering and applies it to subsequent turns.
 
-When omitted by the client, Qwen uses `temperature=1`, `top_p=1`, no top-k cap,
-and `min_p=0.05`. CLI, agent, and server use the loaded model's defaults. Eval
-stays fixed at the Qwen sampling defaults for comparable runs. Explicit values
-always win.
+The CLI, agent, and server use the loaded model's sampling defaults.
+Qwen4 uses `temperature=1`, `top_k=20`, `top_p=0.95`, and `min_p=0`.
+Qwen3.6, Qwen3.8, and the evaluator use `temperature=1`, `top_p=1`,
+no top-k cap, and `min_p=0.05`. Explicit values always win.
 
 `/v1/responses` accepts string or message-array input, instructions, direct
 tool schemas, function-call continuations, function-call outputs, sampling
@@ -88,7 +88,7 @@ Minimal OpenAI example:
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model":"qwen3.6-35b-a3b",
+    "model":"qwen4-35b-a3b",
     "messages":[{"role":"user","content":"List three Redis design principles."}],
     "stream":true
   }'
@@ -160,6 +160,8 @@ Mapping of API thinking controls to prompt rendering:
 
 - Anthropic `thinking: {"type":"enabled"}` → thinking on (default).
 - Anthropic `thinking: {"type":"disabled"}` → thinking off.
+- Qwen4-35B-A3B accepts `none`, `low`, `high` (default), and `xhigh`.
+  It maps `minimal` to `low`, `medium` to `high`, and `max` to `xhigh`.
 - Qwen3.8-27B supports `low`, `medium`, and `xhigh` in its chat template.
   `high` and the default select `xhigh`; `minimal` selects `low`.
 - Qwen3.6-35B-A3B has only thinking on or off. Positive efforts all enable

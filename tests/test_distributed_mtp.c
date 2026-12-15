@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
         .session_count=2, .prefill_chunk=32, .mtp_draft_tokens=4, .mtp_margin=0,
         .cache_type_k=Q36_KV_CACHE_Q8_0, .cache_type_v=Q36_KV_CACHE_Q4_0};
     int fill = 0;
-    bool qwen4 = false;
+    bool qwen4 = false, compact = false;
     for (int i = 1; i < argc; i++) {
         int rc = q36_dist_parse_cli_arg(argv[i], &i, argc, argv, &opt.distributed, error, sizeof(error));
         if (rc < 0) check(1);
@@ -51,19 +51,22 @@ int main(int argc, char **argv) {
             fill = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--qwen4"))
             qwen4 = true;
+        else if (!strcmp(argv[i], "--compact"))
+            compact = true;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     assert(opt.model_path && opt.distributed.role == Q36_DISTRIBUTED_COORDINATOR);
     assert(fill >= 0 && fill < opt.context_size);
     if (qwen4) {
-        opt.mtp_draft_tokens = 2;
-        opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_F16;
+        opt.mtp_draft_tokens = Q36_DIST_VERIFY_MAX;
+        if (!compact) opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_F16;
     }
     opt.mtp_path = opt.model_path;
     q36_engine *e = NULL;
     q36_session *spec = NULL, *plain = NULL;
     check(q36_engine_open(&e, &opt));
     assert(q36_engine_has_mtp(e));
+    if (qwen4) assert(q36_engine_mtp_draft_tokens(e) == opt.mtp_draft_tokens);
     check(q36_session_create(&spec, e, 1024));
     check(q36_session_create(&plain, e, 1024));
     int eos = q36_token_eos(e), multi = 0, blocks = 0;
@@ -101,13 +104,22 @@ int main(int argc, char **argv) {
         }
         q36_tokens_free(&prompt);
     }
-    /* Force a rejection at the second token, rather than relying on draft quality. */
-    int draft[4] = {top(spec, eos), 0, 0, 0};
-    check(q36_session_eval(plain, draft[0], error, sizeof(error)));
-    draft[1] = (top(plain, eos) + 1) % q36_qwen35_n_vocab();
-    int n = q36_session_verify_pipeline(spec, draft, opt.mtp_draft_tokens, -1, eos, error, sizeof(error));
-    if (n < 1) check(1);
-    assert(n == 1); same(spec, plain);
+    /* Exercise every rollback length, including a full block without rollback. */
+    int n;
+    for (int keep = 1; keep <= (qwen4 ? opt.mtp_draft_tokens : 1); keep++) {
+        int draft[Q36_DIST_VERIFY_MAX] = {0};
+        for (int j = 0; j < keep; j++) {
+            draft[j] = top(plain, eos);
+            check(q36_session_eval(plain, draft[j], error, sizeof(error)));
+        }
+        if (keep < opt.mtp_draft_tokens)
+            draft[keep] = (top(plain, eos) + 1) % q36_qwen35_n_vocab();
+        n = q36_session_verify_pipeline(spec, draft, opt.mtp_draft_tokens, -1, eos, error, sizeof(error));
+        if (n < 1) check(1);
+        assert(n == keep);
+        same(spec, plain);
+        fprintf(stderr, "pipeline MTP kept %d/%d: exact\n", n, opt.mtp_draft_tokens);
+    }
     q36_session_snapshot snapshot = {0};
     check(q36_session_save_snapshot(spec, &snapshot, error, sizeof(error)));
     check(q36_session_eval(spec, 17, error, sizeof(error)));
@@ -136,6 +148,29 @@ int main(int argc, char **argv) {
         check(q36_session_eval(plain, accepted[i], error, sizeof(error)));
     }
     same(spec, plain);
+    if (qwen4) {
+        /* Verify that the normal selector can reach eight on a Q8_0 output head. */
+        q36_tokens repeat = {0};
+        q36_tokenize_text(e, " a b c d e f g h i j k l m n o p", &repeat);
+        int period = repeat.len;
+        assert(period >= 8);
+        while (repeat.len < 256) q36_tokens_push(&repeat, repeat.v[repeat.len % period]);
+        q36_session_invalidate(spec); q36_session_invalidate(plain);
+        check(q36_session_sync(spec, &repeat, error, sizeof(error)));
+        check(q36_session_sync(plain, &repeat, error, sizeof(error)));
+        seed = top(plain, eos);
+        n = q36_session_eval_speculative_argmax_excluding(spec, seed, 8, eos,
+            accepted, 16, error, sizeof(error));
+        if (n < 1) check(1);
+        assert(n == 8);
+        for (int j = 0; j < n; j++) {
+            assert(accepted[j] == top(plain, eos));
+            check(q36_session_eval(plain, accepted[j], error, sizeof(error)));
+        }
+        same(spec, plain);
+        q36_tokens_free(&repeat);
+        fprintf(stderr, "pipeline MTP adaptive 8/8: exact\n");
+    }
     assert(multi > 0);
     fprintf(stderr, "pipeline MTP blocks=%d multi=%d; rejection, snapshot, payload, boundary: exact\n", blocks, multi);
     q36_session_snapshot_free(&snapshot);

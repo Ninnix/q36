@@ -86,7 +86,7 @@ Targets:
   qwen4-35b
        Qwen4-35B-A3B UD-IQ2_XXS from $QWEN4_REPO.
        Downloads the model and shared Q8_0 engram (33.6 GB total).
-       Pass the first shard with -m.
+       Default for Vulkan and CPU builds. Keep both files together.
 
   qwen4-35b-q4
        Qwen4-35B-A3B UD-Q4_K_M from $QWEN4_REPO.
@@ -143,12 +143,12 @@ Every file is checked against its expected size and SHA-256 before use,
 including existing downloads. A mismatch stops the script and keeps the file
 for inspection. Move it aside before retrying. Requires sha256sum or shasum.
 
-With the default output directory, q2 matches the compiled model path:
+With the default output directory, use qwen4-35b for Vulkan and CPU or q2 for Metal:
   ./q36 -p "Hello"
   ./q36-server --ctx 32768
 
-Enable the embedded MTP head:
-  ./q36 --mtp -p "Hello"
+Enable the embedded Qwen4 MTP head on resident Vulkan:
+  ./q36 --mtp --mtp-draft 2 -p "Hello"
 
 EOF
 }
@@ -410,8 +410,8 @@ fi
 
 if [ "$MODEL" = "qwen36-vision" ]; then
     echo
-    echo "Vision projector downloaded. Use it with the standard model:"
-    echo "  ./q36 --vision $OUT_DIR/$VISION_FILE"
+    echo "Vision projector downloaded. Use it with Qwen3.6:"
+    echo "  ./q36 -m \"$OUT_DIR/$Q2_FILE\" --vision \"$OUT_DIR/$VISION_FILE\""
 elif [ "$MODEL" = "qwen38-vision" ]; then
     echo
     echo "Vision projector downloaded. Use it with the dense model:"

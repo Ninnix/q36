@@ -7959,8 +7959,8 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
         q36_gpu_tensor *w=q36_vk_cached_range(map,size,offset,bytes);
         return w && q36_vk_flash_matvec(out,x,-1,0,type,width,rows,row_bytes,w,row_offset,prepared_q8,true,hc_residual);
     }
-    /* Verify both proposed rows with the same HC arithmetic as ordinary decode. */
-    if (tokens==2 && hc_residual && (mode & Q36_GPU_MATMUL_VERIFY_HC) &&
+    /* Verify each proposed row with the same HC arithmetic as ordinary decode. */
+    if (hc_residual && (mode & Q36_GPU_MATMUL_VERIFY_HC) &&
         q36_gpu_qwen4_q8_pack_supported(width)) {
         q36_gpu_tensor *w=q36_vk_cached_range(map,size,offset,bytes);
         if (!w) return 0;

@@ -10,20 +10,20 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 
 | Target | Model | File size | Use |
 | --- | --- | --- | --- |
-| `q2` | Qwen3.6-35B-A3B IQ2_XXS/Q2_K | About 12.1 GB | Default resident MoE model for 16 GB machines |
+| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
+| `q2` | Qwen3.6-35B-A3B IQ2_XXS/Q2_K | About 12.1 GB | Default for Metal builds |
 | `q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Recommended for two-machine distributed inference |
 | `27b` | Qwen3.8-27B UD-IQ3_S | 11.21 GiB | Resident dense model |
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
-| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | CPU or single-board Vulkan with disk-backed n-grams |
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
 
 For a first run on the BC-250:
 
 ```sh
-./download_model.sh q2
+./download_model.sh qwen4-35b
 ./q36
 ```
 
@@ -35,11 +35,11 @@ Files go in `gguf/`. Repeat an interrupted download to resume it. Public
 weights normally need no authentication; the script uses `HF_TOKEN` or the
 local Hugging Face token cache when present.
 
-Main-model downloads update the legacy `q36moe.gguf` link. The runtime default
-is `gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf`; pass `-m FILE` for other
-models. The binaries do not follow the legacy link automatically.
+Main-model downloads update the legacy `q36moe.gguf` link. The binaries use
+the default for their build unless you pass `-m FILE`. To select the latest
+download explicitly, use `-m q36moe.gguf`.
 
-Qwen3.6 and both dense Qwen3.8 downloads include an MTP head. Enable it with
+Qwen4, Qwen3.6 and both dense Qwen3.8 downloads include an MTP head. Enable it with
 `--mtp`; see [speculative decoding](SPECULATIVE_DECODING.md). Flash Next has
 no implemented MTP head.
 
@@ -107,8 +107,9 @@ The shards come from
 ## Qwen4-35B-A3B
 
 Both Qwen4 download targets share the 21.76 GB
-`Qwen4-35B-A3B-engram-Q8_0.gguf_file`. Keep it beside the model weights
-and pass the first shard to `-m`. CPU and Vulkan read the engram rows from
+`Qwen4-35B-A3B-engram-Q8_0.gguf_file`. Keep it beside the model weights.
+Vulkan and CPU builds default to `gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`.
+For Q4, pass the first shard to `-m`. CPU and Vulkan read the engram rows from
 disk on demand. In a layer pipeline, the coordinator reads them at layer 1.
 
 An existing installation with the matching IQ4_NL second shard still works.
@@ -143,7 +144,8 @@ For Qwen3.6, download the matching encoder and start the CLI:
 
 ```sh
 ./download_model.sh qwen36-vision
-./q36 --vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf \
+  --vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf
 ```
 
 For dense Qwen3.8-27B, use the `qwen38-vision` target and pass

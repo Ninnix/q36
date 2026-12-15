@@ -116,15 +116,16 @@ int q36_session_pipeline_project(q36_session *s, const float *hidden,
     s->projections++;
     return rc;
 }
-int q36_session_pipeline_verify_pair(q36_session *s, const int *tokens,
+int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_t count,
         const float *hidden, int eos, int excluded, char *err, size_t len) {
-    for (uint32_t t = 0; t < 2; t++)
+    for (uint32_t t = 0; t < count; t++) {
         for (uint32_t j = 1; j < s->width; j++)
             assert(hidden[t * s->width + j] == -hidden[t * s->width] * j);
-    int top;
-    if (q36_session_pipeline_project(s, hidden, excluded, &top, err, len)) return -1;
-    if (top != tokens[1] || tokens[0] == eos) return 1;
-    return q36_session_pipeline_project(s, hidden + s->width, excluded, &top, err, len) ? -1 : 2;
+        int top;
+        if (q36_session_pipeline_project(s,hidden+t*s->width,excluded,&top,err,len)) return -1;
+        if (t+1==count || tokens[t]==eos || tokens[t+1]!=top) return t+1;
+    }
+    return -1;
 }
 int q36_session_pipeline_draft(q36_session *s, uint32_t pos, int token,
         float *hidden, char *err, size_t len) {
@@ -314,7 +315,7 @@ static void test_vision(void) {
     pthread_mutex_destroy(&coord.mutex);
 }
 
-static void test_speculation(uint32_t window, uint32_t width) {
+static void test_speculation(uint32_t window, uint32_t width, bool lookup) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     q36_dist_engine coord = {.fd=fds[0], .listener=-1, .next_id=1, .generation=1,
@@ -326,6 +327,10 @@ static void test_speculation(uint32_t window, uint32_t width) {
     q36_dist_engine worker = {.fd=fds[1], .engine=&engine, .peer={.mtp=true},
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32,
                .speculation=true, .layer_start=2, .layer_end=3}};
+    if (lookup) {
+        coord.info.lookup=coord.peer.lookup=worker.info.lookup=worker.peer.lookup=true;
+        coord.peer.prefill_cap=worker.info.prefill_cap=4;
+    }
     engine.dist = &worker;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
@@ -340,7 +345,8 @@ static void test_speculation(uint32_t window, uint32_t width) {
     assert(owner.batches == 3 && owner.largest_batch == 3);
     int cases[][3] = {{1,0,0}, {1,0,2}, {1,2,2}, {1,0,0}, {1,2,2}};
     int accepted[] = {3,2,1,2,3};
-    uint32_t draft = width > 2 ? 2 : 3;
+    uint32_t draft = width > 2 ? q36_dist_session_verify_cap(session) : 3;
+    assert(draft==(width>2 && !lookup ? 2u : 3u));
     for (unsigned c = 0; c < sizeof(cases)/sizeof(*cases); c++) {
         unsigned projected = owner.projections;
         int count = q36_dist_session_speculate(session, &owner, &checkpoint,
@@ -433,7 +439,7 @@ static void *hello_main(void *opaque) {
 }
 
 static void test_hello(void) {
-    for (int variant = 0; variant < 12; variant++) {
+    for (int variant = 0; variant < 13; variant++) {
         int fds[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         q36_dist_engine coord = {.opt={.role=Q36_DISTRIBUTED_COORDINATOR},
@@ -455,6 +461,7 @@ static void test_hello(void) {
         if (variant == 8) worker.info.n_hidden = 8;
         if (variant == 9 || variant == 11) worker.info.vision = true;
         if (variant == 10 || variant == 11) coord.info.vision = true;
+        if (variant == 12) coord.info.lookup=worker.info.lookup=true;
         hello_job job = {&worker, fds[1], -1};
         pthread_t thread;
         assert(!pthread_create(&thread, NULL, hello_main, &job));
@@ -466,6 +473,7 @@ static void test_hello(void) {
         assert((job.result != 0) == bad);
         assert(coord.peer.vision == (variant == 11));
         assert(worker.peer.vision == (variant == 10 || variant == 11));
+        assert(coord.peer.lookup==(variant==12) && worker.peer.lookup==(variant==12));
         close(fds[0]); close(fds[1]);
     }
 }
@@ -569,10 +577,11 @@ int main(void) {
     test_pipeline(1,8);
     test_pipeline(3,8);
     test_vision();
-    test_speculation(1,2);
-    test_speculation(2,2);
-    test_speculation(3,2);
-    test_speculation(2,8);
+    test_speculation(1,2,false);
+    test_speculation(2,2,false);
+    test_speculation(3,2,false);
+    test_speculation(2,8,false);
+    test_speculation(2,8,true);
     test_retry_pacing();
     puts("distributed tests: ok");
     return 0;

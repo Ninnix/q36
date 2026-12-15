@@ -664,7 +664,7 @@ struct q36_engine {
 struct q36_session {
     q36_dist_session *dist;
     uint32_t slice_pos, slice_spec_pos, slice_spec_n;
-    int slice_spec_tokens[2];
+    int slice_spec_tokens[Q36_MTP_VERIFY_MAX];
     bool slice_spec_active;
     q36_engine *engine;
     int ctx_size;
@@ -11995,7 +11995,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
                 q36_engine_close(e);
                 return 1;
             }
-            if (e->mtp_draft_tokens > 2) e->mtp_draft_tokens = 2;
+            if (e->mtp_draft_tokens>Q36_MTP_VERIFY_MAX) e->mtp_draft_tokens=Q36_MTP_VERIFY_MAX;
             if (e->mtp_draft_tokens > 1 || e->distributed.mtp_worker) {
                 e->mtp_ready=true;
                 if (!e->distributed.mtp_worker || e->distributed.role==Q36_DISTRIBUTED_WORKER) {
@@ -13657,9 +13657,27 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
                            void *ud, char *err, size_t errlen) {
     uint32_t pos=s->checkpoint.len;
     q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
-    int proposal=-1;
-    if (s->checkpoint_valid && pos && (uint32_t)first<Q36_N_VOCAB && budget>1 && capacity>1 &&
-        pos+1<(uint32_t)s->ctx_size && first!=eos && !(boundary && boundary(ud,first))) {
+    uint32_t out_type=s->engine->weights.output->type;
+    /* The pipeline negotiates its own verifier, including Q8_0 output heads. */
+    bool batched=s->dist || (g->batch_cap>=2 && q36_gpu_inkling_tiled(0) &&
+        out_type>=Q36_TENSOR_Q4_K && out_type<=Q36_TENSOR_Q6_K);
+    int tokens[Q36_MTP_VERIFY_MAX]={first};
+    int count=s->engine->mtp_draft_tokens;
+    if (count>budget) count=budget;
+    if (count>capacity) count=capacity;
+    if (count>s->ctx_size-s->checkpoint.len) count=s->ctx_size-s->checkpoint.len;
+    if (count<2 || !s->checkpoint_valid || !pos || (uint32_t)first>=Q36_N_VOCAB ||
+        first==eos || (boundary && boundary(ud,first))) goto single;
+
+    /* A matching passage supplies the entire draft. On fresh text the
+     * embedded predictor proposes just one token for the pair verifier. */
+    int copied=0;
+    if (batched && count>2 && s->engine->mtp_margin<=0 && !getenv("Q36_MTP_LOOKUP_OFF")) {
+        int cap=s->dist ? q36_dist_session_verify_cap(s->dist) : (int)g->batch_cap;
+        if (count>cap) count=cap;
+        if (count>2) copied=q36_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+    }
+    if (!copied) {
         q36_q4_gpu_row(g,0);
         bool ok;
         if (s->engine->distributed.mtp_worker) {
@@ -13669,48 +13687,53 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
         } else {
             ok=q36_q4_gpu_mtp_row(s,g->mtp->hidden,first,pos-1,true);
         }
-        ok=ok && q36_q4_gpu_mtp_proposal(s,excluded,&proposal);
+        ok=ok && q36_q4_gpu_mtp_proposal(s,excluded,&tokens[1]);
         if (!ok) {
             if (err && errlen) snprintf(err,errlen,"Qwen4 MTP draft failed at pos %u",pos);
             q36_session_invalidate(s);
             return -1;
         }
+        if (tokens[1]<0) goto single;
+        count=2;
     }
-    if (proposal>=0 && boundary && boundary(ud,proposal)) proposal=-1;
-    if (s->dist && proposal>=0) {
-        int tokens[2]={first,proposal};
-        int keep=q36_session_verify_pipeline(s,tokens,2,eos,excluded,err,errlen);
+    for (int i=1;i<count;i++) {
+        if (tokens[i]==excluded || (boundary && boundary(ud,tokens[i]))) count=i;
+        else if (tokens[i]==eos) count=i+1;
+    }
+    if (count==1) goto single;
+    if (s->dist) {
+        int keep=q36_session_verify_pipeline(s,tokens,count,eos,excluded,err,errlen);
         if (keep<1) return -1;
         memcpy(accepted,tokens,(size_t)keep*sizeof(*accepted));
-        q36_mtp_stats_add(1,keep-1,keep==2,2,0);
+        q36_mtp_stats_add(count-1,keep-1,keep==count,count,copied ? 1 : 0);
         return keep;
     }
-    uint32_t out_type=s->engine->weights.output->type;
-    if (proposal>=0 && g->batch_cap>=2 && q36_gpu_inkling_tiled(0) &&
-        out_type>=Q36_TENSOR_Q4_K && out_type<=Q36_TENSOR_Q6_K) {
-        int tokens[2]={first,proposal};
+    if (batched) {
         int keep=0;
-        if (q36_session_reserve_kv(s,pos+2,pos))
-            keep=q36_q4_gpu_mtp_verify(s,tokens,pos,eos,excluded);
+        if (q36_session_reserve_kv(s,pos+count,pos))
+            keep=q36_q4_gpu_mtp_verify(s,tokens,count,pos,eos,excluded);
         if (!keep) {
             if (err && errlen) snprintf(err,errlen,"Qwen4 MTP verification failed at pos %u",pos);
             q36_session_invalidate(s);
             return -1;
         }
         q36_mtp_commit_tokens(s,tokens,keep,accepted);
-        q36_mtp_stats_add(1,keep-1,keep==2,2,0);
+        q36_mtp_stats_add(count-1,keep-1,keep==count,count,copied ? 1 : 0);
         return keep;
     }
     if (q36_session_eval_internal(s,first,err,errlen)) return -1;
     accepted[0]=first;
-    if (proposal<0) return 1;
-    bool match=proposal==q36_session_argmax_excluding(s,excluded);
+    bool match=tokens[1]==q36_session_argmax_excluding(s,excluded);
     if (match) {
-        if (q36_session_eval_internal(s,proposal,err,errlen)) return -1;
-        accepted[1]=proposal;
+        if (q36_session_eval_internal(s,tokens[1],err,errlen)) return -1;
+        accepted[1]=tokens[1];
     }
     q36_mtp_stats_add(1,match,match,2,0);
     return 1+match;
+single:
+    if (q36_session_eval_internal(s,first,err,errlen)) return -1;
+    accepted[0]=first;
+    return 1;
 }
 
 static void ink_dspark_miss(ink_dspark *d) {
@@ -15471,6 +15494,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
             e->cache_type_k==Q36_KV_CACHE_F16 && e->cache_type_v==Q36_KV_CACHE_F16;
         info->speculation=e->variant==Q36_VARIANT_QWEN4_35B &&
             info->prefill_cap>=2 && q36_gpu_inkling_tiled(0);
+        info->lookup=info->speculation && info->prefill_cap>2 &&
+            (e->distributed.role==Q36_DISTRIBUTED_WORKER || (info->mtp && e->mtp_draft_tokens>2));
 #endif
     }
     info->fingerprint = q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
@@ -15527,7 +15552,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     }
 #endif
     if (q36_variant_is_qwen4(s->engine->variant)) {
-        if (s->slice_spec_active && (n_tokens != 2u || s->slice_spec_n)) goto fail;
+        if (s->slice_spec_active && (n_tokens<2 || n_tokens>Q36_MTP_VERIFY_MAX || s->slice_spec_n)) goto fail;
         q36_engine *e = s->engine;
         q36_q4_state *st = s->runtime;
         bool ok;
@@ -15538,6 +15563,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             if (embeddings)
                 for (uint32_t i = 0; i < n_tokens; i++) ple_tokens[i] = e->vision_ple_token;
             q36_q4_gpu *g=st->gpu;
+            if (s->slice_spec_active && !q36_q4_gpu_verify_begin(st,n_tokens,pos0,input_hidden)) goto fail;
             const char *setting=getenv("Q36_VK_FLASH_SUBMIT");
             uint32_t limit=g && g->resident ? (setting ? (uint32_t)atoi(setting) : n_tokens>1 ? 128u : 32u) : 32;
             uint32_t previous=q36_gpu_submit_limit(limit);
@@ -15561,7 +15587,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         s->slice_pos+=n_tokens;
         if (s->slice_spec_active) {
             s->slice_spec_n=n_tokens;
-            if (s->engine->distributed.mtp_worker) memcpy(s->slice_spec_tokens,tokens,sizeof(s->slice_spec_tokens));
+            memcpy(s->slice_spec_tokens,tokens,n_tokens*sizeof(int));
         }
         free(positions);
         return 0;
@@ -15710,7 +15736,8 @@ fail:
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && s->engine->distributed.mtp_worker && s->slice_spec_active && count==2 && hidden) {
+    if (s && s->engine->distributed.mtp_worker && s->slice_spec_active &&
+        count && count==s->slice_spec_n && hidden) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
         const q36_weights *w=&s->engine->weights;
         const q36_model *m=&s->engine->model;
@@ -15790,7 +15817,7 @@ int q36_session_pipeline_spec_begin(q36_session *s, char *err, size_t errlen) {
 #ifndef Q36_METAL
     if (s->engine->variant==Q36_VARIANT_QWEN4_35B) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
-        if (g->batch_cap<2 || !q36_q4_gpu_verify_begin(g)) goto fail;
+        if (g->batch_cap<2) goto fail;
         s->slice_spec_pos=s->slice_pos;
         s->slice_spec_n=0;
         s->slice_spec_active=true;
@@ -15827,7 +15854,7 @@ int q36_session_pipeline_spec_draft_history(q36_session *s, char *err, size_t er
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
     uint32_t pos=s->slice_spec_pos;
-    if (g->mtp->cached==pos+1u) {
+    if (s->slice_spec_n==2 && g->mtp->cached==pos+1u) {
         /* Fill the proposal's draft cache while the coordinator checks the
          * target logits. A rejection leaves the extra slot beyond the frontier. */
         q36_q4_gpu_row(g,0);
@@ -15849,13 +15876,15 @@ int q36_session_pipeline_spec_commit(q36_session *s, uint32_t count,
     if (!s || !s->slice_spec_active || !count || count > s->slice_spec_n) goto fail;
     if (q36_variant_is_qwen4(s->engine->variant)) {
 #ifndef Q36_METAL
-        if (s->slice_spec_n!=2u) goto fail;
-        q36_q4_gpu_verify_commit(s->runtime,count);
-        if (s->engine->distributed.mtp_worker && s->engine->q4_mtp) {
-            q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        bool replay=s->slice_spec_n>2 && count<s->slice_spec_n;
+        if (s->slice_spec_n==2) q36_q4_gpu_verify_commit(s->runtime,count);
+        else if (replay && !q36_q4_gpu_lookup_replay(s,s->slice_spec_tokens,count,s->slice_spec_pos)) goto fail;
+        g->verify.mode=Q4_VERIFY_OFF;
+        if (!replay && s->engine->distributed.mtp_worker && s->engine->q4_mtp) {
             uint32_t end=s->slice_spec_pos+count;
             if (g->mtp->cached>end) g->mtp->cached=end;
-            if (!q36_q4_gpu_mtp_history(s,s->slice_spec_tokens,count,s->slice_spec_pos)) goto fail;
+            if (!q36_q4_gpu_mtp_prefill(s,s->slice_spec_tokens,count,s->slice_spec_pos)) goto fail;
         }
 #else
         goto fail;
@@ -15890,27 +15919,28 @@ int q36_session_pipeline_draft(q36_session *s, uint32_t pos, int token,
     return 1;
 }
 
-int q36_session_pipeline_verify_pair(q36_session *s, const int *tokens,
+int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_t count,
         const float *hidden, int eos, int excluded, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s && (s->engine->q4_mtp || s->engine->distributed.mtp_worker) &&
-        s->slice_spec_active && s->slice_spec_n==2u && hidden && tokens) {
+        s->slice_spec_active && count>=2 && count==s->slice_spec_n &&
+        count<=(uint32_t)s->engine->mtp_draft_tokens && hidden && tokens) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
         bool normalized=s->engine->distributed.mtp_worker;
         uint32_t width=(normalized ? 1u : 4u)*Q36_N_EMBD;
         uint32_t slot=normalized ? Q4_X : Q4_R;
-        int top[4];
-        if (q36_gpu_tensor_write(g->row[0][slot],0,hidden,width*sizeof(float)) &&
-            q36_gpu_tensor_write(g->row[1][slot],0,hidden+width,width*sizeof(float)) &&
-            q36_q4_gpu_mtp_project_pair(s,g,top,normalized)) {
-            int keep=q36_mtp_accepted_prefix(tokens,top,2,eos,excluded);
+        int top[2*Q36_MTP_VERIFY_MAX];
+        for (uint32_t t=0;t<count;t++)
+            if (!q36_gpu_tensor_write(g->row[t][slot],0,hidden+t*width,width*sizeof(float))) return -1;
+        if (q36_q4_gpu_mtp_project(s,g,count,top,normalized)) {
+            int keep=q36_mtp_accepted_prefix(tokens,top,count,eos,excluded);
             if (s->engine->distributed.debug && keep==1)
                 fprintf(stderr,"q36: pipeline target at %u token=%d\n",s->slice_spec_pos,top[0]==excluded ? top[1] : top[0]);
             if (q36_q4_gpu_mtp_select(s,g,top,keep)) return keep;
         }
     }
 #else
-    (void)s; (void)tokens; (void)hidden; (void)eos; (void)excluded;
+    (void)s; (void)tokens; (void)count; (void)hidden; (void)eos; (void)excluded;
 #endif
     if (err && errlen) snprintf(err,errlen,"Qwen4 pipeline candidate projection failed");
     return -1;

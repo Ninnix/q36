@@ -175,10 +175,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming-preload-experts N", "Explicitly preload the first N routed expert slots.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N",
-        "GPU graph prefill chunk size. Default: auto; resident GPU resolves to 1024.");
+        "GPU graph prefill chunk size. Default: auto (128 for resident Qwen4).");
     if (tool == Q36_HELP_Q36 || tool == Q36_HELP_AGENT || tool == Q36_HELP_SERVER) {
         opt(fp, c, "--mtp [FILE]", "Use an Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.");
-        opt(fp, c, "--mtp-draft N", "Maximum MTP block tokens. Default: 8");
+        opt(fp, c, "--mtp-draft N", "Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.");
         opt(fp, c, "--mtp-margin F", "Draft confidence margin. Default: 0 (adaptive depth)");
         opt(fp, c, "--mtp-opportunistic", "Default with --mtp: sample block starts, accept greedy tails; biases sampling.");
         opt(fp, c, "--no-mtp-opportunistic", "Sample every token at positive temperature; keep greedy MTP.");
@@ -205,7 +205,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
     opt(fp, c, "--think-max", "Use xhigh on Inkling, or Qwen Think Max with at least 98304 context tokens.");
     opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
-    para(fp, c, "Sampling defaults to temp=1, top-k=0, top-p=1, min-p=0.05. Explicit options win.");
+    para(fp, c, "Sampling follows the loaded model except in q36-eval. Qwen4 uses temp=1, top-k=20, top-p=0.95, min-p=0.");
     if (full) {
         opt(fp, c, "-sys, --system TEXT", "System prompt. Empty string disables the default where supported.");
         opt(fp, c, "-p, --prompt TEXT", "One-shot prompt text.");
@@ -312,7 +312,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
-    para(fp, c, "The model ID follows the loaded GGUF: qwen3.6-35b-a3b or qwen3.8-27b.");
+    para(fp, c, "GET /v1/models returns the loaded model ID, e.g. qwen4-35b-a3b.");
     fputc('\n', fp);
 }
 

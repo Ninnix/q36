@@ -16,7 +16,7 @@ through its middle block. Positive scales remove the represented direction.
 Negative scales amplify it. Supplying a file sets the FFN scale to `1` by default.
 
 ```sh
-./q36 -p "Write tersely" \
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf -p "Write tersely" \
   --dir-steering-file qwen-direction.f32 \
   --dir-steering-ffn 0.8
 ```

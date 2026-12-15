@@ -40,6 +40,7 @@
 #define DIST_BEGIN 16u
 #define DIST_VISION 32u
 #define DIST_HELLO_VISION 4u
+#define DIST_HELLO_LOOKUP 8u
 #define DIST_VISION_BYTES 16u
 
 struct q36_dist_engine {
@@ -235,6 +236,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         i->speculation | (i->mtp_worker ? 2u : 0u), i->mtp, dist_hidden_width(i)};
     uint8_t hello[sizeof(words)];
     if (coordinator && i->vision) words[10] |= DIST_HELLO_VISION;
+    if (coordinator && i->lookup) words[10] |= DIST_HELLO_LOOKUP;
     for (size_t k = 0; k < sizeof(words)/sizeof(*words); k++) dist_put(hello + 4*k, words[k]);
     if (coordinator && dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
         dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
@@ -264,8 +266,9 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     for (int k = 0; k < 13; k++) peer[k] = dist_get(data + 4*k);
     if (!coordinator) {
         /* Workers advertise the extension only to coordinators that request it. */
-        if (i->vision && (peer[10] & DIST_HELLO_VISION))
-            dist_put(hello + 4*10, words[10] | DIST_HELLO_VISION);
+        if (i->vision) words[10] |= peer[10] & DIST_HELLO_VISION;
+        if (i->lookup) words[10] |= peer[10] & DIST_HELLO_LOOKUP;
+        dist_put(hello + 4*10, words[10]);
         if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), NULL)) {
             dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
             rc = DIST_TRANSPORT_ERROR;
@@ -275,7 +278,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (peer[0] != DIST_VERSION || peer[1] != i->n_layers || peer[2] != i->n_embd ||
         peer[3] != i->n_vocab || peer[8] != words[8] || peer[9] != words[9] ||
         !peer[6] || peer[6] > Q36_CONTEXT_ALLOC_MAX || !peer[7] || peer[7] > 8192 ||
-        peer[10] > (3u | DIST_HELLO_VISION) || peer[11] > 1u || peer[12] != words[12]) {
+        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP) || peer[11] > 1u || peer[12] != words[12]) {
         dist_error(err, errlen, "pipeline model, protocol, context or batch mismatch");
         goto done;
     }
@@ -296,7 +299,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         .n_vocab=peer[3], .layer_start=peer[4], .layer_end=peer[5],
         .context_size=peer[6], .prefill_cap=peer[7], .speculation=(peer[10]&1u)!=0,
         .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12],
-        .vision=(peer[10]&DIST_HELLO_VISION)!=0};
+        .vision=(peer[10]&DIST_HELLO_VISION)!=0, .lookup=(peer[10]&DIST_HELLO_LOOKUP)!=0};
     rc = 0;
 done:
     free(data);
@@ -525,19 +528,21 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
         const q36_dist_vision *vision, char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
     uint32_t result_width = vision ? d->info.n_embd : dist_result_width(&d->info);
-    bool pair = verify && (result_width > d->info.n_embd || d->info.mtp_worker);
+    bool block = verify && (result_width > d->info.n_embd || d->info.mtp_worker);
     bool catchup = !vision && d->info.mtp && !d->info.mtp_worker;
-    uint32_t cap = verify ? (pair ? 2u : 1u) : d->info.prefill_cap;
+    uint32_t cap = verify ? (block ? count : 1u) : d->info.prefill_cap;
     if (cap > count) cap = count;
     if (cap > d->peer.prefill_cap) cap = d->peer.prefill_cap;
     if (!verify && d->opt.prefill_chunk && cap > d->opt.prefill_chunk) cap = d->opt.prefill_chunk;
-    /* A short initial prompt can keep both boards busy after its first tile. */
-    if (!verify && (d->info.mtp_worker || d->info.short_prefill) &&
-        !d->opt.prefill_chunk && !pos0 && count<=128 && cap>64)
+    /* With quantized KV the first tile can attend to unquantized prompt
+     * keys. Keep its extent independent of predictor placement. */
+    if (!verify && d->info.short_prefill && !d->opt.prefill_chunk &&
+        !pos0 && count<=128 && cap>64)
         cap=64;
     uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
     uint32_t frame_cap = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (cap > frame_cap) cap = frame_cap;
+    if (block && cap<count) return dist_error(err,errlen,"Qwen4 verification must fit one pipeline frame");
     uint32_t local_cap = prepared ? count : cap;
     uint32_t window = d->opt.prefill_window ? d->opt.prefill_window : 2;
     uint64_t max_bytes = header + (uint64_t)cap * (1u + dist_hidden_width(&d->info)) * 4u;
@@ -634,8 +639,8 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
             if (dist_result_rows(s, owner, end, out, rows, returned, err, errlen) ||
                 (!prepared && catchup && !verify && q36_session_pipeline_mtp_catchup(owner,
                     tokens + index, n, pos0 + index, rows, err, errlen))) rc = 1;
-            if (!rc && pair) {
-                int keep = q36_session_pipeline_verify_pair(owner, tokens, rows,
+            if (!rc && block) {
+                int keep = q36_session_pipeline_verify_block(owner, tokens, n, rows,
                     verify->eos, verify->excluded, err, errlen);
                 if (keep < 1) rc = 1;
                 else verify->keep = (uint32_t)keep;
@@ -865,6 +870,14 @@ int q36_dist_session_eval(q36_dist_session *s, q36_session *owner,
     return rc;
 }
 
+int q36_dist_session_verify_cap(q36_dist_session *s) {
+    q36_dist_engine *d=s->engine;
+    if (!d->info.lookup || !d->peer.lookup) return 2;
+    uint32_t cap=d->info.prefill_cap;
+    if (cap>d->peer.prefill_cap) cap=d->peer.prefill_cap;
+    return cap>Q36_DIST_VERIFY_MAX ? Q36_DIST_VERIFY_MAX : cap;
+}
+
 /* The wire lock spans verification and commit: another session must never
  * interleave a transaction's saved recurrent frontier. */
 int q36_dist_session_speculate(q36_dist_session *s, q36_session *owner,
@@ -872,9 +885,9 @@ int q36_dist_session_speculate(q36_dist_session *s, q36_session *owner,
         int eos, int excluded, float *logits, char *err, size_t errlen) {
     q36_dist_engine *d = s->engine;
     uint32_t result_width = dist_result_width(&d->info);
-    bool pair = result_width > d->info.n_embd || d->info.mtp_worker;
+    bool block = result_width > d->info.n_embd || d->info.mtp_worker;
     if (!d->info.mtp || !tokens || !logits || !checkpoint->len || !count ||
-        (pair && count != 2u) ||
+        (block && (count<2 || count>(uint32_t)q36_dist_session_verify_cap(s))) ||
         count > Q36_DIST_VERIFY_MAX || (uint32_t)checkpoint->len > s->ctx ||
         count > s->ctx - (uint32_t)checkpoint->len) {
         dist_error(err, errlen, "invalid pipeline speculative block");
@@ -898,8 +911,8 @@ int q36_dist_session_speculate(q36_dist_session *s, q36_session *owner,
     double started = d->opt.debug ? dist_now() : 0;
     if (!rc) rc = dist_eval_span(s, owner, tokens, count, pos, 0, NULL, &verify, NULL, err, errlen);
     double verified = d->opt.debug ? dist_now() : 0;
-    uint32_t commit = pair ? verify.keep : 1u;
-    if (!rc && !pair) {
+    uint32_t commit = block ? verify.keep : 1u;
+    if (!rc && !block) {
         while (commit < verify.count && tokens[commit - 1u] != eos) {
             if (verify.tops[commit - 1u] != tokens[commit]) break;
             commit++;
@@ -913,7 +926,7 @@ int q36_dist_session_speculate(q36_dist_session *s, q36_session *owner,
         if (dist_send(d->fd, DIST_COMMIT, data, sizeof(data), owner) ||
             q36_session_pipeline_spec_commit(owner, commit, err, errlen) ||
             (!d->info.mtp_worker && q36_session_pipeline_mtp_catchup(owner, tokens, commit, pos,
-                pair ? NULL : verify.hidden, err, errlen)) ||
+                block && (count==2 || commit==count) ? NULL : verify.hidden, err, errlen)) ||
             q36_session_pipeline_read_logits(owner, logits, err, errlen) ||
             dist_result(s, owner, pos + commit, NULL, err, errlen)) rc = 1;
     }
@@ -1031,7 +1044,8 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             uint64_t image_end = vision.image_start + (uint64_t)vision.grid_width * vision.grid_height;
             bool raw = !d->info.mtp_worker && (flags & DIST_ROWS) &&
                 dist_hidden_width(&d->info) > d->info.n_embd;
-            bool pair = raw || d->info.mtp_worker;
+            bool block = raw || d->info.mtp_worker;
+            uint32_t limit=d->info.lookup && d->peer.lookup ? Q36_DIST_VERIFY_MAX : 2u;
             uint64_t expected = header + (uint64_t)n * (1u + dist_hidden_width(&d->info)) * 4u;
             if (!n || n > d->info.prefill_cap || expected != bytes ||
                 pos > s->ctx || n > s->ctx - pos ||
@@ -1045,9 +1059,10 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 ((flags & DIST_RESET) && pos) ||
                 ((flags & DIST_ROWS) && !d->peer.mtp) ||
                 ((flags & DIST_BEGIN) && (!(flags & DIST_SPEC) || s->spec || !pos)) ||
-                ((flags & DIST_SPEC) && (!d->peer.mtp || !d->info.speculation || n != (pair ? 2u : 1u) ||
+                ((flags & DIST_SPEC) && (!d->peer.mtp || !d->info.speculation ||
+                    (block ? n<2 || n>limit : n!=1) ||
                     !(flags & DIST_ROWS) || (flags & DIST_RESET) || (!(flags & DIST_BEGIN) && !s->spec))) ||
-                (pair && (flags & DIST_SPEC) && !(flags & DIST_BEGIN)) ||
+                (block && (flags & DIST_SPEC) && !(flags & DIST_BEGIN)) ||
                 (s->spec && !(flags & DIST_SPEC))) rc = dist_error(err, errlen, "invalid pipeline work shape");
             else {
                 int *tokens = malloc((size_t)n * sizeof(int));

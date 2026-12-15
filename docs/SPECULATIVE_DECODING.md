@@ -32,7 +32,7 @@ down experts use Q4_K, projections and shared experts use Q8_0, and
 routers/norms remain F32. Enable it with:
 
 ```sh
-./q36 --mtp --temp 0 \
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf --mtp --temp 0 \
   -p "Write a C function that reverses a linked list."
 ```
 
@@ -75,20 +75,31 @@ DSpark runs on single-board Vulkan.
 
 ## Qwen4 35B A3B on Vulkan
 
-The Unsloth GGUF includes a one-layer predictor. Resident Vulkan can
-verify one proposal alongside the seed with `--mtp --mtp-draft 2`.
-The predictor builds its attention cache from the trunk residuals of the
-committed prefix. The verifier retains the seed's recurrent state when it
-rejects a proposal. Plain runs leave the predictor weights out of GPU memory.
+On resident Vulkan, `--mtp` in the CLI, server and agent
+sets an eight-token maximum. The GGUF's one-layer predictor normally
+proposes one token alongside the seed. When the last 12–16 tokens,
+including the seed, match an earlier passage with an unambiguous
+continuation, the engine can copy a longer draft from history.
+The target verifies every proposed token and stops at the first mismatch.
+
+The pair verifier retains the seed's recurrent state. For longer drafts
+the verifier saves the state before the block and replays the accepted
+prefix on rejection. Only committed tokens update the predictor's history.
+Repetitive text benefits most. Plain runs leave the predictor weights
+out of GPU memory.
+
+Use `--mtp-draft 2` for pairs only or `--mtp-draft 4` to limit history
+drafts to four tokens. A positive `--mtp-margin` disables history lookup
+and filters predictor proposals by confidence.
 
 On a [two-stage Vulkan pipeline](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m),
-pass `--mtp --mtp-draft 2` on the coordinator. Add `--mtp-worker` on both
+pass `--mtp` on the coordinator. Add `--mtp-worker` on both
 boards to place the predictor on the worker. The coordinator reuses its
 output weights to score the full vocabulary for drafting and verification.
 It commits the accepted prefix on both boards.
 
 ```sh
-./q36-bench --vulkan -m q36moe.gguf --mtp --mtp-draft 2 --mtp-margin 0 \
+./q36-bench --vulkan --mtp --mtp-draft 8 --mtp-margin 0 \
   --prompt-file tests/long_context_story_prompt.txt \
   --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
 ```

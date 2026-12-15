@@ -45,7 +45,7 @@ OpenAI-compatible API.
 In **Settings > Admin > Connections**, add an OpenAI connection with URL
 `http://127.0.0.1:8000/v1` and API key `q36-local`. The key is a placeholder;
 the server does not authenticate it. Select the model returned by `/v1/models`,
-such as `qwen3.6-35b-a3b`.
+such as `qwen4-35b-a3b`.
 
 When Open WebUI runs in a Linux Docker or Podman container, `--network host`
 lets its backend reach the same loopback address. The connection can also be

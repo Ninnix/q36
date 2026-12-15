@@ -17,9 +17,10 @@ typedef struct {
 } q36_q4_mtp_gpu;
 
 typedef struct {
-    q36_gpu_tensor *state[48], *hist[48], *ple_hist;
+    q36_gpu_tensor *state[48], *hist[48], *ple_hist, *index;
+    float *input;
     int ple_prev[3];
-    bool active;
+    enum { Q4_VERIFY_OFF, Q4_VERIFY_PAIR, Q4_VERIFY_LOOKUP, Q4_VERIFY_REPLAY } mode;
 } q36_q4_verify_gpu;
 
 typedef struct {
@@ -177,7 +178,7 @@ static bool q36_q4_gpu_mm(q36_q4_gpu *g, const q36_model *m, const q36_tensor *t
     uint64_t stride;
     if (!t || !tensor_nbytes(t->type,t->dim[0],&stride)) return false;
     uint32_t mode=g->matmul_mode | (g->qwen4 ? Q36_GPU_MATMUL_QWEN4 : 0);
-    if (g->verify.active) mode|=Q36_GPU_MATMUL_VERIFY_HC;
+    if (g->verify.mode) mode|=Q36_GPU_MATMUL_VERIFY_HC;
     const q36_tensor *owner = t->parent ? t->parent : t;
     uint64_t offset = t->abs_offset - owner->abs_offset + first * stride;
     if (g->batch) {
@@ -223,10 +224,20 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
         down->abs_offset,down->bytes,inject->abs_offset,inject->bytes) : Q4_MM(projection,Q4_LO,Q4_XN);
     if (!projected) return false;
     bool refine_attention=g->prompt_kv && g->cache.k==Q36_KV_CACHE_Q8_0;
-    bool refine=g->refine_hc && (!g->batch || !g->prompt_kv) &&
+    bool refine=g->refine_hc && (!g->batch || !g->prompt_kv || g->verify.mode) &&
         up->type==Q36_TENSOR_Q4_K && rank==256 && up->dim[1]==8192 &&
         (refine_attention || (q36_str_contains(up->name,"blk.") &&
                              q36_str_contains(up->name,".hc_ffn_up.weight")));
+    /* Keep the batched down projection, but mix each verified row with
+     * the same rounding and reduction order as single-token decode. */
+    if (g->verify.mode && g->batch && packed && refine) {
+        for (uint32_t t=0;t<g->tokens;t++) {
+            q36_gpu_tensor **row=g->row[t];
+            if (!q36_gpu_qwen4_hc_up(row[Q4_X],row[Q4_INJ],row[Q4_XN],row[Q4_LO],
+                    row[Q4_Q],m->map,m->size,up->abs_offset,true)) return false;
+        }
+        return true;
+    }
     if (g->qwen4 && !g->batch && (packed || !inject) && up->type==Q36_TENSOR_Q4_K &&
         rank==256 && up->dim[1]==8192 && q36_gpu_qwen4_hc_up(g->v[Q4_X],inject ? g->v[Q4_INJ] : NULL,
             g->v[Q4_XN],g->v[Q4_LO],g->v[Q4_Q],m->map,m->size,up->abs_offset,refine)) return true;
@@ -802,6 +813,8 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
         q36_gpu_tensor_free(g->verify.hist[i]);
     }
     q36_gpu_tensor_free(g->verify.ple_hist);
+    q36_gpu_tensor_free(g->verify.index);
+    free(g->verify.input);
     if (g->mtp) {
         q36_gpu_tensor_free(g->mtp->hidden);
         q36_gpu_tensor_free(g->mtp->residual);
@@ -861,7 +874,7 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
             if (!d->hidden || !d->residual || !d->input) return false;
         }
         if (e->distributed.role!=Q36_DISTRIBUTED_WORKER) {
-            d->logits=q36_gpu_tensor_alloc_uninitialized(2ull*Q36_N_VOCAB*sizeof(float));
+            d->logits=q36_gpu_tensor_alloc_uninitialized((uint64_t)e->mtp_draft_tokens*Q36_N_VOCAB*sizeof(float));
             if (!d->logits) return false;
         }
     }
@@ -873,7 +886,7 @@ static bool q36_q4_gpu_reset(q36_q4_state *st) {
     if (!g) return false;
     q36_gpu_tensor_free(g->rope_positions);
     g->rope_positions=NULL;
-    g->tokens=1; g->batch=false; g->input_q8=false; g->verify.active=false;
+    g->tokens=1; g->batch=false; g->input_q8=false; g->verify.mode=Q4_VERIFY_OFF;
     if (g->mtp) g->mtp->cached=0;
     q36_q4_gpu_row(g,0);
     if (!q36_gpu_tensor_zero(g->v[Q4_R]) || !q36_gpu_tensor_zero(g->v[Q4_X]) ||

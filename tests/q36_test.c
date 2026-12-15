@@ -5145,6 +5145,18 @@ static void test_mtp_lookup(void) {
     ambiguous[31] = -6;
     TEST_ASSERT(q36_mtp_lookup(ambiguous, 43, 11, draft, 4) == 4);
     TEST_ASSERT(memcmp(draft, want, sizeof(want)) == 0);
+
+    int repeated[32], block[8]={0}, top[16];
+    for (int i=0; i<32; i++) repeated[i]=i%20;
+    for (int i=0; i<8; i++) { top[2*i]=13+i; top[2*i+1]=0; }
+    TEST_ASSERT(q36_mtp_lookup(repeated,32,12,block,8)==8);
+    TEST_ASSERT(!memcmp(block,repeated+12,sizeof(block)));
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,-1)==8);
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,15,-1)==4);
+    top[4]=99;
+    top[5]=15;
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,-1)==3);
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,99)==8);
 }
 
 static void test_vulkan_top2_rows(void) {
@@ -8584,8 +8596,8 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     if (!engine) return;
     TEST_ASSERT(q36_engine_has_mtp(engine));
     TEST_ASSERT(q36_engine_mtp_draft_tokens(engine) > 1);
-    bool token_only=q36_engine_is_inkling(engine) ||
-                    !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b");
+    bool qwen4=!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b");
+    bool token_only=q36_engine_is_inkling(engine) || qwen4;
     q36_encode_chat_prompt(engine, "",
         "Explain why speculative decoding is exact, then give a small C example.",
         Q36_THINK_NONE, &prompt);
@@ -8724,7 +8736,7 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
             fprintf(stderr, "q36-test: MTP boundary pos=%d n=%d max_diff=%g\n",
                     q36_session_pos(spec), n, diff);
         TEST_ASSERT(diff <= 1.0e-6f);
-        if (!restored_generated && committed >= 8 && committed < limit) {
+        if (!restored_generated && committed >= 8 && (qwen4 ? committed == limit : committed < limit)) {
             FILE *saved = tmpfile();
             TEST_ASSERT(saved != NULL);
             if (saved) {
@@ -8739,6 +8751,14 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
                 }
                 rewind(saved);
                 TEST_ASSERT(q36_session_load_payload(spec, saved, bytes, err, sizeof(err)) == 0);
+                /* Qwen4 rebuilds token-only checkpoints by prefill. Compare
+                 * uninterrupted decode first, then both rebuilt sessions. */
+                if (qwen4) {
+                    const q36_tokens *a=q36_session_tokens(spec), *b=q36_session_tokens(plain);
+                    TEST_ASSERT(a->len==b->len && !memcmp(a->v,b->v,a->len*sizeof(int)));
+                    rewind(saved);
+                    TEST_ASSERT(q36_session_load_payload(plain,saved,bytes,err,sizeof(err))==0);
+                }
                 if (replay_count>0) {
                     int again[8];
                     int n=q36_session_eval_speculative_argmax(spec,replay_anchor,8,

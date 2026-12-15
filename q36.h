@@ -8,9 +8,15 @@
 
 #include "q36_ssd.h"
 
+/* Qwen4 runs on Vulkan and CPU. Metal still needs the Qwen3.6 kernels. */
+#if defined(__APPLE__) && !defined(Q36_NO_GPU)
 #define Q36_DEFAULT_MODEL_FILE "Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf"
-#define Q36_DEFAULT_MODEL_PATH "gguf/" Q36_DEFAULT_MODEL_FILE
 #define Q36_DEFAULT_VISION_PATH "gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf"
+#else
+#define Q36_DEFAULT_MODEL_FILE "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
+#define Q36_DEFAULT_VISION_PATH "gguf/Qwen4-35B-A3B-mmproj-F16.gguf"
+#endif
+#define Q36_DEFAULT_MODEL_PATH "gguf/" Q36_DEFAULT_MODEL_FILE
 #define Q36_DENSE_VISION_PATH "gguf/Qwen3.8-27B-mmproj-F16.gguf"
 #define Q36_CONTEXT_MAX 262144
 #define Q36_CONTEXT_ALLOC_MAX (Q36_CONTEXT_MAX + 1)
