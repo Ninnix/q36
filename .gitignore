@@ -57,3 +57,5 @@ TODO.md
 /speed-bench/qwen38-flash-next/**/*.log
 /speed-bench/qwen38-flash-next/**/*.log-*
 /speed-bench/qwen38-flash-next/**/*.jsonl
+
+/tests/test_mrope_metal

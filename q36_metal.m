@@ -2354,6 +2354,33 @@ int q36_gpu_rope_qwen_rows_tensor(q36_gpu_tensor *x, uint32_t heads,
     return 1;
 }
 
+int q36_gpu_rope_qwen_mrope_rows_tensor(q36_gpu_tensor *x, uint32_t heads,
+                                         const uint32_t *positions, uint32_t tokens) {
+    if (!x || !heads || !tokens || !positions || heads > UINT32_MAX / 32u ||
+        (uint64_t)heads * tokens > UINT64_MAX / (256u * sizeof(float)) ||
+        x->bytes < (uint64_t)heads * tokens * 256u * sizeof(float)) return 0;
+    uint64_t position_bytes = (uint64_t)tokens * 3u * sizeof(*positions);
+    q36_gpu_tensor *gpu_positions = q36_gpu_tensor_alloc(position_bytes);
+    if (!gpu_positions || !q36_gpu_tensor_write(gpu_positions, 0, positions, position_bytes)) {
+        q36_gpu_tensor_free(gpu_positions);
+        return 0;
+    }
+    struct { uint32_t heads, pos0, tokens; } args = { heads, 0, tokens };
+    id<MTLComputeCommandEncoder> enc = q36_encoder(@"q36_rope_qwen_mrope");
+    if (!enc) {
+        q36_gpu_tensor_free(gpu_positions);
+        return 0;
+    }
+    [enc setBuffer:x->buffer offset:x->offset atIndex:0];
+    [enc setBuffer:gpu_positions->buffer offset:gpu_positions->offset atIndex:1];
+    [enc setBytes:&args length:sizeof(args) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(heads * 32u, tokens, 1)
+   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    q36_gpu_tensor_free(gpu_positions);
+    return 1;
+}
+
 int q36_gpu_directional_steering_project_tensor(
         q36_gpu_tensor *x, const q36_gpu_tensor *directions,
         uint32_t layer, uint32_t width, uint32_t rows, float scale) {
