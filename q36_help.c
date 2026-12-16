@@ -203,7 +203,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
-    opt(fp, c, "--think-max", "Use xhigh on Inkling, or Qwen Think Max with at least 98304 context tokens.");
+    opt(fp, c, "--think-max", "Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
     opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
     para(fp, c, "Sampling follows the loaded model except in q36-eval. Qwen4 uses temp=1, top-k=20, top-p=0.95, min-p=0.");
     if (full) {
@@ -282,7 +282,8 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "-n, --tokens N", "Hard output limit per assistant generation. Default: 100000.");
     opt(fp, c, "--thinking-budget N", "Begin adaptive </think> rank closing after N thinking tokens. Default: 50000.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select the initial reasoning effort without changing the budget.");
-    opt(fp, c, "Tab", "Cycle the thinking levels supported by the loaded model.");
+    opt(fp, c, "--nothink", "Start with thinking off.");
+    opt(fp, c, "Tab", "Cycle thinking levels at an empty idle prompt. Qwen4 cycles off, low, high, xhigh.");
     para(fp, c, "User and system messages accept persistent <|think_on|> and <|think_off|> controls.");
     fputc('\n', fp);
 }
@@ -318,11 +319,10 @@ static void print_server_api(FILE *fp, const help_colors *c) {
 
 static void print_server_thinking(FILE *fp, const help_colors *c) {
     title(fp, c, "Server Thinking Defaults");
-    para(fp, c, "Qwen3.8 chat requests default to xhigh; Qwen3.6 uses thinking on/off.");
-    para(fp, c, "thinking.budget_tokens starts adaptive thinking closure; Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
-    para(fp, c, "reasoning_effort=max or output_config.effort=max requests Think Max.");
-    para(fp, c, "Think Max requires --ctx >= 98304; smaller contexts use high.");
-    para(fp, c, "thinking={type:disabled}, think=false, or chat_template_kwargs.enable_thinking=false selects non-thinking mode.");
+    para(fp, c, "Qwen4 supports none, low, high (default) and xhigh. Qwen3.8 defaults to xhigh. Qwen3.6 uses thinking on/off.");
+    para(fp, c, "Set reasoning_effort or reasoning.effort. On Qwen4 and Inkling, max selects xhigh. Qwen3.x Think Max requires --ctx >= 98304.");
+    para(fp, c, "thinking.budget_tokens starts adaptive thinking closure. Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
+    para(fp, c, "Disable thinking with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled or chat_template_kwargs.enable_thinking=false.");
     para(fp, c, "Model defaults apply only to omitted sampling knobs; explicit client values win.");
     fputc('\n', fp);
 }

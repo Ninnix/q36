@@ -33,14 +33,29 @@ the next `min(N/2, 8192)` tokens, where `N` is `--thinking-budget`. Smaller
 budgets keep the previous ranking schedule. The rank can rise further if
 thinking continues. This is a soft budget; `--tokens` is the hard output limit.
 
-With Qwen3.8-27B, `--thinking-budget` also selects the starting effort:
-up to 8000 tokens is `low`, up to 16000 is `medium`, up to 24000 is `high`,
-and larger budgets use `xhigh`. The default is `xhigh` with a 50000-token
-closure target. `high` uses Qwen3.8's native `xhigh` instruction. Explicit
-`--think-low`, `--think-medium`, `--think`, or `--think-xhigh` overrides the
-starting mode without changing the budget. At an empty idle agent prompt,
-Tab cycles `low → medium → high → xhigh` for Qwen3.8 and `off ↔ on` for
-Qwen3.6. Tab leaves the closure budget unchanged; the footer shows both.
+Press **Tab** at an empty idle prompt to change the next turn's effort.
+The footer shows the selected level and, while thinking is on, the budget.
+Tab leaves `--thinking-budget` unchanged.
+
+| Model | Tab cycle |
+|---|---|
+| Qwen4-35B-A3B | off → low → high → xhigh → off |
+| Qwen3.8 | low → medium → high → xhigh → low |
+| Inkling 2 Mini | off → minimal → low → medium → high → xhigh → off |
+| Qwen3.6 | off ↔ on |
+
+Qwen4 starts at `high`. Use `--nothink`, `--think-low`, `--think` or
+`--think-xhigh` to choose the initial level. Qwen4 maps `--think-minimal`
+to low, `--think-medium` to high and `--think-max` to xhigh. Qwen4 and
+Inkling put effort near the start of the prompt. After a change the next
+reply can take longer because the model reads the conversation again.
+
+With Qwen3.8-27B, `--thinking-budget` selects `low` through 8000 tokens,
+`medium` through 16000, `high` through 24000 and `xhigh` above 24000.
+The default is `xhigh` with a 50000-token closure target. `high` uses
+Qwen3.8's native `xhigh` instruction. An explicit `--think-low`,
+`--think-medium`, `--think` or `--think-xhigh` overrides the starting mode
+without changing the budget.
 
 Agent user and system messages accept `<|think_on|>` and `<|think_off|>`.
 The marker is removed before rendering and remains in effect for later turns.

@@ -196,6 +196,7 @@ const char *q36_engine_model_name(q36_engine *e);
 const char *q36_engine_external_ngram_path(const q36_engine *e);
 int q36_engine_model_id(q36_engine *e);
 bool q36_engine_is_qwen38(q36_engine *e);
+bool q36_engine_is_qwen4(q36_engine *e);
 const char *q36_qwen4_effort(q36_think_mode mode);
 const char *q36_qwen38_effort_instruction(q36_think_mode mode);
 q36_think_mode q36_qwen38_mode_for_budget(int budget);
@@ -278,7 +279,8 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     q36_vision_span *span,
                                     q36_vision_embedding *embedding,
                                     char *err, size_t errlen);
-void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
+/* Returns the shift of existing turns if the leading effort message changed. */
+int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
 
 char *q36_token_text(q36_engine *e, int token, size_t *len);
 char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len);

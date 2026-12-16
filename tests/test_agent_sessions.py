@@ -189,6 +189,12 @@ class Agent:
 agent = Agent('save')
 try:
     agent.ready()
+    if 'qwen4-35b' in args.model.resolve().name.lower():
+        for level in ('low 50k', 'high 50k', 'xhigh 50k', 'off'):
+            start = len(agent.raw)
+            os.write(agent.master, b'\t')
+            footer = f'think {level} (Tab)'.encode()
+            agent.wait(lambda: footer in agent.raw[start:], f'Tab to {level}', 5)
     agent.turn('Remember the code SESSION_ORCHID_42. Reply with exactly READY.', 'text chat')
     sha = agent.save()
     agent.quiet_cpu('after text save')

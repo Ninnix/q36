@@ -722,7 +722,7 @@ static q36_think_mode think_mode_from_budget(const request *r, q36_think_mode ef
 
 static bool parse_reasoning_effort_name(const char *s, q36_think_mode *out) {
     if (!s || !*s) return false;
-    if (!strcmp(s, "none")) {
+    if (!strcmp(s, "none") || !strcmp(s, "off")) {
         *out = Q36_THINK_NONE;
         return true;
     }
@@ -758,12 +758,36 @@ static bool parse_reasoning_effort_value(const char **p, q36_think_mode *out) {
     return ok;
 }
 
-static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
-                                         int *thinking_budget) {
+typedef struct {
+    bool specified;
+    bool enabled;
+} thinking_switch;
+
+static bool parse_thinking_switch(const char **p, thinking_switch *sw) {
+    if (!json_bool(p, &sw->enabled)) return false;
+    sw->specified = true;
+    return true;
+}
+
+/* Clients can send a switch and an effort in either order. Keep them
+ * separate until we have the model, budget and complete message history. */
+static bool parse_thinking_option(const char **p, const char *name, request *r,
+                                  thinking_switch *sw) {
+    if (!strcmp(name, "reasoning_effort"))
+        return parse_reasoning_effort_value(p, &r->think_mode);
+    if (!strcmp(name, "think") || !strcmp(name, "enable_thinking"))
+        return parse_thinking_switch(p, sw);
+
+    bool thinking = !strcmp(name, "thinking");
+    bool reasoning = !strcmp(name, "reasoning");
+    bool kwargs = !strcmp(name, "chat_template_kwargs");
+    bool output = r->api == API_ANTHROPIC && !strcmp(name, "output_config");
+    if (!thinking && !reasoning && !kwargs && !output) return json_skip_value(p);
+
     json_ws(p);
     if (json_lit(p, "null")) return true;
-    if (**p == 't' || **p == 'f') return json_bool(p, thinking_enabled);
-    if (**p != '{') return json_skip_value(p);
+    if (thinking && (**p == 't' || **p == 'f')) return parse_thinking_switch(p, sw);
+    if (**p != '{') return (thinking || output) && json_skip_value(p);
     (*p)++;
     json_ws(p);
     while (**p && **p != '}') {
@@ -775,28 +799,32 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
             return false;
         }
         (*p)++;
-        if (!strcmp(key, "type")) {
+        bool ok;
+        if ((kwargs && !strcmp(key, "enable_thinking")) ||
+            (reasoning && !strcmp(key, "enabled"))) {
+            ok = parse_thinking_switch(p, sw);
+        } else if (kwargs && !strcmp(key, "preserve_thinking")) {
+            ok = json_bool(p, &r->preserve_thinking);
+        } else if ((kwargs && !strcmp(key, "reasoning_effort")) ||
+                   ((reasoning || output) && !strcmp(key, "effort"))) {
+            ok = parse_reasoning_effort_value(p, &r->think_mode);
+        } else if (thinking && !strcmp(key, "type")) {
             char *type = NULL;
-            if (!json_string(p, &type)) {
-                free(key);
-                return false;
+            ok = json_string(p, &type);
+            if (ok && (!strcmp(type, "enabled") || !strcmp(type, "disabled"))) {
+                sw->specified = true;
+                sw->enabled = !strcmp(type, "enabled");
             }
-            if (!strcmp(type, "enabled")) *thinking_enabled = true;
-            else if (!strcmp(type, "disabled")) *thinking_enabled = false;
             free(type);
-        } else if (!strcmp(key, "budget_tokens")) {
+        } else if (thinking && !strcmp(key, "budget_tokens")) {
             double value;
-            if (!json_number(p, &value) || value < 0 || value > INT_MAX ||
-                value != (int)value) {
-                free(key);
-                return false;
-            }
-            *thinking_budget = (int)value;
-        } else if (!json_skip_value(p)) {
-            free(key);
-            return false;
+            ok = json_number(p, &value) && value >= 0 && value <= INT_MAX && value == (int)value;
+            if (ok) r->thinking_budget = (int)value;
+        } else {
+            ok = json_skip_value(p);
         }
         free(key);
+        if (!ok) return false;
         json_ws(p);
         if (**p == ',') (*p)++;
         json_ws(p);
@@ -804,89 +832,6 @@ static bool parse_thinking_control_value(const char **p, bool *thinking_enabled,
     if (**p != '}') return false;
     (*p)++;
     return true;
-}
-
-static bool parse_chat_template_kwargs(const char **p, bool *thinking_enabled,
-                                       bool *got_thinking, bool *preserve_thinking) {
-    json_ws(p);
-    if (json_lit(p, "null")) return true;
-    if (**p != '{') return false;
-    (*p)++;
-    json_ws(p);
-    while (**p && **p != '}') {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        json_ws(p);
-        if (**p != ':') {
-            free(key);
-            return false;
-        }
-        (*p)++;
-        if (!strcmp(key, "enable_thinking")) {
-            if (!json_bool(p, thinking_enabled)) {
-                free(key);
-                return false;
-            }
-            *got_thinking = true;
-        } else if (!strcmp(key, "preserve_thinking")) {
-            if (!json_bool(p, preserve_thinking)) {
-                free(key);
-                return false;
-            }
-        } else if (!json_skip_value(p)) {
-            free(key);
-            return false;
-        }
-        free(key);
-        json_ws(p);
-        if (**p == ',') (*p)++;
-        json_ws(p);
-    }
-    if (**p != '}') return false;
-    (*p)++;
-    return true;
-}
-
-static bool parse_output_config_effort(const char **p, q36_think_mode *effort) {
-    json_ws(p);
-    if (json_lit(p, "null")) return true;
-    if (**p != '{') return json_skip_value(p);
-    (*p)++;
-    json_ws(p);
-    while (**p && **p != '}') {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        json_ws(p);
-        if (**p != ':') {
-            free(key);
-            return false;
-        }
-        (*p)++;
-        if (!strcmp(key, "effort")) {
-            if (!parse_reasoning_effort_value(p, effort)) {
-                free(key);
-                return false;
-            }
-        } else if (!json_skip_value(p)) {
-            free(key);
-            return false;
-        }
-        free(key);
-        json_ws(p);
-        if (**p == ',') (*p)++;
-        json_ws(p);
-    }
-    if (**p != '}') return false;
-    (*p)++;
-    return true;
-}
-
-static bool model_alias_disables_thinking(const char *model) {
-    return model && !strcmp(model, "qwen3.6-35b-a3b-nothink");
-}
-
-static bool model_alias_enables_thinking(const char *model) {
-    return model && !strcmp(model, "qwen3.6-35b-a3b-think");
 }
 
 static void stop_list_clear(stop_list *stops) {
@@ -1675,7 +1620,7 @@ static bool parse_anthropic_image_source(const char **p,
  * assistant tool_use blocks to tool_calls, and keeps tool_result blocks as
  * escaped text because Q36 sees tool results in its chat template. */
 static bool parse_anthropic_content_mode(const char **p, chat_msg *msg, bool allow_tools);
-static char *chat_content_text(const char *s, bool controls, bool *thinking);
+static char *chat_content_text(const char *s, bool *thinking);
 
 static bool parse_anthropic_content_block(const char **p, chat_msg *msg, bool allow_tools) {
     if (**p != '{') return false;
@@ -1777,7 +1722,7 @@ static bool parse_anthropic_content_block(const char **p, chat_msg *msg, bool al
         buf_puts(&b, msg->content ? msg->content : "");
         size_t start = b.len;
         buf_puts(&b, "<tool_response>\n");
-        char *trimmed = chat_content_text(result.content, false, NULL);
+        char *trimmed = chat_content_text(result.content, NULL);
         append_xml_text_escaped(&b, trimmed);
         free(trimmed);
         for (size_t i = 0; i < result.images.len; i++) {
@@ -2205,18 +2150,18 @@ static bool text_has_trimmed_content(const char *s) {
     return false;
 }
 
-static char *chat_content_text(const char *s, bool controls, bool *thinking) {
+static char *chat_content_text(const char *s, bool *thinking) {
     static const char think_off[] = "<|think_off|>";
     static const char think_on[] = "<|think_on|>";
     const char *remove = NULL;
     size_t remove_len = 0;
 
     s = s ? s : "";
-    if (controls && strstr(s, think_off)) {
+    if (thinking && strstr(s, think_off)) {
         *thinking = false;
         remove = think_off;
         remove_len = sizeof(think_off) - 1;
-    } else if (controls && strstr(s, think_on)) {
+    } else if (thinking && strstr(s, think_on)) {
         *thinking = true;
         remove = think_on;
         remove_len = sizeof(think_on) - 1;
@@ -2327,22 +2272,29 @@ static int last_chat_query(const chat_msgs *msgs) {
     return -1;
 }
 
-static void apply_chat_thinking_controls(const chat_msgs *msgs, bool *thinking) {
+static void resolve_request_thinking(q36_engine *e, request *r, chat_msgs *msgs,
+                                     thinking_switch sw, int ctx_size) {
+    bool enabled = sw.specified ? sw.enabled : strcmp(r->model, "qwen3.6-35b-a3b-nothink") != 0;
+    /* Resolve and remove inline switches before model-specific rendering.
+     * Tool results can quote these strings and have offsets into content. */
     for (int i = 0; i < msgs->len; i++) {
-        const chat_msg *m = &msgs->v[i];
+        chat_msg *m = &msgs->v[i];
         if (!role_is_system(m->role) && strcmp(m->role, "user")) continue;
-        const char *content = m->content ? m->content : "";
-        if (strstr(content, "<|think_off|>")) *thinking = false;
-        else if (strstr(content, "<|think_on|>")) *thinking = true;
+        if (m->result_count || !m->content || !strstr(m->content, "<|think_")) continue;
+        char *plain = chat_content_text(m->content, &enabled);
+        free(m->content);
+        m->content = plain;
     }
+    q36_think_mode effort = think_mode_from_budget(r, r->think_mode);
+    effort = q36_model_think_mode(e, effort);
+    r->think_mode = q36_think_mode_for_context(think_mode_from_enabled(enabled, effort), ctx_size);
 }
 
-static char *leading_system_content(const chat_msgs *msgs, int *count,
-                                    bool *thinking) {
+static char *leading_system_content(const chat_msgs *msgs, int *count) {
     buf out = {0};
     *count = 0;
     while (*count < msgs->len && role_is_system(msgs->v[*count].role)) {
-        char *part = chat_content_text(msgs->v[*count].content, true, thinking);
+        char *part = chat_content_text(msgs->v[*count].content, NULL);
         if (text_has_trimmed_content(part)) {
             if (out.len) buf_puts(&out, "\n\n");
             buf_puts(&out, part);
@@ -2359,7 +2311,7 @@ static char *assistant_message_parts(const chat_msg *m, char **reasoning_out) {
     };
     const char *content = m->content ? m->content : "";
     if (text_has_trimmed_content(m->reasoning)) {
-        *reasoning_out = chat_content_text(m->reasoning, false, NULL);
+        *reasoning_out = chat_content_text(m->reasoning, NULL);
         const char *end = NULL;
         size_t end_len = 0;
         if (!strncmp(content, "<think>", 7)) {
@@ -2376,7 +2328,7 @@ static char *assistant_message_parts(const chat_msg *m, char **reasoning_out) {
             end_len = 11;
         }
         if (end) content = end + end_len;
-        return chat_content_text(content, false, NULL);
+        return chat_content_text(content, NULL);
     }
 
     const char *end = NULL;
@@ -2403,17 +2355,17 @@ static char *assistant_message_parts(const chat_msg *m, char **reasoning_out) {
     }
     if (!end) {
         *reasoning_out = xstrdup("");
-        return chat_content_text(content, false, NULL);
+        return chat_content_text(content, NULL);
     }
 
     const char *start = content;
     const char *open = strstr(content, strstr(tag, "thinking") ? "<thinking>" : "<think>");
     if (open && open < end) start = open + (strstr(tag, "thinking") ? 10 : 7);
     *reasoning_out = xstrndup(start, (size_t)(end - start));
-    char *trimmed_reasoning = chat_content_text(*reasoning_out, false, NULL);
+    char *trimmed_reasoning = chat_content_text(*reasoning_out, NULL);
     free(*reasoning_out);
     *reasoning_out = trimmed_reasoning;
-    return chat_content_text(end + strlen(tag), false, NULL);
+    return chat_content_text(end + strlen(tag), NULL);
 }
 
 static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
@@ -2428,7 +2380,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
     buf out = {0};
     if (think_mode == Q36_THINK_MAX) buf_puts(&out, q36_think_max_prefix());
     int system_head = 0;
-    char *first_content = leading_system_content(msgs, &system_head, &thinking);
+    char *first_content = leading_system_content(msgs, &system_head);
     bool has_tools = tool_schemas && tool_schemas[0];
     bool has_content = text_has_trimmed_content(first_content);
     if (has_tools || has_content || reasoning_instruction) {
@@ -2450,13 +2402,13 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
         const chat_msg *m = &msgs->v[i];
         if (role_is_system(m->role)) {
             if (i < system_head) continue;
-            char *content = chat_content_text(m->content, true, &thinking);
+            char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>system\n");
             buf_puts(&out, content);
             buf_puts(&out, "<|im_end|>\n");
             free(content);
         } else if (!strcmp(m->role, "user")) {
-            char *content = chat_content_text(m->content, true, &thinking);
+            char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>user\n");
             buf_puts(&out, content);
             if (m->result_count && !m->other_content) {
@@ -2474,7 +2426,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
             bool last = i + 1 == msgs->len ||
                         (strcmp(msgs->v[i + 1].role, "tool") &&
                          strcmp(msgs->v[i + 1].role, "function"));
-            char *content = chat_content_text(m->content, false, NULL);
+            char *content = chat_content_text(m->content, NULL);
             failures = tool_response_is_error(content) ? failures + 1 : 0;
             if (first) buf_puts(&out, "<|im_start|>user");
             buf_puts(&out, "\n<tool_response>\n");
@@ -2504,7 +2456,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
             free(reasoning);
             free(content);
         } else {
-            char *content = chat_content_text(m->content, false, NULL);
+            char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>user\n[");
             buf_puts(&out, m->role);
             buf_puts(&out, "]: ");
@@ -2776,7 +2728,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
 
 static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools) {
-    if (e && !strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) return render_qwen4_chat(e,r,msgs,tools,NULL);
+    if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,NULL);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
                                              r->qwen38,r->preserve_thinking);
@@ -2884,7 +2836,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
-    if (!strcmp(q36_engine_model_name(e),"qwen4-35b-a3b")) {
+    if (q36_engine_is_qwen4(e)) {
         qwen4_chat_images images = {inputs, embeddings, count, err, errlen};
         r->prompt_text = render_qwen4_chat(e,r,msgs,tools,&images);
         ok = r->prompt_text != NULL && r->image_count == count;
@@ -2942,9 +2894,7 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
-    bool got_thinking = false;
-    bool thinking_enabled = true;
-    q36_think_mode reasoning_effort = Q36_THINK_HIGH;
+    thinking_switch thinking = {0};
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
 
@@ -3065,36 +3015,12 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking,
-                                            &r->preserve_thinking)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
-                                              &r->thinking_budget)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
-        } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "think")) {
-            if (!json_bool(&p, &thinking_enabled)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
         } else if (!strcmp(key, "stop")) {
             if (!parse_stop(&p, &r->stops)) {
                 free(key);
                 goto bad;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3118,12 +3044,7 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    apply_chat_thinking_controls(&msgs, &thinking_enabled);
-    r->think_mode = q36_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled,
-            q36_model_think_mode(e, think_mode_from_budget(r, reasoning_effort))), ctx_size);
+    resolve_request_thinking(e, r, &msgs, thinking, ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
@@ -3313,34 +3234,6 @@ static bool parse_responses_input(const char **p, chat_msgs *msgs) {
     return true;
 }
 
-static bool parse_responses_reasoning(const char **p, q36_think_mode *effort) {
-    json_ws(p);
-    if (json_lit(p, "null")) return true;
-    if (**p != '{') return false;
-    (*p)++;
-    json_ws(p);
-    while (**p && **p != '}') {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        json_ws(p);
-        if (**p != ':') {
-            free(key);
-            return false;
-        }
-        (*p)++;
-        bool ok = !strcmp(key, "effort") ?
-            parse_reasoning_effort_value(p, effort) : json_skip_value(p);
-        free(key);
-        if (!ok) return false;
-        json_ws(p);
-        if (**p == ',') (*p)++;
-        json_ws(p);
-    }
-    if (**p != '}') return false;
-    (*p)++;
-    return true;
-}
-
 static bool parse_responses_request(q36_engine *e, server *s, const char *body,
                                     int def_tokens, int ctx_size, request *r,
                                     char *err, size_t errlen) {
@@ -3350,9 +3243,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
     const char *p = body;
     bool got_input = false;
     bool tool_choice_none = false;
-    bool got_thinking = false;
-    bool thinking_enabled = true;
-    q36_think_mode reasoning_effort = Q36_THINK_HIGH;
+    thinking_switch thinking = {0};
     chat_msgs msgs = {0};
     char *instructions = NULL;
     char *tool_schemas = NULL;
@@ -3453,29 +3344,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking,
-                                            &r->preserve_thinking)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "reasoning")) {
-            if (!parse_responses_reasoning(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "think")) {
-            if (!json_bool(&p, &thinking_enabled)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
-        } else if (!json_skip_value(&p)) {
+        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3505,12 +3374,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    apply_chat_thinking_controls(&msgs, &thinking_enabled);
-    r->think_mode = q36_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled,
-            q36_model_think_mode(e, think_mode_from_budget(r, reasoning_effort))), ctx_size);
+    resolve_request_thinking(e, r, &msgs, thinking, ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tools = r->has_tools ? tool_schemas : NULL;
@@ -3545,9 +3409,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
-    bool got_thinking = false;
-    bool thinking_enabled = true;
-    q36_think_mode reasoning_effort = Q36_THINK_HIGH;
+    thinking_switch thinking = {0};
     chat_msgs msgs = {0};
     char *system = NULL;
     char *tool_schemas = NULL;
@@ -3694,36 +3556,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "think")) {
-            if (!json_bool(&p, &thinking_enabled)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
-        } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
-                                              &r->thinking_budget)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
-        } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking,
-                                            &r->preserve_thinking)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "output_config")) {
-            if (!parse_output_config_effort(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!json_skip_value(&p)) {
+        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3762,12 +3595,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
-    apply_chat_thinking_controls(&msgs, &thinking_enabled);
-    r->think_mode = q36_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled,
-            q36_model_think_mode(e, think_mode_from_budget(r, reasoning_effort))), ctx_size);
+    resolve_request_thinking(e, r, &msgs, thinking, ctx_size);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
@@ -3830,9 +3658,7 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
     request_set_model_profile(r, e);
     const char *p = body;
     char *prompt = NULL;
-    bool got_thinking = false;
-    bool thinking_enabled = true;
-    q36_think_mode reasoning_effort = Q36_THINK_HIGH;
+    thinking_switch thinking = {0};
 
     json_ws(&p);
     if (*p != '{') goto bad;
@@ -3931,36 +3757,12 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "chat_template_kwargs")) {
-            if (!parse_chat_template_kwargs(&p, &thinking_enabled, &got_thinking,
-                                            &r->preserve_thinking)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "thinking")) {
-            if (!parse_thinking_control_value(&p, &thinking_enabled,
-                                              &r->thinking_budget)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
-        } else if (!strcmp(key, "reasoning_effort")) {
-            if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
-                free(key);
-                goto bad;
-            }
-        } else if (!strcmp(key, "think")) {
-            if (!json_bool(&p, &thinking_enabled)) {
-                free(key);
-                goto bad;
-            }
-            got_thinking = true;
         } else if (!strcmp(key, "stop")) {
             if (!parse_stop(&p, &r->stops)) {
                 free(key);
                 goto bad;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3980,8 +3782,6 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
         request_free(r);
         return false;
     }
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
 
     chat_msgs msgs = {0};
     chat_msg system = {
@@ -3992,10 +3792,7 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
     prompt = NULL;
     chat_msgs_push(&msgs, system);
     chat_msgs_push(&msgs, user);
-    apply_chat_thinking_controls(&msgs, &thinking_enabled);
-    r->think_mode = q36_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled,
-            q36_model_think_mode(e, think_mode_from_budget(r, reasoning_effort))), ctx_size);
+    resolve_request_thinking(e, r, &msgs, thinking, ctx_size);
     r->prompt_text = render_request_chat(e,r,&msgs,NULL);
     if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
     chat_msgs_free(&msgs);
@@ -9473,7 +9270,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 /* Qwen4 chat replays <|im_end|> on the next turn. Keep it in
                  * the checkpoint without emitting it or charging a token. */
                 if (j->req.kind == REQ_CHAT &&
-                    !strcmp(q36_engine_model_name(s->engine), "qwen4-35b-a3b")) kept++;
+                    q36_engine_is_qwen4(s->engine)) kept++;
                 finish = "stop";
                 stop_decode = true;
                 break;
@@ -10129,7 +9926,8 @@ static void append_model_json_profile(buf *b, int ctx, int default_tokens,
             "\"stop\","
             "\"seed\","
             "\"stream\","
-            "\"chat_template_kwargs\","
+            "\"think\",\"thinking\",\"enable_thinking\","
+            "\"chat_template_kwargs\",\"reasoning\","
             "\"reasoning_effort\"]}",
         ctx,
         ctx,
@@ -10147,7 +9945,7 @@ static void append_model_json(buf *b, const server *s) {
     const char *id = q36_engine_model_name(s->engine);
     append_model_json_profile(b, q36_session_ctx(s->session), s->default_tokens, id,
                               !strcmp(id,"inkling-2-mini") ? "Inkling 2 Mini" :
-                              !strcmp(id,"qwen4-35b-a3b") ? "Qwen4 35B A3B" :
+                              q36_engine_is_qwen4(s->engine) ? "Qwen4 35B A3B" :
                               q36_engine_is_qwen38(s->engine) ?
                               "Qwen 3.8 27B" : "Qwen 3.6 35B A3B");
 }
@@ -10496,12 +10294,13 @@ static void usage(FILE *fp) {
         "\n"
         "Thinking and sampling:\n"
         "  ignore_eos=true requires explicit temperature=0; stop strings and context limits still apply.\n"
-        "  Chat requests default to thinking mode (xhigh on Qwen3.8).\n"
+        "  Set reasoning_effort or reasoning.effort. Qwen4 supports none, low, high (default) and xhigh.\n"
+        "  Qwen3.8 defaults to xhigh. Inkling also supports minimal and medium.\n"
         "  Numeric reasoning_effort strings: 0 off; 1..33 low; 34..66 medium; 67..100 xhigh.\n"
         "  thinking.budget_tokens starts adaptive thinking closure and selects dense effort at 8k/16k/24k.\n"
-        "  Only reasoning_effort=max or output_config.effort=max requests Think Max.\n"
-        "  Think Max requires --ctx >= 98304; smaller contexts use high.\n"
-        "  thinking={type:disabled}, think=false, chat_template_kwargs.enable_thinking=false, or a -nothink model alias selects non-thinking mode.\n"
+        "  On Qwen4 and Inkling, max selects xhigh. Qwen3.x Think Max requires --ctx >= 98304.\n"
+        "  Disable with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled\n"
+        "  or chat_template_kwargs.enable_thinking=false.\n"
         "  Qwen models preserve prior thinking by default; chat_template_kwargs.preserve_thinking=false strips it.\n"
         "  Qwen defaults are temperature=1, top_k=0, top_p=1, min_p=0.05.\n"
         "  Model defaults apply only to omitted sampling knobs; explicit client values win.\n"
@@ -11836,41 +11635,52 @@ static void test_reasoning_effort_mapping(void) {
 }
 
 static void test_api_thinking_controls_parse(void) {
-    bool enabled = true;
-    int budget = 0;
-    const char *thinking = "{\"type\":\"disabled\",\"budget_tokens\":1024}";
-    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &budget));
-    TEST_ASSERT(!enabled);
-    TEST_ASSERT(budget == 1024);
-    thinking = "true";
-    TEST_ASSERT(parse_thinking_control_value(&thinking, &enabled, &budget));
-    TEST_ASSERT(enabled);
-    thinking = "{\"budget_tokens\":8000.5}";
-    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &budget));
-    thinking = "{\"budget_tokens\":-1}";
-    TEST_ASSERT(!parse_thinking_control_value(&thinking, &enabled, &budget));
+    static const struct {
+        const char *key, *value;
+        q36_think_mode expected;
+    } cases[] = {
+        {"enable_thinking", "false", Q36_THINK_NONE},
+        {"think", "false", Q36_THINK_NONE},
+        {"thinking", "true", Q36_THINK_HIGH},
+        {"thinking", "{\"type\":\"disabled\"}", Q36_THINK_NONE},
+        {"reasoning_effort", "\"off\"", Q36_THINK_NONE},
+        {"reasoning_effort", "\"none\"", Q36_THINK_NONE},
+        {"reasoning_effort", "\"low\"", Q36_THINK_LOW},
+        {"reasoning_effort", "\"xhigh\"", Q36_THINK_XHIGH},
+        {"reasoning_effort", "\"50\"", Q36_THINK_MEDIUM},
+        {"reasoning_effort", "\"0\"", Q36_THINK_NONE},
+        {"reasoning", "{\"effort\":\"none\"}", Q36_THINK_NONE},
+        {"reasoning", "{\"effort\":\"100\"}", Q36_THINK_XHIGH},
+        {"reasoning", "{\"enabled\":false,\"effort\":\"high\"}", Q36_THINK_NONE},
+        {"chat_template_kwargs", "{\"reasoning_effort\":\"low\"}", Q36_THINK_LOW},
+        {"output_config", "{\"effort\":\"max\",\"other\":true}", Q36_THINK_MAX},
+    };
+    chat_msgs msgs = {0};
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        if (!strcmp(cases[i].key,"output_config")) r.api = API_ANTHROPIC;
+        thinking_switch sw = {0};
+        const char *p = cases[i].value;
+        TEST_ASSERT(parse_thinking_option(&p, cases[i].key, &r, &sw) && !*p);
+        resolve_request_thinking(NULL, &r, &msgs, sw, 100000);
+        TEST_ASSERT(r.think_mode == cases[i].expected);
+        request_free(&r);
+    }
 
-    q36_think_mode mode = Q36_THINK_HIGH;
-    const char *anth_effort = "{\"effort\":\"max\",\"other\":true}";
-    TEST_ASSERT(parse_output_config_effort(&anth_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_MAX);
-
-    const char *openai_effort = "\"xhigh\"";
-    mode = Q36_THINK_HIGH;
-    TEST_ASSERT(parse_reasoning_effort_value(&openai_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_XHIGH);
-    openai_effort = "\"50\"";
-    TEST_ASSERT(parse_reasoning_effort_value(&openai_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_MEDIUM);
-    openai_effort = "\"0\"";
-    TEST_ASSERT(parse_reasoning_effort_value(&openai_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_NONE);
-    const char *responses_effort = "{\"effort\":\"none\"}";
-    TEST_ASSERT(parse_responses_reasoning(&responses_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_NONE);
-    responses_effort = "{\"effort\":\"100\"}";
-    TEST_ASSERT(parse_responses_reasoning(&responses_effort, &mode));
-    TEST_ASSERT(mode == Q36_THINK_XHIGH);
+    request opt = {0};
+    thinking_switch sw = {0};
+    const char *p = "{\"type\":\"disabled\",\"budget_tokens\":1024}";
+    TEST_ASSERT(parse_thinking_option(&p, "thinking", &opt, &sw));
+    TEST_ASSERT(sw.specified && !sw.enabled && opt.thinking_budget == 1024);
+    p = "{\"budget_tokens\":8000.5}";
+    TEST_ASSERT(!parse_thinking_option(&p, "thinking", &opt, &sw));
+    p = "{\"budget_tokens\":-1}";
+    TEST_ASSERT(!parse_thinking_option(&p, "thinking", &opt, &sw));
+    p = "\"false\"";
+    TEST_ASSERT(!parse_thinking_option(&p, "enable_thinking", &opt, &sw));
+    p = "{\"effort\":\"bad\"}";
+    TEST_ASSERT(!parse_thinking_option(&p, "reasoning", &opt, &sw));
 
     request r = {.qwen38 = true, .thinking_budget = 8000};
     TEST_ASSERT(think_mode_from_budget(&r, Q36_THINK_HIGH) == Q36_THINK_LOW);
@@ -13816,11 +13626,13 @@ static void test_fixed_template_inline_controls(void) {
     chat_msgs_push(&msgs, system);
     chat_msgs_push(&msgs, user);
 
-    bool thinking = true;
-    apply_chat_thinking_controls(&msgs, &thinking);
-    TEST_ASSERT(!thinking);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    resolve_request_thinking(NULL, &r, &msgs, (thinking_switch){0}, 4096);
+    TEST_ASSERT(r.think_mode == Q36_THINK_NONE);
+    TEST_ASSERT(!strcmp(msgs.v[0].content, "sys"));
     char *prompt = render_chat_prompt_text_model(
-        &msgs, NULL, NULL, Q36_THINK_HIGH, false, true);
+        &msgs, NULL, NULL, r.think_mode, false, true);
     TEST_ASSERT(strstr(prompt, "think_off") == NULL);
     TEST_ASSERT(strstr(prompt, "system\nsys<|im_end|>") != NULL);
     TEST_ASSERT(strstr(prompt, "<|im_start|>assistant\n<think>\n\n</think>\n\n") != NULL);
@@ -13838,13 +13650,16 @@ static void test_fixed_template_inline_controls(void) {
     };
     chat_msgs_push(&msgs, system);
     chat_msgs_push(&msgs, user);
+    r.think_mode = Q36_THINK_HIGH;
+    resolve_request_thinking(NULL, &r, &msgs, (thinking_switch){0}, 4096);
     prompt = render_chat_prompt_text_model(
-        &msgs, NULL, NULL, Q36_THINK_HIGH, false, true);
+        &msgs, NULL, NULL, r.think_mode, false, true);
     TEST_ASSERT(!strncmp(prompt, "<|im_start|>user\nhello",
                          strlen("<|im_start|>user\nhello")));
     TEST_ASSERT(strstr(prompt, "<|im_start|>system") == NULL);
     free(prompt);
     chat_msgs_free(&msgs);
+    request_free(&r);
 }
 
 static void test_fixed_template_chronological_system_messages(void) {
@@ -14035,13 +13850,11 @@ static void test_reasoning_message_aliases(void) {
 
 static void test_chat_template_kwargs_parse(void) {
     const char *p = "{\"enable_thinking\":false,\"preserve_thinking\":true,\"future\":1}";
-    bool thinking = true;
-    bool got_thinking = false;
-    bool preserve = false;
-    TEST_ASSERT(parse_chat_template_kwargs(&p, &thinking, &got_thinking, &preserve));
-    TEST_ASSERT(!thinking);
-    TEST_ASSERT(got_thinking);
-    TEST_ASSERT(preserve);
+    request r = {0};
+    thinking_switch sw = {0};
+    TEST_ASSERT(parse_thinking_option(&p, "chat_template_kwargs", &r, &sw));
+    TEST_ASSERT(sw.specified && !sw.enabled);
+    TEST_ASSERT(r.preserve_thinking);
 }
 
 static void test_responses_input_parses_qwen_tool_continuation(void) {

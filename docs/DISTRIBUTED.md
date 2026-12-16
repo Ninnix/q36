@@ -155,6 +155,21 @@ model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 For a single board, keep the model and engram locally and use `--cpu` or
 `--vulkan --ssd-streaming`.
 
+### Thinking in the agent and server
+
+Keep the worker command above. On the coordinator, replace `./q36` with
+`./q36-agent` or `./q36-server` and keep the same model, layer and KV options.
+The coordinator selects the effort and renders the prompt. Changing effort
+rewrites Qwen4's first system message, so both boards process the prompt again.
+
+- In [q36-agent](AGENT.md#generation-and-thinking), press **Tab** at an empty
+  idle prompt to cycle `high → xhigh → off → low → high`.
+- With [q36-server](SERVER.md#thinking-modes), point [Pi, OpenCode or Hermes](CLIENTS.md)
+  at the coordinator's HTTP port and select effort in the client. The
+  [Hermes example](CLIENTS.md#hermes-agent) uses `--ctx 65536` on both boards.
+
+### Measurements
+
 The Q8_0 and IQ4_NL engrams were exercised with the `bc250-orange` worker
 over an SSH tunnel, using the split above and a 4,352-token allocation.
 Each format ran one warmed sweep with 96 greedy decode tokens per frontier.

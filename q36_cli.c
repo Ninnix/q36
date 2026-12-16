@@ -170,7 +170,7 @@ static void usage(FILE *fp) {
         "  --think-minimal | --think-low | --think-medium | --think | --think-xhigh\n"
         "      Select reasoning effort. The default is high.\n"
         "  --think-max\n"
-        "      On Inkling use xhigh. Qwen Think Max requires at least 98304 context tokens.\n"
+        "      Use xhigh on Qwen4 and Inkling. Qwen3.x Think Max requires at least 98304 context tokens.\n"
         "  --nothink\n"
         "      Request direct replies and hide native Inkling reasoning.\n"
         "\n"
@@ -584,7 +584,7 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
         q36_tokenize_rendered_chat(engine, gen->prompt, out);
     } else if (gen->prefix.count) {
         q36_think_mode mode = cli_prompt_think_mode(gen);
-        q36_chat_begin(engine, out);
+        q36_chat_begin_mode(engine, out, mode);
         if (mode == Q36_THINK_MAX) q36_chat_append_max_effort_prefix(engine, out);
         if (gen->system && gen->system[0])
             q36_chat_append_message(engine, out, "system", gen->system);
@@ -999,7 +999,7 @@ static void print_repl_help(void) {
     puts("  /help          Show this help.");
     puts("  /think         Use normal thinking mode.");
     puts("  /think-minimal, /think-low, /think-medium, /think-xhigh   Select reasoning effort.");
-    puts("  /think-max     Use xhigh on Inkling, or Qwen Think Max at 98304 context tokens.");
+    puts("  /think-max     Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max at 98304 context tokens.");
     puts("  /nothink       Disable thinking mode.");
     puts("  /clear         Clear the current chat history.");
     puts("  /ctx N         Set context size for following prompts.");
@@ -1133,7 +1133,7 @@ static int repl_chat_init(q36_engine *engine, repl_chat *chat, const cli_config 
         Q36_THINK_HIGH : cfg->gen.think_mode;
     chat->thinking_enabled = q36_think_mode_enabled(cfg->gen.think_mode);
     q36_chat_apply_thinking_control(cfg->gen.system, &chat->thinking_enabled);
-    q36_chat_begin(engine, &chat->transcript);
+    q36_chat_begin_mode(engine, &chat->transcript, repl_chat_think_mode(chat));
     repl_chat_apply_max_prefix(engine, chat,
                                repl_chat_think_mode(chat) == Q36_THINK_MAX);
     if (cfg->gen.system && cfg->gen.system[0]) {
@@ -1162,7 +1162,7 @@ static void repl_chat_reset(q36_engine *engine, repl_chat *chat, const cli_confi
         Q36_THINK_HIGH : cfg->gen.think_mode;
     chat->thinking_enabled = q36_think_mode_enabled(cfg->gen.think_mode);
     q36_chat_apply_thinking_control(cfg->gen.system, &chat->thinking_enabled);
-    q36_chat_begin(engine, &chat->transcript);
+    q36_chat_begin_mode(engine, &chat->transcript, repl_chat_think_mode(chat));
     repl_chat_apply_max_prefix(engine, chat,
                                repl_chat_think_mode(chat) == Q36_THINK_MAX);
     if (cfg->gen.system && cfg->gen.system[0]) {
@@ -1206,9 +1206,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     q36_chat_apply_thinking_control(user_text, &chat->thinking_enabled);
     q36_think_mode think_mode = repl_chat_think_mode(chat);
     repl_chat_apply_max_prefix(engine, chat, think_mode == Q36_THINK_MAX);
-    if (q36_engine_is_inkling(engine))
-        q36_chat_append_assistant_prefix(engine,&chat->transcript,think_mode);
-    const int rollback_len = chat->transcript.len;
+    int rollback_len = chat->transcript.len;
     const size_t rollback_images = chat->image_count;
     char err[160] = {0};
     if (image) {
@@ -1225,7 +1223,10 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     } else {
         q36_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
-    q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    int shift = q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    rollback_len += shift;
+    for (size_t i = 0; i < chat->image_count; i++)
+        chat->images[i].token_start += shift;
 
     const int old_pos = q36_session_pos(chat->session);
     const int common = q36_session_common_prefix(chat->session, &chat->transcript);

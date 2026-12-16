@@ -229,7 +229,7 @@ Use `/hints on` for occasional short explanations of the programming choices
 behind the work, and `/hints off` to stop them. See the [agent guide](docs/AGENT.md)
 for thinking budgets, context, prefix files, terminal input, and compaction.
 
-For Pi, OpenCode, or Claude Code, use `q36-server` and follow
+For Pi, OpenCode, Hermes Agent, or Claude Code, use `q36-server` and follow
 [client setup](docs/CLIENTS.md).
 
 ### Models, images, and speculation
@@ -252,6 +252,8 @@ Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
 answers, and `--think` or `/think` to enable it again. Qwen4 defaults to
 temperature 1, top-k 20, top-p 0.95, and min-p 0. Use `--temp 0` for
 greedy output. Qwen4, Qwen3.8 and Inkling 2 Mini support reasoning effort levels.
+At an empty, idle `q36-agent` prompt, press Tab to cycle levels. Qwen4 starts
+at `high` and cycles through `xhigh`, `off`, `low`, then back to `high`.
 See the [agent guide](docs/AGENT.md#generation-and-thinking) and
 [server controls](docs/SERVER.md#thinking-modes).
 
@@ -330,7 +332,7 @@ tables, dense-model charts, Metal results, measurement conditions, and commands.
 - [SSD streaming](docs/SSD_STREAMING.md): run the MoE model with a bounded expert cache.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): MTP verification and sampling.
 - [Serving](docs/SERVER.md): APIs, images, and multiple sessions.
-- [Coding agent clients](docs/CLIENTS.md): Pi, OpenCode, and Claude Code.
+- [Coding agent clients](docs/CLIENTS.md) covers Pi, OpenCode, Hermes Agent, and Claude Code.
 - [UI setup](docs/UI.md): separate interfaces connected through the server.
 - [KV caches](docs/KV_CACHE.md): precision, disk checkpoints, and file formats.
 - [Steering](docs/STEERING.md): activation edits and vector extraction.

@@ -7031,6 +7031,47 @@ static void test_tool_call_quality(void) {
     test_close_engine();
 }
 
+static void test_qwen4_thinking(q36_engine *engine) {
+    static const struct {
+        const char *option;
+        q36_think_mode mode;
+    } cases[] = {
+        {"\"enable_thinking\":false", Q36_THINK_NONE},
+        {"\"enable_thinking\":true,\"reasoning_effort\":\"low\"", Q36_THINK_LOW},
+        {"\"reasoning_effort\":\"none\"", Q36_THINK_NONE},
+        {"\"reasoning_effort\":\"minimal\"", Q36_THINK_LOW},
+        {"\"reasoning_effort\":\"medium\"", Q36_THINK_HIGH},
+        {"\"reasoning_effort\":\"max\"", Q36_THINK_XHIGH},
+        {"\"reasoning\":{\"effort\":\"low\"}", Q36_THINK_LOW},
+        {"\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}", Q36_THINK_XHIGH},
+        {"\"reasoning_effort\":\"xhigh\",\"enable_thinking\":false", Q36_THINK_NONE},
+        {"\"enable_thinking\":false,\"reasoning_effort\":\"xhigh\"", Q36_THINK_NONE},
+    };
+    q36_tokens chat = {0};
+    q36_chat_begin(engine, &chat);
+    q36_chat_append_message(engine, &chat, "user", "Hello");
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        char json[256], err[160];
+        snprintf(json, sizeof(json), "{%s,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}",
+                 cases[i].option);
+        request r;
+        bool ok = parse_chat_request(engine, NULL, json, 64, 4096, &r, err, sizeof(err));
+        TEST_ASSERT(ok);
+        if (!ok) continue;
+        TEST_ASSERT(r.think_mode == cases[i].mode);
+        TEST_ASSERT(thinking_state_from_prompt(&r).inside == (r.think_mode != Q36_THINK_NONE));
+
+        /* Repeated Tab changes must match a fresh server prompt, including
+         * the extra token in xhigh and its removal on the next change. */
+        int start = chat.len;
+        start += q36_chat_append_assistant_prefix(engine, &chat, cases[i].mode);
+        TEST_ASSERT(chat.len == r.prompt.len && !memcmp(chat.v, r.prompt.v, chat.len * sizeof(int)));
+        chat.len = start;
+        request_free(&r);
+    }
+    q36_tokens_free(&chat);
+}
+
 static void test_thinking_generation(void) {
     if (!test_model_available(test_model_path())) {
         test_skip("thinking-generation", "model file not found");
@@ -7059,7 +7100,13 @@ static void test_thinking_generation(void) {
     char *high_text = render_tokens_text(engine, &prompt_high, &high_len);
     const char *none_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     const char *high_suffix = "<|im_start|>assistant\n<think>\n";
-    /* Qwen puts newline tokens after the marker; validate the complete suffix. */
+    if (q36_engine_is_qwen4(engine)) {
+        test_qwen4_thinking(engine);
+        none_suffix = "<|im_start|>assistant\n<think></think>";
+        high_suffix = "<|im_start|>assistant\n<think>";
+        TEST_ASSERT(strstr(none_text, "Reasoning effort is set to off.") != NULL);
+        TEST_ASSERT(strstr(high_text, "Reasoning effort is set to high.") != NULL);
+    }
     TEST_ASSERT(none_text && none_len >= strlen(none_suffix) &&
                 !strcmp(none_text + none_len - strlen(none_suffix), none_suffix));
     TEST_ASSERT(high_text && high_len >= strlen(high_suffix) &&

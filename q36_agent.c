@@ -107,6 +107,13 @@ typedef enum {
     AGENT_WORKER_STOPPED,
 } agent_worker_state;
 
+typedef enum {
+    AGENT_THINK_TOGGLE,
+    AGENT_THINK_QWEN38,
+    AGENT_THINK_QWEN4,
+    AGENT_THINK_INKLING,
+} agent_think_profile;
+
 typedef struct {
     agent_worker_state state;
     int prefill_done;
@@ -121,7 +128,7 @@ typedef struct {
     int power_percent;
     q36_think_mode think_mode;
     int thinking_budget;
-    bool effort_levels;
+    agent_think_profile think_profile;
     char error[256];
 } agent_status;
 
@@ -944,21 +951,17 @@ static void agent_resolve_thinking_config(agent_config *cfg, bool qwen38) {
         cfg->gen.think_mode = q36_qwen38_mode_for_budget(cfg->gen.thinking_budget);
 }
 
-static q36_think_mode agent_next_think_mode(q36_think_mode mode, bool levels, bool inkling) {
-    if (!levels) return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
+static q36_think_mode agent_next_think_mode(q36_think_mode mode, agent_think_profile profile) {
+    if (profile == AGENT_THINK_TOGGLE)
+        return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
     switch (mode) {
-    case Q36_THINK_NONE: return inkling ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
-    case Q36_THINK_XHIGH: return inkling ? Q36_THINK_NONE : Q36_THINK_LOW;
-    case Q36_THINK_LOW: return Q36_THINK_MEDIUM;
+    case Q36_THINK_NONE: return profile == AGENT_THINK_INKLING ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
+    case Q36_THINK_XHIGH: return profile == AGENT_THINK_QWEN38 ? Q36_THINK_LOW : Q36_THINK_NONE;
+    case Q36_THINK_LOW: return profile == AGENT_THINK_QWEN4 ? Q36_THINK_HIGH : Q36_THINK_MEDIUM;
     case Q36_THINK_MEDIUM: return Q36_THINK_HIGH;
     case Q36_THINK_HIGH: return Q36_THINK_XHIGH;
     default: return Q36_THINK_LOW;
     }
-}
-
-static void agent_cycle_think_mode(agent_config *cfg, bool levels, bool inkling) {
-    cfg->gen.think_mode = agent_next_think_mode(cfg->gen.think_mode, levels, inkling);
-    cfg->gen.think_mode_set = true;
 }
 
 static q36_think_mode effective_think_mode(const agent_config *cfg) {
@@ -969,6 +972,18 @@ static q36_think_mode enabled_think_mode(const agent_config *cfg) {
     q36_think_mode mode = cfg->gen.think_mode;
     if (mode == Q36_THINK_NONE) mode = Q36_THINK_HIGH;
     return q36_think_mode_for_context(mode, cfg->gen.ctx_size);
+}
+
+static q36_think_mode agent_worker_think_mode(const agent_worker *w) {
+    return w->thinking_enabled ? enabled_think_mode(w->cfg) : Q36_THINK_NONE;
+}
+
+static void agent_cycle_think_mode(agent_worker *w) {
+    q36_think_mode mode = agent_next_think_mode(agent_worker_think_mode(w), w->status.think_profile);
+    w->cfg->gen.think_mode = mode;
+    w->cfg->gen.think_mode_set = true;
+    w->thinking_enabled = mode != Q36_THINK_NONE;
+    w->status.think_mode = mode;
 }
 
 static char *agent_chat_control_text(const char *text, bool *thinking) {
@@ -4186,6 +4201,7 @@ static void worker_progress_cb(void *ud, const char *event, int current, int tot
 static void worker_begin_prefill(agent_worker *w, agent_worker_state state,
                                 int cached, int total) {
     pthread_mutex_lock(&w->mu);
+    if (w->initialized) w->status.think_mode = agent_worker_think_mode(w);
     if (state == AGENT_WORKER_PREFILL && w->status.state != state)
         w->status.prefill_label = agent_next_prefill_label();
     w->status.state = state;
@@ -4754,17 +4770,14 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     return ok;
 }
 
-static bool agent_worker_build_system_tokens(agent_worker *w, q36_tokens *out) {
-    bool thinking = agent_initial_thinking_enabled(w->cfg);
+static void agent_worker_build_system_tokens(agent_worker *w, q36_tokens *out, bool thinking) {
     q36_think_mode mode = thinking ? enabled_think_mode(w->cfg) : Q36_THINK_NONE;
     q36_chat_begin_mode(w->engine, out, mode);
-    if (w->cfg->gen.think_mode == Q36_THINK_MAX &&
-        effective_think_mode(w->cfg) == Q36_THINK_MAX)
+    if (mode == Q36_THINK_MAX)
         q36_chat_append_max_effort_prefix(w->engine, out);
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system, &thinking,
                                w->cfg->edit_upto);
     q36_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
-    return thinking;
 }
 
 static void agent_publish_system_status(agent_worker *w, const char *msg) {
@@ -5019,7 +5032,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         w->sysprompt_path = q36_kvstore_path_join(w->cache_dir, name);
     }
     q36_tokens sys = {0};
-    bool thinking = agent_worker_build_system_tokens(w, &sys);
+    bool thinking = agent_initial_thinking_enabled(w->cfg);
+    agent_worker_build_system_tokens(w, &sys, thinking);
 
     size_t text_len = 0;
     char *text = q36_kvstore_render_tokens_text(w->engine, &sys, &text_len);
@@ -7523,37 +7537,36 @@ static void test_agent_thinking_budget_modes(void) {
     AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_MEDIUM);
     AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 50000);
 
-    q36_think_mode mode = Q36_THINK_NONE;
-    mode = agent_next_think_mode(mode, true, false);
-    AGENT_TEST_ASSERT(mode == Q36_THINK_LOW);
-    mode = agent_next_think_mode(mode, true, false);
-    AGENT_TEST_ASSERT(mode == Q36_THINK_MEDIUM);
-    mode = agent_next_think_mode(mode, true, false);
-    AGENT_TEST_ASSERT(mode == Q36_THINK_HIGH);
-    mode = agent_next_think_mode(mode, true, false);
-    AGENT_TEST_ASSERT(mode == Q36_THINK_XHIGH);
-    mode = agent_next_think_mode(mode, true, false);
-    AGENT_TEST_ASSERT(mode == Q36_THINK_LOW);
-    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_NONE, false, false) == Q36_THINK_HIGH);
-    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_HIGH, false, false) == Q36_THINK_NONE);
-    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_NONE, true, true) == Q36_THINK_MINIMAL);
-    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_MINIMAL, true, true) == Q36_THINK_LOW);
-    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_XHIGH, true, true) == Q36_THINK_NONE);
+    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_NONE, AGENT_THINK_TOGGLE) == Q36_THINK_HIGH);
+    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_HIGH, AGENT_THINK_TOGGLE) == Q36_THINK_NONE);
+    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_NONE, AGENT_THINK_INKLING) == Q36_THINK_MINIMAL);
+    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_MINIMAL, AGENT_THINK_INKLING) == Q36_THINK_LOW);
+    AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_XHIGH, AGENT_THINK_INKLING) == Q36_THINK_NONE);
 
-    cfg = parse_options(1, defv);
-    agent_resolve_thinking_config(&cfg, true);
-    agent_cycle_think_mode(&cfg, true, false);
-    AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_LOW);
-    AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 50000);
-    agent_cycle_think_mode(&cfg, true, false);
-    AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_MEDIUM);
-    AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 50000);
+    agent_worker w = {.cfg = &cfg, .status.think_profile = AGENT_THINK_QWEN38};
+    const q36_think_mode dense[] = {Q36_THINK_LOW, Q36_THINK_MEDIUM, Q36_THINK_HIGH,
+                                    Q36_THINK_XHIGH, Q36_THINK_LOW};
+    for (size_t i = 0; i < sizeof(dense)/sizeof(*dense); i++) {
+        agent_cycle_think_mode(&w);
+        AGENT_TEST_ASSERT(cfg.gen.think_mode == dense[i]);
+        AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 50000);
+    }
 
     cfg = parse_options(3, lowv);
-    agent_resolve_thinking_config(&cfg, true);
-    agent_cycle_think_mode(&cfg, true, false);
-    AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_MEDIUM);
-    AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 8000);
+    agent_resolve_thinking_config(&cfg, false);
+    AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_HIGH);
+    w.status.think_profile = AGENT_THINK_QWEN4;
+    w.thinking_enabled = agent_initial_thinking_enabled(&cfg);
+    const q36_think_mode qwen4[] = {Q36_THINK_XHIGH, Q36_THINK_NONE, Q36_THINK_LOW, Q36_THINK_HIGH};
+    for (size_t i = 0; i < sizeof(qwen4)/sizeof(*qwen4); i++) {
+        agent_cycle_think_mode(&w);
+        AGENT_TEST_ASSERT(agent_worker_think_mode(&w) == qwen4[i]);
+        AGENT_TEST_ASSERT(w.status.think_mode == qwen4[i]);
+        AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 8000);
+    }
+    q36_chat_apply_thinking_control("<|think_off|>", &w.thinking_enabled);
+    agent_cycle_think_mode(&w);
+    AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_LOW);
 }
 
 static void test_agent_mtp_options(void) {
@@ -9459,7 +9472,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     if (bottom <= 0) return true;
 
     q36_tokens sys = {0};
-    (void)agent_worker_build_system_tokens(w, &sys);
+    agent_worker_build_system_tokens(w, &sys, w->thinking_enabled);
     if (bottom <= sys.len) {
         q36_tokens_free(&sys);
         return true;
@@ -9658,8 +9671,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     tail_start = agent_compact_image_boundary(w->images, w->image_count, tail_start);
     q36_tokens compacted = {0};
     q36_tokens_copy(&compacted, &sys);
-    if (inkling) q36_chat_append_assistant_prefix(w->engine, &compacted,
-        w->thinking_enabled ? enabled_think_mode(w->cfg) : Q36_THINK_NONE);
+    if (inkling) q36_chat_append_assistant_prefix(w->engine, &compacted, agent_worker_think_mode(w));
 
     agent_buf summary_msg = {0};
     agent_buf_puts(&summary_msg,
@@ -9686,8 +9698,14 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         if (inkling)
             q36_tokenize_rendered_chat(w->engine, in_think ? "<|message_model|><|content_thinking|>" :
                                       "<|message_model|><|content_text|>", &compacted);
-        else q36_chat_append_assistant_prefix(w->engine, &compacted,
-                                              in_think ? Q36_THINK_HIGH : Q36_THINK_NONE);
+        else {
+            /* Resume the open frame without rewriting Qwen4's effort header. */
+            q36_tokens frame = {0};
+            q36_chat_append_assistant_prefix(w->engine, &frame,
+                                            in_think ? Q36_THINK_HIGH : Q36_THINK_NONE);
+            agent_tokens_append_range(&compacted, &frame, 0, frame.len);
+            q36_tokens_free(&frame);
+        }
     } else if (tail_start < bottom &&
         w->transcript.v[tail_start] != user && w->transcript.v[tail_start] != im_start &&
         w->transcript.v[tail_start] != sys_id && w->transcript.v[tail_start] != tool) {
@@ -9797,7 +9815,7 @@ static bool agent_worker_compact(agent_worker *w, const char *reason,
 static bool agent_worker_user_fits(agent_worker *w, const q36_tokens *message,
                                    char *err, size_t err_len) {
     q36_tokens sys = {0};
-    agent_worker_build_system_tokens(w, &sys);
+    agent_worker_build_system_tokens(w, &sys, w->thinking_enabled);
     int ctx = w->cfg->gen.ctx_size;
     bool ok = message->len < ctx - sys.len - 4;
     q36_tokens_free(&sys);
@@ -10159,12 +10177,13 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
-        q36_think_mode think_mode = w->thinking_enabled ?
-            enabled_think_mode(cfg) : Q36_THINK_NONE;
+        q36_think_mode think_mode = agent_worker_think_mode(w);
         int assistant_start = resume_assistant ? resume_start : w->transcript.len;
         if (!resume_assistant) {
-            q36_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
-            if (q36_engine_is_inkling(w->engine)) assistant_start = w->transcript.len;
+            int shift = q36_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
+            assistant_start += shift;
+            for (size_t i = 0; i < w->image_count; i++)
+                w->images[i].token_start += shift;
         }
 
         const q36_tokens *prompt_for_sync = &w->transcript;
@@ -10895,9 +10914,7 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
     w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = w->cfg->gen.ctx_size;
     w->status.power_percent = worker_status_power_locked(w);
-    w->status.think_mode = w->cfg->gen.think_mode;
-    w->status.thinking_budget = w->cfg->gen.thinking_budget;
-    w->status.effort_levels = q36_engine_is_qwen38(w->engine) || q36_engine_is_inkling(w->engine);
+    if (!w->active) w->status.think_mode = agent_worker_think_mode(w);
     if (status) *status = w->status;
     w->wake_pending = false;
     pthread_mutex_unlock(&w->mu);
@@ -10908,9 +10925,7 @@ static void worker_get_status(agent_worker *w, agent_status *status) {
     w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = w->cfg->gen.ctx_size;
     w->status.power_percent = worker_status_power_locked(w);
-    w->status.think_mode = w->cfg->gen.think_mode;
-    w->status.thinking_budget = w->cfg->gen.thinking_budget;
-    w->status.effort_levels = q36_engine_is_qwen38(w->engine) || q36_engine_is_inkling(w->engine);
+    if (!w->active) w->status.think_mode = agent_worker_think_mode(w);
     *status = w->status;
     pthread_mutex_unlock(&w->mu);
 }
@@ -11110,7 +11125,7 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
     }
     size_t n = strlen(buf);
     const char *mode = st->think_mode == Q36_THINK_NONE ? "off" :
-                       st->effort_levels ? q36_think_mode_name(st->think_mode) : "on";
+                       st->think_profile == AGENT_THINK_TOGGLE ? "on" : q36_think_mode_name(st->think_mode);
     if (n < len) {
         if (st->think_mode == Q36_THINK_NONE)
             snprintf(buf + n, len - n, " | think %s (Tab)", mode);
@@ -12214,6 +12229,11 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     memset(w, 0, sizeof(*w));
     w->engine = engine;
     w->cfg = cfg;
+    w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
+                              q36_engine_is_qwen38(engine) ? AGENT_THINK_QWEN38 :
+                              q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
+    w->status.think_mode = effective_think_mode(cfg);
+    w->status.thinking_budget = cfg->gen.thinking_budget;
     w->wake_fd[0] = -1;
     w->wake_fd[1] = -1;
     pthread_mutex_init(&w->mu, NULL);
@@ -12761,8 +12781,7 @@ resume_editor:
         {
             editor_take_queued_byte(&editor, '\t');
             pthread_mutex_lock(&worker.mu);
-            agent_cycle_think_mode(cfg, worker.status.effort_levels, q36_engine_is_inkling(worker.engine));
-            worker.thinking_enabled = cfg->gen.think_mode != Q36_THINK_NONE;
+            agent_cycle_think_mode(&worker);
             agent_wake_locked(&worker);
             pthread_mutex_unlock(&worker.mu);
         }

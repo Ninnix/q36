@@ -1407,10 +1407,9 @@ bool q36_parse_think_option(const char *name, q36_think_mode *mode) {
     return true;
 }
 
-/* Inkling's max is an alias for xhigh, independent of context size.
- * Qwen uses a separate long-context max prompt and treats minimal as low. */
+/* Resolve native aliases before applying the long-context Think Max limit. */
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode) {
-    if (e && e->variant == Q36_VARIANT_QWEN4_35B) {
+    if (q36_engine_is_qwen4(e)) {
         if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
         if (mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
     }
@@ -10975,29 +10974,33 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
     return 1;
 }
 
-void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
+int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
     if (e->vocab.qwen4_tokenizer) {
         static const char *efforts[] = {"high","off","low","xhigh"};
+        const char *effort = q36_qwen4_effort(think_mode);
+        int shift = 0;
         q36_tokens prefix = {0};
         for (size_t i = 0; i < sizeof(efforts)/sizeof(*efforts); i++) {
             prefix.len = 0;
             qwen4_effort_message(e,&prefix,efforts[i]);
             int old = prefix.len;
             if (tokens->len < old || memcmp(tokens->v,prefix.v,old*sizeof(int))) continue;
+            if (!strcmp(efforts[i],effort)) break;
             prefix.len = 0;
-            qwen4_effort_message(e,&prefix,q36_qwen4_effort(think_mode));
+            qwen4_effort_message(e,&prefix,effort);
+            shift = prefix.len-old;
             int len = tokens->len;
             for (int j = old; j < prefix.len; j++) q36_tokens_push(tokens,0);
             memmove(tokens->v+prefix.len,tokens->v+old,(len-old)*sizeof(int));
             memcpy(tokens->v,prefix.v,prefix.len*sizeof(int));
-            tokens->len = len-old+prefix.len;
+            tokens->len = len+shift;
             break;
         }
         q36_tokens_free(&prefix);
         chat_append_open_role(e,tokens,"assistant");
         q36_tokens_push(tokens,e->vocab.think_start_id);
         if (think_mode == Q36_THINK_NONE) q36_tokens_push(tokens,e->vocab.think_end_id);
-        return;
+        return shift;
     }
     if (e->ink) {
         /* Emit the effort message between leading system messages and the
@@ -11025,7 +11028,7 @@ void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thi
             snprintf(effort,sizeof(effort),"Thinking effort level: %s",levels[i]);
             q36_chat_append_message(e,&prefix,"system",effort);
             if (at-prev != prefix.len || memcmp(tokens->v+prev,prefix.v,prefix.len*sizeof(int))) continue;
-            if (i == level) { q36_tokens_free(&prefix); return; }
+            if (i == level) { q36_tokens_free(&prefix); return 0; }
             replace = prefix.len;
             break;
         }
@@ -11039,15 +11042,16 @@ void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thi
         at -= replace;
         memcpy(tokens->v+at,prefix.v,prefix.len*sizeof(int));
         q36_tokens_free(&prefix);
-        return;
+        return tokens->len - n;
     }
     chat_append_open_role(e, tokens, "assistant");
     if (think_mode == Q36_THINK_NONE) {
         q36_tokenize_rendered_chat(e, "<think>\n\n</think>\n\n", tokens);
-        return;
+        return 0;
     }
     q36_tokenize_rendered_chat(e, "<think>\n", tokens);
     if (think_mode == Q36_THINK_MAX) q36_chat_append_max_effort_prefix(e, tokens);
+    return 0;
 }
 
 void q36_encode_chat_prompt(q36_engine *e, const char *system, const char *prompt, q36_think_mode think_mode, q36_tokens *out) {
@@ -11056,7 +11060,7 @@ void q36_encode_chat_prompt(q36_engine *e, const char *system, const char *promp
     q36_chat_apply_thinking_control(prompt, &thinking);
     if (!thinking) think_mode = Q36_THINK_NONE;
     else if (think_mode == Q36_THINK_NONE) think_mode = Q36_THINK_HIGH;
-    q36_chat_begin(e, out);
+    q36_chat_begin_mode(e, out, think_mode);
     if (system && system[0]) q36_chat_append_message(e, out, "system", system);
     q36_chat_append_message(e, out, "user", prompt ? prompt : "");
     q36_chat_append_assistant_prefix(e, out, think_mode);
@@ -12329,6 +12333,10 @@ int q36_engine_model_id(q36_engine *e) {
 
 bool q36_engine_is_qwen38(q36_engine *e) {
     return e && (e->variant == Q36_VARIANT_27B || e->variant == Q36_VARIANT_FLASH_NEXT);
+}
+
+bool q36_engine_is_qwen4(q36_engine *e) {
+    return e && e->variant == Q36_VARIANT_QWEN4_35B;
 }
 
 void q36_engine_sampling_defaults(q36_engine *e, float *temperature,

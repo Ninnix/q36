@@ -30,7 +30,8 @@ back to OpenAI tool calls.
 
 ### Prompt and thinking controls
 
-Both Qwen3.6 and Qwen3.8 accept the fixed-template controls:
+All supported models accept `chat_template_kwargs`. This example turns
+thinking off for the next answer and keeps earlier reasoning in the prompt.
 
 ```json
 {
@@ -152,31 +153,34 @@ are rejected. Vision execution currently requires Vulkan.
 
 ## Thinking modes
 
-Qwen3.6-35B-A3B and Qwen3.8-27B have distinct non-thinking and thinking modes, controlled
-natively by `<think>...</think>` blocks rendered into the prompt. The server
-defaults to thinking mode.
+Thinking is on by default. For chat completions send `"reasoning_effort":"low"`
+to select a level or `"reasoning_effort":"none"` for a direct answer. Chat
+and Responses also accept `reasoning.effort` and
+`chat_template_kwargs.reasoning_effort`. Anthropic messages accept
+`output_config.effort` and `thinking.type` (`enabled` or `disabled`).
 
-Mapping of API thinking controls to prompt rendering:
+| Model | Default | Other levels and aliases |
+|---|---|---|
+| Qwen4-35B-A3B | high | low, xhigh. Minimal maps to low, medium to high and max to xhigh. |
+| Qwen3.8 | xhigh | low, medium. Minimal maps to low and high to xhigh. |
+| Qwen3.6-35B-A3B | on | Positive efforts enable thinking. |
+| Inkling 2 Mini | high | minimal, low, medium, xhigh. Max maps to xhigh. |
 
-- Anthropic `thinking: {"type":"enabled"}` → thinking on (default).
-- Anthropic `thinking: {"type":"disabled"}` → thinking off.
-- Qwen4-35B-A3B accepts `none`, `low`, `high` (default), and `xhigh`.
-  It maps `minimal` to `low`, `medium` to `high`, and `max` to `xhigh`.
-- Qwen3.8-27B supports `low`, `medium`, and `xhigh` in its chat template.
-  `high` and the default select `xhigh`; `minimal` selects `low`.
-- Qwen3.6-35B-A3B has only thinking on or off. Positive efforts all enable
-  thinking without a model-specific effort instruction.
-- Numeric effort strings map `"0"` to thinking off, `"1"`–`"33"` to `low`,
-  `"34"`–`"66"` to `medium`, and `"67"`–`"100"` to `xhigh`. On Qwen3.6,
-  all positive values enable the same thinking mode. Only `"max"` selects
-  QuarkStar Think Max.
-- `thinking.budget_tokens` on chat or Anthropic messages starts adaptive
-  `</think>` ranking at that token count. On Qwen3.8 it also selects `low`
-  through 8000, `medium` through 16000, `high` through 24000, and `xhigh`
-  above 24000. Explicit `none` and `max` efforts keep their mode.
-- Explicit non-thinking: `thinking:{"type":"disabled"}`, `think:false`, or
-  `chat_template_kwargs:{"enable_thinking":false}`. Both profiles use the
-  `<think>\n\n</think>\n\n` non-thinking prefix.
+All models accept `none` and `off`. Clients can also disable thinking with
+`enable_thinking: false`, `think: false`, `thinking: false`,
+`reasoning.enabled: false` or `chat_template_kwargs.enable_thinking: false`.
+Qwen4 puts the effort in the first system message and closes the opening
+`<think>` immediately when off. Changing the level can require a fresh prefill.
+OpenAI chat returns reasoning in `reasoning_content` and the answer in `content`.
+
+Numeric effort strings map `"0"` to off, `"1"`–`"33"` to low, `"34"`–`"66"`
+to medium, and `"67"`–`"100"` to xhigh. On Qwen3.6 and Qwen3.8, `max`
+requests Think Max at `--ctx` of at least 98304 and falls back to high below it.
+
+`thinking.budget_tokens` starts adaptive `</think>` ranking at that token count.
+On Qwen3.8 it also selects low through 8000, medium through 16000, high
+through 24000 and xhigh above 24000. Explicit `none` and `max` keep their mode.
+On Qwen4 the budget leaves the requested level unchanged.
 
 ## Tool history
 
