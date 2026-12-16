@@ -309,8 +309,9 @@ scored tokens.
 ## Speed
 
 The Qwen4-35B-A3B UD-IQ2_XXS sweep used one BC-250 with resident weights,
-Q8_0 keys and Q4_0 values. At 65,536 tokens, it reached 394.31 tokens/s
-for prefill, 56.07 for decode and 68.42 for two-token MTP on the repeated story prompt.
+Q8_0 keys and Q4_0 values. At 65,536 tokens, it reached 453.55 tokens/s
+for prefill, 61.60 for decode and 114.81 for adaptive MTP (2–8 tokens)
+on the repeated story prompt.
 
 ![BC-250 Qwen4-35B-A3B UD-IQ2_XXS throughput](speed-bench/qwen4-q2_ts.svg)
 

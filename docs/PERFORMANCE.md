@@ -26,9 +26,8 @@ Apple Silicon commands and results are in [Metal](METAL.md#recorded-measurements
 
 These recorded BC-250 sweeps use resident models, Q8_0 keys and Q4_0 values.
 Prefill measures the newly added interval. Decode measures 128 greedy
-generation tokens per frontier. MTP uses the embedded head with
-`--mtp-margin 0` and a draft limit of eight for Qwen3.6 and Qwen3.8 or
-two for Qwen4. All rates are in tokens per second.
+generation tokens per frontier. The charts use the embedded MTP head with
+`--mtp-draft 8 --mtp-margin 0`. All rates are in tokens per second.
 
 ### Qwen3.6-35B-A3B
 
@@ -84,22 +83,28 @@ Both Qwen3.8 sweeps were recorded on 2026-10-25.
 
 ### Qwen4-35B-A3B MoE (UD-IQ2_XXS)
 
-On 2026-12-15 at `2ce0856`, one BC-250 ran the full transformer and all
+On 2026-12-16 at `e19a080`, one BC-250 ran the full transformer and all
 experts in resident Vulkan mode. The [Q8_0 engram](MODELS.md#qwen4-35b-a3b)
-stayed on disk. Both runs used the same repeated [story prompt](../tests/long_context_story_prompt.txt)
+stayed on disk. Each run used the same repeated [story prompt](../tests/long_context_story_prompt.txt)
 in 2,048-token intervals with 128-token prefill chunks. Prefill comes from
-the plain run. The MTP run used `--mtp --mtp-draft 2 --mtp-margin 0`.
+the plain run.
 
-| Context | Prefill | Decode | MTP decode |
-| ---: | ---: | ---: | ---: |
-| 2,048 | 480.15 | 61.74 | 76.53 |
-| 4,096 | 444.69 | 62.08 | 77.96 |
-| 8,192 | 451.38 | 61.15 | 77.82 |
-| 16,384 | 445.33 | 60.39 | 76.01 |
-| 32,768 | 426.78 | 58.84 | 73.91 |
-| 65,536 | 394.31 | 56.07 | 68.42 |
+The chart shows adaptive MTP, the default when enabling `--mtp` in the
+CLI, server or agent. To reproduce it in `q36-bench`, pass
+`--mtp --mtp-draft 8 --mtp-margin 0`. Repeated passages allow longer
+drafts, so this workload particularly favors adaptive MTP. The table
+also includes `--mtp-draft 2` for comparison with the previous sweep.
 
-![Single BC-250 Qwen4-35B-A3B UD-IQ2_XXS prefill, decode, and MTP decode](../speed-bench/qwen4-q2_ts.svg)
+| Context | Prefill | Decode | Adaptive MTP 2–8 | Fixed MTP 2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 503.39 | 66.96 | 135.96 | 92.26 |
+| 4,096 | 475.29 | 66.51 | 109.50 | 83.04 |
+| 8,192 | 474.25 | 65.63 | 132.10 | 90.74 |
+| 16,384 | 471.75 | 61.36 | 131.29 | 87.78 |
+| 32,768 | 465.56 | 63.92 | 129.39 | 87.40 |
+| 65,536 | 453.55 | 61.60 | 114.81 | 82.16 |
+
+![Single BC-250 Qwen4-35B-A3B UD-IQ2_XXS prefill, decode, and adaptive MTP decode](../speed-bench/qwen4-q2_ts.svg)
 
 ## Earlier measurements
 

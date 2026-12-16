@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
 <title>BC-250 · Qwen4-35B-A3B MoE · UD-IQ2_XXS</title>
-<desc>Measured on 2026-12-15 at 2ce0856 on one BC-250 with Vulkan. The full transformer and all experts were resident. The Q8_0 engram was read on demand. The benchmark used Q8_0 keys, Q4_0 values, 128-token prefill chunks and 16 host threads. Both runs used the first 65,536 tokens from three concatenated copies of tests/long_context_story_prompt.txt. Each run warmed up with 8,192 prompt tokens and 128 generated tokens. Each point measures 2,048 new prompt tokens and 128 greedy non-EOS tokens. Blue shows prefill from the plain run on the left axis. Red shows plain decode and dashed green shows embedded MTP decode on the right axis. MTP used --mtp-draft 2 --mtp-margin 0. A temporary q36-bench helper restored prompt state between points outside the timers.</desc>
+<desc>Measured on 2026-12-16 at e19a080 on one BC-250 with Vulkan. The full transformer and all experts were resident. The Q8_0 engram was read on demand. The benchmark used Q8_0 keys, Q4_0 values, 128-token prefill chunks and 16 host threads. Both runs used the first 65,536 tokens from three concatenated copies of tests/long_context_story_prompt.txt. Each run warmed up with 8,192 prompt tokens and 128 generated tokens. Each point measures 2,048 new prompt tokens and 128 greedy non-EOS tokens. Blue shows prefill from the plain run on the left axis. Red shows plain decode and dashed green shows embedded MTP decode on the right axis. MTP used --mtp-draft 8 --mtp-margin 0. A temporary q36-bench helper restored prompt state between points outside the timers.</desc>
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 .title { font-size: 26px; font-weight: 700; fill: #1f2933; }
@@ -11,25 +11,25 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 </style>
 <rect width="960" height="540" fill="#ffffff"/>
 <text class="title" x="480.0" y="34" text-anchor="middle">BC-250 · Qwen4-35B-A3B MoE · UD-IQ2_XXS</text>
-<text class="tick" x="480" y="54" text-anchor="middle">Single board · Resident transformer and experts · Disk-backed Q8_0 engram</text>
+<text class="tick" x="480" y="54" text-anchor="middle">Single board · Resident transformer and experts · Disk-backed Q8_0 engram · Adaptive MTP 2–8</text>
 <line x1="82" y1="468.00" x2="878" y2="468.00" stroke="#e2e8f0" stroke-width="1"/>
 <text class="tick" x="70" y="472.00" text-anchor="end">0</text>
 <line x1="82" y1="387.60" x2="878" y2="387.60" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="391.60" text-anchor="end">100</text>
+<text class="tick" x="70" y="391.60" text-anchor="end">120</text>
 <line x1="82" y1="307.20" x2="878" y2="307.20" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="311.20" text-anchor="end">200</text>
+<text class="tick" x="70" y="311.20" text-anchor="end">240</text>
 <line x1="82" y1="226.80" x2="878" y2="226.80" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="230.80" text-anchor="end">300</text>
+<text class="tick" x="70" y="230.80" text-anchor="end">360</text>
 <line x1="82" y1="146.40" x2="878" y2="146.40" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="150.40" text-anchor="end">400</text>
+<text class="tick" x="70" y="150.40" text-anchor="end">480</text>
 <line x1="82" y1="66.00" x2="878" y2="66.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="70.00" text-anchor="end">500</text>
+<text class="tick" x="70" y="70.00" text-anchor="end">600</text>
 <text class="tick" x="890" y="472.00" text-anchor="start">0</text>
-<text class="tick" x="890" y="391.60" text-anchor="start">20</text>
-<text class="tick" x="890" y="311.20" text-anchor="start">40</text>
-<text class="tick" x="890" y="230.80" text-anchor="start">60</text>
-<text class="tick" x="890" y="150.40" text-anchor="start">80</text>
-<text class="tick" x="890" y="70.00" text-anchor="start">100</text>
+<text class="tick" x="890" y="391.60" text-anchor="start">40</text>
+<text class="tick" x="890" y="311.20" text-anchor="start">80</text>
+<text class="tick" x="890" y="230.80" text-anchor="start">120</text>
+<text class="tick" x="890" y="150.40" text-anchor="start">160</text>
+<text class="tick" x="890" y="70.00" text-anchor="start">200</text>
 <line x1="82.00" y1="66" x2="82.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
 <text class="tick" x="82.00" y="492" text-anchor="middle">0</text>
 <line x1="324.92" y1="66" x2="324.92" y2="468" stroke="#e2e8f0" stroke-width="1"/>
@@ -44,42 +44,42 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 <text class="axis-label" x="480.0" y="520" text-anchor="middle">ctx size</text>
 <text class="axis-label" x="22" y="267.0" text-anchor="middle" transform="rotate(-90 22 267.0)">prefill t/s</text>
 <text class="axis-label" x="938" y="267.0" text-anchor="middle" transform="rotate(90 938 267.0)">decode t/s</text>
-<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,81.96 131.75,110.47 156.62,104.45 181.50,105.09 206.38,116.27 231.25,108.02 256.12,108.80 281.00,109.95 305.88,116.11 330.75,113.04 355.62,114.19 380.50,116.27 405.38,117.89 430.25,120.41 455.12,122.24 480.00,124.87 504.88,152.87 529.75,132.83 554.62,133.35 579.50,134.26 604.38,136.23 629.25,137.95 654.12,139.34 679.00,139.74 703.88,141.69 728.75,143.53 753.62,144.81 778.50,145.56 803.38,148.59 828.25,148.53 853.12,149.73 878.00,150.97"/>
-<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,219.81 131.75,218.44 156.62,220.45 181.50,222.18 206.38,223.42 231.25,225.23 256.12,225.39 281.00,225.23 305.88,226.76 330.75,226.36 355.62,228.17 380.50,240.59 405.38,241.03 430.25,229.57 455.12,243.44 480.00,231.46 504.88,231.99 529.75,232.91 554.62,233.35 579.50,234.40 604.38,246.54 629.25,235.97 654.12,237.29 679.00,237.01 703.88,238.10 728.75,239.10 753.62,239.34 778.50,240.67 803.38,240.95 828.25,241.79 853.12,242.52 878.00,242.60"/>
-<polyline fill="none" stroke="#16a34a" stroke-width="3" stroke-dasharray="8 5" stroke-linecap="round" stroke-linejoin="round" points="106.88,160.35 131.75,154.60 156.62,172.77 181.50,155.16 206.38,160.47 231.25,157.13 256.12,161.03 281.00,162.44 305.88,160.35 330.75,170.68 355.62,187.00 380.50,168.59 405.38,171.44 430.25,174.70 455.12,172.09 480.00,170.88 504.88,171.77 529.75,174.74 554.62,176.19 579.50,176.79 604.38,179.08 629.25,179.61 654.12,181.90 679.00,182.22 703.88,200.07 728.75,184.99 753.62,187.77 778.50,188.85 803.38,190.38 828.25,190.90 853.12,193.92 878.00,192.95"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,130.73 131.75,149.56 156.62,149.43 181.50,150.25 206.38,169.53 231.25,151.70 256.12,151.75 281.00,151.93 305.88,167.14 330.75,153.44 355.62,160.18 380.50,154.43 405.38,154.90 430.25,155.73 455.12,155.76 480.00,156.07 504.88,168.79 529.75,158.23 554.62,161.96 579.50,158.00 604.38,159.81 629.25,159.67 654.12,164.95 679.00,160.14 703.88,160.22 728.75,161.14 753.62,161.72 778.50,162.00 803.38,163.35 828.25,163.87 853.12,163.64 878.00,164.12"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,333.41 131.75,334.31 156.62,334.58 181.50,336.08 206.38,335.84 231.25,337.35 256.12,337.27 281.00,344.67 305.88,337.61 330.75,337.51 355.62,338.48 380.50,337.87 405.38,338.68 430.25,338.56 455.12,339.32 480.00,339.52 504.88,340.08 529.75,340.61 554.62,340.57 579.50,341.35 604.38,340.99 629.25,340.83 654.12,342.60 679.00,342.07 703.88,349.01 728.75,342.48 753.62,342.96 778.50,343.08 803.38,342.92 828.25,343.90 853.12,343.78 878.00,344.18"/>
+<polyline fill="none" stroke="#16a34a" stroke-width="3" stroke-dasharray="8 5" stroke-linecap="round" stroke-linejoin="round" points="106.88,194.72 131.75,247.91 156.62,184.93 181.50,202.48 206.38,198.38 231.25,234.04 256.12,180.91 281.00,204.11 305.88,216.21 330.75,206.88 355.62,195.06 380.50,213.96 405.38,218.06 430.25,210.00 455.12,194.94 480.00,207.93 504.88,196.75 529.75,188.27 554.62,191.28 579.50,191.08 604.38,191.14 629.25,194.72 654.12,196.27 679.00,228.23 703.88,195.97 728.75,242.80 753.62,213.74 778.50,253.85 803.38,208.31 828.25,252.11 853.12,207.83 878.00,237.23"/>
 <g fill="transparent">
-<rect x="94.4375" y="66" width="24.875" height="402"><title>2,048 tokens · Prefill 480.15 t/s · Decode 61.74 t/s · MTP decode 76.53 t/s</title></rect>
-<rect x="119.3125" y="66" width="24.875" height="402"><title>4,096 tokens · Prefill 444.69 t/s · Decode 62.08 t/s · MTP decode 77.96 t/s</title></rect>
-<rect x="144.1875" y="66" width="24.875" height="402"><title>6,144 tokens · Prefill 452.18 t/s · Decode 61.58 t/s · MTP decode 73.44 t/s</title></rect>
-<rect x="169.0625" y="66" width="24.875" height="402"><title>8,192 tokens · Prefill 451.38 t/s · Decode 61.15 t/s · MTP decode 77.82 t/s</title></rect>
-<rect x="193.9375" y="66" width="24.875" height="402"><title>10,240 tokens · Prefill 437.48 t/s · Decode 60.84 t/s · MTP decode 76.50 t/s</title></rect>
-<rect x="218.8125" y="66" width="24.875" height="402"><title>12,288 tokens · Prefill 447.74 t/s · Decode 60.39 t/s · MTP decode 77.33 t/s</title></rect>
-<rect x="243.6875" y="66" width="24.875" height="402"><title>14,336 tokens · Prefill 446.77 t/s · Decode 60.35 t/s · MTP decode 76.36 t/s</title></rect>
-<rect x="268.5625" y="66" width="24.875" height="402"><title>16,384 tokens · Prefill 445.33 t/s · Decode 60.39 t/s · MTP decode 76.01 t/s</title></rect>
-<rect x="293.4375" y="66" width="24.875" height="402"><title>18,432 tokens · Prefill 437.67 t/s · Decode 60.01 t/s · MTP decode 76.53 t/s</title></rect>
-<rect x="318.3125" y="66" width="24.875" height="402"><title>20,480 tokens · Prefill 441.49 t/s · Decode 60.11 t/s · MTP decode 73.96 t/s</title></rect>
-<rect x="343.1875" y="66" width="24.875" height="402"><title>22,528 tokens · Prefill 440.06 t/s · Decode 59.66 t/s · MTP decode 69.90 t/s</title></rect>
-<rect x="368.0625" y="66" width="24.875" height="402"><title>24,576 tokens · Prefill 437.48 t/s · Decode 56.57 t/s · MTP decode 74.48 t/s</title></rect>
-<rect x="392.9375" y="66" width="24.875" height="402"><title>26,624 tokens · Prefill 435.46 t/s · Decode 56.46 t/s · MTP decode 73.77 t/s</title></rect>
-<rect x="417.8125" y="66" width="24.875" height="402"><title>28,672 tokens · Prefill 432.33 t/s · Decode 59.31 t/s · MTP decode 72.96 t/s</title></rect>
-<rect x="442.6875" y="66" width="24.875" height="402"><title>30,720 tokens · Prefill 430.05 t/s · Decode 55.86 t/s · MTP decode 73.61 t/s</title></rect>
-<rect x="467.5625" y="66" width="24.875" height="402"><title>32,768 tokens · Prefill 426.78 t/s · Decode 58.84 t/s · MTP decode 73.91 t/s</title></rect>
-<rect x="492.4375" y="66" width="24.875" height="402"><title>34,816 tokens · Prefill 391.95 t/s · Decode 58.71 t/s · MTP decode 73.69 t/s</title></rect>
-<rect x="517.3125" y="66" width="24.875" height="402"><title>36,864 tokens · Prefill 416.88 t/s · Decode 58.48 t/s · MTP decode 72.95 t/s</title></rect>
-<rect x="542.1875" y="66" width="24.875" height="402"><title>38,912 tokens · Prefill 416.23 t/s · Decode 58.37 t/s · MTP decode 72.59 t/s</title></rect>
-<rect x="567.0625" y="66" width="24.875" height="402"><title>40,960 tokens · Prefill 415.10 t/s · Decode 58.11 t/s · MTP decode 72.44 t/s</title></rect>
-<rect x="591.9375" y="66" width="24.875" height="402"><title>43,008 tokens · Prefill 412.65 t/s · Decode 55.09 t/s · MTP decode 71.87 t/s</title></rect>
-<rect x="616.8125" y="66" width="24.875" height="402"><title>45,056 tokens · Prefill 410.51 t/s · Decode 57.72 t/s · MTP decode 71.74 t/s</title></rect>
-<rect x="641.6875" y="66" width="24.875" height="402"><title>47,104 tokens · Prefill 408.78 t/s · Decode 57.39 t/s · MTP decode 71.17 t/s</title></rect>
-<rect x="666.5625" y="66" width="24.875" height="402"><title>49,152 tokens · Prefill 408.28 t/s · Decode 57.46 t/s · MTP decode 71.09 t/s</title></rect>
-<rect x="691.4375" y="66" width="24.875" height="402"><title>51,200 tokens · Prefill 405.86 t/s · Decode 57.19 t/s · MTP decode 66.65 t/s</title></rect>
-<rect x="716.3125" y="66" width="24.875" height="402"><title>53,248 tokens · Prefill 403.57 t/s · Decode 56.94 t/s · MTP decode 70.40 t/s</title></rect>
-<rect x="741.1875" y="66" width="24.875" height="402"><title>55,296 tokens · Prefill 401.98 t/s · Decode 56.88 t/s · MTP decode 69.71 t/s</title></rect>
-<rect x="766.0625" y="66" width="24.875" height="402"><title>57,344 tokens · Prefill 401.05 t/s · Decode 56.55 t/s · MTP decode 69.44 t/s</title></rect>
-<rect x="790.9375" y="66" width="24.875" height="402"><title>59,392 tokens · Prefill 397.27 t/s · Decode 56.48 t/s · MTP decode 69.06 t/s</title></rect>
-<rect x="815.8125" y="66" width="24.875" height="402"><title>61,440 tokens · Prefill 397.35 t/s · Decode 56.27 t/s · MTP decode 68.93 t/s</title></rect>
-<rect x="840.6875" y="66" width="24.875" height="402"><title>63,488 tokens · Prefill 395.86 t/s · Decode 56.09 t/s · MTP decode 68.18 t/s</title></rect>
-<rect x="865.5625" y="66" width="12.4375" height="402"><title>65,536 tokens · Prefill 394.31 t/s · Decode 56.07 t/s · MTP decode 68.42 t/s</title></rect>
+<rect x="94.4375" y="66" width="24.875" height="402"><title>2,048 tokens · Prefill 503.39 t/s · Decode 66.96 t/s · MTP decode 135.96 t/s</title></rect>
+<rect x="119.3125" y="66" width="24.875" height="402"><title>4,096 tokens · Prefill 475.29 t/s · Decode 66.51 t/s · MTP decode 109.50 t/s</title></rect>
+<rect x="144.1875" y="66" width="24.875" height="402"><title>6,144 tokens · Prefill 475.48 t/s · Decode 66.38 t/s · MTP decode 140.83 t/s</title></rect>
+<rect x="169.0625" y="66" width="24.875" height="402"><title>8,192 tokens · Prefill 474.25 t/s · Decode 65.63 t/s · MTP decode 132.10 t/s</title></rect>
+<rect x="193.9375" y="66" width="24.875" height="402"><title>10,240 tokens · Prefill 445.48 t/s · Decode 65.75 t/s · MTP decode 134.14 t/s</title></rect>
+<rect x="218.8125" y="66" width="24.875" height="402"><title>12,288 tokens · Prefill 472.09 t/s · Decode 65.00 t/s · MTP decode 116.40 t/s</title></rect>
+<rect x="243.6875" y="66" width="24.875" height="402"><title>14,336 tokens · Prefill 472.01 t/s · Decode 65.04 t/s · MTP decode 142.83 t/s</title></rect>
+<rect x="268.5625" y="66" width="24.875" height="402"><title>16,384 tokens · Prefill 471.75 t/s · Decode 61.36 t/s · MTP decode 131.29 t/s</title></rect>
+<rect x="293.4375" y="66" width="24.875" height="402"><title>18,432 tokens · Prefill 449.04 t/s · Decode 64.87 t/s · MTP decode 125.27 t/s</title></rect>
+<rect x="318.3125" y="66" width="24.875" height="402"><title>20,480 tokens · Prefill 469.49 t/s · Decode 64.92 t/s · MTP decode 129.91 t/s</title></rect>
+<rect x="343.1875" y="66" width="24.875" height="402"><title>22,528 tokens · Prefill 459.44 t/s · Decode 64.44 t/s · MTP decode 135.79 t/s</title></rect>
+<rect x="368.0625" y="66" width="24.875" height="402"><title>24,576 tokens · Prefill 468.02 t/s · Decode 64.74 t/s · MTP decode 126.39 t/s</title></rect>
+<rect x="392.9375" y="66" width="24.875" height="402"><title>26,624 tokens · Prefill 467.32 t/s · Decode 64.34 t/s · MTP decode 124.35 t/s</title></rect>
+<rect x="417.8125" y="66" width="24.875" height="402"><title>28,672 tokens · Prefill 466.07 t/s · Decode 64.40 t/s · MTP decode 128.36 t/s</title></rect>
+<rect x="442.6875" y="66" width="24.875" height="402"><title>30,720 tokens · Prefill 466.03 t/s · Decode 64.02 t/s · MTP decode 135.85 t/s</title></rect>
+<rect x="467.5625" y="66" width="24.875" height="402"><title>32,768 tokens · Prefill 465.56 t/s · Decode 63.92 t/s · MTP decode 129.39 t/s</title></rect>
+<rect x="492.4375" y="66" width="24.875" height="402"><title>34,816 tokens · Prefill 446.58 t/s · Decode 63.64 t/s · MTP decode 134.95 t/s</title></rect>
+<rect x="517.3125" y="66" width="24.875" height="402"><title>36,864 tokens · Prefill 462.35 t/s · Decode 63.38 t/s · MTP decode 139.17 t/s</title></rect>
+<rect x="542.1875" y="66" width="24.875" height="402"><title>38,912 tokens · Prefill 456.77 t/s · Decode 63.40 t/s · MTP decode 137.67 t/s</title></rect>
+<rect x="567.0625" y="66" width="24.875" height="402"><title>40,960 tokens · Prefill 462.68 t/s · Decode 63.01 t/s · MTP decode 137.77 t/s</title></rect>
+<rect x="591.9375" y="66" width="24.875" height="402"><title>43,008 tokens · Prefill 459.99 t/s · Decode 63.19 t/s · MTP decode 137.74 t/s</title></rect>
+<rect x="616.8125" y="66" width="24.875" height="402"><title>45,056 tokens · Prefill 460.19 t/s · Decode 63.27 t/s · MTP decode 135.96 t/s</title></rect>
+<rect x="641.6875" y="66" width="24.875" height="402"><title>47,104 tokens · Prefill 452.32 t/s · Decode 62.39 t/s · MTP decode 135.19 t/s</title></rect>
+<rect x="666.5625" y="66" width="24.875" height="402"><title>49,152 tokens · Prefill 459.49 t/s · Decode 62.65 t/s · MTP decode 119.29 t/s</title></rect>
+<rect x="691.4375" y="66" width="24.875" height="402"><title>51,200 tokens · Prefill 459.38 t/s · Decode 59.20 t/s · MTP decode 135.34 t/s</title></rect>
+<rect x="716.3125" y="66" width="24.875" height="402"><title>53,248 tokens · Prefill 458.00 t/s · Decode 62.45 t/s · MTP decode 112.04 t/s</title></rect>
+<rect x="741.1875" y="66" width="24.875" height="402"><title>55,296 tokens · Prefill 457.14 t/s · Decode 62.21 t/s · MTP decode 126.50 t/s</title></rect>
+<rect x="766.0625" y="66" width="24.875" height="402"><title>57,344 tokens · Prefill 456.72 t/s · Decode 62.15 t/s · MTP decode 106.54 t/s</title></rect>
+<rect x="790.9375" y="66" width="24.875" height="402"><title>59,392 tokens · Prefill 454.70 t/s · Decode 62.23 t/s · MTP decode 129.20 t/s</title></rect>
+<rect x="815.8125" y="66" width="24.875" height="402"><title>61,440 tokens · Prefill 453.93 t/s · Decode 61.74 t/s · MTP decode 107.41 t/s</title></rect>
+<rect x="840.6875" y="66" width="24.875" height="402"><title>63,488 tokens · Prefill 454.27 t/s · Decode 61.80 t/s · MTP decode 129.44 t/s</title></rect>
+<rect x="865.5625" y="66" width="12.4375" height="402"><title>65,536 tokens · Prefill 453.55 t/s · Decode 61.60 t/s · MTP decode 114.81 t/s</title></rect>
 </g>
 <rect x="694" y="370" width="176" height="88" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
 <rect x="708" y="382" width="12" height="12" fill="#2563eb"/>
