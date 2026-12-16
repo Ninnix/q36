@@ -2,11 +2,12 @@
   <img src="logo.svg" alt="QuarkStar logo" width="220">
 </p>
 
-**QuarkStar** is a small native inference engine for **Qwen3.6-35B-A3B**,
-**Qwen3.8-27B**.
+**QuarkStar** is a small native inference engine for **Qwen4-35B-A3B**.
+It also runs **Qwen3.8-27B**, **Qwen3.8 Flash Next**, **Qwen3.6-35B-A3B**,
+and **Inkling 2 Mini**.
 It is self-contained and deliberately narrow, not a general GGUF runner.
 Use the GGUF files the project provides; they are part of the project itself.
-The main paths are `qwen35moe`-specific Vulkan and Metal graph executors with
+The main paths are model-specific Vulkan and Metal graph executors with
 Q36-specific loading, prompt rendering, tool calls, KV state, HTTP server,
 and coding agent. The repository also includes tools and data for GGUF,
 imatrix, quality, and speed.
@@ -20,8 +21,8 @@ Supported runtimes:
 * **Vulkan** on Linux. Its current fast path was developed and tuned on the
   AMD BC-250 with RADV. The generic backend is untested on other GPUs; use a
   coding agent to adapt and validate it for your hardware.
-* **Metal** on Apple Silicon M1 or newer. A 16 GB Mac can run the default
-  release model resident; 8 GB Macs are intended to use SSD streaming.
+* **Metal** on Apple Silicon M1 or newer. Metal defaults to Qwen3.6 Q2.
+  A 16 GB Mac can run it resident. Use SSD streaming on an 8 GB Mac.
 * **CPU** as a portable reference and debugging runtime, not the normal
   production path.
 
@@ -65,9 +66,9 @@ mmap-backed model buffers and is independent of the Vulkan build.
 and they'll keep getting better.
 * AI providers' flat plans keep raising prices, and not everyone can afford $3k–$5k machines.
 * BC-250 is the perfect machine for that: cheap, a powerful GPU, fast memory and unified memory.
-* Qwen3.8-27B and Qwen3.6-35B-A3B tolerate aggressive quantization. The MoE
-  model uses Antirez's routed-expert recipe.
-* Qwen3.6-35B-A3B is fast as hell and can potentially run even on a toaster, Vulkan is compatible on paper with a huge range of devices, and with DZN and Lavapipe it opens up some very interesting possibilities in the future.
+* Qwen4-35B-A3B and Qwen3.8-27B tolerate aggressive quantization. With
+  UD-IQ2_XXS, the Qwen4 transformer and all its experts fit on one BC-250.
+* Qwen4-35B-A3B is fast as hell and can potentially run even on a toaster, Vulkan is compatible on paper with a huge range of devices, and with DZN and Lavapipe it opens up some very interesting possibilities in the future.
 * Compressed KV caches and fast local SSDs make long contexts practical.
 * The idea of an inference system specialized for a few models.
 
@@ -80,7 +81,7 @@ This software is developed with strong assistance from AI coding agents and with
 ### To antirez and ds4
 
 QuarkStar is essentially a port of [DwarfStar](https://github.com/antirez/ds4),
-redesigned for the Vulkan runtime and retargeted at Qwen3.8-27B and Qwen3.6-35B-A3B. The Vulkan
+redesigned for the Vulkan runtime and retargeted at Qwen4-35B-A3B and Qwen3.8-27B. The Vulkan
 engine adapts DwarfStar's ideas to a different model and device. The Apple
 runtime also retains and specializes DwarfStar's mature Metal kernel library
 for Qwen3.6, including the routed IQ2_XXS/Q2_K expert path.
@@ -100,7 +101,7 @@ llama.cpp project and the kernels, quantization formats, GGUF ecosystem, and har
 engineering knowledge developed there**.
 We are thankful and indebted to [`llama.cpp`](https://github.com/ggml-org/llama.cpp)
 and its contributors. Their implementation, kernels, tests, and design choices were
-an essential reference while building this Qwen3.6-35B-A3B specific inference path.
+an essential reference while building the Qwen4-35B-A3B inference path.
 Some source-level pieces are retained or adapted here under the MIT license: GGUF
 quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
 reason, and because we are genuinely grateful, we keep the GGML authors copyright
@@ -108,13 +109,9 @@ notice in our `LICENSE` file.
 
 ### To Unsloth and ISTA
 
-The supported dense Qwen3.8-27B weights come from
-[Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) and
-[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF).
-Thank you to both teams for making these quantized models available:
-Unsloth provides the UD-IQ3_S release, and ISTA-DASLab provides the smaller
-GSQ-RCO IQ3_XXS release. Their work gives QuarkStar dense-model options for
-different memory budgets.
+
+Thank you to both teams for making these quantized models available.
+
 
 ## Status
 
@@ -155,13 +152,20 @@ and hardware-specific setups:
 | [BC-250](docs/BC250.md) | `make` |
 | [Metal on Apple Silicon](docs/METAL.md) | `make metal` |
 
-For a first run on a 16 GB machine, download Qwen3.6-35B-A3B Q2:
+For a first run on the BC-250, download **Qwen4-35B-A3B UD-IQ2_XXS**.
+The weights and Q8_0 engram need 33.6 GB of disk space. The transformer
+and experts stay resident while QuarkStar reads engram rows from SSD on demand.
 
 ```sh
-./download_model.sh q2
+./download_model.sh qwen4-35b
 ```
 
+For [Metal on Apple Silicon](docs/METAL.md), use `./download_model.sh q2`.
+
 Downloads go in `gguf/`. Repeat the command to resume an interrupted download.
+The downloader verifies the exact file size and SHA-256, including for existing
+files. If either check fails, it stops and keeps the file for inspection; move
+that file aside before retrying. Verification requires `sha256sum` or `shasum`.
 Leave memory for the context and runtime buffers as well as the model.
 See [other models](docs/MODELS.md) or use [SSD streaming](docs/SSD_STREAMING.md)
 on a smaller Mac.
@@ -177,7 +181,8 @@ Once built and with a model downloaded:
 ./q36-server --ctx 32768
 ```
 
-The default model is `gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf`.
+Vulkan and CPU builds default to `gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf`.
+Keep `Qwen4-35B-A3B-engram-Q8_0.gguf_file` beside it in `gguf/`.
 Pass `-m FILE` to choose another supported model. Main-model downloads
 also update `q36moe.gguf` for older scripts. Run commands from the repository
 root; `q36-agent --chdir /path/to/project` sets the agent's tool directory
@@ -206,8 +211,8 @@ On Apple Silicon, use `make metal` for the last command.
 
 `q36-agent` runs inference directly, without a separate HTTP server. It keeps
 the transcript and live model state together, shows prefill progress, and
-uses Qwen's native tool format. Built-in tools cover files, search, shell
-commands, processes, and the web.
+uses the model's native tool format. Built-in tools cover files, search,
+shell commands, processes, and the web.
 
 ```sh
 ./q36-agent
@@ -216,16 +221,15 @@ commands, processes, and the web.
 ```
 
 Sessions are stored in `~/.q36/kvcache`. Use `/save`, `/list`, and
-`/switch <sha>` to save and resume work. Compatible KV snapshots avoid
-rebuilding the prompt. `/strip <sha>` keeps the text and title while removing
-the large KV payload; switching to that session requires prefill. Sessions
-containing images cannot yet be saved.
+`/switch <sha>` to save and resume work. Qwen4 replays saved tokens when
+restoring a session from disk. `/strip <sha>` keeps the text and title while
+removing the checkpoint payload. Sessions containing images cannot yet be saved.
 
 Use `/hints on` for occasional short explanations of the programming choices
 behind the work, and `/hints off` to stop them. See the [agent guide](docs/AGENT.md)
 for thinking budgets, context, prefix files, terminal input, and compaction.
 
-For Pi, OpenCode, or Claude Code, use `q36-server` and follow
+For Pi, OpenCode, Hermes Agent, or Claude Code, use `q36-server` and follow
 [client setup](docs/CLIENTS.md).
 
 ### Models, images, and speculation
@@ -235,24 +239,28 @@ targets, and matching encoders. Vision currently requires Vulkan. With the
 encoder passed as `--vision FILE`, use `/read image.png` in the CLI or
 `view_image` in the agent.
 
-Speculative decoding is opt-in with `--mtp`. Both supported model families
-include an embedded head. It can improve generation, but the gain depends on
-the workload. Read [speculative decoding](docs/SPECULATIVE_DECODING.md) for
-setup and the difference between opportunistic and ordinary sampling.
+Use `--mtp` for embedded Qwen heads or `--mtp FILE` for the separate Inkling DSpark head.
+On one or two resident Vulkan boards, Qwen4 normally verifies two tokens at a time.
+When the recent text matches an earlier passage with a unique continuation,
+it checks up to eight tokens together. Use `--mtp-draft 2` to keep pairs only.
+Performance depends on the workload. Read [speculative decoding](docs/SPECULATIVE_DECODING.md)
+for setup and the difference between opportunistic and ordinary sampling.
 
 ### Output and power
 
 Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
-answers, and `--think` or `/think` to enable it again. The normal sampling
-defaults are temperature 1, top-p 1, and min-p 0.05; `--temp 0` selects
-greedy output. Qwen3.8 also has reasoning effort levels; see the
-[agent guide](docs/AGENT.md#generation-and-thinking) and
+answers, and `--think` or `/think` to enable it again. Qwen4 defaults to
+temperature 1, top-k 20, top-p 0.95, and min-p 0. Use `--temp 0` for
+greedy output. Qwen4, Qwen3.8 and Inkling 2 Mini support reasoning effort levels.
+At an empty, idle `q36-agent` prompt, press Tab to cycle levels. Qwen4 starts
+at `high` and cycles through `xhigh`, `off`, `low`, then back to `high`.
+See the [agent guide](docs/AGENT.md#generation-and-thinking) and
 [server controls](docs/SERVER.md#thinking-modes).
 
 For BC-250 clocks and thermal limits, use the system governor described in
 the [hardware guide](docs/BC250.md#4-install-the-gpu-governor).
 
-Directional steering can adjust the model's behavior during generation.
+Directional steering is available on selected models. Qwen4 does not support it.
 Load a vector with `--dir-steering-file FILE`; `/steer F` changes its scale
 for subsequent tokens. See [steering](docs/STEERING.md) for runtime behavior
 and vector extraction.
@@ -284,13 +292,30 @@ non-interactive output, and `--regrade-trace FILE` scores a saved trace
 without generating again. Sources and licenses are in [EVAL_DATA.md](EVAL_DATA.md).
 See [testing](docs/TESTING.md) for regression and release checks.
 
+### Raw-text perplexity
+
+```sh
+./q36 --perplexity-file q36.c -n 1000 --ctx 2048
+```
+
+The scorer uses the first 32 tokens of the file as context. It then scores
+each following token against the model's next-token probabilities and feeds
+that token back in as context for the next step. It reads the text without
+chat formatting and warns when `-n` or `--ctx` shortens the scored range.
+
+`avg_nll` is log perplexity in nats per token, also called cross-entropy
+loss. `ppl` is `exp(avg_nll)`. Lower values indicate better prediction on
+the scored text. Compare runs with the same file, tokenizer, and number of
+scored tokens.
+
 ## Speed
 
-The recorded BC-250 sweeps use resident Qwen3.6 Q2 and Qwen3.8 IQ3 models,
-Q8_0 keys / Q4_0 values, and 128 greedy generation tokens at each frontier.
-They are baselines, not a fresh benchmark of every commit.
+The Qwen4-35B-A3B UD-IQ2_XXS sweep used one BC-250 with resident weights,
+Q8_0 keys and Q4_0 values. At 65,536 tokens, it reached 453.55 tokens/s
+for prefill, 61.60 for decode and 114.81 for adaptive MTP (2–8 tokens)
+on the repeated story prompt.
 
-![BC-250 Qwen3.6-35B-A3B throughput](speed-bench/bc250-20261025/qwen36_ts.svg)
+![BC-250 Qwen4-35B-A3B UD-IQ2_XXS throughput](speed-bench/qwen4-q2_ts.svg)
 
 See [performance and benchmarking](docs/PERFORMANCE.md) for the complete
 tables, dense-model charts, Metal results, measurement conditions, and commands.
@@ -308,7 +333,7 @@ tables, dense-model charts, Metal results, measurement conditions, and commands.
 - [SSD streaming](docs/SSD_STREAMING.md): run the MoE model with a bounded expert cache.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): MTP verification and sampling.
 - [Serving](docs/SERVER.md): APIs, images, and multiple sessions.
-- [Coding agent clients](docs/CLIENTS.md): Pi, OpenCode, and Claude Code.
+- [Coding agent clients](docs/CLIENTS.md) covers Pi, OpenCode, Hermes Agent, and Claude Code.
 - [UI setup](docs/UI.md): separate interfaces connected through the server.
 - [KV caches](docs/KV_CACHE.md): precision, disk checkpoints, and file formats.
 - [Steering](docs/STEERING.md): activation edits and vector extraction.

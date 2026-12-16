@@ -12,10 +12,21 @@ independently with `-ctk` and `-ctv`:
 ./q36-server -ctk f16 -ctv f16
 ```
 
-Resident Metal and Vulkan frontends default to Q8_0 keys and Q4_0 values. CPU
-and SSD streaming default to F16 for both. Explicit flags always override
-these defaults. KV quantization reduces context memory; it does not change
-model weight quantization or extend Qwen3.6's 262144-token native context.
+Qwen4-35B-A3B and Qwen3.8 Flash Next use F16 keys and values on CPU.
+On Vulkan both support F16, Q8_0 and Q4_0 independently for K and V.
+QuarkStar applies a normalized Hadamard rotation over 256 channels for K
+or 64 for V before packing a quantized row. Each Q4_0 block stores 32
+four-bit codes and one FP16 scale. For values, the encoder fits that scale
+to preserve the block's projection onto the original value vector.
+
+On the BC-250 Vulkan path, Qwen4 stores the FP16 scales together at the
+start of each Q8_0 key and Q4_0 value row. This gives attention aligned
+loads within the same 544-byte key and 288-byte value rows.
+
+Resident Metal and Vulkan frontends default to Q8_0 keys and Q4_0 values.
+CPU and SSD streaming default to F16 for both. Explicit flags select any
+types supported by the model and backend. KV quantization reduces context
+memory. Qwen3.6 retains its 262144-token native context.
 
 ## Server disk cache
 
@@ -204,6 +215,18 @@ The logits are raw IEEE-754 `float32` values from the host `q36_session`
 buffer. They are saved immediately after the checkpoint tokens so a loaded
 snapshot can sample or continue from the exact next-token distribution
 without running one extra decode step.
+
+Inkling 2 Mini on Vulkan stores live KV rows and convolution history in
+version 7 checkpoints. `q36-agent` also saves the DSpark state when enabled.
+Compatible sessions restore directly from disk. Older token-only sessions
+replay once and can be upgraded with `/save`. The token tape also allows
+replay when the saved KV layout or runtime settings differ.
+
+`q36-server` uses these checkpoints without DSpark in a KV-type-specific
+subdirectory of `--kv-disk-dir`. Version 6 files with incomplete KV pages
+load through token replay. A checkpoint made during prefill can omit logits
+and still resume an extended prompt. At 30,720 tokens with Q8 K and Q4 V,
+a checkpoint is about 460 MiB.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

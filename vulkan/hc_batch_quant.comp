@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Input { float x[]; };
+layout(binding=1) writeonly buffer Output { uint y[]; };
+
+uint pack_bytes(ivec4 q) {
+    uvec4 u=uvec4(q)&255u;
+    return u.x|(u.y<<8)|(u.z<<16)|(u.w<<24);
+}
+
+void main() {
+    uint group=gl_LocalInvocationID.x/8, token=gl_WorkGroupID.y, lane=gl_LocalInvocationID.x%8;
+    uint at=token*16384+group*32+4*lane;
+    vec4 a=vec4(x[at],x[at+1],x[at+2],x[at+3]), b=abs(a);
+    float largest=max(max(b.x,b.y),max(b.z,b.w));
+    largest=max(largest,subgroupShuffleXor(largest,1));
+    largest=max(largest,subgroupShuffleXor(largest,2));
+    largest=max(largest,subgroupShuffleXor(largest,4));
+    uint scale=packHalf2x16(vec2(largest*(1.0/127.0),0));
+    float d=unpackHalf2x16(scale).x;
+    vec4 v=d==0.0 ? vec4(0) : a/d;
+    vec4 high=clamp(roundEven(v),-127.0,127.0);
+    ivec4 low=ivec4(clamp(roundEven((v-high)*256.0),-128.0,127.0));
+    ivec4 q=ivec4(high);
+    uint base=18*(token*8+group);
+    y[base+2+lane]=pack_bytes(q);
+    y[base+10+lane]=pack_bytes(low);
+    ivec4 precise_value=256*q+low;
+    int sum=precise_value.x+precise_value.y+precise_value.z+precise_value.w;
+    sum+=subgroupShuffleXor(sum,1);
+    sum+=subgroupShuffleXor(sum,2);
+    sum+=subgroupShuffleXor(sum,4);
+    if (lane==0) {
+        y[base]=scale;
+        y[base+1]=uint(sum);
+    }
+}

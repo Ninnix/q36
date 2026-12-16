@@ -26,6 +26,8 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { CLI_PERPLEXITY_PREFIX = 32 };
+
 typedef struct {
     const char *prompt;
     const char *system;
@@ -41,6 +43,7 @@ typedef struct {
     bool dump_tokens;
     const char *dump_logprobs_path;
     int dump_logprobs_top_k;
+    const char *perplexity_file;
     q36_think_mode think_mode;
     bool temperature_set;
     bool top_k_set;
@@ -86,18 +89,21 @@ static void usage(FILE *fp) {
         "      Run one prompt and exit.\n"
         "  q36 --prompt-file FILE\n"
         "      Run one prompt read from FILE and exit. Useful for long prompts.\n"
+        "  q36 --perplexity-file FILE\n"
+        "      Score raw text and print log perplexity (avg_nll) and perplexity (ppl).\n"
+        "      Use the first 32 tokens as context, then score up to -n more within --ctx.\n"
         "\n"
         "Model and runtime:\n"
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Enable tuned MTP; omit FILE to use the embedded head in -m.\n"
+        "      Use the Inkling DSpark file or a Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --prefix-file FILE\n"
         "      Preload complete USER:/ASSISTANT: conversation pairs.\n"
         "  --vision FILE\n"
-        "      Qwen3-VL mmproj sidecar. It remains disk-backed.\n"
+        "      Vision projector matching the loaded model (Vulkan).\n"
         "  --mtp-draft N\n"
-        "      Maximum autoregressive MTP draft tokens per speculative step. Default: 8\n"
+        "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"
         "      Sample block boundaries and accept greedy tails. Default with --mtp.\n"
         "      This changes the sampling distribution at positive temperature.\n"
@@ -161,18 +167,18 @@ static void usage(FILE *fp) {
         "      Drop tokens below a minimum relative probability floor. Default: loaded model\n"
         "  --seed N\n"
         "      Sampling seed for reproducible non-greedy runs. Default: time-based\n"
-        "  --think\n"
-        "      Use normal thinking mode. This is the default.\n"
+        "  --think-minimal | --think-low | --think-medium | --think | --think-xhigh\n"
+        "      Select reasoning effort. The default is high.\n"
         "  --think-max\n"
-        "      Use Think Max when --ctx is at least 98304 tokens; otherwise normal thinking.\n"
+        "      Use xhigh on Qwen4 and Inkling. Qwen3.x Think Max requires at least 98304 context tokens.\n"
         "  --nothink\n"
-        "      Start assistant turns with an empty think block for direct replies.\n"
+        "      Request direct replies and hide native Inkling reasoning.\n"
         "\n"
         "Interactive commands:\n"
         "  /help\n"
         "      Show interactive commands.\n"
-        "  /think, /think-max, /nothink\n"
-        "      Select normal thinking, context-gated Think Max, or non-thinking mode.\n"
+        "  /think-minimal, /think-low, /think-medium, /think, /think-xhigh, /think-max, /nothink\n"
+        "      Set the reasoning effort for subsequent turns.\n"
         "  /clear\n"
         "      Clear the current chat history and reset the KV cache.\n"
         "  /ctx N\n"
@@ -413,6 +419,7 @@ typedef struct {
     FILE *fp;
     bool format_thinking;
     bool in_think;
+    bool native_thinking;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -544,18 +551,40 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
 static void print_generated_token(void *ud, int token) {
     token_printer *p = ud;
     size_t len = 0;
-    char *text = q36_token_text(p->engine, token, &len);
+    char *text = q36_chat_token_text(p->engine, token, p->format_thinking, &p->native_thinking, &len);
     token_printer_write_text(p, text, len);
     fflush(p->fp);
     free(text);
 }
 
+static int cli_sample(q36_session *session, const cli_generation_options *gen,
+                      const token_printer *printer, int start, int *excluded_token, uint64_t *rng) {
+    if (printer->native_thinking && q36_session_inkling_reasoning_loop(session, start)) {
+        *excluded_token = q36_token_think_start(printer->engine);
+        return q36_token_think_end(printer->engine);
+    }
+    if (*excluded_token >= 0)
+        return q36_session_sample_excluding(session, *excluded_token, gen->temperature,
+                                             gen->top_k, gen->top_p, gen->min_p, rng);
+    return q36_session_sample(session, gen->temperature, gen->top_k, gen->top_p, gen->min_p, rng);
+}
+
 static void build_prompt(q36_engine *engine, const cli_generation_options *gen, q36_tokens *out) {
-    if (is_rendered_chat_prompt(gen->prompt)) {
+    bool inkling = q36_engine_is_inkling(engine);
+    const char *prompt = gen->prompt;
+    bool rendered = inkling ? prompt && (
+        !strncmp(prompt,"<|message_system|>",18) || !strncmp(prompt,"<|message_user|>",16) ||
+        !strncmp(prompt,"<|message_model|>",17) || !strncmp(prompt,"<|message_tool|>",16)) :
+        is_rendered_chat_prompt(prompt);
+    if (rendered) {
+        if (gen->prefix.count) {
+            fprintf(stderr,"q36: --prefix-file cannot accompany an already-rendered prompt\n");
+            exit(2);
+        }
         q36_tokenize_rendered_chat(engine, gen->prompt, out);
     } else if (gen->prefix.count) {
         q36_think_mode mode = cli_prompt_think_mode(gen);
-        q36_chat_begin(engine, out);
+        q36_chat_begin_mode(engine, out, mode);
         if (mode == Q36_THINK_MAX) q36_chat_append_max_effort_prefix(engine, out);
         if (gen->system && gen->system[0])
             q36_chat_append_message(engine, out, "system", gen->system);
@@ -600,6 +629,7 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
         return 1;
     }
     q36_session_set_progress(session, NULL, NULL);
+    if (q36_engine_is_inkling(engine)) printer.native_thinking = q36_session_in_think(session);
     const double t_prefill1 = cli_now_sec();
 
     int max_tokens = cfg->gen.n_predict;
@@ -610,20 +640,16 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    int start = q36_session_pos(session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = q36_session_sample(session,
-                                       cfg->gen.temperature,
-                                       cfg->gen.top_k,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
-                                       &rng);
+        int token = cli_sample(session, &cfg->gen, &printer, start, &excluded_token, &rng);
         token = q36_session_eos_to_think_close(session, token);
         if (token == q36_token_eos(engine)) break;
 
         int toks[17];
         int ntok = 0;
-        if ((cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
             ntok = q36_session_eval_speculative_argmax(session,
@@ -655,11 +681,7 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
                 stop = true;
                 break;
             }
-            size_t piece_len = 0;
-            char *piece = q36_token_text(engine, toks[j], &piece_len);
-            token_printer_write_text(&printer, piece, piece_len);
-            fflush(stdout);
-            free(piece);
+            print_generated_token(&printer, toks[j]);
             generated++;
             if (generated >= max_tokens) break;
         }
@@ -829,6 +851,67 @@ static int run_logprob_dump(q36_engine *engine, const cli_config *cfg, const q36
     return 0;
 }
 
+static int run_perplexity_file(q36_engine *engine, const cli_config *cfg) {
+    char *text = read_prompt_file(cfg->gen.perplexity_file, false);
+    if (!text) return 1;
+    q36_tokens tokens = {0};
+    q36_tokenize_text(engine, text, &tokens);
+    free(text);
+
+    q36_session *session = NULL;
+    int rc = 1;
+    const int prefix_len = CLI_PERPLEXITY_PREFIX;
+    if (tokens.len <= prefix_len) {
+        fprintf(stderr, "q36: --perplexity-file needs more than %d tokens\n", prefix_len);
+        goto done;
+    }
+    int available = tokens.len - prefix_len;
+    int scored = available;
+    if (scored > cfg->gen.n_predict) scored = cfg->gen.n_predict;
+    if (scored > cfg->gen.ctx_size - prefix_len) scored = cfg->gen.ctx_size - prefix_len;
+    if (scored < available) {
+        fprintf(stderr, "q36: scoring %d of %d tokens after the %d-token prefix "
+                        "(limited by -n or --ctx)\n", scored, available, prefix_len);
+    }
+
+    if (q36_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "q36: failed to create a perplexity scoring session\n");
+        goto done;
+    }
+    q36_tokens prefix = {.v = tokens.v, .len = prefix_len, .cap = prefix_len};
+    char err[160] = {0};
+    if (q36_session_sync(session, &prefix, err, sizeof(err)) != 0) {
+        fprintf(stderr, "q36: perplexity prefill failed: %s\n", err);
+        goto done;
+    }
+
+    double nll = 0.0;
+    for (int j = 0; j < scored; j++) {
+        int i = prefix_len + j;
+        double logprob;
+        if (!q36_session_token_logprob(session, tokens.v[i], &logprob)) {
+            fprintf(stderr, "q36: failed to score token %d\n", i);
+            goto done;
+        }
+        nll -= logprob;
+        if ((j + 1) % 256 == 0 || j + 1 == scored)
+            fprintf(stderr, "q36: perplexity scored %d/%d\n", j + 1, scored);
+        if (j + 1 < scored && q36_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) {
+            fprintf(stderr, "q36: perplexity decode failed at token %d: %s\n", i, err);
+            goto done;
+        }
+    }
+    double avg_nll = nll / scored;
+    printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f\n",
+           tokens.len, scored, nll, avg_nll, exp(avg_nll));
+    rc = 0;
+
+done:
+    q36_session_free(session);
+    q36_tokens_free(&tokens);
+    return rc;
+}
+
 static int run_generation(q36_engine *engine, const cli_config *cfg) {
     q36_tokens prompt = {0};
     build_prompt(engine, &cfg->gen, &prompt);
@@ -873,7 +956,8 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             fprintf(stderr, "q36: diagnostic run completed on the %s path.\n",
                     q36_backend_name(cfg->engine.backend));
         }
-    } else if (cfg->gen.temperature > 0.0f || q36_engine_mtp_draft_tokens(engine) > 1) {
+    } else if (cfg->gen.temperature > 0.0f || q36_engine_mtp_draft_tokens(engine) > 1 ||
+               q36_engine_is_inkling(engine)) {
         rc = run_sampled_generation(engine, cfg, &prompt);
     } else {
         token_printer printer = {
@@ -914,12 +998,13 @@ static void print_repl_help(void) {
     puts("Commands:");
     puts("  /help          Show this help.");
     puts("  /think         Use normal thinking mode.");
-    puts("  /think-max     Use Think Max only when context is at least 98304 tokens.");
+    puts("  /think-minimal, /think-low, /think-medium, /think-xhigh   Select reasoning effort.");
+    puts("  /think-max     Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max at 98304 context tokens.");
     puts("  /nothink       Disable thinking mode.");
     puts("  /clear         Clear the current chat history.");
     puts("  /ctx N         Set context size for following prompts.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
-    puts("  /read FILE     Read a prompt from FILE and run it.");
+    puts("  /read FILE [PROMPT]  Run a prompt file, or send an image with --vision.");
     puts("  /quit, /exit   Leave the prompt.");
     puts("  Ctrl+C         Stop generation and return to the prompt.");
 }
@@ -1048,7 +1133,7 @@ static int repl_chat_init(q36_engine *engine, repl_chat *chat, const cli_config 
         Q36_THINK_HIGH : cfg->gen.think_mode;
     chat->thinking_enabled = q36_think_mode_enabled(cfg->gen.think_mode);
     q36_chat_apply_thinking_control(cfg->gen.system, &chat->thinking_enabled);
-    q36_chat_begin(engine, &chat->transcript);
+    q36_chat_begin_mode(engine, &chat->transcript, repl_chat_think_mode(chat));
     repl_chat_apply_max_prefix(engine, chat,
                                repl_chat_think_mode(chat) == Q36_THINK_MAX);
     if (cfg->gen.system && cfg->gen.system[0]) {
@@ -1077,7 +1162,7 @@ static void repl_chat_reset(q36_engine *engine, repl_chat *chat, const cli_confi
         Q36_THINK_HIGH : cfg->gen.think_mode;
     chat->thinking_enabled = q36_think_mode_enabled(cfg->gen.think_mode);
     q36_chat_apply_thinking_control(cfg->gen.system, &chat->thinking_enabled);
-    q36_chat_begin(engine, &chat->transcript);
+    q36_chat_begin_mode(engine, &chat->transcript, repl_chat_think_mode(chat));
     repl_chat_apply_max_prefix(engine, chat,
                                repl_chat_think_mode(chat) == Q36_THINK_MAX);
     if (cfg->gen.system && cfg->gen.system[0]) {
@@ -1121,7 +1206,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     q36_chat_apply_thinking_control(user_text, &chat->thinking_enabled);
     q36_think_mode think_mode = repl_chat_think_mode(chat);
     repl_chat_apply_max_prefix(engine, chat, think_mode == Q36_THINK_MAX);
-    const int rollback_len = chat->transcript.len;
+    int rollback_len = chat->transcript.len;
     const size_t rollback_images = chat->image_count;
     char err[160] = {0};
     if (image) {
@@ -1138,7 +1223,10 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     } else {
         q36_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
-    q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    int shift = q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    rollback_len += shift;
+    for (size_t i = 0; i < chat->image_count; i++)
+        chat->images[i].token_start += shift;
 
     const int old_pos = q36_session_pos(chat->session);
     const int common = q36_session_common_prefix(chat->session, &chat->transcript);
@@ -1186,20 +1274,16 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
+    int start = q36_session_pos(chat->session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = q36_session_sample(chat->session,
-                                       cfg->gen.temperature,
-                                       cfg->gen.top_k,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
-                                       &rng);
+        int token = cli_sample(chat->session, &cfg->gen, &printer, start, &excluded_token, &rng);
         token = q36_session_eos_to_think_close(chat->session, token);
         if (token == q36_token_eos(engine)) break;
 
         int toks[17];
         int ntok = 0;
-        if ((cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
             ntok = q36_session_eval_speculative_argmax(chat->session,
@@ -1229,12 +1313,8 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
                 stop = true;
                 break;
             }
-            size_t piece_len = 0;
-            char *piece = q36_token_text(engine, toks[j], &piece_len);
             q36_tokens_push(&chat->transcript, toks[j]);
-            token_printer_write_text(&printer, piece, piece_len);
-            fflush(stdout);
-            free(piece);
+            print_generated_token(&printer, toks[j]);
             generated++;
             if (generated >= max_tokens) break;
         }
@@ -1314,26 +1394,15 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
 
         if (!strcmp(cmd, "/help")) {
             print_repl_help();
-        } else if (!strcmp(cmd, "/think")) {
-            cfg->gen.think_mode = Q36_THINK_HIGH;
-            chat.enabled_think_mode = Q36_THINK_HIGH;
-            chat.thinking_enabled = true;
-            repl_chat_apply_max_prefix(engine, &chat, false);
-            puts("Thinking mode: high.");
-        } else if (!strcmp(cmd, "/think-max")) {
-            cfg->gen.think_mode = Q36_THINK_MAX;
-            chat.enabled_think_mode = Q36_THINK_MAX;
-            chat.thinking_enabled = true;
-            bool active = repl_chat_think_mode(&chat) == Q36_THINK_MAX;
-            repl_chat_apply_max_prefix(engine, &chat, active);
-            cli_warn_think_max_downgraded(&cfg->gen, "/think-max");
-            printf("Thinking mode: %s.\n", active ? "max" : "high (ctx below 98304)");
-        } else if (!strcmp(cmd, "/nothink")) {
-            cfg->gen.think_mode = Q36_THINK_NONE;
-            chat.enabled_think_mode = Q36_THINK_HIGH;
-            chat.thinking_enabled = false;
-            repl_chat_apply_max_prefix(engine, &chat, false);
-            puts("Thinking mode: none.");
+        } else if (cmd[0] == '/' && q36_parse_think_option(cmd + 1, &cfg->gen.think_mode)) {
+            q36_think_mode mode = q36_model_think_mode(engine, cfg->gen.think_mode);
+            cfg->gen.think_mode = mode;
+            chat.thinking_enabled = mode != Q36_THINK_NONE;
+            chat.enabled_think_mode = chat.thinking_enabled ? mode : Q36_THINK_HIGH;
+            mode = repl_chat_think_mode(&chat);
+            repl_chat_apply_max_prefix(engine, &chat, mode == Q36_THINK_MAX);
+            cli_warn_think_max_downgraded(&cfg->gen, cmd);
+            printf("Thinking mode: %s.\n", q36_think_mode_name(mode));
         } else if (!strcmp(cmd, "/clear")) {
             repl_chat_reset(engine, &chat, cfg);
             puts("Chat cleared.");
@@ -1401,6 +1470,18 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                     *sep = '\0';
                     user_prompt = trim_inplace(sep + 1);
                 }
+            }
+            char expanded[PATH_MAX];
+            const char *home_dir = getenv("HOME");
+            if (path[0] == '~' && (path[1] == '/' || path[1] == '\0') &&
+                home_dir && home_dir[0]) {
+                int len = snprintf(expanded, sizeof(expanded), "%s%s", home_dir, path + 1);
+                if (len < 0 || len >= (int)sizeof(expanded)) {
+                    fprintf(stderr, "q36: /read path is too long\n");
+                    linenoiseFree(line);
+                    continue;
+                }
+                path = expanded;
             }
             if (!path[0]) {
                 fprintf(stderr, "q36: /read needs a file path\n");
@@ -1662,14 +1743,12 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.dump_tokens = true;
         } else if (!strcmp(arg, "--dump-logprobs")) {
             c.gen.dump_logprobs_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--perplexity-file")) {
+            c.gen.perplexity_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--logprobs-top-k")) {
             c.gen.dump_logprobs_top_k = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--think")) {
-            c.gen.think_mode = Q36_THINK_HIGH;
-        } else if (!strcmp(arg, "--think-max")) {
-            c.gen.think_mode = Q36_THINK_MAX;
-        } else if (!strcmp(arg, "--nothink")) {
-            c.gen.think_mode = Q36_THINK_NONE;
+        } else if (!strncmp(arg, "--", 2) && q36_parse_think_option(arg + 2, &c.gen.think_mode)) {
+            continue;
         } else if (!strcmp(arg, "--head-test")) {
             c.gen.head_test = true;
         } else if (!strcmp(arg, "--first-token-test")) {
@@ -1752,6 +1831,26 @@ static cli_config parse_options(int argc, char **argv) {
         fprintf(stderr, "q36: --ctx must not exceed %d\n", Q36_CONTEXT_MAX);
         exit(2);
     }
+    if (c.gen.perplexity_file) {
+        if (c.gen.prompt || c.gen.prefix.count) {
+            fprintf(stderr, "q36: --perplexity-file does not use -p, --prompt-file, or --prefix-file\n");
+            exit(2);
+        }
+        if (c.gen.ctx_size <= CLI_PERPLEXITY_PREFIX) {
+            fprintf(stderr, "q36: --perplexity-file requires --ctx greater than %d\n", CLI_PERPLEXITY_PREFIX);
+            exit(2);
+        }
+        if (c.inspect || c.gen.dump_tokens || c.gen.dump_logprobs_path ||
+            c.gen.head_test || c.gen.first_token_test || c.gen.vulkan_graph_test ||
+            c.gen.vulkan_graph_full_test || c.gen.vulkan_graph_prompt_test) {
+            fprintf(stderr, "q36: use --perplexity-file as the only diagnostic mode\n");
+            exit(2);
+        }
+        if (c.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {
+            fprintf(stderr, "q36: pass --perplexity-file to the pipeline coordinator\n");
+            exit(2);
+        }
+    }
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -1814,6 +1913,7 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 1;
     }
+    cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (!cfg.inspect && cfg.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {
         int rc = q36_dist_run(engine);
@@ -1831,6 +1931,8 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (cfg.inspect) {
         q36_engine_summary(engine);
+    } else if (cfg.gen.perplexity_file) {
+        rc = run_perplexity_file(engine, &cfg);
     } else if (cfg.gen.prompt == NULL) {
         rc = run_repl(engine, &cfg);
     } else {

@@ -12,7 +12,8 @@
  * then snapshots the live session in memory, performs a fixed-length decode
  * run without allowing EOS, restores the snapshot, and continues to the next
  * frontier.  Snapshot save/restore time is intentionally outside both timing
- * windows.
+ * windows. The CSV reports allocated attention KV bytes at the frontier and
+ * the serialized snapshot size separately.
  */
 
 #include <errno.h>
@@ -89,7 +90,7 @@ static void usage(FILE *fp) {
         "  --metal | --vulkan | --cpu | --backend NAME\n"
         "      Select Metal on Apple Silicon, Vulkan on Linux, or CPU.\n"
         "  -t, --threads N        CPU helper threads.\n"
-        "  --prefill-chunk N      Override GPU graph prefill width. Default: auto; resident GPU resolves to 1024.\n"
+        "  --prefill-chunk N      Override GPU graph prefill width. Default: model/runtime setting.\n"
         "  -ctk, --cache-type-k TYPE\n"
         "                         KV cache K type: f16, q8_0, or q4_0.\n"
         "                         Default: Vulkan/Metal resident q8_0, otherwise f16\n"
@@ -98,8 +99,8 @@ static void usage(FILE *fp) {
         "                         Default: Vulkan/Metal resident q4_0, otherwise f16\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
-        "  --mtp FILE             Optional MTP support GGUF: the greedy decode runs\n"
-        "                         the speculative path when --mtp-draft > 1.\n"
+        "  --mtp [FILE]           Use the embedded head or a separate DSpark/MTP GGUF.\n"
+        "                         Greedy decode speculates when --mtp-draft > 1.\n"
         "  --mtp-draft N          Max MTP draft tokens per speculative step. Default: 1\n"
         "  --mtp-margin F         MTP draft confidence gate. Default: 3.0\n"
         "  --mtp-opportunistic    Sample block boundaries and accept greedy tails;\n"
@@ -245,6 +246,7 @@ static bench_config parse_options(int argc, char **argv) {
 
     bool cache_type_k_set = false;
     bool cache_type_v_set = false;
+    bool mtp_embedded = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         char dist_err[256] = {0};
@@ -313,7 +315,8 @@ static bench_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--warm-weights")) {
             c.warm_weights = true;
         } else if (!strcmp(arg, "--mtp")) {
-            c.mtp_path = need_arg(&i, argc, argv, arg);
+            mtp_embedded = i + 1 >= argc || argv[i + 1][0] == '-';
+            c.mtp_path = mtp_embedded ? NULL : argv[++i];
         } else if (!strcmp(arg, "--mtp-draft")) {
             c.mtp_draft_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mtp-opportunistic")) {
@@ -406,8 +409,9 @@ static bench_config parse_options(int argc, char **argv) {
                 Q36_CONTEXT_ALLOC_MAX);
         exit(2);
     }
+    if (mtp_embedded) c.mtp_path = c.model_path;
     if (c.mtp_opportunistic && (!c.mtp_path || c.mtp_draft_tokens <= 1)) {
-        fprintf(stderr, "q36-bench: --mtp-opportunistic requires --mtp FILE and --mtp-draft > 1\n");
+        fprintf(stderr, "q36-bench: --mtp-opportunistic requires --mtp and --mtp-draft > 1\n");
         exit(2);
     }
     if (c.mtp_path && c.mtp_draft_tokens <= 1)
@@ -535,9 +539,11 @@ static int next_frontier(const bench_config *c, int cur) {
     return next;
 }
 
-static void log_context_memory(const bench_config *c) {
+static void log_context_memory(const bench_config *c, q36_engine *engine) {
+    q36_dist_model_info info;
+    q36_engine_distributed_info(engine, &info);
     q36_context_memory m = q36_context_memory_estimate_configured(
-            c->backend, c->ctx_alloc, c->prefill_chunk,
+            c->backend, c->ctx_alloc, info.prefill_cap,
             c->cache_type_k, c->cache_type_v);
     fprintf(stderr,
             "q36-bench: context buffers %.2f MiB (scratch=%.2f MiB, raw=%.2f MiB, compressed=%.2f MiB, ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)\n",
@@ -578,7 +584,7 @@ int main(int argc, char **argv) {
     };
     q36_engine *engine = NULL;
     if (q36_engine_open(&engine, &opt) != 0) return 1;
-    log_context_memory(&cfg);
+    log_context_memory(&cfg, engine);
     int top_k;
     float default_temp, top_p, min_p;
     q36_engine_sampling_defaults(engine, &default_temp, &top_k, &top_p, &min_p);
@@ -667,7 +673,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    fprintf(out, "ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,kvcache_bytes\n");
+    fprintf(out, "ctx_tokens,prefill_tokens,prefill_tps,gen_tokens,gen_tps,kvcache_bytes,snapshot_bytes\n");
     fflush(out);
 
     q36_session_snapshot snap = {0};
@@ -695,6 +701,7 @@ int main(int argc, char **argv) {
             break;
         }
         const double prefill_t1 = bench_now_sec();
+        uint64_t kv_bytes = q36_session_kv_bytes(session);
 #ifndef Q36_NO_GPU
         if (prof_prefill) q36_gpu_prof_report("prefill");
 #endif
@@ -795,12 +802,13 @@ int main(int argc, char **argv) {
 
         const double gen_sec = gen_t1 - gen_t0;
         fprintf(out,
-                "%d,%d,%.2f,%d,%.2f,%llu\n",
+                "%d,%d,%.2f,%d,%.2f,%llu,%llu\n",
                 frontier,
                 prefill_tokens,
                 prefill_sec > 0.0 ? (double)prefill_tokens / prefill_sec : 0.0,
                 cfg.gen_tokens,
                 gen_sec > 0.0 ? (double)cfg.gen_tokens / gen_sec : 0.0,
+                (unsigned long long)kv_bytes,
                 (unsigned long long)snap.len);
         fflush(out);
 

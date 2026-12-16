@@ -35,11 +35,15 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint INVALID = 0xffffffffu;
+layout(constant_id=0) const uint INPUT_STRIDE=0;
 
 shared uint counts[256];
-shared uint offsets[256];
-shared uint starts[256];
+shared uint totals[16];
 shared uint tile_off[256];
+
+uint expert_at(uint i) {
+    return selected[INPUT_STRIDE==0 ? i : (i/8u)*INPUT_STRIDE+i%8u];
+}
 
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
@@ -51,26 +55,27 @@ void main(void) {
     barrier();
 
     for (uint i = tid; i < pc.n_slot; i += 256u) {
-        atomicAdd(counts[selected[i]], 1u);
+        atomicAdd(counts[expert_at(i)], 1u);
     }
     barrier();
 
-    if (tid == 0u) {
-        uint off = 0u;
-        uint toff = 0u;
-        for (uint e = 0u; e < pc.n_expert; e++) {
-            offsets[e] = off;
-            starts[e] = off;
-            tile_off[e] = toff;
-            off += counts[e];
-            toff += (counts[e] + pc.pair_tile - 1u) / pc.pair_tile;
-        }
-    }
+    // Scan sixteen groups of sixteen experts. Each lane needs only
+    // the tile counts before its group and its rank inside the group.
+    uint group=tid/16u;
+    tile_off[tid]=(counts[tid]+pc.pair_tile-1u)/pc.pair_tile;
+    counts[tid]=0u;
+    barrier();
+    uint off=0u;
+    for (uint e=16u*group;e<tid;e++) off+=tile_off[e];
+    if (tid%16u==15u) totals[group]=off+tile_off[tid];
+    barrier();
+    for (uint g=0u;g<group;g++) off+=totals[g];
+    tile_off[tid]=off;
     barrier();
 
     for (uint i = tid; i < pc.n_slot; i += 256u) {
-        uint e = selected[i];
-        uint rank = atomicAdd(offsets[e], 1u) - starts[e];
+        uint e = expert_at(i);
+        uint rank = atomicAdd(counts[e], 1u);
         uint base = (tile_off[e] + rank / pc.pair_tile) * tile_words;
         if (rank % pc.pair_tile == 0u)
             tiles[base] = pc.streamed != 0u ? slot_map[e] : e;

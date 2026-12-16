@@ -107,11 +107,13 @@ def main():
             while True:
                 assert process.poll() is None, 'server exited; see server.log'
                 try:
-                    with urllib.request.urlopen(base + '/v1/models', timeout=1):
+                    with urllib.request.urlopen(base + '/v1/models', timeout=1) as response:
+                        model = json.load(response)['data'][0]['id']
                         break
                 except (OSError, urllib.error.URLError):
                     assert time.monotonic() < deadline, 'server startup timed out'
                     time.sleep(0.2)
+            qwen4 = model == 'qwen4-35b-a3b'
             question = 'Name the dominant color of the most recent image. Answer with one lowercase word.'
             for api, endpoint, key, limit in [('chat', '/v1/chat/completions', 'messages', 'max_tokens'),
                                                ('responses', '/v1/responses', 'input', 'max_output_tokens'),
@@ -119,7 +121,7 @@ def main():
                 text_type = 'input_text' if api == 'responses' else 'text'
                 messages = [{'role': 'user', 'content': [image_part('red', api), {'type': text_type, 'text': question}]}]
                 body = {key: messages, limit: 16, 'temperature': 0, 'think': False,
-                        'model': 'qwen3.6-35b-a3b-nothink'}
+                        'model': model + '-nothink'}
                 first = request(endpoint, body)
                 assert 'red' in visible(first).lower(), (api, visible(first))
                 messages += [{'role': 'assistant', 'content': visible(first)},
@@ -151,6 +153,14 @@ def main():
                 fixed['temperature'] = 0.5
                 request(endpoint, fixed, 400)
                 print('PASS', api, 'image identity, prefix append, fresh replay, fixed length', flush=True)
+            if qwen4 and args.ctx >= 4096:
+                # Grow the rotary-position cache after encoding the image and cross the QSA threshold.
+                body = {'messages': [{'role': 'user', 'content': [image_part('blue', 'chat'), {
+                    'type': 'text', 'text': 'This is background context, irrelevant to the question. ' * 260 + question,
+                }]}], 'max_tokens': 16, 'temperature': 0, 'think': False}
+                long = request('/v1/chat/completions', body)
+                assert long['usage']['prompt_tokens'] > 2048 and 'blue' in visible(long).lower(), long
+                print('PASS Qwen4 image followed by more than 2k tokens', flush=True)
             # Tool results carrying images exercise coding-client request shapes.
             for api, endpoint, key, limit in [('responses', '/v1/responses', 'input', 'max_output_tokens'),
                                                ('anthropic', '/v1/messages', 'messages', 'max_tokens')]:
@@ -180,9 +190,15 @@ def main():
                 text_type = 'input_text' if api == 'responses' else 'text'
                 for add_image in (False, True):
                     prompt = 'Call checkpoint with empty arguments once. After it finishes, name the dominant color of the most recent image in one word.'
+                    if qwen4:
+                        prompt = ('Your next action must be a checkpoint tool call with empty arguments. '
+                                  'The checkpoint must finish before you may answer any question. '
+                                  'Do not output an answer before you call checkpoint. '
+                                  'After the tool result, name the dominant color of the most recent image. '
+                                  'Use the image from the checkpoint tool if it provides an image, otherwise use my image.')
                     body = {key: [{'role': 'user', 'content': [image_part('red', api),
                                                                {'type': text_type, 'text': prompt}]}],
-                            'tools': [tool], limit: 128, 'temperature': 0, 'think': False}
+                            'tools': [tool], limit: 128, 'temperature': 0, 'think': qwen4}
                     first = request(endpoint, body)
                     if api == 'chat':
                         calls = first['choices'][0]['message'].get('tool_calls', [])
@@ -194,8 +210,13 @@ def main():
                         calls = [c for c in first.get('content', []) if c['type'] == 'tool_use']
                         call_ids = [c['id'] for c in calls]
                     assert len(call_ids) == 1, (api, 'checkpoint tool not called', first)
-                    parts = ([image_part('blue', api)] if add_image else []) + [
-                        {'type': text_type, 'text': 'Checkpoint completed. Answer the original color question with one word; do not call tools again.'}]
+                    result = 'Checkpoint completed. Answer the original color question with one word; do not call tools again.'
+                    if qwen4:
+                        result = ('Checkpoint complete. Look at the new image attached to this tool result. '
+                                  'Answer with only the dominant color of this new image. Ignore the earlier image.'
+                                  if add_image else
+                                  'Checkpoint complete. Answer with only the dominant color of the image from the user.')
+                    parts = ([image_part('blue', api)] if add_image else []) + [{'type': text_type, 'text': result}]
                     def tool_result(call_id):
                         if api == 'chat':
                             return {'role': 'tool', 'tool_call_id': call_id, 'content': parts}

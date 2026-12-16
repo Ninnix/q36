@@ -42,6 +42,7 @@ shared float sh_sub[4][NT];
 void main(void) {
     uint tid = gl_LocalInvocationID.x;
     uint row = gl_WorkGroupID.y * 16384u + gl_WorkGroupID.x;
+    uint tok0 = gl_WorkGroupID.z * NT;
     if (row >= pc.out_dim) return;
     uint row_base = row * pc.blocks * Q8_0_U16;
     uint in_vec4 = pc.blocks * 8u;
@@ -61,8 +62,8 @@ void main(void) {
         vec4 w1 = vec4(unpack8(int(p1)));
         uint xi = (b * 32u + eoff) >> 2u;
         for (uint t = 0u; t < NT; t++) {
-            if (t >= pc.n_tok) break;
-            uint xt = t * in_vec4 + xi;
+            if (tok0 + t >= pc.n_tok) break;
+            uint xt = (tok0 + t) * in_vec4 + xi;
             acc[t] += d * (dot(w0, xv[xt]) + dot(w1, xv[xt + 1u]));
         }
     }
@@ -82,7 +83,7 @@ void main(void) {
     }
     if (tid == 0u) {
         for (uint t = 0u; t < NT; t++) {
-            if (t < pc.n_tok) y[t * pc.out_dim + row] = acc[t] * pc.scale;
+            if (tok0 + t < pc.n_tok) y[(tok0 + t) * pc.out_dim + row] = acc[t] * pc.scale;
         }
     }
 }

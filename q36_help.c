@@ -175,10 +175,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming-preload-experts N", "Explicitly preload the first N routed expert slots.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N",
-        "GPU graph prefill chunk size. Default: auto; resident GPU resolves to 1024.");
+        "GPU graph prefill chunk size. Default: auto (128 for resident Qwen4).");
     if (tool == Q36_HELP_Q36 || tool == Q36_HELP_AGENT || tool == Q36_HELP_SERVER) {
-        opt(fp, c, "--mtp [FILE]", "Enable MTP; omit FILE for the embedded head in -m.");
-        opt(fp, c, "--mtp-draft N", "Maximum MTP block tokens. Default: 8");
+        opt(fp, c, "--mtp [FILE]", "Use an Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.");
+        opt(fp, c, "--mtp-draft N", "Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.");
         opt(fp, c, "--mtp-margin F", "Draft confidence margin. Default: 0 (adaptive depth)");
         opt(fp, c, "--mtp-opportunistic", "Default with --mtp: sample block starts, accept greedy tails; biases sampling.");
         opt(fp, c, "--no-mtp-opportunistic", "Sample every token at positive temperature; keep greedy MTP.");
@@ -202,10 +202,10 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "--top-p F", "Nucleus sampling probability.");
     opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
-    opt(fp, c, "--think", "Use normal thinking mode.");
-    opt(fp, c, "--think-max", "Use Think Max with at least 98304 context tokens.");
+    opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
+    opt(fp, c, "--think-max", "Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
     opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
-    para(fp, c, "Sampling defaults to temp=1, top-k=0, top-p=1, min-p=0.05. Explicit options win.");
+    para(fp, c, "Sampling follows the loaded model except in q36-eval. Qwen4 uses temp=1, top-k=20, top-p=0.95, min-p=0.");
     if (full) {
         opt(fp, c, "-sys, --system TEXT", "System prompt. Empty string disables the default where supported.");
         opt(fp, c, "-p, --prompt TEXT", "One-shot prompt text.");
@@ -244,7 +244,7 @@ static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
     opt(fp, c, "--dump-logprobs FILE", "Write greedy continuation top-logprobs as JSON.");
     opt(fp, c, "--logprobs-top-k N", "Alternatives stored by --dump-logprobs. Default: 20");
     opt(fp, c, "--expert-profile FILE", "Write routed expert locality/cache simulation JSON.");
-    opt(fp, c, "--perplexity-file FILE", "Score raw text with teacher-forced NLL.");
+    opt(fp, c, "--perplexity-file FILE", "Score raw text after a 32-token prefix. Print log perplexity (avg_nll) and perplexity (ppl).");
     opt(fp, c, "--imatrix-dataset FILE", "Rendered prompt dataset for imatrix collection.");
     opt(fp, c, "--imatrix-out FILE", "Write llama-compatible routed-MoE imatrix .dat.");
     opt(fp, c, "--imatrix-max-prompts N", "Stop imatrix collection after N prompts.");
@@ -281,8 +281,9 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--chdir DIR", "Set the agent tool working directory; runtime assets load first.");
     opt(fp, c, "-n, --tokens N", "Hard output limit per assistant generation. Default: 100000.");
     opt(fp, c, "--thinking-budget N", "Begin adaptive </think> rank closing after N thinking tokens. Default: 50000.");
-    opt(fp, c, "--think-low, --think-medium, --think, --think-xhigh", "Select the initial dense thinking mode without changing the budget.");
-    opt(fp, c, "Tab", "Cycle dense low/medium/high/xhigh or MoE off/on; keep the current thinking budget.");
+    opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select the initial reasoning effort without changing the budget.");
+    opt(fp, c, "--nothink", "Start with thinking off.");
+    opt(fp, c, "Tab", "Cycle thinking levels at an empty idle prompt. Qwen4 cycles off, low, high, xhigh.");
     para(fp, c, "User and system messages accept persistent <|think_on|> and <|think_off|> controls.");
     fputc('\n', fp);
 }
@@ -312,17 +313,16 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
-    para(fp, c, "The model ID follows the loaded GGUF: qwen3.6-35b-a3b or qwen3.8-27b.");
+    para(fp, c, "GET /v1/models returns the loaded model ID, e.g. qwen4-35b-a3b.");
     fputc('\n', fp);
 }
 
 static void print_server_thinking(FILE *fp, const help_colors *c) {
     title(fp, c, "Server Thinking Defaults");
-    para(fp, c, "Qwen3.8 chat requests default to xhigh; Qwen3.6 uses thinking on/off.");
-    para(fp, c, "thinking.budget_tokens starts adaptive thinking closure; Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
-    para(fp, c, "reasoning_effort=max or output_config.effort=max requests Think Max.");
-    para(fp, c, "Think Max requires --ctx >= 98304; smaller contexts use high.");
-    para(fp, c, "thinking={type:disabled}, think=false, or chat_template_kwargs.enable_thinking=false selects non-thinking mode.");
+    para(fp, c, "Qwen4 supports none, low, high (default) and xhigh. Qwen3.8 defaults to xhigh. Qwen3.6 uses thinking on/off.");
+    para(fp, c, "Set reasoning_effort or reasoning.effort. On Qwen4 and Inkling, max selects xhigh. Qwen3.x Think Max requires --ctx >= 98304.");
+    para(fp, c, "thinking.budget_tokens starts adaptive thinking closure. Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
+    para(fp, c, "Disable thinking with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled or chat_template_kwargs.enable_thinking=false.");
     para(fp, c, "Model defaults apply only to omitted sampling knobs; explicit client values win.");
     fputc('\n', fp);
 }

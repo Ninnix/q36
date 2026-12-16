@@ -10,57 +10,64 @@ no higher than the `--ctx` value you started the server with:
 ./q36-server --ctx 32768 --kv-disk-dir /tmp/q36-kv --kv-disk-space-mb 8192
 ```
 
-On a BC-250 with 16 GB of unified memory, Q2 weights take about 11.3 GiB,
-which leaves roughly 2–4 GB for KV cache, scratch buffers, OS and your
-client. The model's native context is 256K tokens, but the live context must
-still fit in available memory. Disk KV checkpoints avoid repeated prefill and
-preserve sessions across restarts; they do not enlarge the active context
-window.
+On a BC-250 with 16 GB of unified memory, the default Qwen4-35B-A3B
+UD-IQ2_XXS transformer and all experts stay resident. The Q8_0 engram stays
+on SSD. Leave room for the live context, scratch buffers, OS and client.
 
-The examples allow 16384 output tokens within a 32768-token context.
-Prompt, thinking, and output share that window; a client limit does not
-enlarge the server allocation.
+The OpenCode and Pi examples allow 16384 output tokens within a 32768-token
+context. Prompt, thinking, and output share that window. For [Hermes
+Agent](#hermes-agent), start the server with `--ctx 65536`.
+
+Qwen4 defaults to `high`. Choose `low`, `high` or `xhigh` in the client.
+To turn thinking off, use `off` in Pi and `none` in OpenCode or Hermes.
+The [server guide](SERVER.md#thinking-modes) covers other models and aliases.
 
 ## OpenCode
 
-Add a provider and agent entry to
-`~/.config/opencode/opencode.json`:
+For OpenCode 2.5.1, put this in the project's `opencode.json`. Each
+variant sends an explicit `reasoning_effort`.
 
 ```json
 {
-  "$schema": "https://opencode.ai/config.json",
-  "provider": {
+  "model": "q36/qwen4-35b-a3b",
+  "providers": {
     "q36": {
-      "name": "q36.c (local)",
-      "npm": "@ai-sdk/openai-compatible",
-      "options": {
-        "baseURL": "http://127.0.0.1:8000/v1",
-        "apiKey": "q36-local"
-      },
+      "name": "QuarkStar",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local"},
       "models": {
-        "qwen3.6-35b-a3b": {
-          "name": "Qwen 3.6 MoE (q36.c local)",
-          "limit": {
-            "context": 32768,
-            "output": 16384
-          }
+        "qwen4-35b-a3b": {
+          "name": "Qwen4 MoE",
+          "limit": {"context": 32768, "output": 16384},
+          "capabilities": {"tools": true, "reasoning": {"supported": true}},
+          "variants": [
+            {"id": "none", "body": {"reasoning_effort": "none"}},
+            {"id": "low", "body": {"reasoning_effort": "low"}},
+            {"id": "high", "body": {"reasoning_effort": "high"}},
+            {"id": "xhigh", "body": {"reasoning_effort": "xhigh"}}
+          ]
         }
       }
-    }
-  },
-  "agent": {
-    "q36": {
-      "description": "Qwen 3.6 MoE served by local q36-server",
-      "model": "q36/qwen3.6-35b-a3b",
-      "temperature": 0
     }
   }
 }
 ```
 
+Select a variant with `#level`. Add `--thinking` to display the reasoning.
+OpenCode can send a separate request with effort `none` for the session
+title. The main request uses the selected variant.
+
+```sh
+opencode run --standalone --model 'q36/qwen4-35b-a3b#low' --thinking 'What is 4+9?'
+opencode run --standalone --model 'q36/qwen4-35b-a3b#none' 'What is 4+9?'
+```
+
 ## Pi
 
-Add a provider to `~/.pi/agent/models.json`:
+Add a provider to `~/.pi/agent/models.json`. This example sends
+`reasoning_effort` for every level, including `none` for `off`. Pi 1.10.0
+also supports `"thinkingFormat": "qwen"`, which sends `enable_thinking`
+and, when enabled, the selected effort.
 
 ```json
 {
@@ -77,21 +84,22 @@ Add a provider to `~/.pi/agent/models.json`:
         "supportsUsageInStreaming": true,
         "maxTokensField": "max_tokens",
         "supportsStrictMode": false,
-        "thinkingFormat": "qwen",
+        "thinkingFormat": "openai",
         "requiresReasoningContentOnAssistantMessages": true
       },
       "models": [
         {
-          "id": "qwen3.6-35b-a3b",
-          "name": "Qwen 3.6 MoE (q36.c local)",
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4 MoE (q36.c local)",
           "reasoning": true,
           "thinkingLevelMap": {
-            "off": null,
+            "off": "none",
             "minimal": "low",
             "low": "low",
-            "medium": "medium",
+            "medium": "high",
             "high": "high",
-            "xhigh": "xhigh"
+            "xhigh": "xhigh",
+            "max": "xhigh"
           },
           "input": ["text"],
           "contextWindow": 32768,
@@ -109,13 +117,103 @@ Add a provider to `~/.pi/agent/models.json`:
 }
 ```
 
-Optionally make it the default Pi model in `~/.pi/agent/settings.json`:
+```sh
+pi -p --provider q36 --model qwen4-35b-a3b --thinking low 'What is 4+9?'
+pi -p --provider q36 --model qwen4-35b-a3b --thinking off 'What is 4+9?'
+```
+
+To make this the default Pi model, set these keys in `~/.pi/agent/settings.json`.
 
 ```json
 {
   "defaultProvider": "q36",
-  "defaultModel": "qwen3.6-35b-a3b"
+  "defaultModel": "qwen4-35b-a3b"
 }
+```
+
+## Hermes Agent
+
+Hermes Agent 1.0.4 requires at least 64000 context tokens for this provider.
+Start `./q36-server --ctx 65536` and set the matching context in
+`~/.hermes/config.yaml`. The custom provider sends `reasoning_effort` to
+`/v1/chat/completions`.
+
+```yaml
+model:
+  default: qwen4-35b-a3b
+  provider: custom
+  base_url: "http://127.0.0.1:8000/v1"
+  api_key: local
+  api_mode: chat_completions
+  context_length: 65536
+agent:
+  reasoning_effort: high
+```
+
+Use `--reasoning` to override the configured level for one session. Leave
+enough room for both reasoning and the answer. If the server's `--tokens`
+limit cuts off reasoning, Hermes can retry with effort `none`.
+
+```sh
+hermes chat --oneshot --reasoning low -q 'What is 4+9?'
+hermes chat --oneshot --reasoning none -q 'What is 4+9?'
+```
+
+## Inkling 2 Mini on one board
+
+Start the native Vulkan server with the Inkling GGUF.
+
+```sh
+./q36-server --vulkan -t 16 --ctx 16384 -m gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf
+```
+
+Enable image input with the separate projector.
+
+```sh
+./download_model.sh inkling-2-mini-vision
+./q36-server --vulkan -t 16 --ctx 16384 \
+  -m gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  --vision gguf/Inkling-2-Mini-mmproj-F16.gguf
+```
+
+QuarkStar reads the projector matrices from disk into a reusable 32 MiB Vulkan weight buffer. The same `--vision` flag enables `/read FILE [PROMPT]` in `q36` and `view_image` in `q36-agent`.
+
+For OpenCode, use this project-local `opencode.json`. Each variant sends an explicit effort in the request body.
+
+```json
+{
+  "model": "q36/inkling-2-mini",
+  "providers": {
+    "q36": {
+      "name": "QuarkStar",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local"},
+      "models": {
+        "inkling-2-mini": {
+          "name": "Inkling 2 Mini",
+          "limit": {"context": 16384, "output": 768},
+          "capabilities": {"tools": true, "reasoning": {"supported": true}},
+          "variants": [
+            {"id": "none", "body": {"reasoning_effort": "none"}},
+            {"id": "minimal", "body": {"reasoning_effort": "minimal"}},
+            {"id": "low", "body": {"reasoning_effort": "low"}},
+            {"id": "medium", "body": {"reasoning_effort": "medium"}},
+            {"id": "high", "body": {"reasoning_effort": "high"}},
+            {"id": "xhigh", "body": {"reasoning_effort": "xhigh"}}
+          ]
+        }
+      }
+    }
+  },
+  "websearch": {"provider": "tinyfish"}
+}
+```
+
+For Pi, use the example above with model ID `inkling-2-mini`, `contextWindow` set to 16384, and `maxTokens` set to 768. In `thinkingLevelMap`, use `"minimal": "minimal"` and `"medium": "medium"`. Pi supplies its own tools. Web search requires a search extension.
+
+```sh
+opencode run --standalone --model 'q36/inkling-2-mini#low' 'Read README.md and give its first heading.'
+pi -p --provider q36 --model inkling-2-mini --thinking medium 'Read README.md and give its first heading.'
 ```
 
 ## Claude Code
@@ -129,16 +227,16 @@ unset ANTHROPIC_API_KEY
 
 export ANTHROPIC_BASE_URL="${Q36_ANTHROPIC_BASE_URL:-http://127.0.0.1:8000}"
 export ANTHROPIC_AUTH_TOKEN="${Q36_API_KEY:-q36-local}"
-export ANTHROPIC_MODEL="qwen3.6-35b-a3b"
+export ANTHROPIC_MODEL="qwen4-35b-a3b"
 
-export ANTHROPIC_CUSTOM_MODEL_OPTION="qwen3.6-35b-a3b"
-export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Qwen 3.6 MoE local q36"
+export ANTHROPIC_CUSTOM_MODEL_OPTION="qwen4-35b-a3b"
+export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Qwen4 MoE local q36"
 export ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="q36.c local GGUF"
 
-export ANTHROPIC_DEFAULT_SONNET_MODEL="qwen3.6-35b-a3b"
-export ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen3.6-35b-a3b"
-export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen3.6-35b-a3b"
-export CLAUDE_CODE_SUBAGENT_MODEL="qwen3.6-35b-a3b"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="qwen4-35b-a3b"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen4-35b-a3b"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen4-35b-a3b"
+export CLAUDE_CODE_SUBAGENT_MODEL="qwen4-35b-a3b"
 
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1
@@ -147,12 +245,10 @@ export CLAUDE_STREAM_IDLE_TIMEOUT_MS=600000
 exec claude "$@"
 ```
 
-Claude Code may send a large initial prompt, often around 25k tokens,
-before it starts doing useful work. Keep `--kv-disk-dir` enabled: after the
-first expensive prefill, the disk KV cache lets later continuations or
-restarted sessions reuse the saved prefix instead of processing the whole
-prompt again.
+Claude Code may send a large initial prompt, often around 25k tokens.
+Qwen4 reuses the live prefix across requests and replays saved tokens
+when restoring a checkpoint from disk.
 
-The examples select Qwen3.6. For a dense model, pass its GGUF to the server
-and use the model ID returned by `/v1/models`. The `q36-local` API key is a
-placeholder, not server authentication.
+The examples select Qwen4. For other models, use the model ID returned
+by `/v1/models`. The `q36-local` API key is a placeholder for clients
+that require a value.

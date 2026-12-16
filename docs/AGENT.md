@@ -7,12 +7,16 @@ keeps the transcript and live model state together, shows prefill progress,
 and uses Qwen's native tagged tool format. Built-in tools cover files,
 search, shell commands, processes, and the web.
 
-Start the agent in the current directory, another project, or one-shot mode:
+Start the agent in your project:
 
 ```sh
-./q36-agent
 ./q36-agent --chdir /path/to/project
-./q36-agent -m gguf/Qwen3.8-27B-UD-IQ3_S.gguf --mtp --chdir /path/to/project
+```
+
+Omit `--chdir` to work in the current directory. Use `-m FILE` to choose
+another [supported model](MODELS.md). For a single task:
+
+```sh
 ./q36-agent --non-interactive -p "Inspect the tests and fix the failure."
 ```
 
@@ -29,14 +33,29 @@ the next `min(N/2, 8192)` tokens, where `N` is `--thinking-budget`. Smaller
 budgets keep the previous ranking schedule. The rank can rise further if
 thinking continues. This is a soft budget; `--tokens` is the hard output limit.
 
-With Qwen3.8-27B, `--thinking-budget` also selects the starting effort:
-up to 8000 tokens is `low`, up to 16000 is `medium`, up to 24000 is `high`,
-and larger budgets use `xhigh`. The default is `xhigh` with a 50000-token
-closure target. `high` uses Qwen3.8's native `xhigh` instruction. Explicit
-`--think-low`, `--think-medium`, `--think`, or `--think-xhigh` overrides the
-starting mode without changing the budget. At an empty idle agent prompt,
-Tab cycles `low → medium → high → xhigh` for Qwen3.8 and `off ↔ on` for
-Qwen3.6. Tab leaves the closure budget unchanged; the footer shows both.
+Press **Tab** at an empty idle prompt to change the next turn's effort.
+The footer shows the selected level and, while thinking is on, the budget.
+Tab leaves `--thinking-budget` unchanged.
+
+| Model | Tab cycle |
+|---|---|
+| Qwen4-35B-A3B | off → low → high → xhigh → off |
+| Qwen3.8 | low → medium → high → xhigh → low |
+| Inkling 2 Mini | off → minimal → low → medium → high → xhigh → off |
+| Qwen3.6 | off ↔ on |
+
+Qwen4 starts at `high`. Use `--nothink`, `--think-low`, `--think` or
+`--think-xhigh` to choose the initial level. Qwen4 maps `--think-minimal`
+to low, `--think-medium` to high and `--think-max` to xhigh. Qwen4 and
+Inkling put effort near the start of the prompt. After a change the next
+reply can take longer because the model reads the conversation again.
+
+With Qwen3.8-27B, `--thinking-budget` selects `low` through 8000 tokens,
+`medium` through 16000, `high` through 24000 and `xhigh` above 24000.
+The default is `xhigh` with a 50000-token closure target. `high` uses
+Qwen3.8's native `xhigh` instruction. An explicit `--think-low`,
+`--think-medium`, `--think` or `--think-xhigh` overrides the starting mode
+without changing the budget.
 
 Agent user and system messages accept `<|think_on|>` and `<|think_off|>`.
 The marker is removed before rendering and remains in effect for later turns.
@@ -48,14 +67,9 @@ Resident Metal and Vulkan both use Q8_0 keys with Q4_0 values and default to a
 100000-token agent context. The backend's automatic resident GPU prefill width
 resolves to 1024 tokens. Compact Metal attention scratch keeps this faster
 chunk width practical at long contexts. CPU uses F16 KV. SSD-streamed model
-weights also default to a 100000-token context with F16 KV:
-
-```sh
-./q36-agent --metal
-./q36-agent --metal --ssd-streaming --ssd-streaming-cache-experts 512
-```
-
+weights also default to a 100000-token context with F16 KV.
 Explicit `--ctx`, `-ctk`, and `-ctv` values override the preset.
+See [Metal](METAL.md#server-and-agent) for Apple Silicon examples.
 
 `q36-agent --chdir` loads its model and runtime assets from the launch directory,
 then changes to the requested project for agent tools. Built-in path tools also

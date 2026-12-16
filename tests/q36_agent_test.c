@@ -7,6 +7,34 @@ static void test_tool_arg(agent_tool_call *call, const char *name, const char *v
     agent_tool_call_add_arg(call, name, value, strlen(value));
 }
 
+static void test_inkling_tool_loop(void) {
+    agent_tool_step recent[6] = {0}, read = {0}, search = {0};
+    agent_tool_call call = {.name = "read"};
+    agent_tool_step_key(&read, &call);
+    agent_tool_step_result(&read, "Release code: XS9");
+    recent[5] = read;
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
+    recent[4] = read;
+    AGENT_TEST_ASSERT(agent_tool_loop(recent, &read));
+    agent_tool_step_result(&recent[5], "Release code: XS10");
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
+
+    call.name = "search";
+    agent_tool_step_key(&search, &call);
+    agent_tool_step_result(&search, "No matches");
+    recent[2] = recent[4] = read;
+    recent[3] = recent[5] = search;
+    AGENT_TEST_ASSERT(agent_tool_loop(recent, &read));
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent, &search));
+
+    agent_tool_step a = {0}, b = {0};
+    agent_tool_step_result(&a, "Tool result 1 (bash):\nbash job=1 pid=10 status=done elapsed_sec=0.1 timed_out=0\nexit_status=1\n");
+    agent_tool_step_result(&b, "Tool result 1 (bash):\nbash job=2 pid=11 status=done elapsed_sec=0.2 timed_out=0\nexit_status=1\n");
+    AGENT_TEST_ASSERT(a.result[0] && !strcmp(a.result, b.result));
+    agent_tool_step_result(&b, "Tool result 1 (bash):\nbash job=3 pid=12 status=done elapsed_sec=0.3 timed_out=1\nexit_status=1\n");
+    AGENT_TEST_ASSERT(strcmp(a.result, b.result));
+}
+
 static int test_write_file(const char *path, const char *data, size_t len,
                            char *err, size_t errlen) {
     return agent_replace_file(path, data, len, NULL, 0, err, errlen);
@@ -986,6 +1014,108 @@ static void test_compaction_boundaries(void) {
     AGENT_TEST_ASSERT(agent_compact_summary_budget(4096) == 512);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(100000) == 4096);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(1024) == 256);
+
+    agent_status status = {.state = AGENT_WORKER_COMPACTING,
+                           .prefill_done = 512, .prefill_total = 1024};
+    char text[160];
+    build_status_text(&status, text, sizeof(text));
+    AGENT_TEST_ASSERT(strstr(text, "COMPACTING prefill 512/1024"));
+    status.prefill_done = status.prefill_total;
+    status.generated = 12;
+    build_status_text(&status, text, sizeof(text));
+    AGENT_TEST_ASSERT(strstr(text, "COMPACTING summary 12 tokens"));
+}
+
+static void test_tool_preamble(void) {
+    const char text[] = "Checking the directory";
+    const char xml[] = "<tool_call><function=bash><parameter=command>ls"
+        "</parameter></function></tool_call>";
+    for (int native = 0; native < 2; native++) {
+        agent_tail_capture capture = {.cap = 4096};
+        agent_token_renderer renderer = {.capture = &capture, .use_color = true,
+            .format_markdown = true, .last_output_newline = true};
+        agent_qwen_tool_parser parser = {0};
+        agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser};
+        agent_stream_text(&stream, text, strlen(text), false);
+        if (native) {
+            buf body = {0};
+            buf_puts(&body, "{\"args\":{\"command\":\"ls\"},\"name\":\"bash\"}");
+            agent_inkling_preview_start(&stream, "bash");
+            agent_inkling_preview_feed(&stream, &body);
+            agent_inkling_preview_finish(&stream, xml, strlen(xml));
+            buf_free(&body);
+        } else {
+            agent_stream_text(&stream, xml, strlen(xml), false);
+        }
+        char *out = agent_tail_capture_take(&capture, NULL);
+        AGENT_TEST_ASSERT(strstr(out, "Checking the directory\n🛠️ "));
+        AGENT_TEST_ASSERT(parser.calls.len == 1);
+        free(out);
+        agent_qwen_tool_parser_free(&parser);
+    }
+}
+
+static void test_inkling_tool_preview(void) {
+    agent_tail_capture capture = {.cap = 4096};
+    agent_token_renderer renderer = {.capture = &capture, .last_output_newline = true};
+    agent_qwen_tool_parser parser = {0};
+    agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser};
+    const char reasoning[] = "The sample contains <tool_call> and </think> as text.";
+    agent_stream_inkling_text(&stream, "<think>", strlen("<think>"), false);
+    for (size_t i = 0; i < sizeof(reasoning) - 1; i++)
+        agent_stream_inkling_text(&stream, reasoning + i, 1, true);
+    AGENT_TEST_ASSERT(stream.in_think && !stream.qwen_tool_in_think);
+    AGENT_TEST_ASSERT(parser.state == AGENT_QWEN_TOOL_SEARCH && parser.calls.len == 0);
+    agent_stream_inkling_text(&stream, "</think>", strlen("</think>"), false);
+    AGENT_TEST_ASSERT(!stream.in_think);
+    char *thought = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(strstr(thought, reasoning));
+    free(thought);
+    capture.cap = 4096;
+
+    buf body = {0};
+    const char json[] = "{\"args\":{\"path\":\"/tmp/game.js\",\"content\":"
+        "\"'use strict';\\nconst str = \\\"</script> </parameter> \\uD83D\\uDE80\\\";"
+        "\\n\"},\"name\":\"write\"}";
+    const char expected[] = "'use strict';\nconst str = \"</script> </parameter> 🚀\";\n";
+    size_t end = (size_t)(strstr(json, "},\"name\"") - json);
+    agent_inkling_preview_start(&stream, "write");
+    for (size_t i = 0; i < end; i++) {
+        buf_putc(&body, json[i]);
+        agent_inkling_preview_feed(&stream, &body);
+    }
+    char *preview = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(strstr(preview, "🛠️ write") && strstr(preview, "path=/tmp/game.js"));
+    AGENT_TEST_ASSERT(strstr(preview, expected));
+    AGENT_TEST_ASSERT(parser.calls.len == 0 && parser.state == AGENT_QWEN_TOOL_SEARCH);
+    free(preview);
+    capture.cap = 4096;
+    buf_puts(&body, json + end);
+    agent_inkling_preview_feed(&stream, &body);
+    char *xml = inkling_call_xml("write", body.ptr);
+    AGENT_TEST_ASSERT(xml != NULL);
+    if (xml) agent_inkling_preview_finish(&stream, xml, strlen(xml));
+    AGENT_TEST_ASSERT(parser.state == AGENT_QWEN_TOOL_DONE && parser.calls.len == 1);
+    if (parser.calls.len == 1) {
+        const char *content = agent_tool_arg_value(&parser.calls.v[0], "content");
+        AGENT_TEST_ASSERT(content && !strcmp(content, expected));
+    }
+    AGENT_TEST_ASSERT(capture.len == 0);
+    free(agent_tail_capture_take(&capture, NULL));
+    free(xml);
+    buf_free(&body);
+    agent_qwen_tool_parser_free(&parser);
+
+    capture.cap = 4096;
+    agent_inkling_preview_start(&stream, "write");
+    buf_puts(&body, "{\"name\":\"write\",\"args\":{\"content\":\"unfinished");
+    agent_inkling_preview_feed(&stream, &body);
+    agent_stream_text(&stream, NULL, 0, true);
+    preview = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(strstr(preview, "unfinished") && strstr(preview, "[tool call interrupted]"));
+    AGENT_TEST_ASSERT(parser.calls.len == 0);
+    free(preview);
+    buf_free(&body);
 }
 
 static void test_observation_error_is_not_context_exhaustion(void) {
@@ -1047,6 +1177,9 @@ int main(int argc, char **argv) {
     test_worker_ownership();
     test_worker_pause_ui_waits();
     test_compaction_boundaries();
+    test_tool_preamble();
+    test_inkling_tool_preview();
+    test_inkling_tool_loop();
     test_mtp_boundaries();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();

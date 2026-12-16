@@ -1,217 +1,345 @@
-# Distributed inference
+# Inference Across Machines
 
-[README](../README.md) | [Vulkan](VULKAN.md) | [SSD streaming](SSD_STREAMING.md)
+[README](../README.md) | [BC-250 setup](BC250.md) | [SSD streaming](SSD_STREAMING.md)
 
-QuarkStar splits a supported model between two machines using a TCP layer pipeline.
-The coordinator runs a prefix of the transformer and the vocabulary projection;
-the worker runs the remaining layers and final normalization. Each stage keeps
-its own attention and recurrent state and caches only its assigned weights.
-The GGUF stays mmap-backed.
+QuarkStar supports a two-machine layer pipeline over TCP. The coordinator
+runs the first layers and vocabulary projection; the worker runs the remaining
+layers and final normalization. Each machine keeps weights and KV state for
+its own layers.
 
-The machines can run different Linux distributions. The transport uses ordinary
-TCP over Ethernet, Wi-Fi, a VPN, or another routed IP network. It does not depend
-on interface names, USB adapters, a network manager, SSH, or a particular firewall.
-The project's existing model and backend requirements still apply.
+Use the same commit and model on both machines. Local model paths may differ.
+The transport has no authentication or encryption: use a trusted network or
+an encrypted tunnel.
 
 ## Prepare both machines
 
-Build the same QuarkStar revision separately on each machine using the
-[Linux build instructions](VULKAN.md#build-and-run). Each machine needs its own
-working Vulkan installation for GPU inference. CPU stages are also supported
-for reference and debugging. Building locally accommodates different C libraries,
-drivers, and CPU instruction sets; the executables need not be identical.
-
-Use the same model file on both machines. Local paths may differ. Download a
-supported model on each host, or copy the completed GGUF and compare its
-`sha256sum`. For example:
+Follow the [BC-250 setup](BC250.md) on each board, then build and download
+the same model from the repository root:
 
 ```sh
+make vulkan-bc250
 ./download_model.sh q4
 ```
 
-The handshake checks protocol version, model metadata, sampled weight
-fingerprints, dimensions, context capacity, and contiguous layer coverage.
-Choose a layer split that fits each machine's memory, allowing space for its
-KV/recurrent state and scratch buffers. The coordinator also holds the output
-projection weights. An equal layer count need not be the best memory or speed
-balance.
+Qwen3.6 Q4 and Qwen3.8 Flash Next are recommended for distributed inference
+on two BC-250s. Both also work with SSD streaming on one board, at modest
+speeds. Each board needs room for its weight slice, context, and scratch
+buffers. The coordinator also holds the vocabulary projection.
 
-## Choose the network addresses
+Use the coordinator's reachable IP address or hostname. Any working TCP
+network is sufficient; a dedicated cable and static subnet are unnecessary.
+Allow the chosen TCP port through the coordinator's firewall from the worker.
 
-Use an address or hostname of the coordinator that the worker can reach.
-Both machines can use their existing network connections; a dedicated cable
-or static subnet is optional. With DHCP, use a stable hostname or an address
-reservation if the coordinator's address may change.
+## Start the pair
 
-| Option | Address to use |
-| --- | --- |
-| Coordinator `--listen HOST PORT` | A local address to bind, or `0.0.0.0` for all local IPv4 interfaces |
-| Worker `--coordinator HOST PORT` | The coordinator's reachable IP address or DNS hostname |
+This example assigns 20 of Qwen3.6 Q4's 40 target layers to each board.
+Replace `192.168.1.10` with the coordinator's address.
 
-IPv4, IPv6, and DNS hostnames are supported. For IPv6, bind `::` or a local
-IPv6 address and connect to the coordinator's reachable IPv6 address. Host and
-port are separate arguments, so IPv6 literals do not need brackets. A wildcard
-bind address is not a destination address for the worker.
-
-Permit the selected TCP port on the coordinator from the worker using your
-host's firewall configuration. Routed networks must allow that connection;
-Wi-Fi access points with client isolation may block communication between peers.
-SSH is optional for administration or file copies and does not carry inference.
-
-The inference transport has no authentication or encryption. Use a trusted
-network or an encrypted tunnel/VPN when the network is not trusted.
-
-## Start the pipeline
-
-The following example splits a 40-layer model into layers `0:19` and
-`20:output`. Ranges are inclusive; `output` includes the remaining transformer
-layers and final normalization. The normalized state returns to the coordinator
-for the vocabulary projection. Adjust the ranges for your supported model and
-each machine's available memory.
-
-On the worker, replace `coordinator.example` with the coordinator's reachable
-hostname or IP address, and set the local model path:
+On the worker:
 
 ```sh
-MODEL=/path/to/model.gguf
-COORDINATOR_HOST=coordinator.example
-
-./q36 -m "$MODEL" --vulkan --ctx 4096 --prefill-chunk 32 \
-  -ctk q8_0 -ctv q4_0 \
-  --role worker --layers 20:output --coordinator "$COORDINATOR_HOST" 9911
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf \
+  --role worker --layers 20:output --coordinator 192.168.1.10 9911
 ```
 
-On the coordinator, set its local path to the same model:
+On the coordinator:
 
 ```sh
-MODEL=/path/to/model.gguf
-
-./q36 -m "$MODEL" --vulkan --ctx 4096 --prefill-chunk 32 \
-  -ctk q8_0 -ctv q4_0 \
-  --role coordinator --layers 0:19 --listen 0.0.0.0 9911 \
-  --temp 0 --nothink -p 'What is 2 + 2?' -n 16
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf \
+  --role coordinator --layers 0:19 --listen 192.168.1.10 9911
 ```
 
-Either process can start first. The worker retries until the coordinator is
-available. Transport failures during connection setup wait one second before
-retrying, including when a proxy accepts TCP but its upstream is unavailable.
-Port `9911` is an example; choose any available TCP port and use it
-on both sides. Use a specific local address with `--listen` to restrict the
-coordinator to one network.
+Either process can start first; the worker retries until the coordinator is
+ready. Keep both running. The coordinator opens the normal interactive chat.
 
-Omit `-p` for interactive chat. `q36-server`, `q36-agent`, `q36-bench`, and
-`q36-eval` accept the coordinator options and use their regular session APIs.
-Workers always run `q36`. For the HTTP server, `--listen HOST PORT` is the
-pipeline socket; `--host` and `--port` select the separate HTTP socket.
-The coordinator's session context must not exceed the worker's `--ctx`.
+Layer ranges are inclusive. `20:output` includes the remaining target layers
+and final normalization; the vocabulary projection stays on the coordinator.
+The optional MTP block is separate from the 40 target layers. Choose adjacent
+ranges that cover the model exactly once. An equal layer count is a starting
+point, not a guarantee of equal memory use or execution time.
 
-Resident Vulkan stages preload their assigned weights into device memory;
-startup fails if the full slice cannot be cached. Adjust the split or use
-`--ssd-streaming` on a stage whose weights and runtime buffers do not fit.
-Resident and streaming modes may differ between machines. A slow model drive
-affects loading, while streaming can also make drive speed part of inference.
+The coordinator can also be `q36-server`, `q36-agent`, `q36-bench`, or
+`q36-eval`, using the same route options. Workers always run `q36`.
+For the server, `--listen` is the pipeline socket; `--host` and `--port`
+select the separate HTTP socket. Set the worker's `--ctx` at least as large
+as the coordinator's session context.
 
-## Prefill and network performance
+## Vision
 
-`--dist-prefill-chunk N` caps the coordinator's chunk size. The actual size is
-bounded by both stages' prefill capacities. `--dist-prefill-window N` controls
-the number of chunks in flight, from 1 to 64; the default is 2. A window larger
-than one lets the coordinator compute the next chunk while the worker processes
-the previous chunk. These controls work with any network transport supported
-by the host's TCP stack.
+Use the normal Vulkan layer split and add the matching `--vision` argument
+to the coordinator command. Both boards need a Quarkstar build with pipeline
+vision support.
 
-Activations use lossless FP32 transport in network byte order. For the final
-token of a prefill span or decode call, the worker returns one normalized hidden
-row. The coordinator projects it to full logits for sampling and logprobs.
-This keeps the return transfer proportional to the hidden width rather than
-the vocabulary size. Protocol version 3 negotiates speculative verification support; rebuild both stages when upgrading.
+| Model | Coordinator argument |
+|---|---|
+| Qwen3.6-35B-A3B Q4 | `--vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf` |
+| Qwen3.8-27B dense Q6 | `--vision gguf/Qwen3.8-27B-mmproj-F16.gguf` |
+| Qwen4-35B-A3B Q4 | `--vision gguf/Qwen4-35B-A3B-mmproj-F16.gguf` |
 
-Without MTP, decode of one conversation remains serial: the next token depends on both
-stages finishing the current one. Throughput depends on both machines, the
-layer split, memory/storage mode, bandwidth, latency, and network congestion.
-Wi-Fi and routed links can have different throughput and jitter from a direct
-Ethernet link. Measure on the network you intend to use.
+The projector stays on the coordinator's disk. Encoding streams one weight
+tensor at a time through a reusable Vulkan buffer, then releases the buffer.
+The worker receives FP32 layer activations and image-grid coordinates. Image
+turns use plain decode. Text-only sessions can still use distributed MTP.
 
-`--debug` reports route and timing information. Its `remote_wait` time includes
-the coordinator's vocabulary projection after receiving the final row.
+Use `/read photo.jpg What is in this image?` in the CLI or send an image to
+the [server image API](SERVER.md#images). See [Vision](MODELS.md#vision) for
+the projector download targets.
+
+## Tuning and memory
+
+Start with the default prefill sizes. `--dist-prefill-chunk N` caps the
+transmitted chunk size; `--dist-prefill-window N` sets the number of chunks
+in flight, from 1 to 64, with a default of 2. Each stage can use its own
+`--prefill-chunk`. `--debug` reports the route, batch sizes, and timings.
+
+Prefill can overlap the two stages. Plain generation remains serial: each
+token must finish both stages before the next is sampled. Use a pipeline
+primarily to fit larger models; decode gains depend on the split and network.
+Activations use lossless FP32 transport.
+
+Resident stages must fit their entire assigned slice. Adjust the split or
+add `--ssd-streaming` to a stage whose weights and runtime buffers do not
+fit. The two stages may use different residency modes.
 
 ## Distributed MTP
 
-Enable the existing MTP option on the coordinator only:
+For models with an implemented MTP head, add `--mtp` to the coordinator
+command. Both stages must use resident Vulkan. By default, the coordinator
+owns the head and shares the target embeddings and output weights with it.
+Qwen4 also supports running the head on the worker, as shown below.
+
+Draft verification can overlap work on the two boards. Accepted tokens are
+committed on both stages; rejected tails restore recurrent state. Speed
+depends on draft acceptance and network latency. Compare against ordinary
+decoding with the same prompt and context. See [speculative decoding](SPECULATIVE_DECODING.md).
+
+## Qwen3.8 Flash Next
+
+Use the same setup with the `flash-next` download target. Its 48 layers use
+`0:23` on the coordinator and `24:output` on the worker. Pass the first shard,
+`gguf/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf`,
+with `-m` on both machines.
+
+Only the coordinator needs the second, n-gram shard. Keep both shards together
+there. Both stages can keep their transformer weights resident while the
+coordinator reads n-grams from SSD. Flash Next has no implemented MTP head.
+
+See the [recorded pipeline measurements](../speed-bench/qwen38-flash-next/README.md#resident-distributed-pipeline)
+for context sweeps and memory use.
+
+## Qwen4-35B-A3B UD-Q4_K_M
+
+Run `./download_model.sh qwen4-35b-q4` on the coordinator. Both stages open
+shard 1. The coordinator computes PLE at `blk.1` and reads rows from the shared
+`Qwen4-35B-A3B-engram-Q8_0.gguf_file` beside shard 1. Copy only shard 1 to
+the worker. The coordinator also supports the [legacy IQ4_NL engram](MODELS.md#qwen4-35b-a3b).
+
+On two BC-250s, use `0:20` on the coordinator and `21:output` on the worker.
+The stages have about 11.23 GiB and 10.25 GiB of resident target weights
+respectively, before runtime buffers. Each stage keeps five attention layers'
+KV caches. The example uses Q8_0 K and Q4_0 V with a 128K context limit.
+Run these commands from the repository root on each machine.
 
 ```sh
-./q36 --vulkan -m "$MODEL" --mtp --mtp-draft 4 --mtp-margin 0 \
-  --role coordinator --layers 0:19 --listen 0.0.0.0 9911 \
-  --ctx 8192 --prefill-chunk 32 -ctk q8_0 -ctv q4_0
+model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+
+# Worker
+./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role worker --layers 21:output \
+  --coordinator 192.168.1.10 9911 --ctx 131072
+
+# Coordinator
+./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role coordinator --layers 0:20 \
+  --listen 192.168.1.10 9911 --ctx 131072
 ```
 
-Start the worker with its matching suffix range as above, without `--mtp`.
-Both stages must use resident Vulkan inference. The coordinator owns the MTP
-block, embeddings, and vocabulary head; the worker does not need a duplicate
-MTP head. Existing sampled opportunistic MTP, confidence margins, draft limits,
-and generation boundaries apply to the pipeline too.
+For a single board, keep the model and engram locally and use `--cpu` or
+`--vulkan --ssd-streaming`.
 
-The coordinator proposes a short continuation. Its prefix stage can verify
-candidate token N+1 while the suffix stage verifies token N. Each stage uses
-ordinary single-token arithmetic and keeps a recurrent rollback point. Only
-the matching target prefix is committed on both machines. Rejected tails are
-rolled back using saved recurrent inputs, without rerunning model weights.
-Verification keeps vocabulary logits on the coordinator GPU and reads only
-the top token for each candidate. Once a continuation fails, queued tail rows
-are drained without projecting them. Only the final accepted vocabulary row
-is copied to the CPU for sampling and logprobs.
+### Thinking in the agent and server
 
-MTP also needs normalized target rows to maintain its shifted attention
-history. Requests and replies are exchanged concurrently so large hidden-row
-returns cannot block the next request. GPU work remains on the inference
-thread. `--dist-prefill-window` bounds work in flight during prefill and candidate
-verification. Decode gains depend on draft acceptance, the layer split, and
-network latency; compare `--mtp` against plain decode at several context sizes
-before selecting a profile.
+Keep the worker command above. On the coordinator, replace `./q36` with
+`./q36-agent` or `./q36-server` and keep the same model, layer and KV options.
+The coordinator selects the effort and renders the prompt. Changing effort
+rewrites Qwen4's first system message, so both boards process the prompt again.
+
+- In [q36-agent](AGENT.md#generation-and-thinking), press **Tab** at an empty
+  idle prompt to cycle `high → xhigh → off → low → high`.
+- With [q36-server](SERVER.md#thinking-modes), point [Pi, OpenCode or Hermes](CLIENTS.md)
+  at the coordinator's HTTP port and select effort in the client. The
+  [Hermes example](CLIENTS.md#hermes-agent) uses `--ctx 65536` on both boards.
+
+### Measurements
+
+The Q8_0 and IQ4_NL engrams were exercised with the `bc250-orange` worker
+over an SSH tunnel, using the split above and a 4,352-token allocation.
+Each format ran one warmed sweep with 96 greedy decode tokens per frontier.
+
+| Frontier | IQ4_NL prefill tok/s | Q8_0 prefill tok/s | IQ4_NL decode tok/s | Q8_0 decode tok/s |
+|---|---:|---:|---:|---:|
+| 128 tokens | 126.13 | 125.17 | 34.13 | 31.22 |
+| 4,096 tokens, extending the 128-token prefix | 230.30 | 229.40 | 32.35 | 32.01 |
+
+The Q8_0 pipeline passed the four steps of the short Italian-fact parity
+fixture against the F16 KV CPU reference. Top-1 matched at every step and
+top-64 overlap ranged from 55/64 to 60/64. The worker used shard 1 alone.
+
+### Adaptive MTP on two BC-250s
+
+Use the same build on both boards. Add `--mtp-worker` to both commands
+above and `--mtp` to the coordinator. The worker loads the embedded
+predictor from shard 1 and returns one draft activation row. The
+coordinator scores the full vocabulary with the target output weights.
+
+The usual block contains the seed and one prediction. When the latest
+12–16 tokens match a passage with a unique continuation, the coordinator
+can send up to eight tokens in one block. Both boards commit the prefix
+that agrees with the target. On a partial match each stage restores its
+own state and replays the accepted prefix locally. Use `--mtp-draft 2`
+on the coordinator for pairs only, or `--mtp-draft 4` to cap blocks at four.
+
+During prefill the worker builds the predictor cache and returns only the
+final normalized row. On the `0:22` / `23:output` split with a 4K context,
+worker placement reduced the coordinator's extra peak Vulkan memory from
+624 MiB to 40 MiB. The predictor weighs 566 MiB, of which 528 MiB are its
+three routed-expert banks. The remaining coordinator allocations support
+target verification and rollback.
+
+To place the head on the coordinator, pass `--mtp` to the
+coordinator and omit `--mtp-worker` on both boards. This keeps the original
+weight placement and sends the wider residuals back for the predictor.
+
+The following Q4_K_M measurements used two BC-250s with the split above,
+the Q8_0 engram, Q8_0 keys and Q4_0 values. The worker hosted the predictor
+for all MTP runs. Plain decode ran with the predictor unloaded. Each row
+shows tokens per second for 96 greedy tokens after warm-up over the same
+SSH tunnel, with a 4,352-token allocation.
+
+| Context | Plain decode | Pairs | Adaptive 2–4 | Adaptive 2–8 | Full eight-token blocks |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 33.48 | 35.16 | 36.23 | 36.30 | 0 of 58 |
+| 2,048 | 33.34 | 39.70 | 62.10 | 87.62 | 10 of 16 |
+| 4,096 | 33.54 | 39.18 | 54.70 | 62.78 | 7 of 27 |
+
+The story fixture repeats passages. At 2,048 tokens the adaptive verifier
+committed six tokens per call on average. At 128 it found no long matches.
+These are single sweeps, so small differences can be noise.
+
+On three short chat prompts, the verifier only used pairs. Each result
+below combines one greedy and one sampled run of 96 tokens per prompt,
+dividing total tokens by total decode time. Sampling used temperature 1,
+top-k 20, top-p 0.95 and seed 42. MTP sampled the first token of each
+block and checked a greedy tail. Ordinary sampling drew every token.
+
+| Chat decode, tokens/s | Plain | Pairs | Adaptive 2–8 |
+|---|---:|---:|---:|
+| Code | 33.64 | 39.70 | 41.56 |
+| Reasoning | 32.79 | 40.42 | 40.54 |
+| Prose | 33.15 | 34.52 | 33.97 |
+| All six runs | 33.19 | 38.02 | 38.38 |
+
+Sampled prose was slower with adaptive MTP (31.43 tokens/s) than with
+ordinary sampling (32.10). All three greedy outputs matched across modes.
+Keep prefill chunk sizes equal when checking outputs. With quantized KV,
+changing the first chunk can change the prompt logits.
+
+To reproduce the adaptive column, start the worker above with `--mtp-worker`
+and run the coordinator with the same model and listen address as before.
+
+```sh
+Q36_BENCH_SPEC_TRACE=1 ./q36-bench -m "$model" --vulkan -ctk q8_0 -ctv q4_0 \
+  --role coordinator --layers 0:20 --listen 192.168.1.10 9911 \
+  --mtp-worker --mtp --mtp-draft 8 --mtp-margin 0 --threads 16 \
+  --prompt-file tests/long_context_story_prompt.txt --warmup \
+  --ctx-start 128 --ctx-max 4096 --step-mul 16 --ctx-alloc 4352 --gen-tokens 96
+```
+
+## Qwen3.8-27B Q6_K
+
+Download the Unsloth Dynamic Q6_K model with `./download_model.sh 27b-q6`.
+Its mixed tensor types and embedded MTP block use the existing dense kernels.
+The measured split is `0:33` on the coordinator and `34:output` on the worker:
+about 10.48 GiB and 8.68 GiB of resident weights respectively, excluding the
+coordinator's pageable embeddings and optional 335 MiB MTP block. Runtime
+scratch, recurrent state, and KV cache need additional space.
+
+With the complete GGUF on both boards, use the normal launch commands above
+with these layer ranges. For a worker with slow or limited storage, stage
+only its suffix directly into Vulkan instead:
+
+```sh
+python3 tools/pipeline_worker.py \
+  --model gguf/Qwen3.8-27B-UD-Q6_K.gguf \
+  --ssh root@worker --remote-dir /root/q36 \
+  --metadata /dev/shm/q36-q6.q36-resident \
+  --layer-start 34 --coordinator 192.168.1.90 --ctx 4096 \
+  --env Q36_VK_PREFILL_CHUNK=64
+```
+
+Keep this helper running. It starts the worker, sends the catalogue and
+fingerprint samples, then uploads only assigned target weights, including
+final normalization. The MTP block stays on the coordinator. No full model
+copy is stored on the worker. `--dry-run` reports the weight slice without
+connecting. The old `tools/flash_next_worker.py` entry point remains available.
+
+If the coordinator's firewall blocks inbound inference traffic, an SSH
+reverse tunnel can carry it without changing firewall rules:
+
+```sh
+ssh -N -R 127.0.0.1:19911:192.168.1.90:9911 root@worker
+```
+
+In that case, pass `--coordinator 127.0.0.1 --port 19911` to the helper.
+The coordinator still listens on `192.168.1.90:9911`. Optional
+`--bulk-host WORKER_LAN_IP --bulk-peer COORDINATOR_LAN_IP` sends the initial
+weight payload over the trusted LAN while inference uses the tunnel.
+
+Start the coordinator with the matching route:
+
+```sh
+./q36 -m gguf/Qwen3.8-27B-UD-Q6_K.gguf --vulkan \
+  --role coordinator --layers 0:33 --listen 192.168.1.90 9911 \
+  --ctx 4096 --prefill-chunk 64 --dist-prefill-chunk 64
+```
+
+Add `--mtp` only on the coordinator to use the embedded head. Both boards
+must run the same build. The sparse `.q36-resident` descriptor is valid only
+with the helper's weight stream; it is not a standalone model file.
+
+Dense Q6 prefill batches the existing native arithmetic across tokens. It
+reuses the verification kernels, shares Q5_K/Q6_K/IQ4_NL weight loads, and
+rounds FP16 recurrent state after every token. This fixes the accumulated
+4K drift without evaluating the whole model one token at a time. The default
+stage capacity is 64 tokens. Other quantizations retain their existing
+prefill selection. See the [measurements](../speed-bench/qwen38-27b-q6/README.md).
+
+For interactive CPU inference on one board:
+
+```sh
+./q36 -m gguf/Qwen3.8-27B-UD-Q6_K.gguf --cpu -t 16 --ctx 4096
+```
+
+To check the distributed Vulkan path against CPU, start the helper with
+`--ctx 4096`, then run:
+
+```sh
+Q36_TEST_THREADS=16 ./q36_test --gpu-cpu-parity --case short \
+  --model gguf/Qwen3.8-27B-UD-Q6_K.gguf \
+  --role coordinator --layers 0:33 --listen 192.168.1.90 9911
+```
+
+This uses the existing top-1 through top-64 parity gates, capturing CPU
+results before opening the Vulkan coordinator. CPU runs page
+weights from disk when the model exceeds RAM and can be slow.
 
 ## Sessions and recovery
 
-Sessions have separate worker KV/recurrent state. Multi-session decode runs in
-order. Divergent prompts reset and rebuild both stages. On transport failure,
-the current operation fails and the connection is discarded. The next session
-operation reconnects and reconstructs that session from its token checkpoint.
-A failed or cancelled operation never commits a partial distributed checkpoint.
-This recovery also applies when a Wi-Fi connection drops or a worker restarts.
+Sessions keep separate worker state and run in order. A failed connection
+fails the current operation. The next session operation reconnects and
+replays its token checkpoint across both stages. Failed or cancelled work
+does not commit a partial checkpoint.
 
-Pipeline disk payloads use the token-only checkpoint format. Loading one, or
-restoring a snapshot, replays the saved tokens across both stages. A distributed
-checkpoint does not contain a complete single-machine KV cache. Full resident
-KV payloads from a single-machine run cannot be loaded into a pipeline session.
-MTP history is rebuilt during replay as well. Token-only restore follows cold
-prefill arithmetic, which can differ from the earlier decode schedule's rounding.
-
-## Measure resident throughput
-
-Start the worker and wait for both stages to report
-`resident pipeline weights: ... ready`. Use an untimed warm-up to exclude
-initial connection setup and shader compilation as well as model loading.
-For the example split above, run on the coordinator:
-
-```sh
-./q36-bench -m "$MODEL" --vulkan \
-  --role coordinator --layers 0:19 --listen 0.0.0.0 9911 \
-  --prefill-chunk 32 --dist-prefill-window 2 -ctk q8_0 -ctv q4_0 \
-  --prompt-file tests/long_context_story_prompt.txt \
-  --ctx-start 256 --ctx-max 1024 --step-incr 256 --ctx-alloc 4096 \
-  --gen-tokens 128 --warmup
-```
-
-`--warmup` prefills every measured context frontier and decodes eight tokens
-at each, then resets the session before timing. This also exercises attention
-kernels selected only at intermediate context sizes. At later frontiers, `prefill_tokens` is
-the newly added suffix; `ctx_tokens` is the resulting total context.
-
-`Q36_VK_MEMORY_REPORT=1` reports weight uploads. On the coordinator the counter
-resets after warm-up, so zero confirms no further weight staging during the
-measured run. On the worker, compare the counter before and after the run.
-Compare speeds using the same model, state precision, context and output
-lengths, backend settings, and warm-up procedure. Keep cold-start measurements
-separate from resident inference measurements.
+Pipeline snapshots and disk checkpoints contain tokens, so restoring them
+requires prefill. Single-machine KV payloads cannot be loaded into a pipeline.
 
 ## Validation
 
@@ -221,57 +349,18 @@ The transport tests need no model or GPU:
 make test-distributed
 ```
 
-They cover framing, option validation, address handling, pipelined chunks,
-resets, isolated sessions, cancellation, protocol compatibility, and worker
-replacement with transcript replay.
-
-For a real model, record a single-machine reference first:
-
-```sh
-make tests/test_distributed_model
-./tests/test_distributed_model --model "$MODEL" --ssd-streaming \
-  --record /tmp/q36-reference.bin
-```
-
-Start a worker with the matching suffix range, `--ctx 512 --prefill-chunk 8
--ctk q8_0 -ctv q4_0`, then compare the coordinator against the reference:
-
-```sh
-./tests/test_distributed_model --model "$MODEL" --ssd-streaming \
-  --role coordinator --layers 0:19 --listen 0.0.0.0 9911 \
-  --reference /tmp/q36-reference.bin
-```
-
-The test compares complete logits for prefill, decode, a second session,
-divergent prompts, snapshots, disk checkpoint restore, prefix extension, and
-ordered multi-session decode. Match prefill caps, KV types, and recurrent-state
-precision. Resident Vulkan normally stores recurrent state in FP16, while
-streaming uses FP32. For FP32 reference comparisons, set
-`Q36_VK_RECURRENT_STATE_F16=0`, `Q36_VK_RECURRENT_CONV_DECODE=0`, and
-`Q36_VK_DELTA_QKV=0` on both processes. Different hardware and backends can also
-affect floating-point rounding; assess correctness on the actual pair.
-
-To check distributed MTP against plain target decoding on the actual pair:
-
-```sh
-make tests/test_distributed_mtp
-./tests/test_distributed_mtp --model "$MODEL" \
-  --role coordinator --layers 0:19 --listen 0.0.0.0 9911
-```
-
-Use a worker with `--ctx 1024 --prefill-chunk 32` and matching KV/recurrent
-settings. The test checks greedy and sampled boundaries on prose, code, and
-reasoning; full logits after accepted blocks; a forced rejection; checkpoint
-replay; and generation boundaries. The Qwen3.6 Q4 path has been validated with
-default Vulkan settings and with FP32 recurrent state and separate
-convolution/QKV operations as described above.
+For model checks, [tests/test_distributed_model.c](../tests/test_distributed_model.c)
+compares full logits across prefill, decode, isolated sessions, divergent
+prompts, snapshots, checkpoint replay, and prefix extension.
+[tests/test_distributed_mtp.c](../tests/test_distributed_mtp.c) compares
+speculation with ordinary target decoding, including rejection and replay.
+Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 ## Current limits
 
-A route has exactly one prefix coordinator and one suffix worker. Plain
-pipeline inference supports CPU and Vulkan stages; distributed MTP requires
-resident Vulkan on both. Vision, directional steering,
-`--ssd-streaming-full-layers`, and whole-model diagnostic flags are unavailable
-in pipeline mode. Multi-machine Metal inference has not been validated. The
-pipeline does not add support for model architectures or tensor layouts outside
-the existing runtime.
+A route has one coordinator and one worker. CPU stages are available for
+reference use; distributed MTP requires resident Vulkan. Multi-machine Metal
+has not been validated. Directional steering, full-layer streaming, and
+whole-model diagnostic flags are unavailable in pipeline mode.
+
+For protocol details, see [q36_distributed.c](../q36_distributed.c).

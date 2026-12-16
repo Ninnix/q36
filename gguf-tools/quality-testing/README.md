@@ -72,6 +72,10 @@ gguf-tools/quality-testing/score_openrouter \
 This path is for the mixed Q36 runtime. It avoids the full-RAM assumption by
 using the runtime SSD-streaming mode and a bounded expert cache.
 
+The scorer defaults to F16 keys and values. Pass `-ctk q8_0 -ctv q4_0` to
+score with the resident Vulkan runtime's default cache formats. Keep the
+cache formats fixed when comparing engrams.
+
 To compare two local score files:
 
 ```sh

@@ -5,7 +5,24 @@
  * matches q36_vk_block_q8_K exactly: d, dmin=0, 64 packed q bytes, 8 packed
  * bsum word pairs. The host quantizer is the reference for numeric tests. */
 
+#ifdef Q36_QWEN4_HC
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef Q36_QWEN4_HC_Q8
+#include "reference_math.glsl"
+#endif
+#include "expf.glsl"
+layout(constant_id=0) const uint ROUTED=0;
+layout(binding=2) buffer Auxiliary { float aux[]; };
+#endif
+
+#ifdef Q36_QWEN4_HC_Q8
+layout(local_size_x=256) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(set = 0, binding = 0) readonly buffer Input {
     float x[];
@@ -45,6 +62,27 @@ uint pack_i8x4(int a0, int a1, int a2, int a3) {
          | ((uint(a3) & 255u) << 24u);
 }
 
+#ifdef Q36_QWEN4_HC_Q8
+void main() {
+    uint lid=gl_LocalInvocationID.x, xb=gl_WorkGroupID.y*16384u;
+    if (lid<4 && pc.n_tok!=0) {
+        precise float den=1.0+q36_router_exp(-x[xb+256+lid]*0.25);
+        aux[xb+lid]=2.0*q36_router_div(1.0,den);
+    }
+    float xv=x[xb+lid]*0.25;
+    precise float den=1.0+q36_router_vector_exp(-xv);
+    float a=q36_router_div(xv,den), m=abs(a);
+    for (uint i=1;i<=16;i*=2) m=max(m,subgroupShuffleXor(m,i));
+    // Store a half scale, but quantize with the full maximum.
+    uint at=xb+(lid/32)*9;
+    if (lid%32==0) q8[at]=q36_half(q36_router_div(m,127.0));
+    float inv=m==0 ? 0 : q36_router_div(127.0,m);
+    uint q=(uint(int(roundEven(a*inv)))&255u)<<((lid%4)*8);
+    q|=subgroupShuffleXor(q,1);
+    q|=subgroupShuffleXor(q,2);
+    if (lid%4==0) q8[at+1+lid%32/4]=q;
+}
+#else
 void main(void) {
     uint lid = gl_LocalInvocationID.x;
     uint block = gl_WorkGroupID.x;
@@ -52,13 +90,73 @@ void main(void) {
     uint elem0 = lid * 4u;
     uint xbase = (tok * pc.in_dim) + block * QK_K;
     uint out_base = (tok * pc.blocks + block) * Q8K_WORDS;
+#if defined(Q36_STRIDED) || defined(Q36_QWEN4_HC)
+    xbase = tok * 16384u + block * QK_K;
+    out_base = tok * 16384u + block * Q8K_WORDS;
+#elif defined(Q36_INPUT_STRIDED)
+    xbase = tok * 16384u + block * QK_K;
+#endif
+#ifdef Q36_QWEN4_HC_PRECISE
+    if (ROUTED==0) {
+        if (lid<4 && pc.n_tok!=0) {
+            precise float den=1.0+q36_router_exp(-x[xbase+256+lid]*0.25);
+            aux[xbase+lid]=2.0*q36_router_div(1.0,den);
+        }
+
+        vec4 a;
+        for (uint j=0;j<4;j++) {
+            float xv=x[xbase+elem0+j]*0.25;
+            precise float den=1.0+q36_router_vector_exp(-xv);
+            a[j]=q36_router_div(xv,den);
+        }
+        vec4 magnitudes=abs(a);
+        float m=max(max(magnitudes.x,magnitudes.y),max(magnitudes.z,magnitudes.w));
+        m=max(m,subgroupShuffleXor(m,1));
+        m=max(m,subgroupShuffleXor(m,2));
+        m=max(m,subgroupShuffleXor(m,4));
+        uint scale=packHalf2x16(vec2(m*(1.0/127.0),0));
+        float d=unpackHalf2x16(scale).x;
+        vec4 value=d==0.0 ? vec4(0) : a/d;
+        vec4 coarse=clamp(roundEven(value),-127.0,127.0);
+        ivec4 q=ivec4(coarse), r=ivec4(clamp(roundEven((value-coarse)*256.0),-128.0,127.0));
+        q8[out_base+16+lid]=pack_i8x4(q.x,q.y,q.z,q.w);
+        q8[out_base+80+lid]=pack_i8x4(r.x,r.y,r.z,r.w);
+        int sum=q.x+q.y+q.z+q.w;
+        int rem=r.x+r.y+r.z+r.w;
+        sum+=subgroupShuffleXor(sum,1);
+        sum+=subgroupShuffleXor(sum,2);
+        sum+=subgroupShuffleXor(sum,4);
+        rem+=subgroupShuffleXor(rem,1);
+        rem+=subgroupShuffleXor(rem,2);
+        rem+=subgroupShuffleXor(rem,4);
+        if (lid%8==0) {
+            q8[out_base+lid/8]=scale;
+            q8[out_base+8+lid/8]=uint(256*sum+rem);
+        }
+        return;
+    }
+#endif
     float best_abs = 0.0f;
     float best_val = 0.0f;
     uint best_idx = elem0;
 
+#ifdef Q36_QWEN4_HC
+    float activated[4];
+    if (ROUTED==0 && lid<4 && pc.n_tok!=0) {
+        precise float den=1.0+q36_router_exp(-x[xbase+256+lid]*0.25);
+        aux[xbase+lid]=2.0*q36_router_div(1.0,den);
+    }
+#endif
     for (uint j = 0u; j < 4u; j++) {
         uint idx = elem0 + j;
         float xv = x[xbase + idx];
+#ifdef Q36_QWEN4_HC
+        if (ROUTED==0) xv*=0.25;
+        precise float den=1.0+q36_router_vector_exp(-xv);
+        xv=q36_router_div(xv,den);
+        if (ROUTED!=0) xv*=aux[xbase+idx];
+        activated[j]=xv;
+#endif
         float ax = abs(xv);
         if (ax > best_abs) {
             best_abs = ax;
@@ -67,34 +165,62 @@ void main(void) {
         }
     }
 
-    sh_abs[lid] = best_abs;
-    sh_val[lid] = best_val;
-    sh_idx[lid] = best_idx;
-    barrier();
-
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (lid < s) {
-            float other_abs = sh_abs[lid + s];
-            uint other_idx = sh_idx[lid + s];
-            if (other_abs > sh_abs[lid] || (other_abs == sh_abs[lid] && other_idx < sh_idx[lid])) {
-                sh_abs[lid] = other_abs;
-                sh_val[lid] = sh_val[lid + s];
-                sh_idx[lid] = other_idx;
-            }
-        }
+    float maxv;
+#ifdef Q36_QWEN4_HC
+    if (gl_SubgroupSize==64) {
+        float m=subgroupMax(best_abs);
+        uint first=subgroupMin(best_abs==m ? best_idx : ~0u);
+        maxv=subgroupShuffle(best_val,first/4);
+    } else
+#endif
+    {
+        sh_abs[lid] = best_abs;
+        sh_val[lid] = best_val;
+        sh_idx[lid] = best_idx;
         barrier();
+
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) {
+                float other_abs = sh_abs[lid + s];
+                uint other_idx = sh_idx[lid + s];
+                if (other_abs > sh_abs[lid] || (other_abs == sh_abs[lid] && other_idx < sh_idx[lid])) {
+                    sh_abs[lid] = other_abs;
+                    sh_val[lid] = sh_val[lid + s];
+                    sh_idx[lid] = other_idx;
+                }
+            }
+            barrier();
+        }
+        maxv=sh_val[0];
     }
 
     /* fp64 divisions: GLSL float division is only 2.5-ulp on RADV, and the
      * CPU quantizer's correctly rounded d must match bit for bit. */
-    float maxv = sh_val[0];
+#ifdef Q36_QWEN4_HC
+    float iscale=0.0,d=0.0;
+    if (lid==0) {
+        iscale=maxv!=0.0 ? float(-127.0/double(maxv)) : 0.0;
+        d=iscale!=0.0 ? float(1.0/double(iscale)) : 0.0;
+    }
+    if (gl_SubgroupSize==64) iscale=subgroupShuffle(iscale,0);
+    else {
+        if (lid==0) sh_val[0]=iscale;
+        barrier();
+        iscale=sh_val[0];
+    }
+#else
     float iscale = maxv != 0.0f ? float(-127.0 / double(maxv)) : 0.0f;
     float d = iscale != 0.0f ? float(1.0 / double(iscale)) : 0.0f;
+#endif
     int qv[4];
     int sum4 = 0;
 
     for (uint j = 0u; j < 4u; j++) {
+#ifdef Q36_QWEN4_HC
+        float xv=activated[j];
+#else
         float xv = x[xbase + elem0 + j];
+#endif
         int q = iscale != 0.0f ? nearest_int(iscale * xv) : 0;
         if (q > 127) q = 127;
         qv[j] = q;
@@ -107,6 +233,16 @@ void main(void) {
     }
     q8[out_base + 2u + lid] = pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
 
+#ifdef Q36_QWEN4_HC
+    if (gl_SubgroupSize==64) {
+        int group_sum=sum4+subgroupShuffleXor(sum4,1);
+        group_sum+=subgroupShuffleXor(group_sum,2);
+        uint src=8*(lid%8);
+        int lo=subgroupShuffle(group_sum,src),hi=subgroupShuffle(group_sum,src+4);
+        if (lid<8) q8[out_base+66+lid]=(uint(lo)&65535u)|(uint(hi)<<16);
+        return;
+    }
+#endif
     sh_sum4[lid] = sum4;
     barrier();
 
@@ -121,3 +257,4 @@ void main(void) {
         q8[out_base + 66u + lid] = (uint(s0) & 0xffffu) | ((uint(s1) & 0xffffu) << 16u);
     }
 }
+#endif

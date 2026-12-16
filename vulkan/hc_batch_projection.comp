@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Weight { uint w[]; };
+layout(binding=1) readonly buffer Input { uint x[]; };
+layout(binding=2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Push { uint tokens, stride; } p;
+
+void main() {
+    const uint paths=8;
+    uint lid=gl_LocalInvocationID.x, lane=lid%8, row=lid/8;
+    uint weight=gl_WorkGroupID.x*288+row, first=gl_WorkGroupID.y*paths;
+    vec2 d=unpackHalf2x16(w[weight]);
+    uint lo=w[weight+8], hi=w[weight+16], top=w[weight+24];
+    uint scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
+    uint mins[2]={hi&0x3f3f3f3fu,((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u)};
+    float acc[8];
+    [[unroll]] for (uint t=0;t<paths;t++) acc[t]=0;
+    for (uint g=0;g<8;g++) {
+        int code=int((w[weight+8*(4+8*(g/2)+lane)]>>(4*(g%2)))&0x0f0f0f0fu);
+        float scale=float((scales[g/4]>>(8*(g%4)))&63u);
+        [[unroll]] for (uint t=0;t<paths;t++) {
+            uint token=min(first+t,p.tokens-1), at=18*(token*8+g);
+            float dx=unpackHalf2x16(x[at]).x*(1.0/256.0);
+            int dot=256*dotPacked4x8EXT(code,int(x[at+2+lane]))+dotPacked4x8EXT(code,int(x[at+10+lane]));
+            acc[t]=fma(dx*scale,float(dot),acc[t]);
+        }
+    }
+    float m=float((mins[lane/4]>>(8*(lane%4)))&63u);
+    [[unroll]] for (uint t=0;t<paths;t++) {
+        uint token=min(first+t,p.tokens-1), at=18*(token*8+lane);
+        float dx=unpackHalf2x16(x[at]).x*(1.0/256.0);
+        precise float v=d.x*acc[t];
+        precise float u=-(d.y*dx)*m*float(int(x[at+1]));
+        v+=subgroupShuffleXor(v,4); u+=subgroupShuffleXor(u,4);
+        v+=subgroupShuffleXor(v,2); u+=subgroupShuffleXor(u,2);
+        v+=subgroupShuffleXor(v,1); u+=subgroupShuffleXor(u,1);
+        if (lane==0 && first+t<p.tokens) y[(first+t)*p.stride+gl_WorkGroupID.x*8+row]=v+u;
+    }
+}

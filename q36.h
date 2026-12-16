@@ -8,9 +8,15 @@
 
 #include "q36_ssd.h"
 
+/* Qwen4 runs on Vulkan and CPU. Metal still needs the Qwen3.6 kernels. */
+#if defined(__APPLE__) && !defined(Q36_NO_GPU)
 #define Q36_DEFAULT_MODEL_FILE "Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf"
-#define Q36_DEFAULT_MODEL_PATH "gguf/" Q36_DEFAULT_MODEL_FILE
 #define Q36_DEFAULT_VISION_PATH "gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf"
+#else
+#define Q36_DEFAULT_MODEL_FILE "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
+#define Q36_DEFAULT_VISION_PATH "gguf/Qwen4-35B-A3B-mmproj-F16.gguf"
+#endif
+#define Q36_DEFAULT_MODEL_PATH "gguf/" Q36_DEFAULT_MODEL_FILE
 #define Q36_DENSE_VISION_PATH "gguf/Qwen3.8-27B-mmproj-F16.gguf"
 #define Q36_CONTEXT_MAX 262144
 #define Q36_CONTEXT_ALLOC_MAX (Q36_CONTEXT_MAX + 1)
@@ -34,6 +40,7 @@ typedef enum {
     Q36_THINK_LOW,
     Q36_THINK_MEDIUM,
     Q36_THINK_XHIGH,
+    Q36_THINK_MINIMAL,
 } q36_think_mode;
 
 typedef enum {
@@ -102,7 +109,7 @@ typedef struct {
     const char *coordinator_host;
     int coordinator_port;
     uint32_t prefill_chunk, prefill_window;
-    bool debug;
+    bool debug, mtp_worker;
 } q36_distributed_options;
 
 typedef struct {
@@ -186,8 +193,11 @@ int q36_engine_vocab_size(q36_engine *e);
 int q36_engine_power(q36_engine *e);
 int q36_engine_set_power(q36_engine *e, int power_percent);
 const char *q36_engine_model_name(q36_engine *e);
+const char *q36_engine_external_ngram_path(const q36_engine *e);
 int q36_engine_model_id(q36_engine *e);
 bool q36_engine_is_qwen38(q36_engine *e);
+bool q36_engine_is_qwen4(q36_engine *e);
+const char *q36_qwen4_effort(q36_think_mode mode);
 const char *q36_qwen38_effort_instruction(q36_think_mode mode);
 q36_think_mode q36_qwen38_mode_for_budget(int budget);
 int q36_think_close_rank_limit(int think_tokens, int start_tokens);
@@ -211,6 +221,8 @@ const char *q36_kv_cache_type_name(q36_kv_cache_type type);
 bool q36_parse_kv_cache_type(const char *s, q36_kv_cache_type *out);
 q36_kv_cache_type q36_default_kv_cache_type_k(q36_backend backend, bool ssd_streaming);
 q36_kv_cache_type q36_default_kv_cache_type_v(q36_backend backend, bool ssd_streaming);
+bool q36_parse_think_option(const char *name, q36_think_mode *mode);
+q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode);
 bool q36_think_mode_enabled(q36_think_mode mode);
 const char *q36_think_mode_name(q36_think_mode mode);
 const char *q36_think_max_prefix(void);
@@ -253,6 +265,7 @@ void q36_tokenize_text(q36_engine *e, const char *text, q36_tokens *out);
 void q36_tokenize_rendered_chat(q36_engine *e, const char *text, q36_tokens *out);
 void q36_chat_apply_thinking_control(const char *content, bool *thinking);
 void q36_chat_begin(q36_engine *e, q36_tokens *tokens);
+void q36_chat_begin_mode(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
 void q36_encode_chat_prompt(
         q36_engine *e,
         const char *system,
@@ -266,9 +279,15 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     q36_vision_span *span,
                                     q36_vision_embedding *embedding,
                                     char *err, size_t errlen);
-void q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
+/* Returns the shift of existing turns if the leading effort message changed. */
+int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
 
 char *q36_token_text(q36_engine *e, int token, size_t *len);
+char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len);
+bool q36_engine_is_inkling(q36_engine *e);
+int q36_token_think_start(q36_engine *e);
+int q36_token_think_end(q36_engine *e);
+
 int q36_token_eos(q36_engine *e);
 
 int q36_session_create(q36_session **out, q36_engine *e, int ctx_size);
@@ -302,6 +321,10 @@ bool q36_session_vision_prefix_matches(const q36_session *s,
 int q36_session_argmax_penalized_excluding(q36_session *s, int excluded_id,
                                            const int *tokens, int n_tokens,
                                            float presence, float frequency);
+int q36_session_sample_penalized_excluding(q36_session *s, int excluded_id,
+                                           float temperature, int top_k, float top_p, float min_p,
+                                           const int *tokens, int n_tokens,
+                                           float presence, float frequency, uint64_t *rng);
 bool q36_session_has_vision_state(const q36_session *s);
 /* Identity metadata only; embedding data is NULL. Valid until the next sync. */
 const q36_vision_span *q36_session_vision_spans(const q36_session *s, size_t *count);
@@ -336,10 +359,13 @@ int q36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
                                      float frequency_penalty,
                                      uint64_t *rng, float *prob_scratch);
 uint32_t q36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
+bool q36_test_repeated_token_suffix(const int *tokens, int len);
 #endif
 bool q36_session_in_think(q36_session *s);
+bool q36_session_inkling_reasoning_loop(q36_session *s, int start);
 int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
+bool q36_session_token_logprob(q36_session *s, int token, double *logprob);
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k);
 int q36_session_eval(q36_session *s, int token, char *err, size_t errlen);
 int q36_sessions_eval_batch(q36_decode_item *items, int count,
@@ -370,6 +396,8 @@ void q36_session_invalidate(q36_session *s);
 void q36_session_rewind(q36_session *s, int pos);
 int q36_session_pos(q36_session *s);
 int q36_session_ctx(q36_session *s);
+/* Allocated attention K and V rows on the active backend. */
+uint64_t q36_session_kv_bytes(const q36_session *s);
 int q36_engine_routed_quant_bits(q36_engine *e);
 bool q36_engine_has_mtp(q36_engine *e);
 int q36_engine_mtp_draft_tokens(q36_engine *e);
@@ -380,6 +408,7 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
                                        void *dst, uint64_t dst_cap,
                                        uint64_t *row_bytes, uint32_t *type, uint32_t *n);
 
+bool q36_session_enable_inkling_disk_cache(q36_session *s);
 uint64_t q36_session_payload_bytes(q36_session *s);
 int q36_session_stage_payload(q36_session *s, q36_session_payload_file *out,
                               char *err, size_t errlen);

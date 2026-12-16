@@ -36,9 +36,11 @@ static bool test_is_cpu_only_build(void) {
 static q36_engine *test_engine;
 static const char *test_model_override;
 static const char *test_case_override;
+static q36_dist_options test_parity_distributed;
 
 static void test_skip(const char *name, const char *reason) {
     fprintf(stderr, "%s: SKIP (%s)\n", name, reason);
+    if (getenv("Q36_TEST_REQUIRE_BACKEND")) test_failures++;
 }
 
 static bool test_model_available(const char *path) {
@@ -504,7 +506,8 @@ static void test_encode_prompt_mode(q36_engine *engine,
                                     q36_think_mode think_mode,
                                     bool hf_template,
                                     q36_tokens *prompt) {
-    if (!hf_template) {
+    if (!hf_template || !strcmp(q36_engine_model_name(engine),"inkling-2-mini") ||
+        !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
         q36_encode_chat_prompt(engine, system, prompt_text, think_mode, prompt);
         return;
     }
@@ -813,6 +816,8 @@ static q36_engine *test_open_backend_engine(const char *model_path,
         .backend = backend,
         .n_threads = threads,
     };
+    if (backend == Q36_BACKEND_VULKAN)
+        opt.distributed = test_parity_distributed;
     /* Keep the streaming override for checking the same Vulkan path against
      * a captured CPU trajectory on machines that cannot use residency. */
     if (backend == Q36_BACKEND_VULKAN && stream && stream[0] && atoi(stream)) {
@@ -2594,7 +2599,7 @@ done:
 
 static void test_vulkan_delta_verify(void) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    enum { heads = 2, dim = 128, width = heads * dim, tokens = 8,
+    enum { heads = 2, dim = 128, width = heads * dim, tokens = 128,
            state_count = heads * dim * dim };
     float input[3][tokens * width], gates[tokens * heads * 2];
     union { float f[state_count]; uint16_t h[state_count]; } initial;
@@ -2608,7 +2613,7 @@ static void test_vulkan_delta_verify(void) {
     for (unsigned t = 0; t < tokens; t++)
         for (unsigned h = 0; h < heads; h++) {
             gates[2 * t * heads + h] = 0.93f + h * 0.02f;
-            gates[(2 * t + 1) * heads + h] = 0.61f - t * 0.03f;
+            gates[(2 * t + 1) * heads + h] = 0.61f - (t % 8u) * 0.03f;
         }
     for (unsigned i = 0; i < 4; i++) {
         uint64_t bytes = i == 3 ? sizeof(gates) : sizeof(input[0]);
@@ -2634,7 +2639,7 @@ static void test_vulkan_delta_verify(void) {
         TEST_ASSERT(source);
         if (!source) goto done;
         TEST_ASSERT(q36_gpu_tensor_write(source, 0, &initial, state_bytes));
-        for (unsigned n = 1; n <= tokens; n++) {
+        for (unsigned n = 1; n <= tokens; n = n < 8 ? n+1 : n == 8 ? 32 : n == 32 ? 128 : tokens+1) {
             for (unsigned i = 0; i < 2; i++)
                 TEST_ASSERT(q36_gpu_tensor_write(state[i], 0, &initial, state_bytes));
             q36_gpu_set_micro_batch(false);
@@ -2649,10 +2654,12 @@ static void test_vulkan_delta_verify(void) {
                     row[2], row[3], row[4], heads, dim, 1));
                 for (unsigned i = 0; i < 5; i++) q36_gpu_tensor_free(row[i]);
             }
-            q36_gpu_set_micro_batch(true);
+            q36_gpu_set_dense_prefill_exact(n > 8u);
+            q36_gpu_set_micro_batch(n <= 8u);
             TEST_ASSERT(q36_gpu_delta_net_decode_tensor(state[1], x[0], x[1], x[2],
                 x[3], out[1], heads, dim, n));
             q36_gpu_set_micro_batch(false);
+            q36_gpu_set_dense_prefill_exact(false);
             TEST_ASSERT(q36_gpu_tensor_read(state[0], 0, a, state_bytes));
             TEST_ASSERT(q36_gpu_tensor_read(state[1], 0, b, state_bytes));
             TEST_ASSERT(memcmp(a, b, state_bytes) == 0);
@@ -2660,6 +2667,7 @@ static void test_vulkan_delta_verify(void) {
             TEST_ASSERT(q36_gpu_tensor_read(out[0], 0, a, out_bytes));
             TEST_ASSERT(q36_gpu_tensor_read(out[1], 0, b, out_bytes));
             TEST_ASSERT(memcmp(a, b, out_bytes) == 0);
+            if (n > 8u) continue;
             /* The spare destination contains unrelated speculative state. */
             for (unsigned fallback = 0; fallback < (n == 1 ? 2u : 1u); fallback++) {
                 memset(b, 0, state_bytes);
@@ -2718,8 +2726,10 @@ static void test_vulkan_delta_qkv_one(uint32_t n_heads) {
     q36_gpu_tensor *qb = NULL, *kb = NULL, *vb = NULL;
     TEST_ASSERT(host && a && b);
     if (!host || !a || !b) goto done;
-    for (uint64_t i = 0; i < conv_bytes / sizeof(float); i++)
-        host[i] = (float)((int)((i * 17u + 5u) % 101u) - 50) / 61.0f;
+    for (uint64_t i = 0; i < conv_bytes / sizeof(float); i++) {
+        float scale = i / conv_stride == 0 ? 1 : i / conv_stride == 1 ? 1e-7f : 0;
+        host[i] = (float)((int)((i * 17u + 5u) % 101u) - 50) / 61.0f * scale;
+    }
     conv = q36_gpu_tensor_alloc(conv_bytes);
     qa = q36_gpu_tensor_alloc(out_bytes);
     ka = q36_gpu_tensor_alloc(out_bytes);
@@ -2742,6 +2752,24 @@ static void test_vulkan_delta_qkv_one(uint32_t n_heads) {
     } while (0)
     TEST_SAME_TENSOR(qa, qb);
     TEST_SAME_TENSOR(ka, kb);
+    for (uint32_t kind = 0; kind < 2; kind++) {
+        TEST_ASSERT(q36_gpu_tensor_read(kind ? ka : qa, 0, a, out_bytes) != 0);
+        for (uint32_t tok = 0; tok < n_tok; tok++) {
+            for (uint32_t h = 0; h < n_heads; h++) {
+                const float *src = host + (uint64_t)tok * conv_stride +
+                    (kind * n_groups + h % n_groups) * state_dim;
+                const float *dst = a + ((uint64_t)tok * n_heads + h) * state_dim;
+                double ss = 0, norm = 0;
+                for (uint32_t i = 0; i < state_dim; i++) {
+                    TEST_ASSERT(isfinite(dst[i]));
+                    ss += (double)src[i] * src[i];
+                    norm += (double)dst[i] * dst[i];
+                }
+                double expected = ss / (ss + 1e-6);
+                TEST_ASSERT(fabs(norm - expected) <= 1e-6 * expected + 1e-12);
+            }
+        }
+    }
     TEST_SAME_TENSOR(va, vb);
     for (uint32_t tok = 0; tok < n_tok; tok++) {
         TEST_ASSERT(memcmp(a + (uint64_t)tok * n_heads * state_dim,
@@ -3444,12 +3472,12 @@ cleanup:
     free(want);
 }
 
-static void test_vulkan_small_dims(uint32_t type, uint32_t block_bytes,
-                                  uint32_t out_dim, uint32_t in_dim) {
+static void test_vulkan_small_dims_mode(uint32_t type, uint32_t block_bytes,
+                                  uint32_t out_dim, uint32_t in_dim, bool exact_prefill) {
     /* Nine tokens select the large tile as an independent oracle. Odd block
      * counts and row counts cross alignment and every small tile boundary.
      * Q8 uses padded reference rows to select the original wide kernel. */
-    enum { tokens = 9 };
+    const uint32_t tokens = exact_prefill ? 129u : 9u;
     const uint32_t blocks = (type == 8 || type == 20) ? in_dim / 32u : in_dim / 256u;
     const uint32_t ref_rows = type == 8 && out_dim < 131u ? 131u : out_dim;
     const size_t ref_bytes = (size_t)tokens * ref_rows * sizeof(float);
@@ -3495,6 +3523,36 @@ static void test_vulkan_small_dims(uint32_t type, uint32_t block_bytes,
     int (*matmul)(q36_gpu_tensor *, const void *, uint64_t, uint64_t,
                   uint32_t, uint64_t, uint64_t, const q36_gpu_tensor *, uint64_t, float) =
         type < 16 ? q36_gpu_matmul_k_quant_scaled_tensor : q36_gpu_matmul_iq_quant_scaled_tensor;
+    if (exact_prefill) {
+        q36_gpu_set_micro_batch(false);
+        for (uint32_t t = 0; t < tokens; t++) {
+            q36_gpu_tensor *xi = q36_gpu_tensor_view(x,(uint64_t)t*in_dim*sizeof(float),in_dim*sizeof(float));
+            q36_gpu_tensor *yi = q36_gpu_tensor_view(ref,(uint64_t)t*out_dim*sizeof(float),out_dim*sizeof(float));
+            TEST_ASSERT(xi && yi);
+            if (xi && yi) TEST_ASSERT(type == 8 ?
+                q36_gpu_matmul_q8_0_scaled_tensor(yi,weights,weight_bytes,0,in_dim,out_dim,xi,1,-0.5f) :
+                matmul(yi,weights,weight_bytes,0,type,in_dim,out_dim,xi,1,-0.5f));
+            q36_gpu_tensor_free(xi); q36_gpu_tensor_free(yi);
+        }
+        TEST_ASSERT(q36_gpu_tensor_read(ref,0,want,y_bytes));
+        q36_gpu_set_dense_prefill_exact(true);
+        const uint32_t counts[] = {2,7,8,9,15,16,17,31,32,33,64,128,129};
+        for (unsigned c = 0; c < sizeof(counts)/sizeof(*counts); c++) {
+            uint32_t n = counts[c];
+            for (uint32_t i = 0; i < tokens*out_dim; i++) got[i] = 12345.0f;
+            TEST_ASSERT(q36_gpu_tensor_write(out,0,got,y_bytes));
+            TEST_ASSERT(type == 8 ?
+                q36_gpu_matmul_q8_0_scaled_tensor(out,weights,weight_bytes,0,in_dim,out_dim,x,n,-0.5f) :
+                matmul(out,weights,weight_bytes,0,type,in_dim,out_dim,x,n,-0.5f));
+            TEST_ASSERT(q36_gpu_tensor_read(out,0,got,y_bytes));
+            if (memcmp(got,want,(size_t)n*out_dim*sizeof(float))) {
+                fprintf(stderr,"q36-test: exact prefill type=%u width=%u rows=%u tokens=%u\n",type,in_dim,out_dim,n);
+                TEST_ASSERT(false);
+            }
+            for (uint32_t i = n*out_dim; i < tokens*out_dim; i++) TEST_ASSERT(got[i] == 12345.0f);
+        }
+        goto cleanup;
+    }
     const float scales[] = {0.75f, -0.5f};
     for (unsigned s = 0; s < sizeof(scales) / sizeof(scales[0]); s++) {
         TEST_ASSERT(type == 8 ?
@@ -3625,6 +3683,11 @@ cleanup:
     free(want);
 }
 
+static void test_vulkan_small_dims(uint32_t type, uint32_t block_bytes,
+                                   uint32_t out_dim, uint32_t in_dim) {
+    test_vulkan_small_dims_mode(type,block_bytes,out_dim,in_dim,false);
+}
+
 static void test_vulkan_small_one(uint32_t type, uint32_t block_bytes,
                                   uint32_t out_dim) {
     test_vulkan_small_dims(type, block_bytes, out_dim, type == 8 ? 736u : 768u);
@@ -3635,6 +3698,14 @@ static void test_vulkan_small_tiles(void) {
 #if defined(Q36_NO_GPU) || defined(Q36_METAL)
     test_skip("vulkan-small-tiles", "Vulkan-only test");
 #else
+    const uint32_t exact_types[] = {8,12,13,14,20,23},
+        exact_bytes[] = {34,144,176,210,18,136},
+        exact_widths[] = {5120,1280,5120,17408,5120,5120};
+    for (unsigned i = 0; i < sizeof(exact_types)/sizeof(*exact_types); i++)
+        test_vulkan_small_dims_mode(exact_types[i],exact_bytes[i],132,exact_widths[i],true);
+    test_vulkan_small_dims_mode(13,176,131,768,true);
+    test_vulkan_small_dims_mode(8,34,131,5120,true);
+    test_vulkan_small_dims_mode(8,34,65540,32,true);
     const uint32_t q8_rows[] = {1, 7, 31, 48, 63, 131};
     for (unsigned i = 0; i < sizeof(q8_rows) / sizeof(q8_rows[0]); i++)
         test_vulkan_small_one(8, 34, q8_rows[i]);
@@ -4961,6 +5032,55 @@ static void test_vulkan_attn_decode_fused(void) {
 #endif
 }
 
+static void test_vulkan_scratch_reuse(void) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    enum { CASES = 128, WIDTH = 2240 };
+    const uint64_t row_bytes = WIDTH * sizeof(float);
+    float *input = malloc(CASES * row_bytes), *got = malloc(CASES * row_bytes);
+    float add[WIDTH];
+    q36_gpu_tensor *x = q36_gpu_tensor_alloc(CASES * row_bytes);
+    q36_gpu_tensor *z = q36_gpu_tensor_alloc(row_bytes);
+    q36_gpu_tensor *out = q36_gpu_tensor_alloc(CASES * row_bytes);
+    TEST_ASSERT(input && got && x && z && out);
+    if (!input || !got || !x || !z || !out) goto done;
+    for (unsigned i = 0; i < CASES; i++)
+        for (unsigned j = 0; j < WIDTH; j++) input[i * WIDTH + j] = i * 0.25f;
+    for (unsigned j = 0; j < WIDTH; j++) add[j] = 3.0f;
+    TEST_ASSERT(q36_gpu_tensor_write(x, 0, input, CASES * row_bytes));
+    TEST_ASSERT(q36_gpu_tensor_write(z, 0, add, row_bytes));
+    /* Reuse one size, then exceed the private pool's capacity with distinct
+     * sizes. Each old result must survive later writes and pool eviction. */
+    for (unsigned i = 0; i < CASES; i++) {
+        unsigned n = 2048 + (i < 32 ? 0 : i - 32);
+        uint64_t bytes = n * sizeof(float);
+        q36_gpu_tensor *row = q36_gpu_tensor_view(x, i * row_bytes, bytes);
+        q36_gpu_tensor *tmp = q36_gpu_tensor_alloc_scratch(bytes);
+        TEST_ASSERT(row && tmp);
+        if (row && tmp) {
+            TEST_ASSERT(q36_gpu_add_tensor(tmp, row, z, n));
+            TEST_ASSERT(q36_gpu_tensor_copy(out, i * row_bytes, tmp, 0, bytes));
+        }
+        q36_gpu_tensor_free(row);
+        q36_gpu_tensor_free(tmp);
+        /* Reacquiring without recording a new use must retain the old use. */
+        tmp = q36_gpu_tensor_alloc_scratch(bytes);
+        TEST_ASSERT(tmp);
+        q36_gpu_tensor_free(tmp);
+    }
+    TEST_ASSERT(q36_gpu_tensor_read(out, 0, got, CASES * row_bytes));
+    for (unsigned i = 0; i < CASES; i++) {
+        unsigned n = 2048 + (i < 32 ? 0 : i - 32);
+        for (unsigned j = 0; j < n; j++) TEST_ASSERT(got[i * WIDTH + j] == i * 0.25f + 3.0f);
+    }
+done:
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(z);
+    q36_gpu_tensor_free(x);
+    free(got);
+    free(input);
+#endif
+}
+
 static void test_vulkan_host_overwrite(void) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     const float input[] = {3, -5, 7, 11}, zero[4] = {0};
@@ -5025,6 +5145,18 @@ static void test_mtp_lookup(void) {
     ambiguous[31] = -6;
     TEST_ASSERT(q36_mtp_lookup(ambiguous, 43, 11, draft, 4) == 4);
     TEST_ASSERT(memcmp(draft, want, sizeof(want)) == 0);
+
+    int repeated[32], block[8]={0}, top[16];
+    for (int i=0; i<32; i++) repeated[i]=i%20;
+    for (int i=0; i<8; i++) { top[2*i]=13+i; top[2*i+1]=0; }
+    TEST_ASSERT(q36_mtp_lookup(repeated,32,12,block,8)==8);
+    TEST_ASSERT(!memcmp(block,repeated+12,sizeof(block)));
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,-1)==8);
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,15,-1)==4);
+    top[4]=99;
+    top[5]=15;
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,-1)==3);
+    TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,99)==8);
 }
 
 static void test_vulkan_top2_rows(void) {
@@ -5120,7 +5252,60 @@ done:
 #endif
 }
 
+static void test_vulkan_inkling_flash(void) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    const unsigned fmt = Q36_KV_CACHE_Q8_0 + 3*Q36_KV_CACHE_Q4_0;
+    if (!q36_gpu_init()) return;
+    if (!q36_gpu_inkling_flash_supported(fmt)) {
+        q36_gpu_cleanup();
+        return;
+    }
+
+    enum { keys = 513, spans = 2, pages = (keys+31)/32, page_words = 32*416 };
+    float zero[16*1024] = {0}, gate[3072], got[3072];
+    uint32_t *packed = test_xcalloc(pages*page_words, sizeof(*packed));
+    for (unsigned i = 0; i < sizeof(gate)/sizeof(*gate); i++) gate[i] = 1;
+    /* K is zero. Every packed V value is one, including the last key in
+     * the second split. The zero-valued sink contributes one to the mass. */
+    for (unsigned page = 0; page < pages; page++) {
+        for (unsigned i = 32*272; i < 32*400; i++)
+            packed[page*page_words+i] = 0x99999999u;
+        for (unsigned i = 32*400; i < page_words; i++)
+            packed[page*page_words+i] = 0x3c003c00u;
+    }
+    q36_gpu_tensor *z = q36_gpu_tensor_alloc(sizeof(zero));
+    q36_gpu_tensor *kv = q36_gpu_tensor_alloc(pages*page_words*sizeof(*packed));
+    q36_gpu_tensor *g = q36_gpu_tensor_alloc(sizeof(gate));
+    q36_gpu_tensor *out = q36_gpu_tensor_alloc(sizeof(got));
+    q36_gpu_tensor *parts = q36_gpu_tensor_alloc(24*spans*130*sizeof(float));
+    TEST_ASSERT(z && kv && g && out && parts);
+    if (z && kv && g && out && parts) {
+        const uint32_t tile[8] = {42, keys-1, spans, 0, 0, 0, 1, 8*spans};
+        const uint32_t merge[8] = {43, keys-1, spans, 0, 0, 0, 1, 24};
+        q36_gpu_tensor *tile_buf[6] = {parts, z, z, kv, z, z};
+        q36_gpu_tensor *merge_buf[6] = {out, parts, NULL, g, NULL, NULL};
+        bool ok = q36_gpu_tensor_write(z,0,zero,sizeof(zero)) &&
+                  q36_gpu_tensor_write(kv,0,packed,pages*page_words*sizeof(*packed)) &&
+                  q36_gpu_tensor_write(g,0,gate,sizeof(gate)) &&
+                  q36_gpu_inkling_op(tile_buf,tile,fmt) &&
+                  q36_gpu_inkling_op(merge_buf,merge,fmt) &&
+                  q36_gpu_tensor_read(out,0,got,sizeof(got));
+        for (unsigned i = 0; ok && i < sizeof(got)/sizeof(*got); i++)
+            ok = fabsf(got[i] - (float)keys/(keys+1)) < 1e-6f;
+        TEST_ASSERT(ok);
+    }
+    q36_gpu_tensor_free(parts);
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(g);
+    q36_gpu_tensor_free(kv);
+    q36_gpu_tensor_free(z);
+    free(packed);
+    q36_gpu_cleanup();
+#endif
+}
+
 static void test_vulkan_kernels(void) {
+    test_vulkan_scratch_reuse();
     test_vulkan_router_subgroups();
     test_vulkan_top2_rows();
     test_vulkan_host_overwrite();
@@ -5145,6 +5330,7 @@ static void test_vulkan_kernels(void) {
     test_vulkan_swiglu_add();
     test_vulkan_directional_steering();
     test_vulkan_attn_decode_fused();
+    test_vulkan_inkling_flash();
     const uint32_t wide_types[] = {10, 11, 12, 13, 16, 17, 18, 19, 20, 22, 23},
                    wide_bytes[] = {84, 110, 144, 176, 66, 74, 98, 50, 18, 82, 136};
     for (unsigned i = 0; i < sizeof(wide_types) / sizeof(wide_types[0]); i++)
@@ -6203,6 +6389,7 @@ typedef struct {
     int top64_overlap;
     int nonfinite;
     float rms;
+    double centered_rel_rmse;
     float max_abs;
     float top15_max_abs;
     float top20_max_abs;
@@ -6319,6 +6506,7 @@ static float test_topk_ref_max_abs(const float *ref, const float *cand, int n, i
 
 static test_logit_comparison test_compare_logits(const float *cand, const float *ref, int n_vocab) {
     double sumsq = 0.0;
+    double ref_sum = 0.0, diff_sum = 0.0;
     float max_abs = 0.0f;
     int nonfinite = 0;
     for (int i = 0; i < n_vocab; i++) {
@@ -6330,6 +6518,25 @@ static test_logit_comparison test_compare_logits(const float *cand, const float 
         d = cand[i] - ref[i];
         if (fabsf(d) > max_abs) max_abs = fabsf(d);
         sumsq += (double)d * (double)d;
+        ref_sum += ref[i];
+        diff_sum += (double)cand[i] - ref[i];
+    }
+
+    /* A constant shift of the logits leaves the token probabilities unchanged. */
+    double centered_rel_rmse = NAN;
+    int n_finite = n_vocab - nonfinite;
+    if (n_finite > 0) {
+        double ref_mean = ref_sum / n_finite, diff_mean = diff_sum / n_finite;
+        double ref_energy = 0.0, error_energy = 0.0;
+        for (int i = 0; i < n_vocab; i++) {
+            if (!isfinite(ref[i]) || !isfinite(cand[i])) continue;
+            double r = (double)ref[i] - ref_mean;
+            double d = (double)cand[i] - ref[i] - diff_mean;
+            ref_energy += r * r;
+            error_energy += d * d;
+        }
+        centered_rel_rmse = error_energy ? INFINITY : 0.0;
+        if (ref_energy > 0.0) centered_rel_rmse = sqrt(error_energy / ref_energy);
     }
     {
         int ref_top5[5], cand_top5[5];
@@ -6359,6 +6566,7 @@ static test_logit_comparison test_compare_logits(const float *cand, const float 
         result.overlap = result.top20_overlap;
         result.nonfinite = nonfinite;
         result.rms = (float)sqrt(sumsq / (double)n_vocab);
+        result.centered_rel_rmse = centered_rel_rmse;
         result.max_abs = max_abs;
         result.top15_max_abs = test_topk_ref_max_abs(ref, cand, n_vocab, 15);
         result.top20_max_abs = test_topk_ref_max_abs(ref, cand, n_vocab, 20);
@@ -6371,7 +6579,8 @@ static void test_logit_comparison_print(const char *name, const char *case_id, i
                                 const test_logit_comparison *result) {
     fprintf(stderr,
             "q36-test: %s %s step %d top1 ref=%d cand=%d top5_overlap=%d/5 "
-            "top15_overlap=%d/15 top20_overlap=%d/20 top64_overlap=%d/64 rms=%g max_abs=%g top15_max_abs=%g top20_max_abs=%g\n",
+            "top15_overlap=%d/15 top20_overlap=%d/20 top64_overlap=%d/64 rms=%g max_abs=%g "
+            "top15_max_abs=%g top20_max_abs=%g centered_rel_rmse=%g\n",
             name, case_id, step,
             result->ref_top1, result->cand_top1,
             result->top5_overlap,
@@ -6381,12 +6590,14 @@ static void test_logit_comparison_print(const char *name, const char *case_id, i
             result->rms,
             result->max_abs,
             result->top15_max_abs,
-            result->top20_max_abs);
+            result->top20_max_abs,
+            result->centered_rel_rmse);
 }
 
 static void test_logit_comparison_assert_strict(const char *name, const char *case_id, int step,
                                         const test_logit_comparison *result) {
     test_logit_comparison_print(name, case_id, step, result);
+    TEST_ASSERT(result->nonfinite == 0);
     TEST_ASSERT(result->same_top1);
     TEST_ASSERT(result->top5_overlap >= 4);
     TEST_ASSERT(result->top20_overlap >= 15);
@@ -6429,7 +6640,19 @@ static void test_llama_parity_case(q36_engine *engine,
     prompt_text = test_read_file(tc->prompt_path);
     TEST_ASSERT(prompt_text != NULL);
     if (!prompt_text) goto done;
-    rendered = test_render_hf_chat_prompt("", prompt_text, Q36_THINK_NONE);
+    if (!strcmp(q36_engine_model_name(engine),"inkling-2-mini")) {
+        const char *fmt = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                          "<|message_user|><|content_text|>%s<|end_message|>";
+        size_t n = strlen(fmt)+strlen(prompt_text)+1;
+        rendered = test_xcalloc(n,1);
+        snprintf(rendered,n,fmt,prompt_text);
+    } else if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
+        const char *fmt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                          "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        size_t n = strlen(fmt)+strlen(prompt_text)+1;
+        rendered = test_xcalloc(n,1);
+        snprintf(rendered,n,fmt,prompt_text);
+    } else rendered = test_render_hf_chat_prompt("", prompt_text, Q36_THINK_NONE);
     TEST_ASSERT(rendered != NULL);
     if (!rendered) goto done;
     q36_encode_chat_prompt(engine, "", prompt_text, Q36_THINK_NONE, &prompt);
@@ -6455,6 +6678,8 @@ static void test_llama_parity_case(q36_engine *engine,
 
     {
         struct llama_context_params cp = llama_context_default_params();
+        if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b"))
+            cp.type_k = cp.type_v = GGML_TYPE_F16;
         cp.n_ctx = (uint32_t)tc->ctx;
         cp.n_batch = llama_mode == TEST_LLAMA_SEQ ? 1u : (uint32_t)tc->ctx;
         cp.n_ubatch = llama_mode == TEST_LLAMA_SEQ ? 1u : (uint32_t)(tc->ctx < 2048 ? tc->ctx : 2048);
@@ -6513,7 +6738,7 @@ done:
 }
 
 static void test_llama_quant_dots(q36_engine *engine) {
-    static const uint32_t types[] = {10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29};
+    static const uint32_t types[] = {8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 42};
     ggml_cpu_init();
     for (size_t ti = 0; ti < sizeof(types) / sizeof(types[0]); ti++) {
         uint32_t type = types[ti], n;
@@ -6522,25 +6747,53 @@ static void test_llama_quant_dots(q36_engine *engine) {
         if (q36_engine_debug_first_tensor_of_type(engine, type, name, sizeof(name), &n) != 0) continue;
         TEST_ASSERT(q36_engine_debug_tensor_row_packed(engine, name, 0, NULL, 0,
                                                       &row_bytes, NULL, NULL) == 0);
-        size_t qbytes = ggml_row_size(GGML_TYPE_Q8_K, n);
+        enum ggml_type activation_type = ggml_get_type_traits_cpu(type)->vec_dot_type;
+        TEST_ASSERT(activation_type == GGML_TYPE_Q8_K || activation_type == GGML_TYPE_Q8_0 ||
+                    activation_type == GGML_TYPE_BF16);
+        size_t qbytes = ggml_row_size(activation_type, n);
         float *input = test_xcalloc(n, sizeof(float));
         void *weights = test_xcalloc(1, row_bytes);
         void *activation = test_xcalloc(1, qbytes);
         void *reference = test_xcalloc(1, qbytes);
         for (uint32_t i = 0; i < n; i++) input[i] = sinf(i * 0.017f) * cosf(i * 0.03f);
-        q36_quant_q8_k(input, activation, n);
-        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(input, reference, n);
-        TEST_ASSERT(memcmp(activation, reference, qbytes) == 0);
+        if (activation_type == GGML_TYPE_Q8_0) q36_quant_q8_0_activation(input,activation,n);
+        else if (activation_type == GGML_TYPE_Q8_K) q36_quant_q8_k(input,activation,n);
+        ggml_get_type_traits_cpu(activation_type)->from_float(input, reference, n);
+        if (activation_type != GGML_TYPE_BF16) TEST_ASSERT(memcmp(activation, reference, qbytes) == 0);
         for (uint32_t row = 0; row < 8; row++) {
             float got, want = 0.0f;
             TEST_ASSERT(q36_engine_debug_tensor_row_packed(engine, name, row, weights,
                                                           row_bytes, NULL, NULL, NULL) == 0);
-            TEST_ASSERT(q36_quant_dot_q8_k(type, weights, activation, n, &got));
+            if (activation_type == GGML_TYPE_BF16) got = q36_quant_dot_bf16(weights,input,n);
+            else TEST_ASSERT(activation_type == GGML_TYPE_Q8_0 ?
+                q36_quant_dot_q8_0_type(type,weights,activation,n,&got) :
+                q36_quant_dot_q8_k(type, weights, activation, n, &got));
             ggml_get_type_traits_cpu(type)->vec_dot(n, &want, 0, weights, 0, reference, 0, 1);
             TEST_ASSERT(isfinite(got) && fabsf(got - want) <= 2.0e-5f + 1.0e-5f * fabsf(want));
         }
         free(input); free(weights); free(activation); free(reference);
     }
+}
+
+static void test_llama_quant_kernels(void) {
+    if (!test_model_available(test_model_path())) {
+        test_skip("llama-quant-dots", "model file not found");
+        return;
+    }
+    q36_engine *engine = test_open_runtime_engine(test_model_path(), test_reference_threads());
+    TEST_ASSERT(engine != NULL);
+    if (!engine) return;
+    test_llama_quant_dots(engine);
+    q36_engine_close(engine);
+}
+
+static struct llama_model *test_llama_load_model(q36_engine *engine, struct llama_model_params params) {
+    const char *path = test_model_path();
+    const char *ngram = q36_engine_external_ngram_path(engine);
+    if (!ngram) return llama_model_load_from_file(path, params);
+    char resolved[PATH_MAX];
+    const char *splits[] = {realpath(path, resolved) ? resolved : path, ngram};
+    return llama_model_load_from_splits(splits, 2, params);
 }
 
 static void test_llama_parity_seq(void) {
@@ -6557,6 +6810,7 @@ static void test_llama_parity_seq(void) {
         return;
     }
     engine = test_open_runtime_engine(test_model_path(), test_reference_threads());
+    TEST_ASSERT(engine != NULL);
     if (!engine) return;
     if (!test_require_session_backend("llama-parity-seq", engine, 4096)) {
         q36_engine_close(engine);
@@ -6568,9 +6822,22 @@ static void test_llama_parity_seq(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
+    if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
+        const struct llama_vocab *vocab = llama_model_get_vocab(llama_model);
+        const char *samples[] = {"123 ٤٢", "It's I'LL DON'T", "Été. 对不对？",
+                                 "  \r\n\n hello!?\n.. world  ", "a<|im_end|>b"};
+        for (size_t i = 0; i < sizeof(samples)/sizeof(*samples); i++) {
+            llama_token ref[128];
+            q36_tokens got = {0};
+            q36_tokenize_text(engine,samples[i],&got);
+            int n = llama_tokenize(vocab,samples[i],strlen(samples[i]),ref,128,false,false);
+            TEST_ASSERT(n >= 0 && n == got.len && !memcmp(ref,got.v,n*sizeof(*ref)));
+            q36_tokens_free(&got);
+        }
+    }
     test_llama_quant_dots(engine);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         if (!test_vector_case_selected(cases[i].id)) continue;
@@ -6609,7 +6876,7 @@ static void test_llama_parity_seq_long(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -6650,7 +6917,7 @@ static void test_llama_parity_batch_loose(void) {
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = false;
-    llama_model = llama_model_load_from_file(test_model_path(), mp);
+    llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -6764,6 +7031,47 @@ static void test_tool_call_quality(void) {
     test_close_engine();
 }
 
+static void test_qwen4_thinking(q36_engine *engine) {
+    static const struct {
+        const char *option;
+        q36_think_mode mode;
+    } cases[] = {
+        {"\"enable_thinking\":false", Q36_THINK_NONE},
+        {"\"enable_thinking\":true,\"reasoning_effort\":\"low\"", Q36_THINK_LOW},
+        {"\"reasoning_effort\":\"none\"", Q36_THINK_NONE},
+        {"\"reasoning_effort\":\"minimal\"", Q36_THINK_LOW},
+        {"\"reasoning_effort\":\"medium\"", Q36_THINK_HIGH},
+        {"\"reasoning_effort\":\"max\"", Q36_THINK_XHIGH},
+        {"\"reasoning\":{\"effort\":\"low\"}", Q36_THINK_LOW},
+        {"\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}", Q36_THINK_XHIGH},
+        {"\"reasoning_effort\":\"xhigh\",\"enable_thinking\":false", Q36_THINK_NONE},
+        {"\"enable_thinking\":false,\"reasoning_effort\":\"xhigh\"", Q36_THINK_NONE},
+    };
+    q36_tokens chat = {0};
+    q36_chat_begin(engine, &chat);
+    q36_chat_append_message(engine, &chat, "user", "Hello");
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        char json[256], err[160];
+        snprintf(json, sizeof(json), "{%s,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}",
+                 cases[i].option);
+        request r;
+        bool ok = parse_chat_request(engine, NULL, json, 64, 4096, &r, err, sizeof(err));
+        TEST_ASSERT(ok);
+        if (!ok) continue;
+        TEST_ASSERT(r.think_mode == cases[i].mode);
+        TEST_ASSERT(thinking_state_from_prompt(&r).inside == (r.think_mode != Q36_THINK_NONE));
+
+        /* Repeated Tab changes must match a fresh server prompt, including
+         * the extra token in xhigh and its removal on the next change. */
+        int start = chat.len;
+        start += q36_chat_append_assistant_prefix(engine, &chat, cases[i].mode);
+        TEST_ASSERT(chat.len == r.prompt.len && !memcmp(chat.v, r.prompt.v, chat.len * sizeof(int)));
+        chat.len = start;
+        request_free(&r);
+    }
+    q36_tokens_free(&chat);
+}
+
 static void test_thinking_generation(void) {
     if (!test_model_available(test_model_path())) {
         test_skip("thinking-generation", "model file not found");
@@ -6792,7 +7100,13 @@ static void test_thinking_generation(void) {
     char *high_text = render_tokens_text(engine, &prompt_high, &high_len);
     const char *none_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     const char *high_suffix = "<|im_start|>assistant\n<think>\n";
-    /* Qwen puts newline tokens after the marker; validate the complete suffix. */
+    if (q36_engine_is_qwen4(engine)) {
+        test_qwen4_thinking(engine);
+        none_suffix = "<|im_start|>assistant\n<think></think>";
+        high_suffix = "<|im_start|>assistant\n<think>";
+        TEST_ASSERT(strstr(none_text, "Reasoning effort is set to off.") != NULL);
+        TEST_ASSERT(strstr(high_text, "Reasoning effort is set to high.") != NULL);
+    }
     TEST_ASSERT(none_text && none_len >= strlen(none_suffix) &&
                 !strcmp(none_text + none_len - strlen(none_suffix), none_suffix));
     TEST_ASSERT(high_text && high_len >= strlen(high_suffix) &&
@@ -6971,6 +7285,79 @@ done:
     q36_engine_close(engine);
 }
 
+typedef struct {
+    q36_session *session;
+    FILE *file;
+    uint64_t bytes;
+    int rows;
+} test_inkling_frontier;
+
+static void test_save_inkling_frontier(void *ud, const char *event, int current, int total) {
+    test_inkling_frontier *p = ud;
+    if (strcmp(event, "prefill_chunk") || p->bytes || current < 1056 || current == total) return;
+    p->bytes = q36_session_payload_bytes(p->session);
+    p->rows = current;
+    TEST_ASSERT(q36_session_save_payload(p->session, p->file, NULL, 0) == 0);
+    TEST_ASSERT(ftello(p->file) == (off_t)p->bytes);
+}
+
+static void test_inkling_vk_cache_roundtrip(q36_session *s, q36_engine *e, q36_tokens *prompt) {
+    FILE *frontier = tmpfile(), *full = tmpfile();
+    TEST_ASSERT(frontier && full);
+    float *expected = NULL;
+    if (!frontier || !full) goto done;
+    while (prompt->len < 1600) q36_tokenize_text(e, " a short cache test", prompt);
+    test_inkling_frontier saved = {.session = s, .file = frontier};
+    q36_session_set_progress(s, test_save_inkling_frontier, &saved);
+    TEST_ASSERT(q36_session_sync(s, prompt, NULL, 0) == 0);
+    q36_session_set_progress(s, NULL, NULL);
+    TEST_ASSERT(saved.rows > 0);
+    uint64_t bytes = q36_session_payload_bytes(s);
+    TEST_ASSERT(q36_session_save_payload(s, full, NULL, 0) == 0);
+    TEST_ASSERT(ftello(full) == (off_t)bytes);
+
+    int vocab = 0;
+    const float *logits = q36_session_logits(s, &vocab);
+    TEST_ASSERT(logits && vocab > 0);
+    if (!logits || vocab <= 0) goto done;
+    size_t logits_bytes = (size_t)vocab * sizeof(*logits);
+    expected = malloc(logits_bytes);
+    TEST_ASSERT(expected != NULL);
+    if (!expected) goto done;
+    memcpy(expected, logits, logits_bytes);
+
+    rewind(frontier);
+    test_progress_probe probe = {0};
+    q36_session_set_progress(s, test_progress_probe_cb, &probe);
+    TEST_ASSERT(q36_session_load_payload(s, frontier, saved.bytes, NULL, 0) == 0);
+    TEST_ASSERT(probe.calls == 0 && q36_session_pos(s) == saved.rows);
+    TEST_ASSERT(q36_session_sync(s, prompt, NULL, 0) == 0);
+    TEST_ASSERT(probe.first_current == prompt->len && probe.calls == 1);
+    logits = q36_session_logits(s, NULL);
+    TEST_ASSERT(logits && !memcmp(logits, expected, logits_bytes));
+
+    int token = q36_session_argmax(s);
+    TEST_ASSERT(q36_session_eval(s, token, NULL, 0) == 0);
+    logits = q36_session_logits(s, NULL);
+    TEST_ASSERT(logits != NULL);
+    if (!logits) goto done;
+    memcpy(expected, logits, logits_bytes);
+    rewind(full);
+    probe = (test_progress_probe){0};
+    TEST_ASSERT(q36_session_load_payload(s, full, bytes, NULL, 0) == 0);
+    TEST_ASSERT(probe.calls == 0 && q36_session_pos(s) == prompt->len);
+    TEST_ASSERT(q36_session_argmax(s) == token);
+    TEST_ASSERT(q36_session_eval(s, token, NULL, 0) == 0);
+    logits = q36_session_logits(s, NULL);
+    TEST_ASSERT(logits && !memcmp(logits, expected, logits_bytes));
+
+done:
+    q36_session_set_progress(s, NULL, NULL);
+    free(expected);
+    if (frontier) fclose(frontier);
+    if (full) fclose(full);
+}
+
 static void test_kv_cache_save_restore(void) {
     if (!test_model_available(test_model_path())) {
         test_skip("kv-cache-save-restore", "model file not found");
@@ -7053,6 +7440,8 @@ static void test_kv_cache_save_restore(void) {
         fclose(oversized);
     }
 
+    if (q36_session_enable_inkling_disk_cache(session))
+        test_inkling_vk_cache_roundtrip(session, engine, &prompt);
     q36_session_snapshot_free(&snap);
     q36_session_free(session);
     q36_tokens_free(&prompt);
@@ -7517,6 +7906,40 @@ static void test_gpu_cpu_parity(void) {
         test_skip("gpu-cpu-parity", "model file not found");
         return;
     }
+    const char *load = getenv("Q36_TEST_PARITY_LOAD_DIR");
+    if (load && load[0]) {
+        for (size_t i = 0; i < N_CASES; i++) {
+            if (!test_vector_case_selected(cases[i].id)) continue;
+            char path[1024];
+            snprintf(path,sizeof(path),"%s/%s.bin",load,cases[i].id);
+            FILE *fp = fopen(path,"rb");
+            uint32_t shape[4];
+            bool ok = fp && fread(shape,sizeof(shape),1,fp) == 1 &&
+                shape[0] == 0x51333650u && shape[1] > 0 && shape[1] <= 1048576u &&
+                shape[2] > 0 && shape[2] <= (uint32_t)cases[i].steps &&
+                shape[3] > 0 && shape[3] < (uint32_t)cases[i].ctx;
+            if (ok) {
+                test_backend_parity_capture *c = &captures[i];
+                c->vocab = shape[1]; c->steps = shape[2];
+                c->prompt.len = c->prompt.cap = shape[3];
+                c->prompt.v = test_xcalloc(shape[3],sizeof(int));
+                c->tokens = test_xcalloc(shape[2],sizeof(int));
+                c->logits = test_xcalloc(shape[2],sizeof(float *));
+                ok = fread(c->prompt.v,sizeof(int),shape[3],fp) == shape[3] &&
+                     fread(c->tokens,sizeof(int),shape[2],fp) == shape[2];
+                for (int j = 0; j < c->steps; j++) {
+                    c->logits[j] = test_xcalloc(c->vocab,sizeof(float));
+                    if (fread(c->logits[j],sizeof(float),c->vocab,fp) != (size_t)c->vocab) ok = false;
+                }
+                if (fgetc(fp) != EOF) ok = false;
+            }
+            if (fp) fclose(fp);
+            TEST_ASSERT(ok);
+            if (!ok) goto done;
+            selected[i] = true;
+        }
+        goto replay;
+    }
     const char *ref_env = getenv("Q36_TEST_PARITY_REF");
     bool ref_vulkan = ref_env && !strcmp(ref_env, "vulkan");
     test_parity_cache_env(getenv("Q36_TEST_REF_CACHE_TYPE_K"),
@@ -7559,6 +7982,7 @@ static void test_gpu_cpu_parity(void) {
     }
     q36_engine_close(cpu_engine);
 
+replay:
     test_parity_cache_env(getenv("Q36_TEST_VK_CACHE_TYPE_K"),
                           getenv("Q36_TEST_VK_CACHE_TYPE_V"));
     gpu_engine = test_open_backend_engine(test_model_path(), Q36_BACKEND_VULKAN, 1);
@@ -8180,15 +8604,23 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     if (limit > 512) limit = 512;
     int ctx = frontier > 0 ? frontier + limit + 32 : 4096;
     bool compact = getenv("Q36_TEST_MTP_COMPACT") != NULL;
+    const char *threads = getenv("Q36_TEST_THREADS");
     q36_engine_options opt = {
         .model_path = test_model_path(),
         .mtp_path = test_mtp_path(),
         .backend = Q36_BACKEND_VULKAN,
+        .n_threads = threads ? atoi(threads) : 0,
         .mtp_draft_tokens = draft,
         .mtp_margin = 0.0f,
         .cache_type_k = compact ? Q36_KV_CACHE_Q8_0 : Q36_KV_CACHE_F16,
         .cache_type_v = compact ? Q36_KV_CACHE_Q4_0 : Q36_KV_CACHE_F16,
     };
+    const char *cache_k=getenv("Q36_TEST_CACHE_TYPE_K"), *cache_v=getenv("Q36_TEST_CACHE_TYPE_V");
+    if ((cache_k && !q36_parse_kv_cache_type(cache_k,&opt.cache_type_k)) ||
+        (cache_v && !q36_parse_kv_cache_type(cache_v,&opt.cache_type_v))) {
+        TEST_ASSERT(false);
+        return;
+    }
     q36_engine *engine = NULL;
     q36_session *spec = NULL;
     q36_session *plain = NULL;
@@ -8204,11 +8636,15 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     int longest = 0;
     bool restored_generated = false;
     float worst_gap = 0.0f, worst_logits = 0.0f;
+    q36_session_snapshot witness={0};
+    int witness_anchor=-1, witness_budget=8;
 
     TEST_ASSERT(q36_engine_open(&engine, &opt) == 0);
     if (!engine) return;
     TEST_ASSERT(q36_engine_has_mtp(engine));
     TEST_ASSERT(q36_engine_mtp_draft_tokens(engine) > 1);
+    bool qwen4=!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b");
+    bool token_only=q36_engine_is_inkling(engine) || qwen4;
     q36_encode_chat_prompt(engine, "",
         "Explain why speculative decoding is exact, then give a small C example.",
         Q36_THINK_NONE, &prompt);
@@ -8234,12 +8670,39 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     TEST_ASSERT(payload != NULL);
     if (payload) {
         uint64_t bytes = q36_session_payload_bytes(spec);
-        TEST_ASSERT(bytes > sizeof(int32_t) * (uint64_t)prompt.len + 1024);
+        if (token_only) TEST_ASSERT(bytes==sizeof(uint32_t)*(3u+prompt.len));
+        else TEST_ASSERT(bytes > sizeof(int32_t) * (uint64_t)prompt.len + 1024);
         TEST_ASSERT(q36_session_save_payload(spec, payload, err, sizeof(err)) == 0);
         TEST_ASSERT((uint64_t)ftell(payload) == bytes);
         rewind(payload);
         TEST_ASSERT(q36_session_load_payload(spec, payload, bytes, err, sizeof(err)) == 0);
         fclose(payload);
+    }
+    bool ink_disk = q36_engine_is_inkling(engine) && q36_session_enable_inkling_disk_cache(spec);
+    if (ink_disk) {
+        /* Force a serial step so the next checkpoint must keep unprojected taps. */
+        int next = q36_session_argmax(spec);
+        TEST_ASSERT(q36_session_eval(spec, next, err, sizeof(err)) == 0);
+        TEST_ASSERT(q36_session_eval(plain, next, err, sizeof(err)) == 0);
+        FILE *saved = tmpfile();
+        TEST_ASSERT(saved != NULL);
+        if (!saved) goto done;
+        uint64_t bytes = q36_session_payload_bytes(spec);
+        int rows = q36_session_pos(spec);
+        TEST_ASSERT(bytes > sizeof(int32_t) * (uint64_t)rows + 1024);
+        TEST_ASSERT(q36_session_save_payload(spec, saved, err, sizeof(err)) == 0);
+        TEST_ASSERT((uint64_t)ftello(saved) == bytes);
+        rewind(saved);
+        q36_session_free(spec);
+        TEST_ASSERT(q36_session_create(&spec, engine, ctx) == 0);
+        if (!spec) { fclose(saved); goto done; }
+        TEST_ASSERT(q36_session_enable_inkling_disk_cache(spec));
+        test_progress_probe probe = {0};
+        q36_session_set_progress(spec, test_progress_probe_cb, &probe);
+        TEST_ASSERT(q36_session_load_payload(spec, saved, bytes, err, sizeof(err)) == 0);
+        q36_session_set_progress(spec, NULL, NULL);
+        fclose(saved);
+        TEST_ASSERT(probe.calls == 0 && q36_session_pos(spec) == rows);
     }
     if (sampled) {
         int top = q36_session_argmax(spec);
@@ -8265,6 +8728,8 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
         }
         if (first < 0 || first == q36_token_eos(engine)) break;
         int accepted[17];
+        if (q36_engine_is_inkling(engine) && witness_anchor<0)
+            TEST_ASSERT(q36_session_save_snapshot(spec,&witness,err,sizeof(err))==0);
         int n = (frontier > 0 ? q36_session_eval_speculative_argmax_excluding : q36_session_eval_speculative_argmax)(
             spec, first, limit - committed, q36_token_eos(engine),
             accepted, (int)(sizeof(accepted) / sizeof(accepted[0])),
@@ -8275,6 +8740,10 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
             break;
         }
         TEST_ASSERT(accepted[0] == first);
+        if (n>1 && witness.ptr && witness_anchor<0) {
+            witness_anchor=first;
+            witness_budget=limit-committed;
+        }
         if (n > 1) multi++;
         if (n > longest) longest = n;
         if (n > 1 && n < q36_engine_mtp_draft_tokens(engine)) partial++;
@@ -8314,14 +8783,40 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
             fprintf(stderr, "q36-test: MTP boundary pos=%d n=%d max_diff=%g\n",
                     q36_session_pos(spec), n, diff);
         TEST_ASSERT(diff <= 1.0e-6f);
-        if (!restored_generated && committed >= 8 && committed < limit) {
+        if (!restored_generated && committed >= 8 && (qwen4 ? committed == limit : committed < limit)) {
             FILE *saved = tmpfile();
             TEST_ASSERT(saved != NULL);
             if (saved) {
                 uint64_t bytes = q36_session_payload_bytes(spec);
                 TEST_ASSERT(q36_session_save_payload(spec, saved, err, sizeof(err)) == 0);
+                int replay_anchor=-1, replay_count=0, replay_tokens[8];
+                if (sampled && !frontier && q36_engine_is_inkling(engine)) {
+                    replay_anchor=q36_session_argmax(spec);
+                    replay_count=q36_session_eval_speculative_argmax(spec,replay_anchor,8,
+                        q36_token_eos(engine),replay_tokens,8,err,sizeof(err));
+                    TEST_ASSERT(replay_count>0);
+                }
                 rewind(saved);
                 TEST_ASSERT(q36_session_load_payload(spec, saved, bytes, err, sizeof(err)) == 0);
+                /* Qwen4 rebuilds token-only checkpoints by prefill. Compare
+                 * uninterrupted decode first, then both rebuilt sessions. */
+                if (qwen4) {
+                    const q36_tokens *a=q36_session_tokens(spec), *b=q36_session_tokens(plain);
+                    TEST_ASSERT(a->len==b->len && !memcmp(a->v,b->v,a->len*sizeof(int)));
+                    rewind(saved);
+                    TEST_ASSERT(q36_session_load_payload(plain,saved,bytes,err,sizeof(err))==0);
+                }
+                if (replay_count>0) {
+                    int again[8];
+                    int n=q36_session_eval_speculative_argmax(spec,replay_anchor,8,
+                        q36_token_eos(engine),again,8,err,sizeof(err));
+                    bool same=n==replay_count && !memcmp(again,replay_tokens,n*sizeof(*again));
+                    if (!same) fprintf(stderr,"q36-test: restored draft at %d accepted %d tokens, expected %d\n",
+                                       committed,n,replay_count);
+                    TEST_ASSERT(same);
+                    rewind(saved);
+                    TEST_ASSERT(q36_session_load_payload(spec,saved,bytes,err,sizeof(err))==0);
+                }
                 fclose(saved);
             }
             restored_generated = true;
@@ -8340,17 +8835,30 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     }
     const char *min_env = getenv("Q36_TEST_MTP_MIN_ACCEPT");
     if (min_env) TEST_ASSERT(longest >= atoi(min_env));
-    if (draft > 2) TEST_ASSERT(partial > 0);
+    if (q36_engine_mtp_draft_tokens(engine) > 2) TEST_ASSERT(partial > 0);
     int accepted[17];
     int boundary_calls = 0;
-    int boundary_token = q36_session_argmax(spec);
-    int boundary_n = q36_session_eval_speculative_argmax_with_boundary(spec,
-        boundary_token, 8, -1, accepted, 17,
-        test_mtp_boundary_after_first, &boundary_calls, err, sizeof(err));
+    /* Repeat a block known to have a tail, even when the head has since
+     * paused. The boundary must veto that tail and leave serial logits. */
+    int boundary_token=q36_session_argmax(spec);
+    if (witness_anchor>=0) {
+        TEST_ASSERT(q36_session_load_snapshot(spec,&witness,err,sizeof(err))==0);
+        TEST_ASSERT(q36_session_load_snapshot(plain,&witness,err,sizeof(err))==0);
+        boundary_token=witness_anchor;
+    }
+    int n=q36_session_eval_speculative_argmax_with_boundary(spec,
+        boundary_token,witness_budget,-1,accepted,17,test_mtp_boundary_after_first,
+        &boundary_calls,err,sizeof(err));
+    TEST_ASSERT(n==1 && accepted[0]==boundary_token);
     TEST_ASSERT(boundary_calls >= 2);
-    TEST_ASSERT(boundary_n == 1 && accepted[0] == boundary_token);
-    TEST_ASSERT(q36_session_eval(plain, boundary_token, err, sizeof(err)) == 0);
-    TEST_ASSERT(q36_session_pos(spec) == q36_session_pos(plain));
+    TEST_ASSERT(q36_session_eval(plain,boundary_token,err,sizeof(err))==0);
+    TEST_ASSERT(q36_session_pos(spec)==q36_session_pos(plain));
+    if (q36_engine_is_inkling(engine)) {
+        int pos=q36_session_pos(spec);
+        TEST_ASSERT(q36_session_eval(spec,q36_session_argmax(spec),err,sizeof(err))==0);
+        q36_session_rewind(spec,pos);
+        TEST_ASSERT(q36_session_pos(spec)==pos);
+    }
     const float *boundary_logits = q36_session_logits(spec, NULL);
     const float *plain_logits = q36_session_logits(plain, NULL);
     TEST_ASSERT(boundary_logits && plain_logits);
@@ -8369,6 +8877,7 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
         accepted, 1, err, sizeof(err)) == 1);
 
 done:
+    q36_session_snapshot_free(&witness);
     q36_tokens_free(&prompt);
     q36_session_free(plain);
     q36_session_free(spec);
@@ -8392,7 +8901,8 @@ static void test_steering_sessions(void) {
     q36_engine *engine = NULL;
     TEST_ASSERT(q36_engine_open(&engine, &opt) == 0);
     if (!engine) return;
-    int layers = q36_qwen35_n_layer(), width = q36_qwen35_n_embd();
+    int layers = q36_engine_is_inkling(engine) ? 48 : q36_qwen35_n_layer();
+    int width = q36_qwen35_n_embd();
     q36_engine_close(engine);
     engine = NULL;
     size_t count = (size_t)layers * width;
@@ -8567,6 +9077,7 @@ static const q36_test_entry test_entries[] = {
     {"--vector-fixtures", "vector-fixtures", "llama.cpp fixture consistency check", test_vector_fixtures},
     {"--logprob-vectors", "logprob-vectors", "reference top-logprob vector comparison", test_logprob_vectors},
 #ifdef Q36_WITH_LLAMA
+    {"--llama-quant-dots", "llama-quant-dots", "quantized weight rows against optional llama.cpp kernels", test_llama_quant_kernels},
     {"--llama-parity-seq", "llama-parity-seq", "HF-template Q36 parity against live sequential llama.cpp", test_llama_parity_seq},
     {"--llama-parity-seq-long", "llama-parity-seq-long", "HF-template Q36 parity on long prompts against live sequential llama.cpp", test_llama_parity_seq_long},
     {"--llama-parity-batch-loose", "llama-parity-batch-loose", "HF-template loose Q36 parity against live batch llama.cpp", test_llama_parity_batch_loose},
@@ -8602,6 +9113,8 @@ static void test_print_help(const char *prog) {
     puts("\nEnvironment:");
     puts("  Q36_TEST_MODEL=FILE        Model path. Default: " Q36_DEFAULT_MODEL_PATH);
     puts("  Q36_TEST_THREADS=N         q36 CPU threads for test helpers (0/unset = runtime default).");
+    puts("  Q36_TEST_PARITY_DUMP_DIR=DIR  Save CPU parity captures for later GPU replay.");
+    puts("  Q36_TEST_PARITY_LOAD_DIR=DIR  Replay captures from the same model and CPU build.");
     puts("  Q36_TEST_LONG_PROMPT=FILE  Rendered long-context regression prompt.");
     puts("  Q36_TEST_VECTOR_FILE=FILE  Simple reference vector fixture.");
     puts("  Q36_TEST_LLAMA_VECTOR_FILE=FILE  llama.cpp vector fixture.");
@@ -8609,6 +9122,8 @@ static void test_print_help(const char *prog) {
     puts("  Q36_TEST_SSD_STREAM_CACHE_MB=N  Cap the streaming expert cache instead of the auto budget.");
     puts("  Q36_TEST_SSD_FULL_LAYERS=N  Keep a resident prefix when testing streaming kernels.");
     puts("  --hf-template             Use the official HF text-only chat template in special parity modes.");
+    puts("  Pipeline options apply to the GPU replay of --gpu-cpu-parity only.");
+    q36_dist_usage(stdout);
 }
 
 static const q36_test_entry *test_find_entry(const char *arg) {
@@ -8643,6 +9158,10 @@ int main(int argc, char **argv) {
     bool selected[sizeof(test_entries) / sizeof(test_entries[0])] = {0};
 
     for (int i = 1; i < argc; i++) {
+        char error[256];
+        int rc = q36_dist_parse_cli_arg(argv[i],&i,argc,argv,&test_parity_distributed,error,sizeof(error));
+        if (rc < 0) { fprintf(stderr,"q36-test: %s\n",error); return 2; }
+        if (rc > 0) continue;
         if (!strcmp(argv[i], "--all")) {
             run_all = true;
         } else if (!strcmp(argv[i], "--model") && i + 1 < argc) {
@@ -8665,6 +9184,17 @@ int main(int argc, char **argv) {
                 return 2;
             }
             selected[(size_t)(entry - test_entries)] = true;
+        }
+    }
+
+    if (q36_dist_enabled(&test_parity_distributed)) {
+        const q36_test_entry *parity = test_find_entry("--gpu-cpu-parity");
+        bool only_parity = !run_all && test_parity_distributed.role == Q36_DISTRIBUTED_COORDINATOR;
+        for (size_t i = 0; i < sizeof(test_entries)/sizeof(*test_entries); i++)
+            if (selected[i] && &test_entries[i] != parity) only_parity = false;
+        if (!only_parity || !selected[parity-test_entries]) {
+            fprintf(stderr,"q36-test: pipeline options require only --gpu-cpu-parity and a coordinator role\n");
+            return 2;
         }
     }
 

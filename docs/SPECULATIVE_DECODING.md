@@ -32,7 +32,7 @@ down experts use Q4_K, projections and shared experts use Q8_0, and
 routers/norms remain F32. Enable it with:
 
 ```sh
-./q36 -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf --mtp --temp 0 --nothink \
+./q36 -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf --mtp --temp 0 \
   -p "Write a C function that reverses a linked list."
 ```
 
@@ -41,17 +41,16 @@ routers/norms remain F32. Enable it with:
 For greedy Vulkan generation with the dense embedded head:
 
 ```sh
-model=gguf/Qwen3.8-27B-UD-IQ3_S.gguf
-./q36 -m "$model" --mtp \
-  --temp 0 --nothink -p "Write a C function that reverses a linked list."
+./q36 -m gguf/Qwen3.8-27B-UD-IQ3_S.gguf --mtp --temp 0 \
+  -p "Write a C function that reverses a linked list."
 ```
 
 The verifier uses up to eight tokens per pass. Draft rejection restores the
 accepted recurrent state without replaying target matrices. The MTP cache
 is populated during prefill and corrected from accepted target hidden states.
 Verification shares quantized weights across rows and keeps token selection
-on the GPU. The draft output head uses a small mask of recent target
-alternatives; target verification always scores the full vocabulary.
+on the GPU. The draft output head and target verifier score the full
+vocabulary.
 
 Resident Vulkan chooses recursive MTP lengths between two and four rows from
 the current draft's confidence. With `--mtp-draft 8`,
@@ -64,12 +63,53 @@ The IQ2_XXS/Q2_K MoE target also verifies rows together, retaining ordinary
 decode routing, shared-expert and recurrent arithmetic. Other MoE tensor
 mixes and SSD streaming retain scalar verification.
 
+## Inkling 2 Mini on the BC-250
+
+Download `inkling-2-mini` and `inkling-2-mini-dspark` with
+`download_model.sh`. In `q36`, `q36-server`, or `q36-agent`, pass the target
+GGUF with `-m` and the 333 MB draft GGUF with `--mtp FILE`. The three-layer
+head shares Inkling's token embedding and output projection. Each block begins
+with a target token and can propose up to seven more from the full vocabulary.
+The target checks the proposals and commits their matching prefix. Inkling
+DSpark runs on single-board Vulkan.
+
+## Qwen4 35B A3B on Vulkan
+
+On resident Vulkan, `--mtp` in the CLI, server and agent
+sets an eight-token maximum. The GGUF's one-layer predictor normally
+proposes one token alongside the seed. When the last 12–16 tokens,
+including the seed, match an earlier passage with an unambiguous
+continuation, the engine can copy a longer draft from history.
+The target verifies every proposed token and stops at the first mismatch.
+
+The pair verifier retains the seed's recurrent state. For longer drafts
+the verifier saves the state before the block and replays the accepted
+prefix on rejection. Only committed tokens update the predictor's history.
+Repetitive text benefits most. Plain runs leave the predictor weights
+out of GPU memory.
+
+Use `--mtp-draft 2` for pairs only or `--mtp-draft 4` to limit history
+drafts to four tokens. A positive `--mtp-margin` disables history lookup
+and filters predictor proposals by confidence.
+
+On a [two-stage Vulkan pipeline](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m),
+pass `--mtp` on the coordinator. Add `--mtp-worker` on both
+boards to place the predictor on the worker. The coordinator reuses its
+output weights to score the full vocabulary for drafting and verification.
+It commits the accepted prefix on both boards.
+
+```sh
+./q36-bench --vulkan --mtp --mtp-draft 8 --mtp-margin 0 \
+  --prompt-file tests/long_context_story_prompt.txt \
+  --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
+```
+
 ## Sampling
 
 Opportunistic sampling is the default with `--mtp` at a positive temperature:
 
 ```sh
-./q36 -m "$model" --mtp --temp 1 --seed 42 --nothink \
+./q36 -m gguf/Qwen3.8-27B-UD-IQ3_S.gguf --mtp --temp 1 \
   -p "Write a C function that reverses a linked list."
 ```
 
