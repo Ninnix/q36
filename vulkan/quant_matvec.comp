@@ -30,7 +30,7 @@ layout(local_size_x=256) in;
 layout(local_size_x=64) in;
 #endif
 layout(binding=0) readonly buffer Weight { uint w[]; };
-#if defined(Q36_QWEN4_K_PAIR) && defined(INK_IQ_TILE_I16)
+#ifdef Q36_QWEN4_K_PAIR
 layout(binding=0) readonly buffer WeightPairs { uvec2 wp[]; };
 #endif
 layout(binding=1) readonly buffer Input { uint x[]; };
@@ -40,7 +40,11 @@ layout(binding=1) readonly buffer WideInput { uvec4 xv[]; };
 layout(binding=2) writeonly buffer Output { float y[]; };
 layout(binding=3) readonly buffer Tables { uint tables[]; };
 layout(binding=4) readonly buffer Routes { uint ids[]; };
+#ifdef Q36_QWEN4_HC_Q8
+layout(constant_id=0) const uint KEY=1;
+#else
 layout(constant_id=0) const uint KEY=64*2304;
+#endif
 #if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE != 0
 const uint FORMAT=Q36_QWEN4_K_TILE, TYPE=FORMAT, WIDTH=TYPE==14 ? (KEY/64)%8192 : 2048;
 #else
@@ -50,7 +54,6 @@ const uint FORMAT=KEY%64, TYPE=FORMAT==41 ? 0 : FORMAT, WIDTH=(KEY/64)%8192;
 #if Q36_QWEN4_K_TILE != 0
 const bool k_dual_wide=true, k_wide_q6=TYPE==14, k_wide_input=true;
 shared uvec4 k_input[512];
-shared vec2 k_dot_sums[TYPE==12 ? 128 : 1];
 #else
 const bool k_dual_wide=false, k_wide_q6=false, k_wide_input=KEY>=256*8192 && WIDTH==2048;
 shared uvec4 k_input[KEY>=256*8192 && WIDTH==2048 ? 256 : 1];
@@ -124,8 +127,11 @@ void packed_block(uint row,uint lane,uint b,out uint weight,out float scale) {
     }
 }
 #endif
+uint sign_bytes(uint signs) {
+    return ((signs&15u)*0x00204081u)&0x01010101u;
+}
 int signed_grid(uint grid,uint signs) {
-    uint mask=((signs&15u)*0x00204081u)&0x01010101u;
+    uint mask=sign_bytes(signs);
     return int((grid^(mask*255u))+mask);
 }
 int dot4(int weight,uint act) {
@@ -137,56 +143,84 @@ int dot4(int weight,uint act) {
     return sum;
 #endif
 }
-#ifdef INK_IQ_DECODE
-const uint iq_bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : 82;
-shared uint iq_rows[2*iq_bytes*(WIDTH/256)];
-#define iq_word(i) iq_rows[i]
-#else
-#define iq_word(i) w[i]
-#endif
+// Qwen4 rows use the shared residual and routed-output buffer strides.
+const bool qwen4_rows=KEY>=128*8192;
 #ifdef INK_DOT
+#if defined(INK_IQ_DECODE) || defined(Q36_QWEN4_IQ_TILE)
+layout(binding=3) readonly buffer GridPairs { uvec2 grid_pairs[]; };
+shared uvec2 iq_masks[qwen4_rows ? (TYPE==22 ? 64 : 256) : 1];
+shared float iq_factors[qwen4_rows ? 64 : 1];
+// Negate each signed byte with one XOR and one add across the packed word.
+uvec2 iq_mask(uint bits) { return uvec2(bits,bits&0x01010101u); }
+void iq_init_tables() {
+    if (!qwen4_rows) return;
+    uint i=gl_LocalInvocationID.x;
+    iq_factors[i]=float(2*i+1);
+    uint lo=sign_bytes(i)*255u;
+    iq_masks[i]=iq_mask(lo);
+    if (TYPE!=22) {
+        // Bit 7 completes the code to even parity. For i+64, bits 6 and 7
+        // both flip, so only the last two sign bytes change.
+        uint hi=sign_bytes((i>>4)|((bitCount(i)&1u)<<3))*255u;
+        iq_masks[i+64]=iq_mask(lo);
+        iq_masks[i+128]=iq_mask(hi);
+        iq_masks[i+192]=iq_mask(hi^0xffff0000u);
+    }
+    barrier();
+}
+#endif
+uint iq_sign_nibble(uint t,uint bits,uint lane) {
+    if (t!=22) bits|=(bitCount(bits)&1u)<<7;
+    return (bits>>(4*(lane%2)))&15u;
+}
+int iq_signed_grid(uint t,uint grid,uint bits,uint lane) {
+#if defined(INK_IQ_DECODE) || defined(Q36_QWEN4_IQ_TILE)
+    if (qwen4_rows) {
+        // IQ2_S carries explicit signs. The other formats split one code
+        // across adjacent lanes, with the upper four signs at offset 128.
+        uint index=t==22 ? iq_sign_nibble(t,bits,lane) : bits+128*(lane%2);
+        uvec2 mask=iq_masks[index];
+        return int((grid^mask.x)+mask.y);
+    }
+#endif
+    return signed_grid(grid,iq_sign_nibble(t,bits,lane));
+}
 uint iq_index(uint t,uint row,uint block,uint g,uint lane,out uint signs,out uint sc) {
     uint sub=lane/2, grid, bytes=t==16 ? 66 : t==17 ? 74 : t==18 ? 98 : 82;
-#ifdef INK_IQ_DECODE
-    uint base=block*(2*bytes);
-#else
     uint base=wbase/4+(row/8*(WIDTH/256)+block)*(2*bytes);
-#endif
     uint r=row%8;
     if (t==18 || t==22) {
         uint shift=8*(g%4), subword=8*r+2*sub+g/4;
         uint control, sign_word, code;
         if (t==18) {
-            control=iq_word(base+128+8*r+g);
-            code=iq_word(base+64*(g/4)+8*r+lane)>>shift;
-            sign_word=(iq_word(base+128+subword)>>(7*(g%4)))&127u;
-            sign_word|=(bitCount(sign_word)&1u)<<7;
+            control=w[base+128+8*r+g];
+            code=w[base+64*(g/4)+8*r+lane]>>shift;
+            sign_word=(w[base+128+subword]>>(7*(g%4)))&127u;
             grid=1536+(code&255u); sc=control>>28;
         } else {
-            control=iq_word(base+128+4*r+g/2)>>(16*(g%2));
-            code=iq_word(base+subword)>>shift;
-            sign_word=iq_word(base+64+subword)>>shift;
+            control=w[base+128+4*r+g/2]>>(16*(g%2));
+            code=w[base+subword]>>shift;
+            sign_word=w[base+64+subword]>>shift;
             grid=1792+2*((code&255u)|((control<<(8-2*sub))&768u))+lane%2;
             sc=(control>>(8+4*(sub/2)))&15u;
         }
-        signs=(sign_word>>(4*(lane%2)))&15u;
+        signs=sign_word;
         return grid;
     }
     base+=g*((bytes-2)/4);
     uint entry,idx;
     if (t==16) {
-        uint control=iq_word(base+8+r);
+        uint control=w[base+8+r];
         sc=control>>28; idx=(control>>(7*sub))&127u;
-        entry=iq_word(base+r)>>(sub*8);
+        entry=w[base+r]>>(sub*8);
         grid=(entry&255u)*2+lane%2;
     } else {
-        uint code=iq_word(base+2*r+sub/2)>>((sub%2)*16);
-        sc=(iq_word(base+16+r/4)>>(8*(r%4)+4*(sub/2)))&15u;
+        uint code=w[base+2*r+sub/2]>>((sub%2)*16);
+        sc=(w[base+16+r/4]>>(8*(r%4)+4*(sub/2)))&15u;
         idx=(code>>9)&127u;
         grid=512+(code&511u)*2+lane%2;
     }
-    signs=idx|((bitCount(idx)&1u)<<7);
-    signs=(signs>>(4*(lane%2)))&15u;
+    signs=idx;
     return grid;
 }
 #endif
@@ -194,7 +228,10 @@ int iq_grid(uint t,uint off,uint row,uint block,uint g,uint lane,out uint sc) {
 #ifdef INK_DOT
     if (!raw_iq) {
         uint signs,grid=iq_index(t,row,block,g,lane,signs,sc);
-        return signed_grid(tables[grid],signs);
+#if defined(INK_IQ_DECODE) || defined(Q36_QWEN4_IQ_TILE)
+        if (qwen4_rows && t==16) return iq_signed_grid(t,grid_pairs[grid/2][lane%2],signs,lane);
+#endif
+        return iq_signed_grid(t,tables[grid],signs,lane);
     }
 #endif
     uint sub=lane/2, grid, signs;
@@ -221,38 +258,45 @@ int iq_grid(uint t,uint off,uint row,uint block,uint g,uint lane,out uint sc) {
 float iq_scale(uint row,uint b,uint bytes,uint off) {
 #ifdef INK_DOT
     if (!raw_iq) {
-#ifdef INK_IQ_DECODE
-        uint base=(b+1)*2*bytes-4;
-#else
         uint base=wbase/4+(row/8*(WIDTH/256)+b+1)*2*bytes-4;
-#endif
-        return unpackHalf2x16(iq_word(base+(row%8)/2)>>((row%2)*16)).x;
+        return unpackHalf2x16(w[base+(row%8)/2]>>((row%2)*16)).x;
     }
 #endif
     return unpackHalf2x16(halfword(off)).x;
 }
-// Qwen4 rows use the shared residual and routed-output buffer strides.
-const bool qwen4_rows=KEY>=128*8192;
 uint iq_input(uint path) {
     return (path/8)*16384+(p.route==2 ? (path%8)*(WIDTH/256)*74 : 0);
 }
 uint iq_output(uint path,uint row) {
     return qwen4_rows ? (path/8)*(p.route==2 ? 32768 : 16384)+(path%8)*p.rows+row : path*p.rows+row;
 }
+float iq_factor(uint sc) {
+#if defined(INK_IQ_DECODE) || defined(Q36_QWEN4_IQ_TILE)
+    if (qwen4_rows) return iq_factors[sc];
+#endif
+    return float(2*sc+1);
+}
 float iq_row(uint row,uint lane) {
     uint t=TYPE, bytes=t==16 ? 66 : t==17 ? 74 : t==18 ? 98 : 82;
     float sum=0;
-    [[unroll]] for (uint b=0;b<WIDTH/256;b++) {
-        uint off=row*p.stride+b*bytes, xb=b*74, sub=lane/2;
+#ifdef INK_IQ_DECODE
+    // Keep only one block of grid lookups live while reading packed rows directly.
+    [[dont_unroll]]
+#else
+    [[unroll]]
+#endif
+    for (uint b=0;b<WIDTH/256;b++) {
+        uint off=row*p.stride+b*bytes, xb=b*74;
         float d=iq_scale(row,b,bytes,off);
         if (t!=18) d*=0.125;
-        int acc=0;
+        // Even 8 * 31 * 4 * 128 * 128 fits exactly in a float.
+        float acc=0;
         [[unroll]] for (uint g=0;g<8;g++) {
             uint sc;
             int grid=iq_grid(t,off,row,b,g,lane,sc);
-            acc+=int(2*sc+1)*dot4(grid,x[xbase+xb+2+8*g+lane]);
+            acc=fma(iq_factor(sc),float(dot4(grid,x[xbase+xb+2+8*g+lane])),acc);
         }
-        sum=ink_fma(d*uintBitsToFloat(x[xbase+xb]),float(acc),sum);
+        sum=ink_fma(d*uintBitsToFloat(x[xbase+xb]),acc,sum);
     }
     return sum;
 }
@@ -587,6 +631,7 @@ vec4 tile_components(uint row,uint b,uint g,uint lane,bool iq,uint bytes,inout f
 #ifdef INK_FMA
     if (TYPE==18) {
         uint signs,sc,grid=iq_index(TYPE,row,b,g,lane,signs,sc);
+        signs=iq_sign_nibble(TYPE,signs,lane);
         uint pairs=tables[12288+grid-1536], base=12544+256*sc;
         if (g==0) scale=iq_scale(row,b,bytes,row*p.stride+b*bytes);
         return vec4(unpackHalf2x16(tables[base+64*(signs&3)+(pairs&63)]),
@@ -599,6 +644,7 @@ vec4 tile_components(uint row,uint b,uint g,uint lane,bool iq,uint bytes,inout f
         float16_t factor=float16_t(1);
         if (iq) {
             uint signs, sc, grid=iq_index(TYPE,row,b,g,lane,signs,sc);
+            signs=iq_sign_nibble(TYPE,signs,lane);
             uint base=4352+2*grid;
             bits=uvec2(tables[base],tables[base+1]);
             bits^=(uvec2(signs,signs>>2)*0x40008000u)&0x80008000u;
@@ -1046,7 +1092,7 @@ uvec2 q4_tile_factors(uint base,uint row,bool minima) {
 }
 
 // The minimum correction uses only four lanes for each row.
-void q4_tile_finish(uint tile,uint row,uint lane,uint row_id) {
+void q4_tile_finish(uint tile,uint row,uint lane,vec2 dot_sums[8]) {
     wbase=0;
     vec2 acc[8];
     [[unroll]] for (uint t=0;t<8;t++) acc[t]=vec2(0);
@@ -1072,9 +1118,8 @@ void q4_tile_finish(uint tile,uint row,uint lane,uint row_id) {
         v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
         if (lane==0) {
             uint id=16*tile+2*t;
-            vec2 dot=k_dot_sums[8*row_id+t];
-            y[id*p.width+row]=dot.x+v.x;
-            y[(id+1)*p.width+row]=dot.y+v.y;
+            y[id*p.width+row]=dot_sums[t].x+v.x;
+            y[(id+1)*p.width+row]=dot_sums[t].y+v.y;
         }
     }
 }
@@ -1089,6 +1134,14 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
     }
     for (uint b=0;b<WIDTH/256;b++) {
         uint panel=(tile*(paths/8)*(WIDTH/256)+b)*1096;
+#if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==12
+        // Fetch both nibble planes while the activation panel is staged.
+        uvec4 codes[2];
+        [[unroll]] for (uint r=0;r<2;r++) {
+            uint at=k_base(row+8*r,b)+row%8+32+8*lane;
+            codes[r]=uvec4(w[at],w[at+64],w[at+128],w[at+192]);
+        }
+#endif
 #ifdef INK_IQ_TILE_I16
         // Load four activation words per lane, then share them across rows.
         if (k_wide_input) {
@@ -1107,6 +1160,13 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
         uvec2 q4_scales[2];
         [[unroll]] for (uint r=0;r<2;r++)
             q4_scales[r]=q4_tile_factors(k_base(row+8*r,b),row+8*r,false);
+#elif defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==14
+        // Both the dot and the zero-point correction need the same 16 signed scales.
+        uvec4 scales[2];
+        [[unroll]] for (uint r=0;r<2;r++) {
+            uint at=k_base(row+8*r,b)+384+row%8;
+            scales[r]=uvec4(w[at],w[at+8],w[at+16],w[at+24]);
+        }
 #endif
         [[unroll]] for (uint g=0;g<8;g++) {
             vec4 weight[2];
@@ -1116,11 +1176,17 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
 #endif
             [[unroll]] for (uint r=0;r<2;r++) {
                 uint out_row=row+8*r, off=out_row*p.stride+k_bytes*b, base=k_base(out_row,b);
+#if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==12
+                uint code=codes[r][g/2]>>(4*(g%2));
+#else
                 uint code=k_codes(base,out_row,off,g,lane);
+#endif
 #ifdef INK_IQ_TILE_I16
                 if (TYPE==12 || k_wide_q6) {
 #if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==12
                     scale4[r]=float((q4_scales[r][g/4]>>(8*(g%4)))&63u);
+#elif defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==14
+                    scale4[r]=float(bitfieldExtract(int(scales[r][g/2]),int(16*(g%2)+8*(lane/4)),8));
 #else
                     scale4[r]=float(TYPE==12 ? k_factors(base,out_row,off,g,lane).x :
                                               q6_scale(base,out_row,off,2*g+lane/4));
@@ -1165,8 +1231,13 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
         [[unroll]] for (uint r=0;r<2;r++) {
             uint out_row=row+8*r, off=out_row*p.stride+k_bytes*b, base=k_base(out_row,b);
             vec2 d=unpackHalf2x16(k_half(base,out_row,off,TYPE==14 ? 208 : 0));
+#if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==14
+            int pair=int(scales[r][lane/2])>>int(16*(lane%2));
+            int sa=bitfieldExtract(pair,0,8), sb=bitfieldExtract(pair,8,8);
+#else
             int sa=TYPE==14 ? q6_scale(base,out_row,off,2*lane) : k_factors(base,out_row,off,2*lane,lane).y;
             int sb=TYPE==14 ? q6_scale(base,out_row,off,2*lane+1) : k_factors(base,out_row,off,2*lane+1,lane).y;
+#endif
             [[unroll]] for (uint t=0;t<paths/2;t++) {
                 uint at=panel+(t/4)*(WIDTH/256)*1096+2*(t%4);
                 vec2 dx=uintBitsToFloat(uvec2(x[at],x[at+1]));
@@ -1185,17 +1256,19 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
     }
 #ifdef INK_IQ_TILE_I16
 #if defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==12
-    // Reassign eight dot lanes per row to four minimum lanes after the reduction.
-    uint lid=gl_LocalInvocationID.x, row_id=lid/8;
-    [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<8;t++) {
-        precise vec2 v=sum[r][t];
-        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-        if (lane==0) k_dot_sums[8*(8*r+row_id)+t]=v;
+    // After the first shuffle both halves hold the same partials.
+    // Finish one row per half and keep its dot sums in registers.
+    vec2 dot_sums[8];
+    [[unroll]] for (uint t=0;t<8;t++) {
+        precise vec2 a=sum[0][t],b=sum[1][t];
+        a+=subgroupShuffleXor(a,4); b+=subgroupShuffleXor(b,4);
+        precise vec2 v=lane<4 ? a : b;
+        v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+        dot_sums[t]=v;
     }
-    barrier();
-    q4_tile_finish(tile,row-row_id+lid/4,lid%4,lid/4);
+    q4_tile_finish(tile,row+8*(lane/4),lane%4,dot_sums);
     return;
-#endif
+#elif defined(Q36_QWEN4_K_TILE) && Q36_QWEN4_K_TILE==0
     if (k_wide_input && TYPE==12) {
         // Release the dot accumulators before starting the minimum chains.
         uint row_id=gl_LocalInvocationID.x/8;
@@ -1232,6 +1305,7 @@ void k_dual_tile(uint paths,uint tile,uint row,uint lane,uint nt) {
         }
         return;
     }
+#endif
 #endif
     uint l=gl_LocalInvocationID.x;
     [[unroll]] for (uint r=0;r<2;r++) [[unroll]] for (uint t=0;t<paths/2;t++) {
@@ -1516,16 +1590,17 @@ void nvDownRows(uint row,uint lane,uint path,uint other,bool paired) {
 }
 
 #endif
+const uint iq_bytes=TYPE==18 ? 98 : 82;
 void iqGateRows(uint l,uint row,uint path,uint other,bool paired) {
     uint lane=l%8;
     uint src=gl_SubgroupInvocationID&~7u;
     uint base=wbase/4+gl_WorkGroupID.x*2*iq_bytes*(WIDTH/256);
     precise float sum=0, other_sum=0;
-    [[unroll]] for (uint b=0;b<WIDTH/256;b++) {
+    [[dont_unroll]] for (uint b=0;b<WIDTH/256;b++) {
         uint off=base+b*2*iq_bytes, xb=xbase+b*74;
         uint low=w[off+l], high=w[off+64+l], control=w[off+128+(TYPE==18 ? l : l/2)];
         uint xb2=(other/8*(WIDTH/256)+b)*74;
-        int acc=0, other_acc=0;
+        float acc=0, other_acc=0;
         [[unroll]] for (uint h=0;h<2;h++) {
             uint peer=src+(lane&~1u)+h;
             uint signs=subgroupShuffle(TYPE==18 ? control : high,peer);
@@ -1535,23 +1610,23 @@ void iqGateRows(uint l,uint row,uint path,uint other,bool paired) {
                 uint sign=signs>>((TYPE==18 ? 7 : 8)*k), code=(codes>>(8*k))&255u;
                 uint sc, grid;
                 if (TYPE==18) {
-                    sign&=127u; sign|=(bitCount(sign)&1u)<<7;
+                    sign&=127u;
                     sc=ctl>>28; grid=1536+code;
                 } else {
                     ctl>>=16*(g%2);
                     sc=(ctl>>(8+4*(lane/4)))&15u;
                     grid=1792+2*(code|((ctl<<(8-2*(lane/2)))&768u))+lane%2;
                 }
-                int val=signed_grid(tables[grid],(sign>>(4*(lane%2)))&15u);
+                int val=iq_signed_grid(TYPE,tables[grid],sign,lane);
                 uint col=2+8*g+lane;
-                acc+=int(2*sc+1)*dot4(val,x[xb+col]);
-                if (paired) other_acc+=int(2*sc+1)*dot4(val,x[xb2+col]);
+                acc=fma(iq_factor(sc),float(dot4(val,x[xb+col])),acc);
+                if (paired) other_acc=fma(iq_factor(sc),float(dot4(val,x[xb2+col])),other_acc);
             }
         }
         float ws=unpackHalf2x16(w[off+2*iq_bytes-4+l/16]>>((row%2)*16)).x;
         float scale=TYPE==18 ? ws : ws*0.125;
-        sum=ink_fma(scale*uintBitsToFloat(x[xb]),float(acc),sum);
-        if (paired) other_sum=ink_fma(scale*uintBitsToFloat(x[xb2]),float(other_acc),other_sum);
+        sum=ink_fma(scale*uintBitsToFloat(x[xb]),acc,sum);
+        if (paired) other_sum=ink_fma(scale*uintBitsToFloat(x[xb2]),other_acc,other_sum);
     }
     sum+=subgroupShuffleXor(sum,4); sum+=subgroupShuffleXor(sum,2); sum+=subgroupShuffleXor(sum,1);
     if (lane==0) y[iq_output(path,row)]=TYPE==18 ? sum*0.25 : sum;
@@ -1563,6 +1638,7 @@ void iqGateRows(uint l,uint row,uint path,uint other,bool paired) {
 void main() {
     uint l=gl_LocalInvocationID.x, lane=l%8, row=8*gl_WorkGroupID.x+l/8;
     uint token=gl_WorkGroupID.z, rank=gl_WorkGroupID.y;
+    iq_init_tables();
     uint input_row=p.route==2 ? 8*token+rank : token;
     xbase=qwen4_rows ? iq_input(8*token+rank) : input_row*(WIDTH/256)*74;
     wbase=p.route==0 ? 0 : ids[(qwen4_rows ? 16384 : 16)*token+rank]*p.rows*p.stride;
@@ -1583,9 +1659,6 @@ void main() {
         iqGateRows(l,row,path,path,false);
         return;
     }
-    uint words=2*iq_bytes*(WIDTH/256), base=wbase/4+gl_WorkGroupID.x*words;
-    for (uint i=l;i<words;i+=64) iq_rows[i]=w[base+i];
-    barrier();
     precise float sum=iq_row(row,lane);
     sum+=subgroupShuffleXor(sum,4); sum+=subgroupShuffleXor(sum,2); sum+=subgroupShuffleXor(sum,1);
     if (lane==0 && row<p.rows)
@@ -1618,7 +1691,7 @@ void iq_tile(uint desc,uint paths) {
                 [[unroll]]for (uint t=0;t<paths/2;t++) {
                     i16vec2 d=i16vec2(0);
                     [[unroll]]for (uint k=0;k<4;k++) d+=i16vec2(int16_t(bitfieldExtract(grid,int(8*k),8)))*input4[t][k];
-                    dot[r][t]+=float(2*sc+1)*vec2(d);
+                    dot[r][t]+=iq_factor(sc)*vec2(d);
                 }
             }
         }
@@ -1641,6 +1714,7 @@ void iq_tile(uint desc,uint paths) {
 }
 void main() {
     uint desc=gl_WorkGroupID.y*(p.width+1),expert=ids[desc];if(expert==~0u)return;
+    iq_init_tables();
     wbase=expert*p.rows*p.stride;
     uint paths=iq_paths==0 ? p.width : iq_paths;
     if (paths==16 && ids[desc+9]!=~0u) iq_tile(desc,16);
@@ -1652,7 +1726,11 @@ void main() {
 #elif defined(Q36_QWEN4_HC_UP)
 #include "expf.glsl"
 
-float hc_q4_row(uint row,uint lane,out float minimum) {
+#ifdef Q36_QWEN4_HC_Q8
+const uint hc_rows=KEY;
+#else
+const uint hc_rows=1;
+float hc_q4_row(uint row,uint lane,uint xb,out float minimum) {
     uint off=row*p.stride,base=k_base(row,0);
     uint lo=k_word(base,row,off,4),hi=k_word(base,row,off,8),top=k_word(base,row,off,12);
     uint scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
@@ -1661,62 +1739,85 @@ float hc_q4_row(uint row,uint lane,out float minimum) {
     float acc=0.0;
     [[unroll]] for (uint g=0;g<8;g++) {
         uint f=(scales[g/4]>>(8*(g%4)))&63u;
-        float dx=unpackHalf2x16(x[g]).x*(1.0/256.0);
+        float dx=unpackHalf2x16(x[xb+g]).x*(1.0/256.0);
         int code=int(k_codes(base,row,off,g,lane));
-        int ip=256*dot4(code,x[16+8*g+lane])+dot4(code,x[80+8*g+lane]);
+        int ip=256*dot4(code,x[xb+16+8*g+lane])+dot4(code,x[xb+80+8*g+lane]);
         acc=ink_fma(dx*float(f),float(ip),acc);
     }
     uint mins=lane<4 ? hi&0x3f3f3f3fu : ((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
     uint m=(mins>>(8*(lane%4)))&63u;
-    float dx=unpackHalf2x16(x[lane]).x*(1.0/256.0);
-    minimum=(-d.y*dx)*float(int(m)*int(x[8+lane]));
+    float dx=unpackHalf2x16(x[xb+lane]).x*(1.0/256.0);
+    minimum=(-d.y*dx)*float(int(m)*int(x[xb+8+lane]));
     return d.x*acc;
 #else
     int acc=0;
     [[unroll]] for (uint g=0;g<8;g++) {
         int f=int((scales[g/4]>>(8*(g%4)))&63u);
-        acc+=f*dot4(int(k_codes(base,row,off,g,lane)),x[2+8*g+lane]);
+        acc+=f*dot4(int(k_codes(base,row,off,g,lane)),x[xb+2+8*g+lane]);
     }
     int mins=0;
     if (lane<4) {
         uint m=lane<2 ? hi&0x3f3f3f3fu : ((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
         m>>=16*(lane%2);
-        int b0=int(x[66+2*lane]),b1=int(x[67+2*lane]);
+        int b0=int(x[xb+66+2*lane]),b1=int(x[xb+67+2*lane]);
         mins=int(m&63u)*(bitfieldExtract(b0,0,16)+(b0>>16))+
              int((m>>8)&63u)*(bitfieldExtract(b1,0,16)+(b1>>16));
     }
-    float xd=uintBitsToFloat(x[0]);
+    float xd=uintBitsToFloat(x[xb]);
     vec2 d=unpackHalf2x16(k_word(base,row,off,0));
     minimum=ink_fma(-d.y*xd,float(mins),0.0);
     return ink_fma(d.x*xd,float(acc),0.0);
 #endif
 }
+#endif
 
-shared float hc_gate[32];
+shared float hc_gate[32*hc_rows];
 // Four residual streams share each quantized rank-256 input. Reduce their
 // gates in the same order as the CPU before storing the mixed residual.
 void main() {
     uint lid=gl_LocalInvocationID.x, lane=lid%8, channel=gl_WorkGroupID.x*8+(lid/8)%8;
     uint stream=lid/64, row=stream*2048+channel;
+    uint xb=gl_WorkGroupID.y*hc_rows*16384u;
     wbase=0;
+#ifdef Q36_QWEN4_HC_Q8
+    // Each verifier row uses the same eight blocks of packed weights.
+    float dot[hc_rows];
+    [[unroll]] for (uint t=0;t<hc_rows;t++) dot[t]=0;
+    [[unroll]] for (uint b=0;b<8;b++) {
+        uint base=(row/8*8+b)*68;
+        int wq=int(w[base+8*(row%8)+lane]);
+        float d=unpackHalf2x16(w[base+64+(row%8)/2])[row%2];
+        [[unroll]] for (uint t=0;t<hc_rows;t++) {
+            uint a=xb+t*16384u+b*9;
+            dot[t]=ink_fma(d*unpackHalf2x16(x[a]).x,float(dot4(wq,x[a+1+lane])),dot[t]);
+        }
+    }
+    [[unroll]] for (uint t=0;t<hc_rows;t++) {
+        precise float v=dot[t];
+        v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
+        if (lane==0) hc_gate[t*32+(channel%8)*4+stream]=v;
+    }
+#else
     float minimum;
-    precise float v=hc_q4_row(row,lane,minimum), m=minimum;
+    precise float v=hc_q4_row(row,lane,xb,minimum), m=minimum;
     v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
 #ifdef Q36_QWEN4_HC_PRECISE
     m+=subgroupShuffleXor(m,4);
 #endif
     m+=subgroupShuffleXor(m,2); m+=subgroupShuffleXor(m,1);
     if (lane==0) hc_gate[(channel%8)*4+stream]=v+m;
+#endif
     barrier();
-    if (lid>=32) return;
-    channel=gl_WorkGroupID.x*8+lid/4;
+    if (lid>=32*hc_rows) return;
+    xb+=(lid/32)*16384u;
+    channel=gl_WorkGroupID.x*8+(lid%32)/4;
     precise float den=1.0+q36_router_exp(-hc_gate[lid]);
-    precise float term=uintBitsToFloat(tables[(lid%4)*2048+channel])*q36_router_div(1.0,den);
+    precise float term=uintBitsToFloat(tables[xb+(lid%4)*2048+channel])*q36_router_div(1.0,den);
     uint first=gl_SubgroupInvocationID&~3u;
     precise float mix=subgroupShuffle(term,first)+subgroupShuffle(term,first+1);
     mix+=subgroupShuffle(term,first+2);
     mix+=subgroupShuffle(term,first+3);
-    if (lid%4==0) y[channel]=mix*0.25;
+    if (lid%4==0) y[xb+channel]=mix*0.25;
 }
 #elif defined(Q36_QWEN4_K_PAIR)
 // Read each packed weight once for the two verification rows. Use the
@@ -1745,27 +1846,14 @@ void k_verify_pair() {
             }
         }
         vec4 xd=vec4(vec2(uintBitsToFloat(x[xb])),vec2(uintBitsToFloat(x[next])));
-        if (TYPE==14) {
-            int bs=int(x[xb+66+lane]), bs1=int(x[next+66+lane]);
-            ivec2 f=ivec2(q6_scale(base,row,off,2*lane),q6_scale(ob,other,oo,2*lane));
-            ivec2 h=ivec2(q6_scale(base,row,off,2*lane+1),q6_scale(ob,other,oo,2*lane+1));
-            ivec4 correction=f.xyxy*ivec4(ivec2(bitfieldExtract(bs,0,16)),ivec2(bitfieldExtract(bs1,0,16)))+
-                h.xyxy*ivec4(ivec2(bs>>16),ivec2(bs1>>16));
-            vec2 scale=vec2(unpackHalf2x16(k_half(base,row,off,208)).x,
-                            unpackHalf2x16(k_half(ob,other,oo,208)).x);
-            acc=ink_fma(scale.xyxy*xd,vec4(dot-32*correction),acc);
-        } else {
-            vec2 a=unpackHalf2x16(k_word(base,row,off,0)),c=unpackHalf2x16(k_word(ob,other,oo,0));
-            acc=ink_fma(vec2(a.x,c.x).xyxy*xd,vec4(dot),acc);
-            minimum=ink_fma(-vec2(a.y,c.y).xyxy*xd,vec4(minsum),minimum);
-        }
+        vec2 a=unpackHalf2x16(k_word(base,row,off,0)),c=unpackHalf2x16(k_word(ob,other,oo,0));
+        acc=ink_fma(vec2(a.x,c.x).xyxy*xd,vec4(dot),acc);
+        minimum=ink_fma(-vec2(a.y,c.y).xyxy*xd,vec4(minsum),minimum);
     }
     precise vec4 v=acc+subgroupShuffleXor(acc,4);
     v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-    if (TYPE!=14) {
-        precise vec4 m=minimum+subgroupShuffleXor(minimum,2);
-        m+=subgroupShuffleXor(m,1); v+=m;
-    }
+    precise vec4 m=minimum+subgroupShuffleXor(minimum,2);
+    m+=subgroupShuffleXor(m,1); v+=m;
     if (lane==0) {
         y[row]=v.x; y[other]=v.y;
         y[p.route+row]=v.z; y[p.route+other]=v.w;
@@ -1774,6 +1862,12 @@ void k_verify_pair() {
 
 #ifdef INK_IQ_TILE_I16
 uvec2 pair_k_word(uint base,uint row,uint j) { return wp[base/2+4*(j/4)+(row%8)/2]; }
+
+// Put matching nibbles of two neighboring rows in the same 32-bit word.
+uvec2 pair_k_codes(uint base,uint row,uint j) {
+    uvec2 v=pair_k_word(base,row,j);
+    return uvec2(packUint2x16(u16vec2(v)),packUint2x16(u16vec2(v>>16)));
+}
 
 // Load neighboring weight rows together and reuse them for both verifier inputs.
 void q4_q5_pair() {
@@ -1788,37 +1882,49 @@ void q4_q5_pair() {
         uvec2 lo=pair_k_word(base,row,4),hi=pair_k_word(base,row,8),top=pair_k_word(base,row,12);
         uvec2 scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
         uvec2 mins[2]={hi&0x3f3f3f3fu,((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u)};
-        uvec2 high=TYPE==13 ? pair_k_word(base,row,16+4*lane) : uvec2(0);
-        ivec4 dot=ivec4(0),minsum=ivec4(0);
+        uvec2 high=TYPE==13 ? pair_k_codes(base,row,16+4*lane) : uvec2(0);
+        vec4 dot=vec4(0);
+        ivec4 minsum=ivec4(0);
         [[unroll]] for (uint g=0;g<8;g++) {
-            uvec2 low=pair_k_word(base,row,(TYPE==13 ? 48 : 16)+(g/2)*32+4*lane)>>(4*(g%2));
+            uvec2 low=pair_k_codes(base,row,(TYPE==13 ? 48 : 16)+(g/2)*32+4*lane)>>(4*(g%2));
             uvec2 code=(low&0x0f0f0f0fu)|(((high>>g)&0x01010101u)<<4);
             uint a=x[xb+2+8*g+lane], c=verify ? x[next+2+8*g+lane] : 0;
             uint shift=8*(g%4);
             ivec2 f=ivec2((scales[g/4]>>shift)&63u);
-            ivec4 products=ivec4(dot4(int(code.x),a),dot4(int(code.y),a),
-                                  dot4(int(code.x),c),dot4(int(code.y),c));
-            dot+=f.xyxy*products;
+            // Four products fit in i16. The scaled sum stays below 2^24.
+            i16vec2 ma=i16vec2(0),mc=i16vec2(0);
+            [[unroll]] for (uint k=0;k<4;k++) {
+                i16vec2 u=i16vec2(unpackInt2x16(int((code[k/2]>>(8*(k%2)))&0x001f001fu)));
+                ma+=u*int16_t(bitfieldExtract(int(a),int(k*8),8));
+                if (verify) mc+=u*int16_t(bitfieldExtract(int(c),int(k*8),8));
+            }
+            dot=fma(vec4(f.xyxy),vec4(ma,mc),dot);
         }
-        if (TYPE==12 && lane<4) {
-            uvec2 m=mins[lane/2]>>(16*(lane%2));
+        if (TYPE==12) {
+            uint l=lane%4;
+            uvec2 m=mins[l/2]>>(16*(l%2));
             [[unroll]] for (uint i=0;i<2;i++) {
-                int a=int(x[xb+66+2*lane+i]), c=int(x[next+66+2*lane+i]);
+                int a=int(x[xb+66+2*l+i]), c=int(x[next+66+2*l+i]);
                 minsum+=ivec2((m>>(8*i))&63u).xyxy*
                     ivec4(ivec2(bitfieldExtract(a,0,16)+(a>>16)),
                           ivec2(bitfieldExtract(c,0,16)+(c>>16)));
             }
-        } else if (TYPE==13 && lane==0) [[unroll]] for (uint g=0;g<8;g++) {
-            int a=int(x[xb+66+g]), c=verify ? int(x[next+66+g]) : 0;
-            ivec2 m=ivec2((mins[g/4]>>(8*(g%4)))&63u);
-            minsum+=m.xyxy*ivec4(ivec2(bitfieldExtract(a,0,16)+(a>>16)),
+        } else if (TYPE==13) {
+            // Reduce the integer corrections before scaling, still in lane zero.
+            int a=int(x[xb+66+lane]), c=verify ? int(x[next+66+lane]) : 0;
+            ivec2 m=ivec2((mins[lane/4]>>(8*(lane%4)))&63u);
+            ivec4 v=m.xyxy*ivec4(ivec2(bitfieldExtract(a,0,16)+(a>>16)),
                                 ivec2(bitfieldExtract(c,0,16)+(c>>16)));
+            v+=subgroupShuffleXor(v,4);
+            v+=subgroupShuffleXor(v,2);
+            v+=subgroupShuffleXor(v,1);
+            if (lane==0) minsum=v;
         }
         vec4 xd=vec4(vec2(uintBitsToFloat(x[xb])),
                      vec2(verify ? uintBitsToFloat(x[next]) : 0.0));
         uvec2 ds=pair_k_word(base,row,0);
         vec2 a=unpackHalf2x16(ds.x),c=unpackHalf2x16(ds.y);
-        acc=ink_fma(vec2(a.x,c.x).xyxy*xd,vec4(dot),acc);
+        acc=ink_fma(vec2(a.x,c.x).xyxy*xd,dot,acc);
         minimum=ink_fma(-vec2(a.y,c.y).xyxy*xd,vec4(minsum),minimum);
     }
     precise vec4 v=acc+subgroupShuffleXor(acc,4);
@@ -1834,94 +1940,101 @@ void q4_q5_pair() {
 void main() {
     if (TYPE==13 || (TYPE==12 && KEY>=4*64*8192)) { q4_q5_pair(); return; }
     if (KEY>=4*64*8192) { k_verify_pair(); return; }
-    uint id=gl_LocalInvocationID.x, lane=id%8, row=16*gl_WorkGroupID.x+2*(id/8);
+    uint id=gl_LocalInvocationID.x, lane=id%8, row=8*gl_WorkGroupID.x+id/8;
     wbase=0;
-    vec2 acc=vec2(0), minimum=vec2(0);
+    float acc=0, minimum=0;
     for (uint b=0;b<WIDTH/256;b++) {
-        uint xb=b*74, base=k_base(row,b);
-        vec2 dot=vec2(0);
-        uvec2 lo=pair_k_word(base,row,4),hi=pair_k_word(base,row,8),top=pair_k_word(base,row,12);
-        uvec2 scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
+        uint xb=b*74, base=k_base(row,b), off=row*p.stride+b*k_bytes;
+        uint lo=k_word(base,row,off,4),hi=k_word(base,row,off,8),top=k_word(base,row,off,12);
+        uint scales[2]={lo&0x3f3f3f3fu,(top&0x0f0f0f0fu)|((lo>>2)&0x30303030u)};
+        float dot=0;
         [[unroll]] for (uint g=0;g<8;g++) {
-            uint j=16+(g/2)*32+4*lane;
-            uvec2 code=pair_k_word(base,row,j)>>(4*(g%2));
-            int act=int(x[xb+2+8*g+lane]);
-            // Each lane accumulates four nibble-by-byte products per row.
-            i16vec2 d=i16vec2(0);
-            [[unroll]] for (uint k=0;k<4;k++) {
-                i16vec2 wq=i16vec2((code>>(8*k))&15u);
-                d+=wq*int16_t(bitfieldExtract(act,int(8*k),8));
-            }
-            uvec2 scale=(scales[g/4]>>(8*(g%4)))&63u;
-            dot=fma(vec2(scale),vec2(d),dot);
+            uint f=(scales[g/4]>>(8*(g%4)))&63u;
+            int d=dot4(int(k_codes(base,row,off,g,lane)),x[xb+2+8*g+lane]);
+            dot=fma(float(f),float(d),dot);
         }
-        // The first four lanes each own two minimum corrections.
-        ivec2 minsum=ivec2(0);
-        if (lane<4) {
-            uvec2 mins=lane<2 ? hi&0x3f3f3f3fu : ((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
-            mins>>=16*(lane%2);
-            int b0=int(x[xb+66+2*lane]),b1=int(x[xb+67+2*lane]);
-            minsum=ivec2(mins&63u)*(bitfieldExtract(b0,0,16)+(b0>>16))+
-                   ivec2((mins>>8)&63u)*(bitfieldExtract(b1,0,16)+(b1>>16));
-        }
+        // Repeat the four corrections to avoid a branch. Only lanes 0-3
+        // contribute to the minimum reduction in lane zero.
+        uint l=lane%4;
+        uint m=l<2 ? hi&0x3f3f3f3fu : ((top>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
+        m>>=16*(l%2);
+        int b0=int(x[xb+66+2*l]),b1=int(x[xb+67+2*l]);
+        int minsum=int(m&63u)*(bitfieldExtract(b0,0,16)+(b0>>16))+
+                   int((m>>8)&63u)*(bitfieldExtract(b1,0,16)+(b1>>16));
         float xd=uintBitsToFloat(x[xb]);
-        [[unroll]] for (uint r=0;r<2;r++) {
-            vec2 ds=unpackHalf2x16(pair_k_word(base,row,0)[r]);
-            acc[r]=ink_fma(ds.x*xd,dot[r],acc[r]);
-            minimum[r]=ink_fma(-ds.y*xd,float(minsum[r]),minimum[r]);
-        }
+        vec2 ds=unpackHalf2x16(k_word(base,row,off,0));
+        acc=ink_fma(ds.x*xd,dot,acc);
+        minimum=ink_fma(-ds.y*xd,float(minsum),minimum);
     }
-    precise vec2 v=acc+subgroupShuffleXor(acc,4);
+    precise float v=acc+subgroupShuffleXor(acc,4);
     v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-    precise vec2 m=minimum+subgroupShuffleXor(minimum,2);
+    precise float m=minimum+subgroupShuffleXor(minimum,2);
     m+=subgroupShuffleXor(m,1); v+=m;
-    if (lane==0) { y[row]=v.x; y[row+1]=v.y; }
+    if (lane==0) y[row]=v;
 }
 #else
 ivec2 q6_pair_scale(uvec2 word,uint byte_id) {
-    return ivec2(((word>>(8*byte_id))&255u)^128u)-128;
+    return bitfieldExtract(ivec2(word),int(8*byte_id),8);
 }
 
-void q6_pair() {
-    uint lid=gl_LocalInvocationID.x,lane=lid%8,row=16*gl_WorkGroupID.x+2*(lid/8);
+// On the wide verifier, one row per eight lanes keeps both inputs in flight.
+const bool q6_single=WIDTH==4096 && KEY>=4*64*8192;
+uvec2 q6_word(uint at,uint j) {
+    return !q6_single ? wp[at+4*j] : uvec2(w[at+8*j],0);
+}
+
+void q6_rows() {
+    const bool verify=KEY>=4*64*8192;
+    uint lid=gl_LocalInvocationID.x,lane=lid%8;
+    uint row=(8*gl_WorkGroupID.x+lid/8)*(q6_single ? 1 : 2);
     if (row>=p.rows) return;
     wbase=0;
-    vec2 acc=vec2(0);
+    vec4 acc=vec4(0);
     for (uint b=0;b<WIDTH/256;b++) {
-        uint xb=b*74,base=k_base(row,b),other=k_base(row+1,b);
-        uint off=row*p.stride+b*k_bytes,off2=off+p.stride;
+        uint xb=b*74,next=xb+(WIDTH/256)*74,base=k_base(row,b);
+        uint at=q6_single ? base+row%8 : base/2+(row%8)/2;
         uvec2 scales[4];
         [[unroll]] for (uint i=0;i<4;i++)
-            scales[i]=uvec2(k_word(base,row,off,192+4*i),k_word(other,row+1,off2,192+4*i));
-        vec2 dot[2]={vec2(0),vec2(0)};
+            scales[i]=q6_word(at,48+i);
+        vec4 dot[2]={vec4(0),vec4(0)};
         [[unroll]] for (uint g=0;g<8;g++) {
-            uvec2 codes=uvec2(k_codes(base,row,off,g,lane),k_codes(other,row+1,off2,g,lane));
+            uvec2 lo=q6_word(at,(g/4)*16+(g%2)*8+lane), hi=q6_word(at,32+(g/4)*8+lane);
+            uvec2 codes=((lo>>(4*((g%4)/2)))&0x0f0f0f0fu)|(((hi>>(2*(g%4)))&0x03030303u)<<4);
             uint act=x[xb+2+8*g+lane];
-            ivec2 d=ivec2(dot4(int(codes.x),act),dot4(int(codes.y),act));
+            uint act1=verify ? x[next+2+8*g+lane] : 0;
+            ivec4 d=ivec4(dot4(int(codes.x),act),dot4(int(codes.y),act),
+                          dot4(int(codes.x),act1),dot4(int(codes.y),act1));
             ivec2 sc=q6_pair_scale(scales[g/2],2*(g%2)+lane/4);
-            dot[g/4]=fma(vec2(sc),vec2(d),dot[g/4]);
+            dot[g/4]=fma(vec4(sc.xyxy),vec4(d),dot[g/4]);
         }
-        int bs=int(x[xb+66+lane]);
+        int bs=int(x[xb+66+lane]), bs1=verify ? int(x[next+66+lane]) : 0;
         uvec2 sc=scales[lane/2];
-        ivec2 correction=q6_pair_scale(sc,2*(lane%2))*bitfieldExtract(bs,0,16)+
-                         q6_pair_scale(sc,2*(lane%2)+1)*(bs>>16);
+        ivec2 f=q6_pair_scale(sc,2*(lane%2)), h=q6_pair_scale(sc,2*(lane%2)+1);
+        ivec4 correction=f.xyxy*ivec4(ivec2(bitfieldExtract(bs,0,16)),ivec2(bitfieldExtract(bs1,0,16)))+
+                         h.xyxy*ivec4(ivec2(bs>>16),ivec2(bs1>>16));
         // Each four-group integer partial fits the F32 significand.
-        ivec2 total=ivec2(dot[0])+ivec2(dot[1])-32*correction;
-        float xd=uintBitsToFloat(x[xb]);
-        float d0=unpackHalf2x16(k_half(base,row,off,208)).x;
-        float d1=unpackHalf2x16(k_half(other,row+1,off2,208)).x;
-        acc.x=ink_fma(d0*xd,float(total.x),acc.x);
-        acc.y=ink_fma(d1*xd,float(total.y),acc.y);
+        ivec4 total=ivec4(dot[0])+ivec4(dot[1])-32*correction;
+        vec4 xd=vec4(vec2(uintBitsToFloat(x[xb])),vec2(verify ? uintBitsToFloat(x[next]) : 0.0));
+        vec2 ds=unpackHalf2x16(w[base+416+(row%8)/2]);
+        if (q6_single) ds.x=ds[row%2];
+        acc=ink_fma(ds.xyxy*xd,vec4(total),acc);
     }
-    precise vec2 v=acc;
+    precise vec4 v=acc;
     v+=subgroupShuffleXor(v,4); v+=subgroupShuffleXor(v,2); v+=subgroupShuffleXor(v,1);
-    if (lane==0) { y[row]=v.x; y[row+1]=v.y; }
+    if (lane==0) {
+        y[row]=v.x;
+        if (!q6_single) y[row+1]=v.y;
+        if (verify) {
+            y[p.route+row]=v.z;
+            if (!q6_single) y[p.route+row+1]=v.w;
+        }
+    }
 }
 
 // Two neighboring output rows share each activation load and its block sums.
 void main() {
+    if (TYPE==14) { q6_rows(); return; }
     if (KEY>=4*64*8192) { k_verify_pair(); return; }
-    if (TYPE==14) { q6_pair(); return; }
     uint id=gl_LocalInvocationID.x, lane=id%8, row0=16*gl_WorkGroupID.x+2*(id/8);
     if (row0>=p.rows) return;
     wbase=0;

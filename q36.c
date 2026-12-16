@@ -6233,6 +6233,16 @@ static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t);
 static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
     bool pipeline_q4=e->variant==Q36_VARIANT_QWEN4_35B && e->routed_quant_bits==4 &&
         !e->ssd_streaming && q36_dist_enabled(&e->distributed) && q36_gpu_qwen4_native();
+    if (e->variant==Q36_VARIANT_QWEN4_35B && !e->ssd_streaming && t->ndim==2 &&
+        t->type==Q36_TENSOR_Q8_0 && q36_gpu_qwen4_native() && !q36_tensor_in_draft_layer(t) &&
+        q36_gpu_qwen4_q8_pack_supported(t->dim[0])) {
+        if (t->dim[0]==512 && t->dim[1]==2048 && q36_str_contains(t->name,".ffn_down_shexp.weight"))
+            return true;
+        /* The two-pass HC kernel for the FP16 pipeline reads GGUF blocks directly. */
+        if (pipeline_q4 && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
+            t->dim[0]==256 && t->dim[1]==8192 && q36_str_contains(t->name,".hc_"))
+            return true;
+    }
     if (pipeline_q4 && !q36_tensor_in_draft_layer(t)) {
         if (t->ndim==2 && t->type==Q36_TENSOR_Q8_0 &&
             (t->dim[0]==2048 || t->dim[0]==4096) && t->dim[1]>=512 && t->dim[1]%8==0 &&

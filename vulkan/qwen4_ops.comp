@@ -28,7 +28,7 @@ shared double sums[256];
 shared float norm_scale[2];
 shared double attention_denom;
 shared float attention_max;
-shared float qsa_query[256], qsa_parts[256];
+shared float qsa_query[OP_KIND==17 ? 2048 : 256], qsa_parts[256];
 shared float vals[OP_KIND!=0 && OP_KIND!=13 && OP_KIND!=29 && OP_KIND!=93 ? 256 : 2052];
 shared uint ids[256];
 shared uint qsa_score, qsa_bucket, qsa_mask, qsa_rank, qsa_nan;
@@ -195,10 +195,13 @@ layout(binding=1) readonly buffer ScoreQuads { vec4 score_quads[]; };
 // Keep the classification of each block so the scatter only visits winners.
 void qsa_scatter_masks(uint lane,uint blocks) {
     uint span=(blocks+1023)/1024*4, first=lane*span;
-    uvec3 greater=uvec3(0), equal=uvec3(0);
-    [[unroll]] for (uint part=0;part<3;part++) {
+    // Eight 32-bit masks per lane cover 65,536 four-token blocks.
+    uint greater[8], equal[8];
+    uint eq=0, gt=0;
+    [[unroll]] for (uint part=0;part<8;part++) {
         uint start=32*part;
         if (span<=start) break;
+        greater[part]=0; equal[part]=0;
         for (uint j=0;j<min(32,span-start);j+=4) {
             uint block=first+start+j;
             if (block>=blocks) break;
@@ -210,13 +213,13 @@ void qsa_scatter_masks(uint lane,uint blocks) {
                 if (key==qsa_score) equal[part]|=bit;
             }
         }
+        eq+=bitCount(equal[part]); gt+=bitCount(greater[part]);
     }
-    uvec3 ec=bitCount(equal), gc=bitCount(greater);
-    uint eq=ec.x+ec.y+ec.z, gt=gc.x+gc.y+gc.z;
     uint before=qsa_prefix(lane,eq), need=qsa_rank+1;
     uint take=before<need ? min(eq,need-before) : 0;
     uint out_at=offset_a/4+qsa_prefix(lane,gt+take);
-    [[unroll]] for (uint part=0;part<3;part++) {
+    [[unroll]] for (uint part=0;part<8;part++) {
+        if (span<=32*part) break;
         uint bits=greater[part]|(take>0 ? equal[part] : 0);
         while (bits!=0) {
             uint j=uint(findLSB(bits));
@@ -263,6 +266,36 @@ float kv_at(bool key,uint row,uint col) {
     return scale*float(v);
 }
 #ifdef Q36_QWEN4_FMA
+shared double qsa_exact[OP_KIND==17 ? 512 : 1];
+
+void qsa_exact_score(uint block,uint j) {
+    uint at=(p.mode>=2 ? (3+block)*128 : block*512)+j;
+    // Fold the reference's first two shuffle stages into each lane.
+    const uint offsets[4]=uint[](0,16,8,24);
+    vec4 key[4];
+    [[unroll]] for (uint k=0;k<4;k++) {
+        uint off=at+offsets[k];
+        key[k]=vec4(B(off),B(off+64),B(off+32),B(off+96));
+    }
+    // A product of two FP32 inputs is exact in FP64. Fusing each pair
+    // rounds only its sum, at the same point as the reference reduction.
+    double total=0;
+    for (uint h=0;h<4;h++) {
+        double part[4];
+        [[unroll]] for (uint k=0;k<4;k++) {
+            uint col=h*128+j+offsets[k];
+            precise double v=fma(double(key[k].x),qsa_exact[col],double(key[k].y)*qsa_exact[col+64])+
+                             fma(double(key[k].z),qsa_exact[col+32],double(key[k].w)*qsa_exact[col+96]);
+            part[k]=v;
+        }
+        precise double s=(part[0]+part[1])+(part[2]+part[3]);
+        [[unroll]] for (uint k=4;k>0;k>>=1)
+            s+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(s),k));
+        if (j==0 && s>0) total+=s;
+    }
+    if (j==0) A(block)=float(total);
+}
+
 /* Quantized K/V decode is shared by all eight query heads for a KV head.
  * The eight QK lanes and 32 V chains retain the CPU reduction order. */
 const uint span_groups=OP_KIND>=4096 ? 2 : 1;
@@ -295,12 +328,14 @@ vec4 span_keys(uint row,uint col) {
 }
 
 const uint span_columns=256/Q36_LOCAL_SIZE;
+const bool span_nibbles=OP_KIND>=8192 && span_columns==2;
 vec2 span_values(uint row,uint col) {
     if (OP_KIND>=8192) {
         uint base=row*72, block=col/32, j=col%32;
         float scale=kv_aligned_scale(false,base,block);
-        uint word=kv_word(false,4*(base+8+4*block+(j%16)/4))>>(8*(j%4)+4*(j/16));
-        return scale*(vec2(word&15u,(word>>8)&15u)-8);
+        uint word=kv_word(false,4*(base+8+4*block+(j%16)/4))>>(8*(j%4));
+        if (!span_nibbles) word>>=4*(j/16);
+        return scale*(vec2(word&15u,(word>>4)&15u)-8);
     }
     if (span_columns==1) return vec2(kv_at(false,row,col),0);
     const uint type=(KV_LAYOUT-1)/3;
@@ -357,8 +392,8 @@ void attention_span(uint lane,uint group,uint token) {
         }
     }
     if (!dense && lane<32) {
-        /* Index the sparse rows once so each output column can visit its
-         * FMA chain in forward order without an indexed register write. */
+        /* Pack the cache row with its 7-bit span index. Each step in the
+         * FMA chain can fetch V without a dependent lookup through ids. */
         uint next=~0u;
         if ((p.mode&512u)!=0) {
             // QSA emits aligned four-token blocks, followed by the raw tail.
@@ -366,13 +401,13 @@ void attention_span(uint lane,uint group,uint token) {
                 uint start=4*(i-1), t=start+(lane&3u);
                 if (t<count && (ids[start]&28u)==(lane&28u)) {
                     span_next[t]=next;
-                    next=t;
+                    next=(ids[t]<<7)|t;
                 }
             }
         } else {
             for (uint i=count;i>0;i--) if (ids[i-1]%32==lane) {
                 span_next[i-1]=next;
-                next=i-1;
+                next=(ids[i-1]<<7)|(i-1);
             }
         }
         span_first[lane]=next;
@@ -416,8 +451,9 @@ void attention_span(uint lane,uint group,uint token) {
             span_weight[128*r+lane]*=vec4(vals[4*r],vals[4*r+1],vals[4*r+2],vals[4*r+3]);
     }
     barrier();
-    // Visit the leaves in reduction order. Prefill shares a packed V
-    // load between two output columns while keeping both chains independent.
+    // The two nibbles of an aligned Q4 byte are 16 columns apart.
+    uint col=span_nibbles ? lane/16*32+lane%16 : span_columns*lane;
+    uint step=span_nibbles ? 16 : 1;
     precise vec4 parity_sum[span_columns][span_groups][2];
     [[unroll]] for (uint parity=0;parity<2;parity++) {
         precise vec4 pair_sum[span_columns][span_groups][2];
@@ -431,13 +467,14 @@ void attention_span(uint lane,uint group,uint token) {
                     value[c][r]=vec4(0);
                 if (dense) {
                     for (uint t=slot;t<count;t+=32) {
-                        vec2 v=span_values(first+t,base+span_columns*lane);
+                        vec2 v=span_values(first+t,base+col);
                         [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
                             value[c][r]=span_fma(span_weight[128*r+t],vec4(v[c]),value[c][r]);
                     }
                 } else {
-                    for (uint t=span_first[slot];t!=~0u;t=span_next[t]) {
-                        vec2 v=span_values(ids[t],base+span_columns*lane);
+                    for (uint link=span_first[slot];link!=~0u;link=span_next[link&127u]) {
+                        uint t=link&127u;
+                        vec2 v=span_values(link>>7,base+col);
                         [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++)
                             value[c][r]=span_fma(span_weight[128*r+t],vec4(v[c]),value[c][r]);
                     }
@@ -458,7 +495,7 @@ void attention_span(uint lane,uint group,uint token) {
     }
     [[unroll]] for (uint c=0;c<span_columns;c++) [[unroll]] for (uint r=0;r<span_groups;r++) {
         vec4 v=parity_sum[c][r][0]+parity_sum[c][r][1];
-        [[unroll]] for (uint h=0;h<4;h++) A((group+4*r+h)*258+span_columns*lane+c)=v[h];
+        [[unroll]] for (uint h=0;h<4;h++) A((group+4*r+h)*258+col+step*c)=v[h];
     }
 }
 
@@ -950,21 +987,28 @@ void main() {
 #ifdef Q36_QWEN4_FMA
         if (OP_KIND==17 && p.mode!=0) {
             uint block=32*group+lane/8, j=lane%8;
-            uint at=(p.mode>=2 ? (3+block)*128 : block*512)+j;
             if (p.mode==3) {
+                // All 32 blocks in the workgroup use these four queries.
+                for (uint x=lane;x<2048;x+=256) {
+                    uint t=4*token+x/512;
+                    if (t>=p.aux) break;
+                    qsa_query[x]=c[row_offset(2,t)+x%512];
+                }
+                barrier();
                 if (block>=p.rows) return;
+                uint at=(3+block)*128+j;
                 float key[16];
                 [[unroll]] for (uint k=0;k<16;k++) key[k]=B(at+8*k);
                 // Reuse a pooled key across four consecutive query rows.
                 for (uint t=4*token;t<min(4*token+4,p.aux);t++) {
                     if (block>=(p.pos+t+1)/4) continue;
                     offset_a=row_offset(0,t);
-                    offset_c=row_offset(2,t);
+                    uint base=(t-4*token)*512+j;
                     float total=0, radius=0;
                     [[unroll]] for (uint h=0;h<4;h++) {
                         float sum=0, a=0;
                         [[unroll]] for (uint k=0;k<16;k++) {
-                            float query=C(h*128+j+8*k);
+                            float query=qsa_query[base+h*128+8*k];
                             sum=fma(key[k],query,sum);
                             a=fma(abs(key[k]),abs(query),a);
                         }
@@ -982,30 +1026,21 @@ void main() {
                 }
                 return;
             }
-            if (block>=(p.cap!=0 ? (p.pos+token+1)/4 : p.rows)) return;
-            if (p.mode==4 && abs(A(block)-E(4097))>E(4098)) return;
-            // Fold the reference's first two shuffle stages into each lane.
-            const uint offsets[4]=uint[](0,16,8,24);
-            vec4 key[4];
-            [[unroll]] for (uint k=0;k<4;k++) {
-                uint off=at+offsets[k];
-                key[k]=vec4(B(off),B(off+64),B(off+32),B(off+96));
-            }
-            double total=0;
-            for (uint h=0;h<4;h++) {
-                double part[4];
-                [[unroll]] for (uint k=0;k<4;k++) {
-                    uint col=h*128+j+offsets[k];
-                    precise double v=(double(key[k].x)*C(col)+double(key[k].y)*C(col+64))+
-                                     (double(key[k].z)*C(col+32)+double(key[k].w)*C(col+96));
-                    part[k]=v;
+            uint count=p.cap!=0 ? (p.pos+token+1)/4 : p.rows;
+            uint mask=uint(block<count);
+            if (p.mode==4) {
+                // Each eight-lane group visits only the scores close enough
+                // to the cutoff to change which blocks are selected.
+                block*=32;
+                mask=0;
+                [[unroll]] for (uint k=j;k<32;k+=8) {
+                    if (block+k<count && !(abs(A(block+k)-E(4097))>E(4098))) mask|=1u<<k;
                 }
-                precise double s=(part[0]+part[1])+(part[2]+part[3]);
-                [[unroll]] for (uint k=4;k>0;k>>=1)
-                    s+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(s),k));
-                if (j==0 && s>0) total+=s;
+                [[unroll]] for (uint k=4;k>0;k>>=1) mask|=subgroupShuffleXor(mask,k);
             }
-            if (j==0) A(block)=float(total);
+            for (uint k=lane;k<512;k+=256) qsa_exact[k]=C(k);
+            barrier();
+            for (;mask!=0;mask&=mask-1) qsa_exact_score(block+findLSB(mask),j);
             return;
         }
 #endif
@@ -1089,8 +1124,13 @@ void main() {
         if (OP_KIND==93) {
             uint sum=0;
             [[unroll]] for (uint j=0;j<8;j++) sum+=floatBitsToUint(A(qsa_hist_offset+256*j+lane));
-            ids[lane]=sum;
-            barrier();
+            // Locate the 512th largest score in the ascending histogram.
+            uint target=blocks-512, first=qsa_prefix(lane,sum);
+            if (first<=target && target<first+sum) {
+                qsa_coarse_bin=lane;
+                qsa_coarse_count=sum;
+                qsa_coarse_rank=first+sum-1-target;
+            }
             if (lane==0) {
                 uint lo=~0u,hi=0u;
                 [[unroll]] for (uint j=0;j<8;j++) {
@@ -1098,14 +1138,6 @@ void main() {
                     hi=max(hi,floatBitsToUint(A(qsa_bounds_offset+2*j+1)));
                 }
                 qsa_equal=lo==hi;
-                uint rank=511;
-                for (int d=255;d>=0;d--) {
-                    if (rank<ids[d]) {
-                        qsa_coarse_bin=uint(d); qsa_coarse_count=ids[d]; qsa_coarse_rank=rank;
-                        break;
-                    }
-                    rank-=ids[d];
-                }
             }
             barrier();
             if (qsa_equal) {
@@ -1134,12 +1166,14 @@ void main() {
             }
         }
 #endif
+        // Small rows keep keys in scatter order. For larger rows, scan
+        // adjacent scores across lanes until the ordered scatter.
         float radius=0;
         uint keys[8];
         if (lane==0) qsa_nan=0;
         barrier();
         for (uint j=0;j<chunk;j++) {
-            uint block=lane*chunk+j;
+            uint block=blocks>2048 ? 256*j+lane : lane*chunk+j;
             if (block>=blocks) break;
             float score=B(block);
             if (cutoff) {
@@ -1180,7 +1214,7 @@ void main() {
                 if (lane<16) ids[lane]=0;
                 barrier();
                 for (uint j=0;j<radix_chunk;j++) {
-                    uint block=lane*radix_chunk+j;
+                    uint block=blocks>2048 ? 256*j+lane : lane*radix_chunk+j;
                     if (block>=range) break;
                     uint key=shortlist ? floatBitsToUint(vals[block]) : blocks<=2048 ? keys[j] : qsa_key(B(block));
                     if ((key&qsa_mask)==qsa_score) atomicAdd(ids[(key>>shift)&15u],1);
@@ -1205,7 +1239,7 @@ void main() {
                 if (qsa_mask==~0u) {
                     if (lane==0) A(4097)=uintBitsToFloat(qsa_score^0x80000000u);
                 } else for (uint j=0;j<chunk;j++) {
-                    uint block=lane*chunk+j;
+                    uint block=blocks>2048 ? 256*j+lane : lane*chunk+j;
                     if (block>=blocks) break;
                     float score=B(block);
                     if ((qsa_key(score)&qsa_mask)==qsa_score) A(4097)=score;
@@ -1213,7 +1247,7 @@ void main() {
                 return;
             }
 #ifdef Q36_ROUTER_SUBGROUP
-            if (OP_KIND==93 && blocks<=3*32*256 && ((offset_a|offset_b)&3u)==0)
+            if (blocks>2048 && blocks<=8*32*256 && ((offset_a|offset_b)&3u)==0)
                 qsa_scatter_masks(lane,blocks);
             else
 #endif

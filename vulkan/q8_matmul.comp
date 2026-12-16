@@ -63,7 +63,10 @@ void main() {
 #endif
     if (row>=p.rows) return;
     float seed=0, proposal=0;
-    for (uint b=0;b<blocks;b++) {
+    // Expose four independent weight loads without changing the order
+    // of either FMA chain. All Qwen4 widths have a multiple of eight blocks.
+    for (uint base=0;base<blocks;base+=4) [[unroll]] for (uint k=0;k<4;k++) {
+        uint b=base+k;
         int w;
         float scale;
         operand(b,blocks,row/8,row%8,lane,up_side,w,scale);

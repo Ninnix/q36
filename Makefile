@@ -61,8 +61,9 @@ VULKAN_SHADERS := \
 	vulkan/qwen4_ops64.spv vulkan/qwen4_ops_fma.spv vulkan/qwen4_span128.spv vulkan/qwen4_norm64.spv \
 	vulkan/qwen4_router.spv vulkan/qwen4_router_fma.spv vulkan/qwen4_router_proj.spv \
 	vulkan/flash_matvec_batch.spv \
-	vulkan/qwen4_hc_quant.spv vulkan/qwen4_hc_up.spv vulkan/qwen4_iq_tile.spv vulkan/qwen4_expert_pack.spv vulkan/qwen4_k_pair.spv vulkan/qwen4_k_pair_i16.spv vulkan/qwen4_k_tile_i16.spv vulkan/qwen4_k_tile_q4.spv vulkan/qwen4_k_tile_q6.spv vulkan/qwen4_q8.spv vulkan/qwen4_q8_wide.spv vulkan/qwen4_q8_packed_batch.spv vulkan/qwen4_q8_packed_wide.spv vulkan/qwen4_q8_packed_decode64.spv vulkan/qwen4_q8_packed_decode256.spv vulkan/q8_residual_quant.spv vulkan/qwen4_q8_pair.spv vulkan/qwen4_shared_q8.spv vulkan/qwen4_shared_q8_pair.spv vulkan/qwen4_q8_decode64.spv vulkan/qwen4_q8_decode256.spv vulkan/qwen4_gate_up.spv \
+	vulkan/qwen4_hc_quant.spv vulkan/qwen4_hc_up.spv vulkan/qwen4_iq_tile.spv vulkan/qwen4_expert_pack.spv vulkan/qwen4_k_pair.spv vulkan/qwen4_k_pair_i16.spv vulkan/qwen4_k_tile_i16.spv vulkan/qwen4_k_tile_q4.spv vulkan/qwen4_k_tile_q6.spv vulkan/qwen4_q8.spv vulkan/qwen4_q8_wide.spv vulkan/qwen4_q8_packed_batch.spv vulkan/qwen4_q8_packed_wide.spv vulkan/qwen4_q8_packed_decode64.spv vulkan/qwen4_q8_packed_decode256.spv vulkan/q8_residual_quant.spv vulkan/qwen4_q8_pair.spv vulkan/qwen4_q8_packed_pair.spv vulkan/qwen4_shared_q8.spv vulkan/qwen4_shared_q8_pair.spv vulkan/qwen4_q8_decode64.spv vulkan/qwen4_q8_decode256.spv vulkan/qwen4_gate_up.spv \
 	vulkan/qwen4_hc_precise_quant.spv vulkan/qwen4_hc_precise_up.spv vulkan/hc_batch_quant.spv vulkan/hc_batch_projection.spv \
+	vulkan/qwen4_hc_q8_quant.spv vulkan/qwen4_hc_q8_up.spv \
 	vulkan/qwen4_hc_q8_decode64.spv vulkan/qwen4_hc_q8_decode256.spv \
 	vulkan/flash_q8_batch.spv \
 	vulkan/flash_quantize.spv \
@@ -1474,6 +1475,12 @@ vulkan/qwen4_hc_precise_quant.spv: vulkan/quantize_q8_k.comp vulkan/expf.glsl
 vulkan/qwen4_hc_precise_up.spv: vulkan/quant_matvec.comp vulkan/expf.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_FMA=1 -DQ36_QWEN4_FMA=1 -DQ36_QWEN4_HC_UP=1 -DQ36_QWEN4_HC_PRECISE=1 -o $@ $<
 
+vulkan/qwen4_hc_q8_quant.spv: vulkan/quantize_q8_k.comp vulkan/expf.glsl vulkan/reference_math.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_QWEN4_FMA=1 -DQ36_QWEN4_HC=1 -DQ36_QWEN4_HC_Q8=1 -o $@ $<
+
+vulkan/qwen4_hc_q8_up.spv: vulkan/quant_matvec.comp vulkan/expf.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -DINK_FMA=1 -DQ36_QWEN4_FMA=1 -DQ36_QWEN4_HC_UP=1 -DQ36_QWEN4_HC_Q8=1 -o $@ $<
+
 vulkan/hc_batch_quant.spv vulkan/hc_batch_projection.spv: vulkan/%.spv: vulkan/%.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
@@ -1524,6 +1531,9 @@ vulkan/qwen4_hc_q8_decode%.spv: vulkan/q8_matmul.comp
 
 vulkan/qwen4_q8.spv: vulkan/q8_matmul.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DINK_FMA=1 -DQ36_Q8_GROUP=256 -o $@ $<
+
+vulkan/qwen4_q8_packed_pair.spv: vulkan/q8_matmul.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DINK_FMA=1 -DQ36_Q8_VERIFY_PAIR=1 -DQ36_Q8_PACKED_WEIGHTS=1 -o $@ $<
 
 vulkan/qwen4_q8_pair.spv: vulkan/q8_matmul.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DINK_FMA=1 -DQ36_Q8_VERIFY_PAIR=1 -o $@ $<

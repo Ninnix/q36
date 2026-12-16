@@ -218,7 +218,7 @@ static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool alig
     ok=ok && q36_q4_gpu_scores(g,257);
     uint32_t repeated[129];
     for (unsigned j=0;j<129;j++) repeated[j]=selected[j%3];
-    q36_gpu_tensor *ids=q36_gpu_tensor_alloc(sizeof(repeated));
+    q36_gpu_tensor *ids=q36_gpu_tensor_alloc(4097*sizeof(uint32_t));
     for (unsigned split=0;ok && split<2;split++) {
         if (split) ok=ids && q36_gpu_tensor_write(ids,0,repeated,sizeof(repeated)) &&
             q36_q4_gpu_op(NULL,32,256,6,g->scores,buf[1],g->k[3],g->value[3],NULL,ids,129,1+k+3*v,g->cap,1|layout) &&
@@ -267,9 +267,17 @@ static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool alig
     ok=ok && q36_gpu_tensor_write(ids,0,repeated,sizeof(repeated)) &&
        q36_q4_gpu_op(NULL,32,256,48,spans,queries,g->k[3],g->value[3],NULL,ids,129,1+k+3*v,g->cap,8|layout) &&
        q36_q4_gpu_op(NULL,32,256,48,g->scores,queries,g->k[3],g->value[3],NULL,ids,129,1+k+3*v,g->cap,520|layout);
+    /* Reuse the same query and sparse list in two rows to check the
+     * paired prefill columns against the single-query kernel. */
+    uint32_t length=129, batch[8]={32,256,length,1+k+3*v,1,g->cap,0,520|layout};
+    q36_gpu_tensor *pair[6]={dense,queries,g->k[3],g->value[3],NULL,ids};
+    ok=ok && q36_gpu_tensor_write(ids,4096*4,&length,4) &&
+       q36_gpu_qwen4_op_rows(pair,batch,48,2,true);
     for (unsigned j=0;ok && j<48;j++)
         ok=q36_gpu_tensor_read(spans,j*sizeof(ref),ref,sizeof(ref)) &&
            q36_gpu_tensor_read(g->scores,j*sizeof(parts),parts,sizeof(parts)) &&
+           !memcmp(ref,parts,sizeof(ref)) &&
+           q36_gpu_tensor_read(dense,65536+j*sizeof(parts),parts,sizeof(parts)) &&
            !memcmp(ref,parts,sizeof(ref));
     q36_gpu_tensor_free(queries);
     q36_gpu_tensor_free(spans);
@@ -395,7 +403,7 @@ static bool compact_index_chunks(const q36_model *m) {
 }
 
 static bool sparse_selection(void) {
-    const uint32_t sizes[] = {512,513,1024,2048,4096,16385,65536};
+    const uint32_t sizes[] = {512,513,1024,2048,2049,4095,4096,16385,24577,65535,65536};
     q36_gpu_tensor *input=q36_gpu_tensor_alloc(65536*4), *output=q36_gpu_tensor_alloc(65536);
     if (!input || !output) return false;
     uint32_t seed = 1;
@@ -443,6 +451,28 @@ static bool sparse_selection(void) {
     return true;
 }
 
+static bool sparse_mask(q36_q4_gpu *g, q36_gpu_tensor *keys) {
+    /* Exercise both ends of a mask, empty and full masks, and the first
+     * block in the next workgroup. Skipped scores must remain untouched. */
+    enum { n=1025 };
+    float scores[n], want[n], cutoff[2]={-1,0};
+    q36_gpu_tensor *q=g->v[Q4_Q], *sel=g->v[Q4_SEL];
+    if (!q36_q4_gpu_op(NULL,16,128,n,g->scores,keys,q,NULL,NULL,NULL,n,0,0,2) ||
+        !q36_gpu_tensor_read(g->scores,0,want,sizeof(want))) return false;
+    for (unsigned i=0;i<n;i++) {
+        bool hit=i<32 || (i>=64 && (i%32==0 || i%32==31));
+        scores[i]=hit ? -1 : -2;
+        if (!hit) want[i]=scores[i];
+    }
+    q36_gpu_tensor *t[6]={g->scores,keys,q,NULL,sel,NULL};
+    uint32_t p[8]={16,128,n,0,0,0,0,4};
+    return q36_gpu_tensor_write(g->scores,0,scores,sizeof(scores)) &&
+           q36_gpu_tensor_write(sel,4097*4,cutoff,sizeof(cutoff)) &&
+           q36_gpu_qwen4_op_rows(t,p,n,1,true) &&
+           q36_gpu_tensor_read(g->scores,0,scores,sizeof(scores)) &&
+           !memcmp(scores,want,sizeof(scores));
+}
+
 static bool sparse_refinement(void) {
     if (!q36_gpu_inkling_tiled(0)) return true;
     enum { rows=17, max_blocks=16384 };
@@ -462,12 +492,15 @@ static bool sparse_refinement(void) {
         }
         ok=q36_gpu_tensor_write(g.v[Q4_Q],t*65536u,data,512*4);
     }
-    for (uint32_t n=2048;ok && n<=max_blocks;n*=8) for (uint32_t ties=0;ok && ties<2;ties++) {
+    const uint32_t sizes[]={2048,3073,4097,max_blocks};
+    for (uint32_t s=0;ok && s<sizeof(sizes)/sizeof(*sizes);s++) for (uint32_t ties=0;ok && ties<2;ties++) {
+        uint32_t n=sizes[s];
         for (uint32_t i=0;i<(n+3)*128;i++) {
             seed=seed*1664525u+1013904223u;
             data[i]=ties ? 0 : (float)(int32_t)seed*0x1p-30f;
         }
         ok=q36_gpu_tensor_write(keys,0,data,(n+3)*128u*4u);
+        if (ok && !s && !ties) ok=sparse_mask(&g,keys);
         uint32_t expected[rows][2052], got[2052], pos=4*n-rows;
         for (uint32_t mode=0;ok && mode<2;mode++) {
             ok=q36_q4_gpu_op(&g,16,128,n,g.scores,keys,g.v[Q4_Q],NULL,NULL,NULL,n,pos,0,mode ? 3 : 2);
@@ -597,6 +630,54 @@ static bool qwen4_shared(const q36_model *m) {
     }
     q36_gpu_tensor_free(x); q36_gpu_tensor_free(y); q36_gpu_tensor_free(packed);
     fprintf(stderr,"35B shared gate and up projections with SiLU: %s\n",ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool qwen4_hc_verify(const q36_model *m) {
+    const q36_tensor *w=model_find_tensor(m,"blk.0.hc_attn_up.weight");
+    if (!q36_gpu_inkling_tiled(0) || !w) return true;
+    bool q8=w->type==Q36_TENSOR_Q8_0;
+    if (q8 ? !q36_gpu_qwen4_q8_pack_supported(256) : w->type!=Q36_TENSOR_Q4_K) return true;
+    enum { tokens=8 };
+    q36_q4_gpu *g=xcalloc(1,sizeof(*g));
+    g->qwen4=true;
+    float x[8192], low[260], ref[tokens][2052], got[2052], zero[2048]={0};
+    bool ok=q36_q4_gpu_rows(g,tokens) &&
+        q36_gpu_inkling_cache(m->map,m->size,w->abs_offset,w->bytes,w->type,256);
+    for (unsigned t=0;ok && t<tokens;t++) {
+        q36_gpu_tensor **r=g->row[t];
+        for (unsigned i=0;i<8192;i++) x[i]=sinf(i*.027f+t*.3f);
+        for (unsigned i=0;i<260;i++) low[i]=i<32 ? 0 : cosf(i*.13f+t)*4;
+        ok=q36_gpu_tensor_write(r[Q4_XN],0,x,sizeof(x)) && q36_gpu_tensor_write(r[Q4_LO],0,low,sizeof(low));
+        if (q8) {
+            /* The unfused path overwrites the low projection with its activation. */
+            ok=ok && q36_q4_gpu_op(g,1,256,1,r[Q4_LO],r[Q4_INJ],NULL,NULL,NULL,NULL,4,0,0,0) &&
+                q36_gpu_cached_matmul(r[Q4_GATE],r[Q4_LO],m->map,m->size,w->abs_offset,w->bytes,0,
+                    w->type,256,8192,272,1,8192*4,NULL,Q36_GPU_MATMUL_QWEN4) &&
+                q36_q4_gpu_op(g,2,2048,8,r[Q4_X],r[Q4_XN],r[Q4_GATE],NULL,NULL,NULL,0,0,0,1) &&
+                q36_gpu_tensor_write(r[Q4_LO],0,low,sizeof(low));
+        } else {
+            ok=ok && q36_gpu_qwen4_hc_up(r[Q4_X],r[Q4_INJ],r[Q4_XN],r[Q4_LO],r[Q4_Q],
+                m->map,m->size,w->abs_offset,w->type,true,1);
+        }
+        ok=ok && q36_gpu_tensor_read(r[Q4_X],0,ref[t],2048*4) && q36_gpu_tensor_read(r[Q4_INJ],0,ref[t]+2048,16);
+    }
+    for (unsigned n=q8 ? 1 : 2;ok && n<=tokens;n++) {
+        /* Clear the single-token results so a missing row cannot pass. */
+        for (unsigned t=0;ok && t<n;t++) {
+            q36_gpu_tensor **r=g->row[t];
+            ok=q36_gpu_tensor_write(r[Q4_X],0,zero,sizeof(zero)) &&
+               q36_gpu_tensor_write(r[Q4_INJ],0,zero,16) && q36_gpu_tensor_write(r[Q4_Q],0,zero,576);
+        }
+        q36_gpu_tensor **b=g->base;
+        ok=ok && q36_gpu_qwen4_hc_up(b[Q4_X],b[Q4_INJ],b[Q4_XN],b[Q4_LO],b[Q4_Q],
+            m->map,m->size,w->abs_offset,w->type,!q8,n);
+        for (unsigned t=0;ok && t<n;t++)
+            ok=q36_gpu_tensor_read(g->row[t][Q4_X],0,got,2048*4) &&
+               q36_gpu_tensor_read(g->row[t][Q4_INJ],0,got+2048,16) && !memcmp(ref[t],got,sizeof(got));
+    }
+    q36_q4_gpu_free(g);
+    fprintf(stderr,"HC verification, %u-8 tokens: %s\n",q8 ? 1 : 2,ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -828,12 +909,15 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     q36_q4_bind(&engine.weights,m,NULL);
     q36_q4_state state={0}; unsigned nt=qwen4 ? Q36_GPU_QWEN4_BATCH_MAX+1 : 33; state.cap=nt;
     q36_session session={0}; session.engine=&engine; session.runtime=&state;
-    const uint32_t layers[]={0,3,11};
+    /* Qwen4 Q2 switches expert formats at layers 24 and 32. Compare each
+     * combination across single-token, verifier and tiled prefill paths. */
+    const uint32_t layers[]={0,3,11,24,33};
+    uint32_t nlayer=qwen4 ? sizeof(layers)/sizeof(*layers) : 3;
     int tokens[Q36_GPU_QWEN4_BATCH_MAX+1]; for (uint32_t i=0; i<nt; i++) tokens[i]=11+i;
     float *input=xmalloc(nt*width*4), *before=xmalloc(nt*width*4), *after=xcalloc(nt*width,4);
     for (uint32_t i=0; i<nt*width; i++) input[i]=sinf(i*.019f)+(i%11)*.03f;
     bool ok=true;
-    for (uint32_t k=0; ok && k<3; k++) {
+    for (uint32_t k=0; ok && k<nlayer; k++) {
         uint32_t il=layers[k]; engine.layer_start=engine.layer_end=il;
         char prefix[64]; size_t len=snprintf(prefix,sizeof(prefix),"blk.%u.",il);
         for (uint64_t i=0; ok && i<m->n_tensors; i++) {
@@ -843,11 +927,12 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
                 ok=q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,t->bytes,t->type,t->dim[0]);
             else ok=q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,t->bytes,NULL);
         }
-        for (uint32_t mode=0; ok && mode<(qwen4 ? 6u : 4u); mode++) {
+        const uint32_t counts[]={1,8,24,32,128,Q36_GPU_QWEN4_BATCH_MAX,2};
+        uint32_t modes=qwen4 ? sizeof(counts)/sizeof(*counts) : 4;
+        for (uint32_t mode=0; ok && mode<modes; mode++) {
             setenv("Q36_VK_FLASH_OPS",qwen4 || mode ? "1" : "0",1);
             ok=q36_q4_gpu_init(&state,&engine);
             if (!ok) break;
-            const uint32_t counts[]={1,8,24,32,128,Q36_GPU_QWEN4_BATCH_MAX};
             uint32_t count=counts[mode];
             for (uint32_t t=0; ok && t<nt; ) {
                 uint32_t n=nt-t<count ? nt-t : count;
@@ -872,6 +957,8 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
 }
 
 static bool batched_matrices(q36_model *m) {
+    bool qwen4=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
+    uint32_t tokens=qwen4 ? 2 : 8, mode=qwen4 ? Q36_GPU_MATMUL_QWEN4 : 0;
     bool seen[43][4] = {{0}};
     q36_gpu_tensor *input = q36_gpu_tensor_alloc(524288), *output = q36_gpu_tensor_alloc(524288);
     q36_gpu_tensor *single = q36_gpu_tensor_alloc(128);
@@ -880,24 +967,27 @@ static bool batched_matrices(q36_model *m) {
         const q36_tensor *t = m->tensors+j;
         if (t->ndim < 2 || t->type > 42 || t->dim[0] > 10240) continue;
         uint32_t group = t->dim[0] < 1024 ? 0 : t->dim[0] < 4096 ? 1 : t->dim[0] < 8192 ? 2 : 3;
+        uint32_t width=t->dim[0], rows=t->dim[1]<32 ? t->dim[1] : 32;
+        if (qwen4 && (t->ndim!=2 || rows<32 || q36_gpu_qwen4_k_shape(t->type,width)<0)) continue;
         if (seen[t->type][group]) continue;
         seen[t->type][group] = true;
-        uint32_t width = t->dim[0], rows = t->dim[1] < 32 ? t->dim[1] : 32;
         uint64_t stride=0; float reference[8][32], got[32];
         float *x = xmalloc((uint64_t)width*4);
-        ok = tensor_nbytes(t->type,width,&stride) && q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,rows*stride,NULL);
-        for (uint32_t k = 0; ok && k < 8; k++) {
+        ok = tensor_nbytes(t->type,width,&stride) && (qwen4 ?
+            q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,rows*stride,t->type,width) :
+            q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,rows*stride,NULL));
+        for (uint32_t k = 0; ok && k < tokens; k++) {
             for (uint32_t i = 0; i < width; i++) x[i] = sinf(i*.13f+k*.21f)+(i%7)*.1f;
             q36_gpu_tensor *view = q36_gpu_tensor_view(input,(uint64_t)k*65536,(uint64_t)width*4);
             ok = view && q36_gpu_tensor_write(view,0,x,width*4) &&
-                q36_gpu_cached_matvec(single,view,m->map,m->size,t->abs_offset,rows*stride,
-                    0,t->type,width,rows,stride,NULL) && q36_gpu_tensor_read(single,0,reference[k],rows*4);
+                q36_gpu_cached_matmul(single,view,m->map,m->size,t->abs_offset,rows*stride,
+                    0,t->type,width,rows,stride,1,rows*4,NULL,mode) && q36_gpu_tensor_read(single,0,reference[k],rows*4);
             q36_gpu_tensor_free(view);
         }
         ok = ok && q36_gpu_cached_matmul(output,input,m->map,m->size,t->abs_offset,rows*stride,
-                0,t->type,width,rows,stride,8,65536,NULL,false);
+                0,t->type,width,rows,stride,tokens,65536,NULL,mode);
         float max = 0;
-        for (uint32_t k = 0; ok && k < 8; k++) {
+        for (uint32_t k = 0; ok && k < tokens; k++) {
             ok = q36_gpu_tensor_read(output,(uint64_t)k*65536,got,rows*4);
             for (uint32_t i = 0; i < rows; i++) if (fabsf(got[i]-reference[k][i]) > max) max=fabsf(got[i]-reference[k][i]);
             ok = ok && !memcmp(got,reference[k],rows*4);
@@ -939,6 +1029,26 @@ static bool gpu_router(void) {
     return ok;
 }
 
+/* Tiled prefill and decode share the sign masks. Check the packed rows
+ * independently against the CPU reading the original GGUF blocks. */
+static bool packed_expert_rows(q36_model *m, q36_q4_gpu *g, const q36_tensor *t) {
+    enum { rows=128 };
+    uint32_t width=t->dim[0];
+    uint64_t stride;
+    float x[2048], ref[rows], got[rows];
+    if (width>2048 || t->dim[1]<rows || !tensor_nbytes(t->type,width,&stride)) return false;
+    for (uint32_t i=0;i<width;i++) x[i]=sinf(i*.13f)+(i%7)*.1f;
+    q36_q4_matvec_rows(m,t,0,rows,x,ref);
+    bool ok=q36_gpu_tensor_write(g->v[Q4_X],0,x,width*4) &&
+        q36_gpu_cached_matmul(g->v[Q4_BLOCK],g->v[Q4_X],m->map,m->size,t->abs_offset,t->bytes,
+            0,t->type,width,rows,stride,1,rows*4,NULL,Q36_GPU_MATMUL_QWEN4) &&
+        q36_gpu_tensor_read(g->v[Q4_BLOCK],0,got,sizeof(got));
+    for (uint32_t i=0;ok && i<rows;i++)
+        ok=isfinite(got[i]) && fabsf(got[i]-ref[i])<=0.0003f+fabsf(ref[i])*0.00001f;
+    fprintf(stderr,"Packed %s %ux%u vs CPU: %s\n",tensor_type_name(t->type),width,rows,ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool routed_experts(q36_model *m) {
     q36_engine engine = {.variant=g_q36_shape.variant};
     q36_session session = {0};
@@ -964,9 +1074,12 @@ static bool routed_experts(q36_model *m) {
             char name[128]; snprintf(name,sizeof(name),"blk.%u.%s.weight",layers[j],names[i]);
             *fields[i] = model_find_tensor(m,name);
             const q36_tensor *t = *fields[i];
-            if (t && i<3 && q36_vulkan_pack_weight(&engine,t))
+            if (t && i<3 && q36_vulkan_pack_weight(&engine,t)) {
                 ok=q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,t->bytes,t->type,t->dim[0]);
-            else ok=t && q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,t->bytes,NULL);
+                if (ok && qwen4 && (t->type==Q36_TENSOR_IQ2_XXS || t->type==Q36_TENSOR_IQ2_XS ||
+                                    t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ2_S))
+                    ok=packed_expert_rows(m,g,t);
+            } else ok=t && q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,t->bytes,NULL);
         }
         for (uint32_t pass = 0; ok && pass < 3; pass++) {
             for (uint32_t i = 0; i < width; i++) x[i] = sinf(i*.13f+pass) + (i%7)*.1f;
@@ -1078,7 +1191,9 @@ int main(int argc, char **argv) {
     if (g_q36_shape.variant == Q36_VARIANT_FLASH_NEXT &&
         (!gpu_router() || !batched_matrices(&m))) return 1;
     if (g_q36_shape.variant == Q36_VARIANT_QWEN4_35B &&
-        (!qwen4_router(&m) || !qwen4_shared(&m) || !qwen4_rope() || !qwen4_controls(&m) || !qwen4_residual() || !qwen4_norm(&m) || !qwen4_delta() || !packed_attention(Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,false) ||
+        (!batched_matrices(&m) || !qwen4_hc_verify(&m) || !qwen4_router(&m) || !qwen4_shared(&m) ||
+         !qwen4_rope() || !qwen4_controls(&m) || !qwen4_residual() || !qwen4_norm(&m) || !qwen4_delta() ||
+         !packed_attention(Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,false) ||
          !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0,false) ||
          !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false) ||
          !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,true) ||

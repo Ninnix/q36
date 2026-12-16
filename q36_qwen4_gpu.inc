@@ -228,19 +228,16 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
         up->type==Q36_TENSOR_Q4_K && rank==256 && up->dim[1]==8192 &&
         (refine_attention || (q36_str_contains(up->name,"blk.") &&
                              q36_str_contains(up->name,".hc_ffn_up.weight")));
-    /* Keep the batched down projection, but mix each verified row with
-     * the same rounding and reduction order as single-token decode. */
-    if (g->verify.mode && g->batch && packed && refine) {
-        for (uint32_t t=0;t<g->tokens;t++) {
-            q36_gpu_tensor **row=g->row[t];
-            if (!q36_gpu_qwen4_hc_up(row[Q4_X],row[Q4_INJ],row[Q4_XN],row[Q4_LO],
-                    row[Q4_Q],m->map,m->size,up->abs_offset,true)) return false;
-        }
-        return true;
+    /* Packed Q8 verifier rows share weight reads and keep independent decode sums. */
+    bool q8=up->type==Q36_TENSOR_Q8_0 && packed &&
+        (g->matmul_mode & Q36_GPU_MATMUL_WIDE_Q8) && !(g->matmul_mode & Q36_GPU_MATMUL_HC_RESIDUAL);
+    bool q4=up->type==Q36_TENSOR_Q4_K && (g->batch ? packed && refine : packed || !inject);
+    if (g->qwen4 && (!g->batch || g->verify.mode) && (q4 || q8) && rank==256 && up->dim[1]==8192) {
+        q36_gpu_tensor **r=g->batch ? g->base : g->v;
+        if (q36_gpu_qwen4_hc_up(r[Q4_X],inject ? r[Q4_INJ] : NULL,r[Q4_XN],r[Q4_LO],r[Q4_Q],
+                m->map,m->size,up->abs_offset,up->type,refine,g->batch ? g->tokens : 1)) return true;
+        if (g->batch && refine) return false;
     }
-    if (g->qwen4 && !g->batch && (packed || !inject) && up->type==Q36_TENSOR_Q4_K &&
-        rank==256 && up->dim[1]==8192 && q36_gpu_qwen4_hc_up(g->v[Q4_X],inject ? g->v[Q4_INJ] : NULL,
-            g->v[Q4_XN],g->v[Q4_LO],g->v[Q4_Q],m->map,m->size,up->abs_offset,refine)) return true;
     if (!q36_q4_gpu_op(g,1,rank,(rank+255)/256,g->v[Q4_LO],g->v[Q4_INJ],NULL,NULL,NULL,NULL,packed ? 4 : 0,0,0,0)) return false;
     bool precise=refine && g->batch && q36_gpu_qwen4_hc_batch_up(g->base[Q4_GATE],g->base[Q4_LO],
                                                                   m->map,m->size,up->abs_offset,g->tokens);

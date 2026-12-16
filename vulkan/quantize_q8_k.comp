@@ -10,12 +10,19 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef Q36_QWEN4_HC_Q8
+#include "reference_math.glsl"
+#endif
 #include "expf.glsl"
 layout(constant_id=0) const uint ROUTED=0;
 layout(binding=2) buffer Auxiliary { float aux[]; };
 #endif
 
+#ifdef Q36_QWEN4_HC_Q8
+layout(local_size_x=256) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(set = 0, binding = 0) readonly buffer Input {
     float x[];
@@ -55,6 +62,27 @@ uint pack_i8x4(int a0, int a1, int a2, int a3) {
          | ((uint(a3) & 255u) << 24u);
 }
 
+#ifdef Q36_QWEN4_HC_Q8
+void main() {
+    uint lid=gl_LocalInvocationID.x, xb=gl_WorkGroupID.y*16384u;
+    if (lid<4 && pc.n_tok!=0) {
+        precise float den=1.0+q36_router_exp(-x[xb+256+lid]*0.25);
+        aux[xb+lid]=2.0*q36_router_div(1.0,den);
+    }
+    float xv=x[xb+lid]*0.25;
+    precise float den=1.0+q36_router_vector_exp(-xv);
+    float a=q36_router_div(xv,den), m=abs(a);
+    for (uint i=1;i<=16;i*=2) m=max(m,subgroupShuffleXor(m,i));
+    // Store a half scale, but quantize with the full maximum.
+    uint at=xb+(lid/32)*9;
+    if (lid%32==0) q8[at]=q36_half(q36_router_div(m,127.0));
+    float inv=m==0 ? 0 : q36_router_div(127.0,m);
+    uint q=(uint(int(roundEven(a*inv)))&255u)<<((lid%4)*8);
+    q|=subgroupShuffleXor(q,1);
+    q|=subgroupShuffleXor(q,2);
+    if (lid%4==0) q8[at+1+lid%32/4]=q;
+}
+#else
 void main(void) {
     uint lid = gl_LocalInvocationID.x;
     uint block = gl_WorkGroupID.x;
@@ -62,23 +90,17 @@ void main(void) {
     uint elem0 = lid * 4u;
     uint xbase = (tok * pc.in_dim) + block * QK_K;
     uint out_base = (tok * pc.blocks + block) * Q8K_WORDS;
-#ifdef Q36_STRIDED
+#if defined(Q36_STRIDED) || defined(Q36_QWEN4_HC)
     xbase = tok * 16384u + block * QK_K;
     out_base = tok * 16384u + block * Q8K_WORDS;
 #elif defined(Q36_INPUT_STRIDED)
     xbase = tok * 16384u + block * QK_K;
 #endif
-#ifdef Q36_QWEN4_HC
-    if (ROUTED!=0) {
-        xbase=tok*16384u+block*QK_K;
-        out_base=tok*16384u+block*Q8K_WORDS;
-    }
-#endif
 #ifdef Q36_QWEN4_HC_PRECISE
     if (ROUTED==0) {
         if (lid<4 && pc.n_tok!=0) {
-            precise float den=1.0+q36_router_exp(-x[256+lid]*0.25);
-            aux[lid]=2.0*q36_router_div(1.0,den);
+            precise float den=1.0+q36_router_exp(-x[xbase+256+lid]*0.25);
+            aux[xbase+lid]=2.0*q36_router_div(1.0,den);
         }
 
         vec4 a;
@@ -121,8 +143,8 @@ void main(void) {
 #ifdef Q36_QWEN4_HC
     float activated[4];
     if (ROUTED==0 && lid<4 && pc.n_tok!=0) {
-        precise float den=1.0+q36_router_exp(-x[256+lid]*0.25);
-        aux[lid]=2.0*q36_router_div(1.0,den);
+        precise float den=1.0+q36_router_exp(-x[xbase+256+lid]*0.25);
+        aux[xbase+lid]=2.0*q36_router_div(1.0,den);
     }
 #endif
     for (uint j = 0u; j < 4u; j++) {
@@ -235,3 +257,4 @@ void main(void) {
         q8[out_base + 66u + lid] = (uint(s0) & 0xffffu) | ((uint(s1) & 0xffffu) << 16u);
     }
 }
+#endif
