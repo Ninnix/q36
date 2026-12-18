@@ -12,7 +12,7 @@ layout(set = 0, binding = 1) readonly buffer Directions {
 layout(push_constant) uniform Push {
     uint layer;
     uint width;
-    uint rows;
+    uint stride;
     float scale;
 } pc;
 
@@ -21,9 +21,8 @@ shared float partial[256];
 void main(void) {
     uint row = gl_WorkGroupID.x;
     uint lane = gl_LocalInvocationID.x;
-    if (row >= pc.rows) return;
 
-    uint xbase = row * pc.width;
+    uint xbase = gl_WorkGroupID.y * pc.stride + row * pc.width;
     uint dbase = pc.layer * pc.width;
     float sum = 0.0;
     for (uint i = lane; i < pc.width; i += 256u) {

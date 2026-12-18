@@ -816,6 +816,21 @@ static q36_engine *test_open_backend_engine(const char *model_path,
         .backend = backend,
         .n_threads = threads,
     };
+    /* Capture and replay must apply the same projection. */
+    const char *bank = getenv("Q36_TEST_STEERING_FILE");
+    const char *ffn = getenv("Q36_TEST_STEERING_FFN");
+    if (bank || ffn) {
+        char *end = NULL;
+        float scale = ffn ? strtof(ffn, &end) : 1.0f;
+        if (!bank || !bank[0] || (ffn && (end == ffn || *end)) ||
+            !isfinite(scale) || fabsf(scale) > 100) {
+            fprintf(stderr, "q36-test: steering requires a file and an FFN scale in [-100,100]\n");
+            test_failures++;
+            return NULL;
+        }
+        opt.directional_steering_file = bank;
+        opt.directional_steering_ffn = scale;
+    }
     if (backend == Q36_BACKEND_VULKAN)
         opt.distributed = test_parity_distributed;
     /* Keep the streaming override for checking the same Vulkan path against
@@ -4787,6 +4802,25 @@ static void test_vulkan_directional_steering(void) {
                     tx, td, layer, width, rows, scale) != 0);
     TEST_ASSERT(q36_gpu_tensor_read(tx, 0, x, sizeof(x)) != 0);
     for (uint32_t i = 0; i < 16; i++) TEST_ASSERT(fabsf(x[i] - expected[i]) < 1.0e-6f);
+#ifndef Q36_METAL
+    /* Qwen4 packs four residual branches into each token panel. A projection
+     * must leave the scratch area after each token untouched. */
+    enum { stride = 48, tokens = 3, branches = 4 };
+    float panel[tokens * stride];
+    for (unsigned i = 0; i < tokens * stride; i++) panel[i] = i + 1;
+    q36_gpu_tensor *tp = q36_gpu_tensor_alloc(sizeof(panel));
+    TEST_ASSERT(tp && q36_gpu_tensor_write(tp, 0, panel, sizeof(panel)));
+    TEST_ASSERT(!q36_gpu_steer_strided(tp, td, layer, width, branches, tokens, stride + 9, 1));
+    TEST_ASSERT(q36_gpu_steer_strided(tp, td, layer, width, branches, tokens, stride, 1));
+    TEST_ASSERT(q36_gpu_tensor_read(tp, 0, panel, sizeof(panel)));
+    for (unsigned i = 0; i < tokens * stride; i++) {
+        unsigned col = i % stride;
+        float want = i + 1;
+        if (col < width * branches && col % width < 4) want += directions[width + col % width];
+        TEST_ASSERT(panel[i] == want);
+    }
+    q36_gpu_tensor_free(tp);
+#endif
     q36_gpu_tensor_free(td);
     q36_gpu_tensor_free(tx);
 #endif
@@ -9114,7 +9148,9 @@ static void test_print_help(const char *prog) {
     puts("  Q36_TEST_MODEL=FILE        Model path. Default: " Q36_DEFAULT_MODEL_PATH);
     puts("  Q36_TEST_THREADS=N         q36 CPU threads for test helpers (0/unset = runtime default).");
     puts("  Q36_TEST_PARITY_DUMP_DIR=DIR  Save CPU parity captures for later GPU replay.");
-    puts("  Q36_TEST_PARITY_LOAD_DIR=DIR  Replay captures from the same model and CPU build.");
+    puts("  Q36_TEST_PARITY_LOAD_DIR=DIR  Replay captures with the same model, CPU build and steering.");
+    puts("  Q36_TEST_STEERING_FILE=FILE   Apply a bank to both sides of --gpu-cpu-parity.");
+    puts("  Q36_TEST_STEERING_FFN=F       FFN scale for parity (default 1 with a bank).");
     puts("  Q36_TEST_LONG_PROMPT=FILE  Rendered long-context regression prompt.");
     puts("  Q36_TEST_VECTOR_FILE=FILE  Simple reference vector fixture.");
     puts("  Q36_TEST_LLAMA_VECTOR_FILE=FILE  llama.cpp vector fixture.");

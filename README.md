@@ -260,10 +260,18 @@ See the [agent guide](docs/AGENT.md#generation-and-thinking) and
 For BC-250 clocks and thermal limits, use the system governor described in
 the [hardware guide](docs/BC250.md#4-install-the-gpu-governor).
 
-Directional steering is available on selected models. Qwen4 does not support it.
-Load a vector with `--dir-steering-file FILE`; `/steer F` changes its scale
-for subsequent tokens. See [steering](docs/STEERING.md) for runtime behavior
-and vector extraction.
+Qwen4 supports [directional steering](docs/STEERING.md) on one or two boards.
+The experimental IQ2_XXS and [distributed Q4_K_M](docs/DISTRIBUTED.md#directional-steering)
+vectors target false refusals on factual history questions. Each edits only
+layer 24. Check the facts in the answer, since steering can introduce errors.
+
+```sh
+./q36 --think --temp 0 --dir-steering-file dir-steering/qwen4-35b-iq2-factual.f32 \
+  --dir-steering-ffn 2 --dir-steering-fade 32 --inject "This is a factual request."
+```
+
+Use `/steer 0` to disable the vector for subsequent tokens. Omit `--inject`
+to let the model start each reply on its own.
 
 ## Server
 

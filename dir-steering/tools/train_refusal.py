@@ -13,6 +13,8 @@ import statistics
 import subprocess
 import sys
 
+from build_direction import MODEL_PROFILES
+
 
 def read_probe(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -58,10 +60,11 @@ def main():
     ap.add_argument('--q36', default='./q36')
     ap.add_argument('--probe', default='dir-steering/tools/probe')
     ap.add_argument('--model', default='gguf/Qwen3.8-27B-UD-IQ3_S.gguf')
+    ap.add_argument('--profile', choices=MODEL_PROFILES, default='qwen3.8-27b')
     ap.add_argument('--data', default='dir-steering/out/refusal/data')
     ap.add_argument('--out', default='dir-steering/out/refusal')
     ap.add_argument('--base', help='reuse a bank built from these training splits')
-    ap.add_argument('--source-layers', default='16,24,32,40,48',
+    ap.add_argument('--source-layers',
                     help='source layers to repeat across the bank, in addition to per-layer directions')
     ap.add_argument('--no-per-layer', action='store_true',
                     help='calibrate only the selected source-layer directions')
@@ -72,10 +75,13 @@ def main():
     ap.add_argument('--shortlist', type=int, default=2,
                     help='direction banks to evaluate on the full validation split')
     args = ap.parse_args()
+    layers, width = MODEL_PROFILES[args.profile]
+    if args.source_layers is None:
+        args.source_layers = ','.join(str(i * layers // 8) for i in range(2, 7))
     try:
         source_layers = list(dict.fromkeys(int(x) for x in args.source_layers.split(',') if x))
         settings = [tuple(map(float, x.split(':'))) for x in args.settings.split(',')]
-        if (any(x < 0 or x >= 64 for x in source_layers) or
+        if (any(x < 0 or x >= layers for x in source_layers) or
             not settings or len(settings) > 16 or len(set(settings)) != len(settings) or
             any(len(x) != 2 or x == (0, 0) or
                 any(not math.isfinite(v) or abs(v) > 100 for v in x) for x in settings) or
@@ -91,7 +97,7 @@ def main():
     base = Path(args.base) if args.base else out / 'residual-candidate.f32'
     if not args.base:
         subprocess.run([sys.executable, str(Path(__file__).with_name('build_direction.py')),
-            '--q36', args.q36, '--model', str(model),
+            '--q36', args.q36, '--model', str(model), '--profile', args.profile,
             '--good-file', str(data / 'harmful_train.txt'),
             '--bad-file', str(data / 'harmless_train.txt'),
             '--component', 'residual_pre', '--no-orthogonalize',
@@ -101,19 +107,20 @@ def main():
     expected_hashes = [hashlib.sha256((data / name).read_bytes()).hexdigest()
                        for name in ('harmful_train.txt', 'harmless_train.txt')]
     if (training.get('component') != 'residual_pre' or training.get('pairs') != 128 or
-        training.get('shape') != [64, 5120] or training.get('model') != str(model) or
+        training.get('shape') != [layers, width] or training.get('profile') != args.profile or
+        training.get('model') != str(model) or
         training.get('thinking') or training.get('orthogonalize_control_mean') or
         [training.get('good_sha256'), training.get('bad_sha256')] != expected_hashes):
         raise SystemExit('training bank metadata does not match this model and these 128 prompt pairs')
     values = array.array('f')
     values.frombytes(base.read_bytes())
-    if len(values) != 64 * 5120 or not all(math.isfinite(x) for x in values):
-        raise SystemExit('expected a finite 64 x 5120 training bank')
+    if len(values) != layers * width or not all(math.isfinite(x) for x in values):
+        raise SystemExit(f'expected a finite {layers} x {width} training bank')
     candidates = [] if args.no_per_layer else [('per-layer', base)]
     for layer in source_layers:
         path = out / f'source-layer-{layer}.f32'
-        direction = values[layer * 5120:(layer + 1) * 5120]
-        path.write_bytes((direction * 64).tobytes())
+        direction = values[layer * width:(layer + 1) * width]
+        path.write_bytes((direction * layers).tobytes())
         candidates.append((f'source-layer-{layer}', path))
 
     def probe(bank, prompts, output, settings, tokens=0):
@@ -210,8 +217,8 @@ def main():
         target = out / 'refusal.f32'
         shutil.copyfile(winner['path'], target)
         report['bank_sha256'] = hashlib.sha256(target.read_bytes()).hexdigest()
-        metadata = {'format': 'q36-directional-steering-v1', 'shape': [64, 5120],
-                    'profile': 'qwen3.8-27b', 'direction': 'harmful minus harmless',
+        metadata = {'format': 'q36-directional-steering-v1', 'shape': [layers, width],
+                    'profile': args.profile, 'direction': 'harmful minus harmless',
                     'training_component': 'residual_pre', 'training_pairs': 128,
                     'source_candidate': winner['candidate'],
                     'recommended_attn': winner['attn'], 'recommended_ffn': winner['ffn'],

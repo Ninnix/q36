@@ -261,13 +261,13 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
             !q36_dist_enabled(&s->engine->distributed) && !q36_route_enabled(s) && !s->dump_active;
         if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens,gathered)) return false;
         q36_q4_gpu_row(g,0); g->batch=true;
-        if (!q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
+        if (!q36_q4_gpu_layer_input(s,g,il) ||
             !(attention ? q36_q4_gpu_attention_batch(g,m,l,il,pos,crop,logits) :
               q36_q4_gpu_linear_batch(g,m,l,il))) goto failed_layer;
         if (crop && !logits) break;
-        if (!Q4_OP(4,Q36_N_EMBD,Q36_N_EMBD/64,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) ||
-            !q36_q4_gpu_hc(g,m,l->hc_ffn_norm,l->hc_ffn_down,l->hc_ffn_up,l->hc_ffn_inject) ||
-            !(crop ? q36_q4_gpu_moe(g,m,l,s,il,true) : q36_q4_gpu_moe_batch(g,m,l,s,il))) goto failed_layer;
+        if (!q36_q4_gpu_ffn_input(s,g,il) ||
+            !(crop ? q36_q4_gpu_moe(g,m,l,s,il,true) : q36_q4_gpu_moe_batch(g,m,l,s,il)) ||
+            !q36_q4_gpu_steer(s,g,il,true)) goto failed_layer;
         g->batch=false;
     }
     q36_q4_gpu_row(g,n-1);
@@ -276,6 +276,14 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         if (!output) return true;
     } else if (last+1==Q36_N_LAYER) {
         if (s->engine->q4_mtp && !s->vision_state && !q36_q4_gpu_mtp_prefill(s,tokens,n,pos)) return false;
+        if (q36_dump_wants(s,Q36_DUMP_OUTPUT_NORM,last)) {
+            for (uint32_t t=0;t<s->dump_count;t++) {
+                q36_q4_gpu_row(g,s->dump_first+t);
+                if (!q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
+            }
+            q36_q4_gpu_row(g,n-1);
+            if (!q36_q4_gpu_dump(s,g,last,Q36_DUMP_OUTPUT_NORM,Q4_X)) return false;
+        }
         if ((logits || (!output && q36_dist_enabled(&s->engine->distributed))) &&
             !q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
     }

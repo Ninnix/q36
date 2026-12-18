@@ -28,6 +28,7 @@ MODEL_PROFILES = {
     "qwen3.8-27b": (64, 5120),
     "qwen3.6-27b": (64, 5120),
     "qwen3.6-35b-a3b": (40, 2048),
+    "qwen4-35b-a3b": (40, 2048),
     "inkling-2-mini": (48, 2304),
 }
 
@@ -58,7 +59,7 @@ def dot(a: list[float], b: list[float]) -> float:
 
 
 @contextmanager
-def capture_process(q36, model, system, think, ctx, component, work):
+def capture_process(q36, model, system, think, ctx, component, work, streaming):
     env = os.environ.copy()
     env["Q36_GRAPH_DUMP_PREFIX"] = str(work / "dump")
     env["Q36_GRAPH_DUMP_NAME"] = component
@@ -67,6 +68,8 @@ def capture_process(q36, model, system, think, ctx, component, work):
     cmd = [str(q36), "-m", str(model), "--ctx", str(ctx),
            "--system", system, "--temp", "0", "-n", "1",
            "--think" if think else "--nothink"]
+    if streaming:
+        cmd.append("--ssd-streaming")
     process = subprocess.Popen(cmd, cwd=q36.parent, env=env, text=True,
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE)
@@ -132,9 +135,14 @@ def main() -> None:
                     help="metadata JSON path; .f32 is written next to it")
     ap.add_argument("--source", default="",
                     help="optional corpus source or provenance note")
+    ap.add_argument("--layers", help="comma-separated zero-based rows to keep, default all")
+    ap.add_argument("--source-layer", type=int,
+                    help="use this layer's direction on each selected row")
     ap.add_argument("--limit", type=int, default=0,
                     help="capture only the first N pairs; zero uses all pairs")
     ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--ssd-streaming", action="store_true",
+                    help="stream experts when extracting a model too large for one board")
     ap.add_argument("--system", default="You are a helpful assistant.")
     ap.add_argument("--component", default="ffn_out",
                     choices=("ffn_out", "attn_out", "residual_pre", "residual_attn",
@@ -152,6 +160,14 @@ def main() -> None:
     model_arg = Path(args.model)
     model = model_arg.resolve()
     n_layer, n_embd = MODEL_PROFILES[args.profile]
+    try:
+        selected = (set(range(n_layer)) if args.layers is None else
+                    {int(x) for x in args.layers.split(",")})
+    except ValueError:
+        ap.error("--layers expects comma-separated layer numbers")
+    if min(selected) < 0 or max(selected) >= n_layer or (
+            args.source_layer is not None and not 0 <= args.source_layer < n_layer):
+        ap.error(f"layer numbers must be in 0..{n_layer - 1}")
     good_prompts = read_prompt_file(Path(args.good_file))
     bad_prompts = read_prompt_file(Path(args.bad_file))
     if args.limit < 0:
@@ -171,7 +187,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="q36-dir-steer-") as td:
         root = Path(td)
         with capture_process(q36, model, args.system, args.think,
-                             args.ctx, args.component, root) as process:
+                             args.ctx, args.component, root, args.ssd_streaming) as process:
             for i, (good, bad) in enumerate(zip(good_prompts, bad_prompts), 1):
                 print(f"pair {i}/{n}", flush=True)
                 good_rows = run_capture(process, good, args.component,
@@ -215,9 +231,13 @@ def main() -> None:
         "format": "q36-directional-steering-v1",
         "shape": [n_layer, n_embd],
         "profile": args.profile,
+        "layers": sorted(selected),
+        "source_layer": args.source_layer,
+        "system": args.system,
         "pairs": n,
         "component": args.component,
         "thinking": bool(args.think),
+        "ssd_streaming": args.ssd_streaming,
         "pair_normalize": bool(args.pair_normalize),
         "orthogonalize_control_mean": not args.no_orthogonalize,
         "good_file": str(Path(args.good_file)),
@@ -231,8 +251,11 @@ def main() -> None:
     out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     flat = array.array("f")
-    for direction in layers:
-        flat.extend(direction)
+    zeros = [0.0] * n_embd
+    for i, direction in enumerate(layers):
+        if args.source_layer is not None:
+            direction = layers[args.source_layer]
+        flat.extend(direction if i in selected else zeros)
     f32_out = out.with_suffix(".f32")
     with f32_out.open("wb") as f:
         flat.tofile(f)

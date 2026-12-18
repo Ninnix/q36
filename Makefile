@@ -761,6 +761,7 @@ help:
 	@echo "  make q36-quality-score  Build the OpenRouter/Q36 local scorer"
 	@echo "  make test         Build and run tests"
 	@echo "  make test-steering  Test per-session steering and activation captures on the 27B model"
+	@echo "  make test-qwen4-steering  Test Qwen4 steering, injection, fade and MTP"
 	@echo "  make test-inkling-steering  Test steering and activation captures on Inkling 2 Mini"
 	@echo "  make test-steering-agent  Test agent tools and cache isolation with the trained 27B direction"
 	@echo "  make test-steering-security  Test a local SQL-injection audit, repair, and regression test"
@@ -1060,6 +1061,11 @@ test-quick: test
 test-steering: all
 	./q36_test --steering-sessions --model $(QWEN27B_MODEL)
 	python3 tests/test_directional_steering.py --model $(QWEN27B_MODEL)
+
+.PHONY: test-qwen4-steering
+test-qwen4-steering: q36 q36_test
+	./q36_test --steering-sessions --model "$(QWEN4_MODEL)"
+	python3 tests/test_qwen4_steering.py "$(QWEN4_MODEL)"
 
 .PHONY: test-inkling-steering
 test-inkling-steering: q36 q36_test

@@ -463,6 +463,14 @@ int q36_gpu_add_tensor(
         const q36_gpu_tensor *b,
         uint32_t                n);
 
+#ifndef Q36_METAL
+/* Vulkan token panels contain contiguous branches followed by scratch space.
+ * Stride is measured in floats. */
+int q36_gpu_steer_strided(q36_gpu_tensor *x, const q36_gpu_tensor *directions,
+                          uint32_t layer, uint32_t width, uint32_t branches,
+                          uint32_t tokens, uint32_t stride, float scale);
+#endif
+
 int q36_gpu_directional_steering_project_tensor(
         q36_gpu_tensor       *x,
         const q36_gpu_tensor *directions,

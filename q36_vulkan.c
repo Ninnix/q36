@@ -6971,40 +6971,32 @@ int q36_gpu_add_tensor(q36_gpu_tensor *out,
     return ok;
 }
 
-int q36_gpu_directional_steering_project_tensor(
-        q36_gpu_tensor       *x,
-        const q36_gpu_tensor *directions,
-        uint32_t                layer,
-        uint32_t                width,
-        uint32_t                rows,
-        float                   scale) {
-    uint64_t x_elems;
-    uint64_t dir_elems;
-    if (!x || !directions || width == 0 || rows == 0 || scale == 0.0f) return 0;
-    if (!q36_u64_mul_ok(width, rows, &x_elems) ||
-        !q36_u64_mul_ok((uint64_t)layer + 1u, width, &dir_elems) ||
-        !q36_gpu_tensor_range_ok(x, 0, x_elems * sizeof(float)) ||
-        !q36_gpu_tensor_range_ok(directions, 0, dir_elems * sizeof(float))) {
-        return 0;
-    }
+int q36_gpu_steer_strided(q36_gpu_tensor *x, const q36_gpu_tensor *directions,
+                          uint32_t layer, uint32_t width, uint32_t branches,
+                          uint32_t tokens, uint32_t stride, float scale) {
+    if (!x || !directions || !width || !branches || !tokens || !scale) return 0;
+    uint64_t row = (uint64_t)branches * width;
+    uint64_t end = (uint64_t)(tokens - 1) * stride + row;
+    uint64_t dirs = ((uint64_t)layer + 1) * width;
+    if ((tokens > 1 && stride < row) || end > UINT32_MAX || dirs > UINT32_MAX ||
+        !q36_gpu_tensor_range_ok(x, 0, end * sizeof(float)) ||
+        !q36_gpu_tensor_range_ok(directions, 0, dirs * sizeof(float))) return 0;
     struct {
-        uint32_t layer;
-        uint32_t width;
-        uint32_t rows;
+        uint32_t layer, width, stride;
         float scale;
-    } push = { layer, width, rows, scale };
+    } push = { layer, width, stride, scale };
     const q36_gpu_tensor *bindings[2] = { x, directions };
     pthread_mutex_lock(&q36_vk_mu);
-    int ok = q36_vk_run_unlocked("directional_steering",
-                                 &q36_vk.directional_steering,
-                                 bindings,
-                                 &push,
-                                 sizeof(push),
-                                 rows,
-                                 1,
-                                 1);
+    int ok = q36_vk_run_unlocked("directional_steering", &q36_vk.directional_steering,
+                                 bindings, &push, sizeof(push), branches, tokens, 1);
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
+}
+
+int q36_gpu_directional_steering_project_tensor(
+        q36_gpu_tensor *x, const q36_gpu_tensor *directions,
+        uint32_t layer, uint32_t width, uint32_t rows, float scale) {
+    return q36_gpu_steer_strided(x, directions, layer, width, rows, 1, 0, scale);
 }
 
 /* Fused residual add + weighted RMS norm: out_sum = a + b (the new residual)

@@ -326,17 +326,38 @@ static void test_sparse_tail(void) {
     free(map);
 }
 
+static void test_steering_bank(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape = Q36_SHAPE_35B_A3B;
+    q36_engine e = {.backend=Q36_BACKEND_CPU,.variant=Q36_VARIANT_QWEN4_35B};
+    q36_session s = {.engine=&e};
+    size_t count = Q36_N_LAYER * Q36_N_EMBD;
+    float *dirs = xcalloc(count,sizeof(float));
+    dirs[count-1] = 1;
+    check(q36_engine_set_steering_bank(&e,dirs),"worker steering bank");
+    check(!q36_session_set_directional_steering(&s,-0.5f,2),"worker steering scales");
+    check(!q36_q4_steering_scale(&s,0,true) && q36_q4_steering_scale(&s,39,true)==2 &&
+          q36_q4_steering_scale(&s,39,false)==-0.5f,"sparse global layer indices");
+    q36_engine_set_steering_bank(&e,NULL);
+    check(!e.directional_steering_hash && !q36_q4_steering_scale(&s,39,true),"disconnected worker");
+    dirs = xcalloc(count,sizeof(float));
+    dirs[count-1] = NAN;
+    check(!q36_engine_set_steering_bank(&e,dirs),"nonfinite steering bank");
+    q36_engine_set_steering_bank(&e,NULL);
+    g_q36_shape = saved;
+}
+
 static void test_layer_slices(const char *path) {
-    q36_model m;
-    q36_weights w;
-    model_open(&m,path,false);
-    config_validate_model(&m);
-    q36_q4_bind(&w,&m,NULL);
-    q36_q4_open_ngrams(&m,path);
+    q36_engine e = {.backend=Q36_BACKEND_CPU};
+    model_open(&e.model,path,false);
+    config_validate_model(&e.model);
+    e.variant=g_q36_shape.variant;
+    q36_q4_bind(&e.weights,&e.model,NULL);
+    q36_q4_open_ngrams(&e.model,path);
     g_q36_q4_threads = 16;
     g_q36_q4_streaming = true;
     q36_q4_state full, prefix, suffix;
-    q36_engine e = {.backend=Q36_BACKEND_CPU,.variant=g_q36_shape.variant};
+    q36_session s = {.engine=&e};
     q36_q4_state_init(&full,2,&e);
     q36_q4_state_init(&prefix,2,&e);
     q36_q4_state_init(&suffix,2,&e);
@@ -345,23 +366,26 @@ static void test_layer_slices(const char *path) {
     float *got = xmalloc(Q36_N_VOCAB*sizeof(float));
     int tokens[] = {9707,11};
     for (uint32_t pos = 0; pos < 2; pos++) {
-        check(q36_q4_forward_token(&m,&w,&full,tokens[pos],pos,want),"CPU reference token");
-        check(q36_q4_forward_slice_token(&m,&w,&prefix,tokens[pos],pos,0,25,NULL,
+        s.runtime=&full;
+        check(q36_q4_forward_slice_token(&s,tokens[pos],pos,0,Q36_N_LAYER-1,NULL,want,NULL,NULL),"CPU reference token");
+        s.runtime=&prefix;
+        check(q36_q4_forward_slice_token(&s,tokens[pos],pos,0,25,NULL,
                                         NULL,residual,NULL),"CPU prefix HC streams");
-        check(q36_q4_forward_slice_token(&m,&w,&suffix,tokens[pos],pos,26,Q36_N_LAYER-1,residual,
+        s.runtime=&suffix;
+        check(q36_q4_forward_slice_token(&s,tokens[pos],pos,26,Q36_N_LAYER-1,residual,
                                         got,NULL,NULL),"CPU suffix and output HC mix");
         check(q36_all_finite(got,Q36_N_VOCAB) &&
               !memcmp(want,got,Q36_N_VOCAB*sizeof(float)),"CPU layer-slice logits are bit identical");
     }
     q36_q4_state_free(&full); q36_q4_state_free(&prefix); q36_q4_state_free(&suffix);
-    free(want); free(got); model_close(&m);
+    free(want); free(got); model_close(&e.model);
     puts("CPU HC layer slices, PLE and recurrent history: two bit-identical positions");
 }
 
 int main(int argc, char **argv) {
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
     test_vector_exp(); test_f32_dot(); test_softmax(); test_delta_state(); test_dense_mixed_ffn();
-    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail();
+    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
     if (argc == 2) test_layer_slices(argv[1]);
     return 0;

@@ -6,11 +6,11 @@
 #include <signal.h>
 #include <sys/wait.h>
 
-struct q36_engine { q36_dist_engine *dist; };
+struct q36_engine { q36_dist_engine *dist; float *dirs; };
 struct q36_session {
     q36_engine *engine;
     uint32_t pos, ctx, width;
-    float state;
+    float state, attn, ffn;
     int progress, cancel_after;
     bool cancel, spec;
     uint32_t spec_pos, spec_n, mtp_pos;
@@ -20,6 +20,19 @@ struct q36_session {
 };
 
 q36_dist_engine *q36_engine_distributed(q36_engine *e) { return e->dist; }
+bool q36_engine_set_steering_bank(q36_engine *e, float *dirs) {
+    free(e->dirs);
+    e->dirs = dirs;
+    return true;
+}
+float q36_session_directional_steering_attn(q36_session *s) { return s->attn; }
+float q36_session_directional_steering_ffn(q36_session *s) { return s->ffn; }
+int q36_session_set_directional_steering(q36_session *s, float attn, float ffn) {
+    if (!isfinite(attn) || !isfinite(ffn) || fabsf(attn)>100 || fabsf(ffn)>100) return 1;
+    s->attn = attn;
+    s->ffn = ffn;
+    return 0;
+}
 bool q36_session_distributed_cancelled(q36_session *s) { return s->cancel; }
 void q36_session_distributed_progress(q36_session *s, int current, int total) {
     assert(current <= total);
@@ -69,6 +82,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             }
             value += vision->rope_delta;
         }
+        if (first) value += s->attn + s->ffn;
         s->state += value;
         s->rows[2u*i] = s->state;
         s->rows[2u*i + 1u] = -s->state;
@@ -222,6 +236,8 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_engine engine = {0};
     q36_dist_engine worker = {.fd=fds[1], .engine=&engine,
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32, .layer_start=2, .layer_end=3}};
+    bool steer = width == 8;
+    coord.peer.steering = worker.peer.steering = steer;
     engine.dist = &worker;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
@@ -233,13 +249,16 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_tokens empty = {0}, prompt = {.v=tokens, .len=7};
     float logits[3];
     char err[256];
+    if (steer) assert(!q36_session_set_directional_steering(&owner,-0.5f,1.5f));
     assert(!q36_dist_session_sync(a, &owner, &empty, &prompt, logits, err, sizeof(err)));
-    assert(logits[0] == 84 && logits[1] == -84 && owner.pos == 7 && owner.progress == 7);
+    assert(logits[0] == (steer ? 91 : 84) && logits[1] == -logits[0] && owner.pos == 7 && owner.progress == 7);
     assert(owner.batches == 3 && owner.largest_batch == 3);
+    if (steer) assert(!q36_session_set_directional_steering(&owner,0,0.25f));
     assert(!q36_dist_session_eval(a, &owner, &prompt, 8, logits, err, sizeof(err)));
-    assert(logits[0] == 120 && owner.pos == 8 && owner.progress == 7);
+    assert(logits[0] == (steer ? 127.25f : 120) && owner.pos == 8 && owner.progress == 7);
     assert(!q36_dist_session_sync(b, &other, &empty, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 84);
+    assert(!q36_session_set_directional_steering(&owner,0,0));
     /* A divergent timeline must clear both stages' recurrent history. */
     prompt.len = 3;
     assert(!q36_dist_session_sync(a, &owner, &empty, &prompt, logits, err, sizeof(err)));
@@ -249,7 +268,10 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     assert(!q36_dist_session_sync(a, &owner, &prefix, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 35);
     /* Invalid work tears down the route; a partial local stage is never committed. */
-    assert(q36_dist_session_eval(a, &owner, &prompt, -1, logits, err, sizeof(err)));
+    if (steer) owner.ffn = NAN;
+    assert(q36_dist_session_eval(a, &owner, &prompt, steer ? 6 : -1, logits, err, sizeof(err)));
+    if (steer) assert(strstr(err, "invalid pipeline steering scales"));
+    owner.ffn = 0;
     assert(coord.fd == -1);
     pthread_join(thread, NULL);
     /* A new worker has no KV state: recreate each session and replay its tokens. */
@@ -272,7 +294,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     pthread_mutex_destroy(&coord.mutex);
 }
 
-static void test_vision(void) {
+static void test_vision(bool steer) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     q36_dist_engine coord = {.fd=fds[0], .listener=-1, .next_id=1, .generation=1,
@@ -283,12 +305,13 @@ static void test_vision(void) {
     q36_dist_engine worker = {.fd=fds[1], .engine=&engine, .peer={.vision=true, .mtp=true},
         .info={.n_embd=2, .n_hidden=8, .vision=true, .prefill_cap=2, .context_size=32,
                .layer_start=2, .layer_end=3}};
+    coord.peer.steering = worker.peer.steering = steer;
     engine.dist = &worker;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
     q36_dist_session *s;
     assert(!q36_dist_session_create(&s, &coord, 32));
-    q36_session owner = {.ctx=32, .width=8};
+    q36_session owner = {.ctx=32, .width=8, .ffn=steer ? 0.25f : 0};
     int tokens[] = {1, 2, 0, 0, 0, 0, 3};
     q36_tokens empty = {0}, prompt = {.v=tokens, .len=7};
     float data[] = {1, 0, 2, 0, 3, 0, 4, 0};
@@ -299,7 +322,7 @@ static void test_vision(void) {
     assert(!q36_dist_session_set_vision(s, &span, 1, err, sizeof(err)));
     memset(data, 0, sizeof(data));
     assert(!q36_dist_session_sync(s, &owner, &empty, &prompt, logits, err, sizeof(err)));
-    assert(logits[0] == 70 && owner.progress == 7 && !owner.mtp_pos);
+    assert(logits[0] == 70 + 7*owner.ffn && owner.progress == 7 && !owner.mtp_pos);
     dist_disconnect(&coord);
     pthread_join(thread, NULL);
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
@@ -308,7 +331,7 @@ static void test_vision(void) {
     worker.fd = fds[1];
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
     assert(!q36_dist_session_eval(s, &owner, &prompt, 4, logits, err, sizeof(err)));
-    assert(logits[0] == 90 && owner.pos == 8);
+    assert(logits[0] == 90 + 8*owner.ffn && owner.pos == 8);
     q36_dist_session_free(s);
     dist_disconnect(&coord);
     pthread_join(thread, NULL);
@@ -427,6 +450,12 @@ static void test_frames(void) {
     uint8_t word[4];
     dist_put(word, UINT32_C(0xfedcba98));
     assert(word[0] == 0xfe && word[3] == 0x98 && dist_get(word) == UINT32_C(0xfedcba98));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    q36_dist_engine worker = {.opt={.role=Q36_DISTRIBUTED_WORKER}, .info={.n_layers=4,.n_embd=2}};
+    assert(!dist_send(fds[0], DIST_BANK, word, sizeof(word), NULL));
+    assert(dist_bank(&worker, fds[1], NULL, err, sizeof(err)));
+    assert(strstr(err, "invalid pipeline steering bank"));
+    close(fds[0]); close(fds[1]);
 }
 
 typedef struct { q36_dist_engine *engine; int fd, result; } hello_job;
@@ -439,7 +468,7 @@ static void *hello_main(void *opaque) {
 }
 
 static void test_hello(void) {
-    for (int variant = 0; variant < 13; variant++) {
+    for (int variant = 0; variant < 16; variant++) {
         int fds[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         q36_dist_engine coord = {.opt={.role=Q36_DISTRIBUTED_COORDINATOR},
@@ -462,18 +491,30 @@ static void test_hello(void) {
         if (variant == 9 || variant == 11) worker.info.vision = true;
         if (variant == 10 || variant == 11) coord.info.vision = true;
         if (variant == 12) coord.info.lookup=worker.info.lookup=true;
+        q36_engine engine = {0};
+        worker.engine = &engine;
+        float bank[8] = {0, 0, 0, 0, 0.25f, -0.75f, 0, 0};
+        if (variant == 13 || variant == 15) {
+            coord.info.steering = true;
+            coord.info.directions = bank;
+        }
+        if (variant >= 14) worker.info.steering = true;
         hello_job job = {&worker, fds[1], -1};
         pthread_t thread;
         assert(!pthread_create(&thread, NULL, hello_main, &job));
         char err[256];
         int result = dist_hello(&coord, fds[0], NULL, err, sizeof(err));
         pthread_join(thread, NULL);
-        bool bad = variant > 0 && variant < 8 && variant != 5;
+        bool bad = (variant > 0 && variant < 8 && variant != 5) || variant == 13;
         assert((result != 0) == bad);
         assert((job.result != 0) == bad);
         assert(coord.peer.vision == (variant == 11));
         assert(worker.peer.vision == (variant == 10 || variant == 11));
         assert(coord.peer.lookup==(variant==12) && worker.peer.lookup==(variant==12));
+        assert(coord.peer.steering == (variant == 15) && worker.peer.steering == (variant == 15));
+        if (variant == 15) assert(engine.dirs && !memcmp(engine.dirs,bank,sizeof(bank)));
+        else assert(!engine.dirs);
+        free(engine.dirs);
         close(fds[0]); close(fds[1]);
     }
 }
@@ -576,7 +617,8 @@ int main(void) {
     test_pipeline(3,2);
     test_pipeline(1,8);
     test_pipeline(3,8);
-    test_vision();
+    test_vision(false);
+    test_vision(true);
     test_speculation(1,2,false);
     test_speculation(2,2,false);
     test_speculation(3,2,false);

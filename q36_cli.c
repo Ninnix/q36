@@ -31,6 +31,8 @@ enum { CLI_PERPLEXITY_PREFIX = 32 };
 typedef struct {
     const char *prompt;
     const char *system;
+    const char *inject;
+    int steering_fade;
     q36_prompt_prefix prefix;
     int n_predict;
     int ctx_size;
@@ -131,6 +133,10 @@ static void usage(FILE *fp) {
         "      Apply steering after FFN outputs: y -= F*v*dot(v,y). Default with file: 1\n"
         "  --dir-steering-attn F\n"
         "      Apply steering after attention outputs. Default: 0\n"
+        "  --dir-steering-fade N\n"
+        "      Reduce FFN steering to zero over the first N generated tokens of each reply.\n"
+        "  --inject TEXT\n"
+        "      Start each reply with TEXT, inside reasoning when thinking is enabled.\n"
         "  --warm-weights\n"
         "      Touch mapped tensor pages before generation. Slower startup, fewer first-use stalls.\n"
         "  --ssd-streaming\n"
@@ -181,6 +187,8 @@ static void usage(FILE *fp) {
         "      Set the reasoning effort for subsequent turns.\n"
         "  /clear\n"
         "      Clear the current chat history and reset the KV cache.\n"
+        "  /steer [F]\n"
+        "      Show or set FFN steering strength for subsequent replies.\n"
         "  /ctx N\n"
         "      Recreate the interactive session with a new context size.\n"
         "  /read FILE [PROMPT]\n"
@@ -595,6 +603,87 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
         q36_encode_chat_prompt(engine, gen->system, gen->prompt,
                                cli_prompt_think_mode(gen), out);
     }
+    if (gen->inject) q36_tokenize_rendered_chat(engine, gen->inject, out);
+}
+
+/* The opening belongs to prefill. The first sampled token uses the
+ * original strength, then each evaluation predicts the next token. */
+static int eval_generated(q36_session *s, const cli_config *cfg, int token,
+                          int generated, char *err, size_t errlen) {
+    int fade = cfg->gen.steering_fade;
+    if (fade && generated <= fade) {
+        float scale = cfg->engine.directional_steering_ffn * (fade - generated) / fade;
+        if (q36_session_set_directional_steering_ffn(s, scale)) {
+            snprintf(err, errlen, "cannot change FFN steering");
+            return 1;
+        }
+    }
+    return q36_session_eval(s, token, err, errlen);
+}
+
+static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *session,
+                        token_printer *printer, q36_tokens *transcript) {
+    char err[160];
+    if (cfg->gen.inject) {
+        token_printer_write_text(printer, cfg->gen.inject, strlen(cfg->gen.inject));
+        fflush(printer->fp);
+    }
+    int max_tokens = cfg->gen.n_predict;
+    int room = q36_session_ctx(session) - q36_session_pos(session);
+    if (room <= 1) max_tokens = 0;
+    else if (max_tokens > room - 1) max_tokens = room - 1;
+
+    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
+        ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
+    int generated = 0;
+    int start = q36_session_pos(session), excluded_token = -1;
+    while (generated < max_tokens && !cli_interrupt_requested()) {
+        int token = cli_sample(session, &cfg->gen, printer, start, &excluded_token, &rng);
+        token = q36_session_eos_to_think_close(session, token);
+        if (token == q36_token_eos(engine)) break;
+
+        int toks[17];
+        int ntok = 0;
+        /* One speculative group uses a single strength. */
+        if (generated >= cfg->gen.steering_fade && excluded_token < 0 &&
+            (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+            q36_engine_mtp_draft_tokens(engine) > 1 &&
+            getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
+            ntok = q36_session_eval_speculative_argmax(session,
+                                                       token,
+                                                       max_tokens - generated,
+                                                       q36_token_eos(engine),
+                                                       toks,
+                                                       (int)(sizeof(toks) / sizeof(toks[0])),
+                                                       err,
+                                                       sizeof(err));
+            if (ntok < 0) {
+                fprintf(stderr, "q36: decode failed: %s\n", err);
+                return -1;
+            }
+        } else {
+            if (eval_generated(session, cfg, token, generated + 1, err, sizeof(err)) != 0) {
+                fprintf(stderr, "q36: decode failed: %s\n", err);
+                return -1;
+            }
+            toks[0] = token;
+            ntok = 1;
+        }
+
+        bool stop = false;
+        for (int j = 0; j < ntok; j++) {
+            if (toks[j] == q36_token_eos(engine)) {
+                stop = true;
+                break;
+            }
+            if (transcript) q36_tokens_push(transcript, toks[j]);
+            print_generated_token(printer, toks[j]);
+            generated++;
+            if (generated >= max_tokens) break;
+        }
+        if (stop) break;
+    }
+    return generated;
 }
 
 static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, const q36_tokens *prompt) {
@@ -632,60 +721,11 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
     if (q36_engine_is_inkling(engine)) printer.native_thinking = q36_session_in_think(session);
     const double t_prefill1 = cli_now_sec();
 
-    int max_tokens = cfg->gen.n_predict;
-    int room = q36_session_ctx(session) - q36_session_pos(session);
-    if (room <= 1) max_tokens = 0;
-    else if (max_tokens > room - 1) max_tokens = room - 1;
-
-    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
-        ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
-    int generated = 0;
-    int start = q36_session_pos(session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
-    while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = cli_sample(session, &cfg->gen, &printer, start, &excluded_token, &rng);
-        token = q36_session_eos_to_think_close(session, token);
-        if (token == q36_token_eos(engine)) break;
-
-        int toks[17];
-        int ntok = 0;
-        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
-            q36_engine_mtp_draft_tokens(engine) > 1 &&
-            getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
-            ntok = q36_session_eval_speculative_argmax(session,
-                                                       token,
-                                                       max_tokens - generated,
-                                                       q36_token_eos(engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
-            if (ntok < 0) {
-                fprintf(stderr, "q36: decode failed: %s\n", err);
-                q36_session_free(session);
-                return 1;
-            }
-        } else {
-            if (q36_session_eval(session, token, err, sizeof(err)) != 0) {
-                fprintf(stderr, "q36: decode failed: %s\n", err);
-                q36_session_free(session);
-                return 1;
-            }
-            toks[0] = token;
-            ntok = 1;
-        }
-
-        bool stop = false;
-        for (int j = 0; j < ntok; j++) {
-            if (toks[j] == q36_token_eos(engine)) {
-                stop = true;
-                break;
-            }
-            print_generated_token(&printer, toks[j]);
-            generated++;
-            if (generated >= max_tokens) break;
-        }
-        if (stop) break;
+    int generated = decode_reply(engine, cfg, session, &printer, NULL);
+    if (generated < 0) {
+        q36_session_free(session);
+        return 1;
     }
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
@@ -831,7 +871,7 @@ static int run_logprob_dump(q36_engine *engine, const cli_config *cfg, const q36
         fputs("]}", fp);
 
         if (token == q36_token_eos(engine)) break;
-        if (q36_session_eval(session, token, err, sizeof(err)) != 0) {
+        if (eval_generated(session, cfg, token, generated + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "q36: decode failed while dumping logprobs: %s\n", err);
             free(scores);
             fclose(fp);
@@ -896,7 +936,7 @@ static int run_perplexity_file(q36_engine *engine, const cli_config *cfg) {
         nll -= logprob;
         if ((j + 1) % 256 == 0 || j + 1 == scored)
             fprintf(stderr, "q36: perplexity scored %d/%d\n", j + 1, scored);
-        if (j + 1 < scored && q36_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) {
+        if (j + 1 < scored && eval_generated(session, cfg, tokens.v[i], j + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "q36: perplexity decode failed at token %d: %s\n", i, err);
             goto done;
         }
@@ -956,7 +996,8 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             fprintf(stderr, "q36: diagnostic run completed on the %s path.\n",
                     q36_backend_name(cfg->engine.backend));
         }
-    } else if (cfg->gen.temperature > 0.0f || q36_engine_mtp_draft_tokens(engine) > 1 ||
+    } else if (cfg->gen.inject || cfg->gen.steering_fade || cfg->gen.temperature > 0.0f ||
+               q36_engine_mtp_draft_tokens(engine) > 1 ||
                q36_engine_is_inkling(engine)) {
         rc = run_sampled_generation(engine, cfg, &prompt);
     } else {
@@ -1224,6 +1265,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         q36_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
     int shift = q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    if (cfg->gen.inject) q36_tokenize_rendered_chat(engine, cfg->gen.inject, &chat->transcript);
     rollback_len += shift;
     for (size_t i = 0; i < chat->image_count; i++)
         chat->images[i].token_start += shift;
@@ -1266,65 +1308,16 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         .last_output_newline = true,
     };
 
-    int max_tokens = cfg->gen.n_predict;
-    int room = q36_session_ctx(chat->session) - q36_session_pos(chat->session);
-    if (room <= 1) max_tokens = 0;
-    else if (max_tokens > room - 1) max_tokens = room - 1;
-
-    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
-        ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
-    int generated = 0;
-    int start = q36_session_pos(chat->session), excluded_token = -1;
     const double t_decode0 = cli_now_sec();
-    while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = cli_sample(chat->session, &cfg->gen, &printer, start, &excluded_token, &rng);
-        token = q36_session_eos_to_think_close(chat->session, token);
-        if (token == q36_token_eos(engine)) break;
-
-        int toks[17];
-        int ntok = 0;
-        if (excluded_token < 0 && (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
-            q36_engine_mtp_draft_tokens(engine) > 1 &&
-            getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
-            ntok = q36_session_eval_speculative_argmax(chat->session,
-                                                       token,
-                                                       max_tokens - generated,
-                                                       q36_token_eos(engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
-            if (ntok < 0) {
-                fprintf(stderr, "q36: decode failed: %s\n", err);
-                return 1;
-            }
-        } else {
-            if (q36_session_eval(chat->session, token, err, sizeof(err)) != 0) {
-                fprintf(stderr, "q36: decode failed: %s\n", err);
-                return 1;
-            }
-            toks[0] = token;
-            ntok = 1;
-        }
-
-        bool stop = false;
-        for (int j = 0; j < ntok; j++) {
-            if (toks[j] == q36_token_eos(engine)) {
-                stop = true;
-                break;
-            }
-            q36_tokens_push(&chat->transcript, toks[j]);
-            print_generated_token(&printer, toks[j]);
-            generated++;
-            if (generated >= max_tokens) break;
-        }
-        if (stop) break;
-    }
+    int generated = decode_reply(engine, cfg, chat->session, &printer, &chat->transcript);
+    if (cfg->gen.steering_fade && q36_session_set_directional_steering_ffn(
+            chat->session, cfg->engine.directional_steering_ffn)) return 1;
+    if (generated < 0) return 1;
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
 
     const bool interrupted = cli_interrupt_requested();
-    if (interrupted && generated == 0) {
+    if (interrupted && generated == 0 && !cfg->gen.inject) {
         chat->transcript.len = rollback_len;
         q36_session_invalidate(chat->session);
     } else {
@@ -1721,6 +1714,11 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.engine.prefill_chunk = (uint32_t)v;
+        } else if (!strcmp(arg, "--inject")) {
+            const char *text = need_arg(&i, argc, argv, arg);
+            c.gen.inject = *text ? text : NULL;
+        } else if (!strcmp(arg, "--dir-steering-fade")) {
+            c.gen.steering_fade = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
@@ -1826,6 +1824,16 @@ static cli_config parse_options(int argc, char **argv) {
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
+    }
+    if (c.gen.steering_fade && (!c.engine.directional_steering_file ||
+                                !*c.engine.directional_steering_file)) {
+        fprintf(stderr, "q36: --dir-steering-fade requires --dir-steering-file\n");
+        exit(2);
+    }
+    if (c.gen.inject && (c.gen.perplexity_file || c.gen.dump_tokens ||
+                         c.engine.distributed.role == Q36_DISTRIBUTED_WORKER)) {
+        fprintf(stderr, "q36: --inject requires a generation prompt\n");
+        exit(2);
     }
     if (c.gen.ctx_size > Q36_CONTEXT_MAX) {
         fprintf(stderr, "q36: --ctx must not exceed %d\n", Q36_CONTEXT_MAX);

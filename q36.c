@@ -630,6 +630,7 @@ struct q36_engine {
     char *directional_steering_file;
     float *directional_steering_dirs;
     uint64_t directional_steering_hash;
+    uint64_t directional_steering_layers;
 #ifndef Q36_NO_GPU
     q36_gpu_tensor *directional_steering_gpu;
     q36_gpu_tensor *activation_dump_gpu;
@@ -11533,6 +11534,49 @@ uint32_t q36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit) {
 }
 #endif
 
+/* Install before creating sessions. A coordinator keeps its host copy for
+ * new connections. The worker releases the bank when the route closes. */
+bool q36_engine_set_steering_bank(q36_engine *e, float *dirs) {
+#ifndef Q36_NO_GPU
+    q36_gpu_tensor_free(e->directional_steering_gpu);
+    e->directional_steering_gpu = NULL;
+#endif
+    free(e->directional_steering_dirs);
+    e->directional_steering_dirs = dirs;
+    e->directional_steering_hash = e->directional_steering_layers = 0;
+    if (!dirs) return true;
+    uint32_t layers = q36_activation_layers(e);
+    size_t count = (size_t)layers * Q36_N_EMBD;
+    size_t bytes = count * sizeof(float);
+    if (!q36_all_finite(dirs, count)) return false;
+    /* A sparse bank should only dispatch work on the selected layers. */
+    for (uint32_t il = 0; il < layers; il++) {
+        const float *row = e->directional_steering_dirs + il * Q36_N_EMBD;
+        for (uint32_t i = 0; i < Q36_N_EMBD; i++) {
+            if (row[i] == 0) continue;
+            e->directional_steering_layers |= UINT64_C(1) << il;
+            break;
+        }
+    }
+    e->directional_steering_hash = hash_bytes(e->directional_steering_dirs, bytes);
+#ifndef Q36_NO_GPU
+    if (q36_backend_uses_graph(e->backend)) {
+        e->directional_steering_gpu = q36_gpu_tensor_alloc(bytes);
+        if (!e->directional_steering_gpu ||
+            !q36_gpu_tensor_write(e->directional_steering_gpu, 0,
+                                  e->directional_steering_dirs, bytes)) {
+            fprintf(stderr, "q36: failed to upload directional steering vectors\n");
+            return false;
+        }
+        if (e->distributed.role != Q36_DISTRIBUTED_COORDINATOR) {
+            free(e->directional_steering_dirs);
+            e->directional_steering_dirs = NULL;
+        }
+    }
+#endif
+    return true;
+}
+
 static bool q36_load_directional_steering(q36_engine *e) {
     uint64_t count;
     uint64_t bytes;
@@ -11568,30 +11612,15 @@ static bool q36_load_directional_steering(q36_engine *e) {
         fclose(fp);
         return false;
     }
-    e->directional_steering_dirs = xmalloc((size_t)bytes);
-    bool ok = fread(e->directional_steering_dirs, sizeof(float), (size_t)count, fp) == count;
+    float *dirs = xmalloc((size_t)bytes);
+    bool ok = fread(dirs, sizeof(float), (size_t)count, fp) == count;
     if (fclose(fp) != 0) ok = false;
-    if (!ok || !q36_all_finite(e->directional_steering_dirs, (size_t)count)) {
-        fprintf(stderr, "q36: failed to read directional steering vectors from %s\n",
+    if (!ok) free(dirs);
+    if (!ok || !q36_engine_set_steering_bank(e, dirs)) {
+        fprintf(stderr, "q36: failed to load directional steering vectors from %s\n",
                 e->directional_steering_file);
-        free(e->directional_steering_dirs);
-        e->directional_steering_dirs = NULL;
         return false;
     }
-    e->directional_steering_hash = hash_bytes(e->directional_steering_dirs, bytes);
-#ifndef Q36_NO_GPU
-    if (q36_backend_uses_graph(e->backend)) {
-        e->directional_steering_gpu = q36_gpu_tensor_alloc(bytes);
-        if (!e->directional_steering_gpu ||
-            !q36_gpu_tensor_write(e->directional_steering_gpu, 0,
-                                  e->directional_steering_dirs, bytes)) {
-            fprintf(stderr, "q36: failed to upload directional steering vectors\n");
-            return false;
-        }
-        free(e->directional_steering_dirs);
-        e->directional_steering_dirs = NULL;
-    }
-#endif
     fprintf(stderr, "q36: directional steering enabled: %s attn=%g ffn=%g\n",
             e->directional_steering_file,
             (double)e->directional_steering_attn_scale,
@@ -11644,7 +11673,7 @@ static bool q36_load_activation_dump(q36_engine *e) {
             e->activation_dump_slot[k] = (int)e->activation_dump_slots++;
     }
 #ifndef Q36_NO_GPU
-    if (q36_backend_uses_graph(e->backend)) {
+    if (q36_backend_uses_graph(e->backend) && !q36_variant_is_qwen4(e->variant)) {
         e->activation_dump_gpu = q36_gpu_tensor_alloc(
                 (uint64_t)e->activation_dump_slots * q36_activation_layers(e) *
                 Q36_N_EMBD * sizeof(float));
@@ -11884,6 +11913,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     e->layer_start = 0;
     e->layer_end = Q36_N_LAYER - 1u;
     if (q36_dist_enabled(&e->distributed)) {
+        if (opt->directional_steering_file &&
+            (g_q36_shape.variant != Q36_VARIANT_QWEN4_35B ||
+             e->distributed.role != Q36_DISTRIBUTED_COORDINATOR)) {
+            fprintf(stderr, "q36: pipeline steering requires --dir-steering-file on the Qwen4 coordinator only\n");
+            q36_engine_close(e);
+            return 1;
+        }
         e->layer_start = e->distributed.layers.start;
         e->layer_end = e->distributed.layers.has_output ? Q36_N_LAYER - 1u : e->distributed.layers.end;
         if (e->layer_start > e->layer_end || e->layer_end >= Q36_N_LAYER ||
@@ -11895,9 +11931,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
                 opt->backend != Q36_BACKEND_VULKAN || opt->ssd_streaming)) ||
             (opt->vision_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN)) ||
-            opt->directional_steering_file ||
             opt->ssd_streaming_full_layers) {
-            fprintf(stderr, "q36: pipeline requires a prefix coordinator and suffix/output worker; MTP requires a resident Vulkan coordinator, vision requires a Vulkan coordinator, and steering and full-layer streaming are unavailable\n");
+            fprintf(stderr, "q36: pipeline requires a prefix coordinator and suffix/output worker; MTP requires a resident Vulkan coordinator, vision requires a Vulkan coordinator, and full-layer streaming is unavailable\n");
             q36_engine_close(e);
             return 1;
         }
@@ -11994,8 +12029,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         return 1;
     }
     if (q36_variant_is_qwen4(e->variant)) {
-        if (e->backend == Q36_BACKEND_METAL || opt->directional_steering_file) {
-            fprintf(stderr, "q36: %s requires CPU or Vulkan and does not support steering\n",g_q36_shape.name);
+        if (e->backend == Q36_BACKEND_METAL) {
+            fprintf(stderr, "q36: %s requires CPU or Vulkan\n",g_q36_shape.name);
             q36_engine_close(e);
             return 1;
         }
@@ -12187,8 +12222,8 @@ void q36_engine_close(q36_engine *e) {
     q36_ssd_prefetch_free(e->route_reader);
     e->route_reader = NULL;
     q36_dist_engine_close(e->dist);
+    q36_engine_set_steering_bank(e,NULL);
 #ifndef Q36_NO_GPU
-    q36_gpu_tensor_free(e->directional_steering_gpu);
     q36_gpu_tensor_free(e->activation_dump_gpu);
     q36_gpu_tensor_free(e->session_batch_logits);
     if (q36_backend_uses_graph(e->backend)) q36_gpu_cleanup();
@@ -12196,7 +12231,6 @@ void q36_engine_close(q36_engine *e) {
     free(e->dspark);
     free(e->ink);
     free(e->q4_mtp);
-    free(e->directional_steering_dirs);
     vocab_free(&e->vocab);
     model_close(&e->vision_model);
     if (!e->mtp_embedded) model_close(&e->mtp_model);
@@ -13083,11 +13117,13 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
                     ok = ink_vk_forward(s, NULL, embedding, n, pos, logits);
                     s->dump_active = false;
                 } else if (qwen4) {
+                    q36_dump_select(s, pos, n, logits);
                     int tokens[Q36_GPU_QWEN4_BATCH_MAX];
                     for (uint32_t t = 0; t < n; t++) tokens[t] = s->engine->vision_ple_token;
                     ok = q36_q4_gpu_forward_batch(s, tokens, n, pos, logits,
                                                    0, Q36_N_LAYER-1, NULL, NULL, embedding,
                                                    positions + 3u*done);
+                    s->dump_active = false;
                 }
                 else
 #endif
@@ -15497,6 +15533,9 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
 #endif
     if (e->ink && e->backend==Q36_BACKEND_VULKAN) info->prefill_cap=ink_vk_batch(e->prefill_cap_override);
     info->context_size = e->context_size;
+    info->directions = e->directional_steering_dirs;
+    info->steering = e->variant == Q36_VARIANT_QWEN4_35B &&
+        (e->distributed.role == Q36_DISTRIBUTED_WORKER || info->directions);
     info->mtp = e->mtp_ready && e->distributed.role!=Q36_DISTRIBUTED_WORKER;
     info->mtp_worker = e->distributed.mtp_worker;
     info->vision = e->backend == Q36_BACKEND_VULKAN &&
@@ -15571,10 +15610,10 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
 #endif
     if (q36_variant_is_qwen4(s->engine->variant)) {
         if (s->slice_spec_active && (n_tokens<2 || n_tokens>Q36_MTP_VERIFY_MAX || s->slice_spec_n)) goto fail;
-        q36_engine *e = s->engine;
         q36_q4_state *st = s->runtime;
         bool ok;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        q36_engine *e = s->engine;
         if (e->backend == Q36_BACKEND_VULKAN) {
             if (n_tokens > q36_q4_gpu_prefill_cap(e)) goto fail;
             int ple_tokens[Q36_GPU_QWEN4_BATCH_MAX];
@@ -15597,7 +15636,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
 #endif
         {
             if (n_tokens != 1) goto fail;
-            ok = q36_q4_forward_slice_token(&e->model,&e->weights,st,tokens[0],pos0,
+            ok = q36_q4_forward_slice_token(s,tokens[0],pos0,
                 layer_start,layer_end,input_hidden,output_logits ? logits : NULL,output_hidden,
                 layer_end+1 == Q36_N_LAYER ? st->last_h : NULL);
         }

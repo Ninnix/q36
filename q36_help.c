@@ -214,11 +214,15 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full) {
     fputc('\n', fp);
 }
 
-static void print_steering(FILE *fp, const help_colors *c) {
+static void print_steering(FILE *fp, const help_colors *c, q36_help_tool tool) {
     title(fp, c, "Directional Steering");
     opt(fp, c, "--dir-steering-file FILE", "Load one hidden-width f32 direction per model layer.");
     opt(fp, c, "--dir-steering-ffn F", "Apply steering after FFN outputs. Default with file: 1");
     opt(fp, c, "--dir-steering-attn F", "Apply steering after attention outputs. Default: 0");
+    if (tool == Q36_HELP_Q36) {
+        opt(fp, c, "--dir-steering-fade N", "Fade FFN strength to zero over N generated tokens per reply.");
+        opt(fp, c, "--inject TEXT", "Start each reply with TEXT, inside reasoning when thinking is enabled.");
+    }
     fputc('\n', fp);
 }
 
@@ -487,7 +491,7 @@ static void print_topic(FILE *fp, const help_colors *c, q36_help_tool tool, cons
     if (streq(topic, "all")) {
         print_model_runtime(fp, c, tool, true);
         if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, true);
-        if (tool_has_topic(tool, "steering")) print_steering(fp, c);
+        if (tool_has_topic(tool, "steering")) print_steering(fp, c, tool);
         if (tool == Q36_HELP_Q36) {
             print_cli_specific(fp, c, true);
             print_cli_commands(fp, c);
@@ -508,7 +512,7 @@ static void print_topic(FILE *fp, const help_colors *c, q36_help_tool tool, cons
 
     if (streq(topic, "runtime")) print_model_runtime(fp, c, tool, true);
     else if (streq(topic, "sampling")) print_sampling(fp, c, true);
-    else if (streq(topic, "steering")) print_steering(fp, c);
+    else if (streq(topic, "steering")) print_steering(fp, c, tool);
     else if (tool == Q36_HELP_Q36 && streq(topic, "diagnostics")) print_cli_diagnostics(fp, c);
     else if (tool == Q36_HELP_Q36 && streq(topic, "commands")) print_cli_commands(fp, c);
     else if (tool == Q36_HELP_SERVER && streq(topic, "api")) print_server_api(fp, c);
