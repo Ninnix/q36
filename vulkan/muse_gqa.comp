@@ -1,0 +1,115 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+
+/* One wave owns a query token and 4 or 16 heads sharing the same KV head.
+ * A vec4 always holds four heads, with the same channel in each. */
+layout(local_size_x=64) in;
+#include "muse_kv.glsl"
+const uint G=fmt<9 || fmt==18 ? 4 : 1;
+shared vec4 query[G][128], prob[G][32];
+
+/* Round the product before adding, as in the scalar attention shader.
+ * Contracting these operations can change the next Q8 activation. */
+void add_value(uint i,vec2 val,inout vec4 sx[G],inout vec4 sy[G],inout vec4 dz[G]) {
+    for (uint r=0;r<G;r++) {
+        vec4 w=prob[r][i];
+        precise vec4 x=sx[r]+val.x*w, y=sy[r]+val.y*w;
+        sx[r]=x;
+        sy[r]=y;
+        dz[r]+=w;
+    }
+}
+
+void main() {
+    uint j=gl_SubgroupInvocationID, h=gl_WorkGroupID.x*4*G, t=gl_WorkGroupID.y;
+    uint head=t*32+h, span=gl_WorkGroupID.z;
+    uint end=p.pos+t+1;
+    uint start=p.ring!=0 && end>2048 ? end-2048 : 0;
+    start+=span*p.span_size;
+    if (start>=end) return;
+    end=min(end,start+p.span_size);
+    uint slot=p.ring==0 ? start : start%p.ring;
+    vec4 top[G], sum[G], ax[G], ay[G];
+    for (uint r=0;r<G;r++) {
+        for (uint d=j;d<128;d+=64) {
+            uint a=(head+r*4)*128+d;
+            query[r][d]=vec4(q[a],q[a+128],q[a+256],q[a+384]);
+        }
+        ax[r]=ay[r]=sum[r]=vec4(0);
+        top[r]=vec4(-3.402823e38);
+    }
+    barrier();
+    for (uint base=start;base<end;base+=32) {
+        /* Four lanes reduce each key. Duplicate the last key for the
+         * maximum in a short tile, then sum only its live entries. */
+        uint len=min(end-base,32);
+        vec4 m[G], dot0[G], dot1[G];
+        uint a=row(slot+min(j/4,len-1),h);
+        uint b=row(slot+min(j/4+16,len-1),h);
+        for (uint r=0;r<G;r++) dot0[r]=dot1[r]=vec4(0);
+        [[unroll]] for (uint d=0;d<128;d+=4) {
+            uint i=d+j%4;
+            float ka=key_at(a,i), kb=key_at(b,i);
+            for (uint r=0;r<G;r++) {
+                vec4 x=query[r][i];
+                dot0[r]+=x*ka;
+                dot1[r]+=x*kb;
+            }
+        }
+        for (uint r=0;r<G;r++) {
+            vec4 x=dot0[r], z=dot1[r];
+            x+=subgroupShuffle(x,j^2);
+            z+=subgroupShuffle(z,j^2);
+            x+=subgroupShuffle(x,j^1);
+            z+=subgroupShuffle(z,j^1);
+            x*=inversesqrt(128.0);
+            z*=inversesqrt(128.0);
+            m[r]=max(top[r],subgroupMax(max(x,z)));
+            if (j%4==0) {
+                prob[r][j/4]=exp(x-m[r]);
+                prob[r][16+j/4]=exp(z-m[r]);
+            }
+        }
+        barrier();
+        vec4 sx[G], sy[G], dz[G];
+        for (uint r=0;r<G;r++) sx[r]=sy[r]=dz[r]=vec4(0);
+        if (len==32) {
+            [[unroll]] for (uint i=0;i<32;i++)
+                add_value(i,value_at(row(slot+i,h),j),sx,sy,dz);
+        } else {
+            for (uint i=0;i<len;i++)
+                add_value(i,value_at(row(slot+i,h),j),sx,sy,dz);
+        }
+        for (uint r=0;r<G;r++) {
+            vec4 rs=exp(top[r]-m[r]);
+            ax[r]=ax[r]*rs+sx[r];
+            ay[r]=ay[r]*rs+sy[r];
+            sum[r]=sum[r]*rs+dz[r];
+            top[r]=m[r];
+        }
+        slot+=32;
+        if (slot>=p.ring) slot-=p.ring;
+        barrier();
+    }
+    for (uint r=0;r<G;r++) for (uint c=0;c<4;c++) {
+        uint id=head+r*4+c;
+        vec2 pair=vec2(ax[r][c],ay[r][c]);
+        if (p.spans==1) {
+            uint o=id*128+2*j;
+            pair=(pair/sum[r][c])/(1.0+exp(-vec2(gate[o],gate[o+1])));
+            y[o]=pair.x;
+            y[o+1]=pair.y;
+        } else {
+            uint o=(id*p.spans+span)*130;
+            y[o+2*j]=pair.x;
+            y[o+2*j+1]=pair.y;
+            if (j==0) {
+                y[o+128]=top[r][c];
+                y[o+129]=sum[r][c];
+            }
+        }
+    }
+}

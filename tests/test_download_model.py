@@ -23,6 +23,8 @@ TARGETS = {
     'qwen4-vision': ['QWEN4_VISION_FILE'],
     'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
+    'muse-glimmer-1.5': ['MUSE_FILE'],
+    'muse': ['MUSE_FILE'],
     'inkling-2-mini': ['INKLING_FILE'],
     'inkling-2-mini-gsq': ['INKLING_GSQ_FILE'],
     'inkling-2-mini-dspark': ['INKLING_DSPARK_FILE'],
@@ -96,7 +98,7 @@ with out.open('ab') as dst:
         self.assertEqual(result.returncode, 0, result.stderr)
         targets = (
             'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-35b-q4',
-            'qwen4-vision', 'flash-next', 'inkling-2-mini',
+            'qwen4-vision', 'flash-next', 'muse-glimmer-1.5', 'inkling-2-mini',
             'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
             'qwen36-vision', 'qwen38-vision',
         )
@@ -142,6 +144,10 @@ with out.open('ab') as dst:
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF'
                                          '/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
+                    elif keys[0] == 'MUSE_FILE':
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF'
+                                         '/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf')
                     elif keys[0] == 'INKLING_GSQ_FILE':
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF'

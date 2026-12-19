@@ -6,6 +6,7 @@ DENSE_REPO="unsloth/Qwen3.8-27B-GGUF"
 DENSE_SMALL_REPO="ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF"
 QWEN4_REPO="unsloth/Qwen4-35B-A3B-GGUF"
 FLASH_REPO="Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf"
+MUSE_REPO="unsloth/Muse-Glimmer-1.5-30B-GGUF"
 INKLING_REPO="unsloth/Inkling-2-Mini-GGUF"
 INKLING_GSQ_REPO="ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
 INKLING_DSPARK_REPO="Ninnix96/Inkling-2-Mini-DSpark-GGUF"
@@ -20,6 +21,7 @@ QWEN4_Q4_FILE="Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 QWEN4_ENGRAM_FILE="Qwen4-35B-A3B-engram-Q8_0.gguf_file"
 FLASH_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf"
 FLASH_NGRAM_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00002-of-00002.gguf"
+MUSE_FILE="Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf"
 INKLING_FILE="Inkling-2-Mini-UD-IQ3_XXS.gguf"
 INKLING_GSQ_FILE="Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
 INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
@@ -51,6 +53,7 @@ Usage:
   ./download_model.sh qwen4-35b-q4 [--token TOKEN]
   ./download_model.sh qwen4-vision [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
+  ./download_model.sh muse-glimmer-1.5 [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
   ./download_model.sh inkling-2-mini-gsq [--token TOKEN]
   ./download_model.sh inkling-2-mini-dspark [--token TOKEN]
@@ -102,6 +105,9 @@ Targets:
        Downloads both required GGUF shards, about 50.8 GB in total.
        Keep them together and pass the first shard with -m. The n-gram
        shard stays on the coordinator in distributed mode. No MTP head.
+
+  muse-glimmer-1.5
+       Muse Glimmer 1.5 30B UD-IQ3_XXS from $MUSE_REPO, about 12.2 GiB.
 
   inkling-2-mini
        Inkling-2-Mini UD-IQ3_XXS from $INKLING_REPO, about 10.9 GiB.
@@ -171,6 +177,7 @@ case "$MODEL" in
     27b) MODEL_REPO=$DENSE_REPO; MODEL_FILE=$DENSE_FILE ;;
     27b-gsq) MODEL_REPO=$DENSE_SMALL_REPO; MODEL_FILE=$DENSE_SMALL_FILE ;;
     27b-q6) MODEL_REPO=$DENSE_REPO; MODEL_FILE=$DENSE_Q6_FILE ;;
+    muse-glimmer-1.5|muse) MODEL_REPO=$MUSE_REPO; MODEL_FILE=$MUSE_FILE ;;
     inkling-2-mini) MODEL_REPO=$INKLING_REPO; MODEL_FILE=$INKLING_FILE ;;
     inkling-2-mini-gsq) MODEL_REPO=$INKLING_GSQ_REPO; MODEL_FILE=$INKLING_GSQ_FILE ;;
     inkling-2-mini-dspark)
@@ -304,6 +311,10 @@ artifact_identity() {
         "$FLASH_NGRAM_FILE")
             expected_bytes=28800138432
             expected_sha=316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
+            ;;
+        "$MUSE_FILE")
+            expected_bytes=13124419872
+            expected_sha=918bf98a2073289dae48e07bfcd3de764140a68ae1fda41e472cc99328ad4de1
             ;;
         "$INKLING_FILE")
             expected_bytes=11663310784

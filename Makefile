@@ -20,6 +20,7 @@ CFLAGS ?= -O3 -ffast-math $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99
 LLAMA_CPP_DIR ?= llama.cpp
 LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
 REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
+MUSE_MODEL ?= gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 INKLING_MODEL ?= gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf
 INKLING_DSPARK ?= gguf/Inkling-2-Mini-DSpark-333M.gguf
 QWEN4_MODEL ?= gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
@@ -77,7 +78,7 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
-	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
+	vulkan/tensor_ops.spv vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \
 	vulkan/quant_matmul_tile_min.spv vulkan/quant_matvec_i16_tile.spv vulkan/inkling_situ_i16.spv vulkan/inkling_expert_verify.spv \
 	vulkan/stream_matvec.spv \
@@ -119,7 +120,11 @@ VULKAN_SHADERS := \
 	vulkan/delta_gates.spv \
 	vulkan/quantize_q8_0.spv \
 	vulkan/quantize_q8_k.spv \
-	vulkan/predequant_b16.spv \
+	vulkan/predequant_b16.spv vulkan/predequant_pairs.spv \
+	vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv \
+	vulkan/dense_pack_q4k_kv_mmq.spv vulkan/dense_pack_iq3_xxs_bm64_mmq.spv \
+	vulkan/dense_pack_iq3_s_bm64_mmq.spv vulkan/dense_pack_iq3_s_bm96_mmq.spv vulkan/dense_pack_iq2_s_bm96_mmq.spv \
+	vulkan/dense_q4k_decode_r2.spv vulkan/dense_iq3_s_decode_packed.spv \
 	vulkan/preexpand_i16.spv \
 	vulkan/matmul_q8_0.spv \
 	vulkan/matmul_q8_0_q36.spv \
@@ -530,6 +535,29 @@ vulkan/dense_iq1_m_bm64_mmq.spv: vulkan/dense_extra_mmq.comp
 vulkan/preexpand_i16.spv: vulkan/preexpand_i16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
+vulkan/predequant_pairs.spv: vulkan/predequant_b16.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_TOKEN_PAIRS -o $@ $<
+
+vulkan/dense_iq3_s_decode_packed.spv: vulkan/dense_iq3_s_decode.comp q36_iq3s_grid_values.inc
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_BOUNDS=0 -DQ36_PACKED16 -o $@ $<
+
+vulkan/dense_q4k_decode_r2.spv: vulkan/dense_kquant_decode.comp vulkan/dense_q4k_scales.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=2 -DQ36_BOUNDS=0 -DQ36_INT_DOT -DQ36_Q4K_ONLY -o $@ $<
+
+vulkan/dense_pack_q4k_kv_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_Q4K_ONLY -DQ36_BM=16 -DQ36_BN=32 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=8 -DQ36_K_CHUNK=16 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_iq3_xxs_bm64_mmq.spv: vulkan/dense_iq3_xxs_mmq.comp vulkan/dense_token_pairs.glsl Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_BM=64 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=4 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_iq2_s_bm96_mmq.spv: PACK_TYPE = -DQ36_IQ2_S
+vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv: PACK_TYPE = -DQ36_Q4K_ONLY
+vulkan/dense_pack_%_bm64_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl q36_iq3s_grid_values.inc Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 $(PACK_TYPE) -DQ36_BM=64 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=4 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_%_bm96_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl q36_iq3s_grid_values.inc Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 $(PACK_TYPE) -DQ36_BM=96 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=8 -DQ36_PAIR_LOAD=4 -o $@ $<
+
 vulkan/predequant_b16.spv: vulkan/predequant_b16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
@@ -729,6 +757,9 @@ vulkan/attn_prefill_qtile1_gqa6.spv: vulkan/attn_prefill_qtile2.comp
 
 vulkan/attn_prefill_qtile1_gqa6_q4.spv: vulkan/attn_prefill_qtile2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_QT=1 -DQ36_GQA_HEADS=6 -DQ36_K_Q4=1 -o $@ $<
+
+vulkan/muse_gqa.spv vulkan/muse_decode.spv: vulkan/%.spv: vulkan/%.comp vulkan/muse_kv.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/attn_prefill_qtile2.spv: vulkan/attn_prefill_qtile2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
@@ -1112,6 +1143,16 @@ test-metal-model: metal
 	@echo "=== Metal model-dependent tests (requires q36moe.gguf) ==="
 	./q36_test --tool-call-quality --qwen-tool-call-quality --thinking-generation --kv-cache-save-restore --session-sync-resume --gpu-cpu-parity --vulkan-fusion-parity --ssd-streaming-parity --mtp-verifier
 
+.PHONY: test-muse-llama-parity test-muse-vulkan-parity
+test-muse-llama-parity: q36_llama_test
+	@test -r "$(MUSE_MODEL)"
+	Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_THREADS=16 ./q36_llama_test --llama-parity-seq --model "$(MUSE_MODEL)" --case short,muse_
+
+test-muse-vulkan-parity: q36_test
+	@test -r "$(MUSE_MODEL)"
+	Q36_TEST_VK_CACHE_TYPE_K=$${Q36_TEST_VK_CACHE_TYPE_K:-f16} Q36_TEST_VK_CACHE_TYPE_V=$${Q36_TEST_VK_CACHE_TYPE_V:-f16} \
+	Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_THREADS=16 ./q36_test --vulkan-cpu-parity --model "$(MUSE_MODEL)" --case short,muse_
+
 .PHONY: test-inkling-llama-parity test-inkling-vulkan-parity test-inkling-kv-parity
 test-inkling-llama-parity: q36_llama_test
 	@test -r "$(INKLING_MODEL)"
@@ -1362,7 +1403,7 @@ tests/test_distributed_model: tests/test_distributed_model.c q36_distributed.h q
 tests/test_distributed_mtp: tests/test_distributed_mtp.c q36_distributed.h q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
-MODEL_INCLUDES := q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
+MODEL_INCLUDES := q36_dot_avx2.inc q36_muse_model.inc q36_muse.inc q36_muse_gpu.inc q36_muse_chat.inc q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
                   q36_qwen4.inc q36_qwen4_model.inc q36_qwen4_gpu.inc q36_qwen4_batch.inc q36_ssd_route.inc
 
 q36_cpu.o q36_gpu_core.o q36_gpu_core_metal.o q36_gpu_core_metal_test.o q36_sampling_test_core.o: $(MODEL_INCLUDES)

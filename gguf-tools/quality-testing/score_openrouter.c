@@ -368,8 +368,9 @@ static bool api_ref_parse(const char *json, api_ref *ref) {
     memset(ref, 0, sizeof(*ref));
     const char *p = json_member(json, "choices");
     if (!p || *p != '[') return false;
-    p = json_member(json_ws(p + 1), "logprobs");
-    p = json_member(p, "content");
+    const char *probs = json_member(json_ws(p + 1), "logprobs");
+    p = json_member(probs, "content");
+    if (!p || *p != '[') p = json_member(probs, "reasoning");
     if (!p || *p != '[') return false;
     p++;
     while (1) {
@@ -588,6 +589,7 @@ static void usage(const char *argv0) {
             "  --ssd-streaming-cache-experts N|NGB\n"
             "  --ssd-streaming-cold\n"
             "  --rendered-prompt\n"
+            "  --assistant-prefix TEXT\n"
             "  --dump-first-logits PATH\n"
             "  --max-cases N\n",
             argv0);
@@ -604,6 +606,7 @@ int main(int argc, char **argv) {
     const char *out_path = argv[3];
     int ctx_size = 4096;
     bool rendered_prompt = false;
+    const char *assistant_prefix = NULL;
     const char *first_logits_path = NULL;
     int max_cases = 0;
     int argi = 4;
@@ -630,6 +633,9 @@ int main(int argc, char **argv) {
             q36_kv_cache_type *type = a[3] == 'k' ? &opt.cache_type_k : &opt.cache_type_v;
             if (argi == argc || !q36_parse_kv_cache_type(argv[argi++], type))
                 die("cache type must be f16, q8_0, or q4_0");
+        } else if (!strcmp(a, "--assistant-prefix")) {
+            if (argi == argc) die("--assistant-prefix requires an argument");
+            assistant_prefix = argv[argi++];
         } else if (!strcmp(a, "--rendered-prompt")) {
             rendered_prompt = true;
         } else if (!strcmp(a, "--dump-first-logits")) {
@@ -724,7 +730,9 @@ int main(int argc, char **argv) {
             q36_tokenize_rendered_chat(engine, prompt_text, &prompt);
         else
             q36_encode_chat_prompt(engine, NULL, prompt_text, Q36_THINK_NONE, &prompt);
+        if (assistant_prefix) q36_tokenize_rendered_chat(engine, assistant_prefix, &prompt);
         q36_tokenize_text(engine, cont_text, &target);
+        if (!target.len) die("empty continuation");
 
         if (prompt.len + target.len + 1 >= ctx_size) {
             fprintf(stderr, "%s exceeds ctx=%d\n", id, ctx_size);
@@ -835,7 +843,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            if (q36_session_eval(session, target.v[i], err, sizeof(err)) != 0) {
+            if (i+1 < target.len && q36_session_eval(session, target.v[i], err, sizeof(err)) != 0) {
                 fprintf(stderr, "%s eval failed at target token %d: %s\n", id, i, err);
                 return 1;
             }
@@ -906,7 +914,9 @@ int main(int argc, char **argv) {
     double target_rel_rmse = total_api.target_squared_delta ? INFINITY : 0.0;
     if (total_api.target_ref_energy > 0.0)
         target_rel_rmse = sqrt(total_api.target_squared_delta / total_api.target_ref_energy);
-    fprintf(stderr,
+    if (!total_api.target_count)
+        fprintf(stderr, "api_summary unavailable (no aligned reference logprobs)\n");
+    else fprintf(stderr,
             "api_summary ref_tokens=%ld target_tokens=%ld target_mae=%.9f "
             "target_mean_delta=%.9f top_items=%ld top_mapped=%ld "
             "top_coverage=%.9f top1_match=%ld/%ld top1_rate=%.9f "
@@ -935,6 +945,10 @@ int main(int argc, char **argv) {
             sqrt(safe_avg(total_api.target_squared_delta, total_api.target_count)),
             target_rel_rmse);
 
+    if (total_tokens) {
+        double log_ppl = total_nll / total_tokens;
+        fprintf(stderr, "log_perplexity=%.9f perplexity=%.9f\n", log_ppl, exp(log_ppl));
+    }
     fclose(out);
     fclose(mf);
     free(logits);

@@ -60,6 +60,7 @@ typedef struct {
 
 typedef struct {
     q36_engine_options engine;
+    bool auto_kv;
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
@@ -428,6 +429,7 @@ typedef struct {
     bool format_thinking;
     bool in_think;
     bool native_thinking;
+    bool message_body;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -559,7 +561,8 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
 static void print_generated_token(void *ud, int token) {
     token_printer *p = ud;
     size_t len = 0;
-    char *text = q36_chat_token_text(p->engine, token, p->format_thinking, &p->native_thinking, &len);
+    char *text = q36_chat_stream_text(p->engine, token, p->format_thinking,
+                                      &p->native_thinking, &p->message_body, &len);
     token_printer_write_text(p, text, len);
     fflush(p->fp);
     free(text);
@@ -583,6 +586,7 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
     bool rendered = inkling ? prompt && (
         !strncmp(prompt,"<|message_system|>",18) || !strncmp(prompt,"<|message_user|>",16) ||
         !strncmp(prompt,"<|message_model|>",17) || !strncmp(prompt,"<|message_tool|>",16)) :
+        q36_engine_is_muse(engine) ? prompt && !strncmp(prompt,"<|begin_of_text|>",17) :
         is_rendered_chat_prompt(prompt);
     if (rendered) {
         if (gen->prefix.count) {
@@ -1859,6 +1863,7 @@ static cli_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    c.auto_kv=!cache_type_k_set && !cache_type_v_set;
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -1921,6 +1926,7 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 1;
     }
+    if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.engine.cache_type_k,&cfg.engine.cache_type_v);
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (!cfg.inspect && cfg.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {

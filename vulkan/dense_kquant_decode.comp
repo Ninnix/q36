@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -101,6 +102,13 @@ float load_f16(uint off) {
 #endif
 }
 
+#if defined(Q36_Q4K_ONLY) && defined(Q36_INT_DOT) && Q36_ROWS == 2
+#define Q36_DOT16
+#include "dense_q4k_scales.glsl"
+void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
+    q4k_scales(ww[base/4+1], ww[base/4+2], ww[base/4+3], j, sc, mn);
+}
+#else
 void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
     uint s0 = load_u8(base + 4u + j);
     if (j < 4u) {
@@ -113,6 +121,7 @@ void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
         mn = (s1 >> 4u) | ((s0 >> 6u) << 4u);
     }
 }
+#endif
 
 uint q2_value(uint base, uint idx) {
     uint in_idx = idx & 127u;
@@ -280,11 +289,24 @@ void main(void) {
                 uint sc;
                 uint mn;
                 k4_scale_min(base, group, sc, mn);
+#ifdef Q36_DOT16
+                /* Each half sums eight Q4 x Q8 products, at most 15360. */
+                i16vec2 sum = i16vec2(0);
+#else
                 float qdot = 0.0;
+#endif
                 SCALAR_UNROLL for (uint i = 0u; i < 4u; i++) {
                     uint idx = 16u * itid + 4u * i;
                     uint ql = load_u32(base + 16u + (group >> 1u) * 32u +
                                        (idx & 31u));
+#ifdef Q36_DOT16
+                    uint w = ql >> (4u * (group & 1u));
+                    int x = qvec[i];
+                    sum += unpackInt2x16(int(w & 0x000f000fu)) *
+                           i16vec2(bitfieldExtract(x,0,8), bitfieldExtract(x,16,8));
+                    sum += unpackInt2x16(int((w >> 8u) & 0x000f000fu)) *
+                           i16vec2(bitfieldExtract(x,8,8), bitfieldExtract(x,24,8));
+#else
                     uint packed = (group & 1u) == 0u ?
                         ql & 0x0f0f0f0fu : (ql >> 4u) & 0x0f0f0f0fu;
 #ifdef Q36_INT_DOT
@@ -293,7 +315,11 @@ void main(void) {
                     vec4 xv = qvec[i];
                     qdot += dot(unpack_i8(packed), xv);
 #endif
+#endif
                 }
+#ifdef Q36_DOT16
+                float qdot = float(int(sum.x) + int(sum.y));
+#endif
                 float part = load_f16(base) * float(sc) * qdot -
                              load_f16(base + 2u) * float(mn) * qsum;
                 acc[r] = fma(yd, part, acc[r]);

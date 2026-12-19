@@ -47,6 +47,54 @@ gguf-tools/quality-testing/local/openrouter/responses/case_*.json
 through the Q36 chat template inside the local scorer, and the OpenRouter
 continuation is scored token by token with local logits.
 
+## Muse Glimmer 1.5
+
+The OpenRouter model is `meta/muse-glimmer-1.5`. On 2026-12-19 the only
+provider for this version was Inworld. Requests requiring logprobs returned
+HTTP 404 and requests allowing unsupported parameters returned null logprobs.
+Use `--top-logprobs 0` to accept a continuation without reference probabilities.
+Muse starts with a mandatory reasoning message. Score that text after its
+recipient header, excluding the header itself from the target.
+
+```sh
+dir=gguf-tools/quality-testing
+out=$dir/local/muse
+python3 "$dir/collect_openrouter.py" --model meta/muse-glimmer-1.5 \
+    --provider-order inworld --reasoning-effort low --reasoning-continuation \
+    --top-logprobs 0 --max-tokens 28 --out "$out"
+make q36-quality-score
+"$dir/score_openrouter" gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+    "$out/manifest.tsv" "$out/scores.tsv" 4096 --vulkan \
+    --assistant-prefix ' to=self<|message|>' -ctk f16 -ctv f16
+```
+
+Log perplexity is total local negative log likelihood divided by the number
+of continuation tokens, in nats. Perplexity is its exponential. When the
+reference has no token probabilities, only the local continuation scores
+and greedy text matches are meaningful. API error and overlap columns need
+aligned reference probabilities.
+
+On 2026-12-19 the F16 KV run scored 2,462 tokens across the 100 standard
+prompts. The greedy first token matched 87 times and the mean matching
+prefix was 13.98 tokens. The local rendered prompt, including the three
+recipient tokens, was eight tokens shorter than the reported hosted prompt
+in all 100 cases. The provider did not expose its rendered input. These
+results describe the probability of the hosted reasoning continuations
+under the local template. They do not measure final-answer accuracy.
+
+| KV | Cases | Log perplexity (nats/token) | Perplexity |
+| --- | ---: | ---: | ---: |
+| F16 / F16 | 100 | 0.279482 | 1.322444 |
+| F16 / F16 | First 12 | 0.279952 | 1.323066 |
+| Q8_0 / Q4_0 | First 12 | 0.292110 | 1.339251 |
+| Q4_0 / Q4_0 | First 12 | 0.297891 | 1.347015 |
+
+Use the same manifest and add `--max-cases 12` to compare cache types on
+the same 296 target tokens. Replaying those 12 cases with Q8_0 / Q4_0
+after the [BC-250 kernel changes](../../speed-bench/README.md#muse-glimmer-15-on-vulkan)
+produced a byte-identical score file. These short prompts do not test
+retrieval from a long context.
+
 ## Local Q36 Score
 
 Build the scorer:

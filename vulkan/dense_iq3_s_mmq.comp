@@ -5,25 +5,46 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_GOOGLE_include_directive : require
 
+#ifdef Q36_Q4K_ONLY
+#include "dense_q4k_scales.glsl"
+#elif !defined(Q36_IQ2_S)
 const uint q36_iq3s_grid[512] = uint[512](
 #include "../q36_iq3s_grid_values.inc"
 );
+#endif
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#if Q36_BN == 32
+layout(local_size_x = 32) in;
+#else
+layout(local_size_x = 128) in;
+#endif
 
 layout(set = 0, binding = 0) readonly buffer Weights { uint wb[]; };
 layout(set = 0, binding = 1) readonly buffer Q8K { uint q8[]; };
 layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+#ifdef Q36_Q4K_ONLY
+layout(set = 0, binding = 3) readonly buffer B16 { uint b16[]; };
+layout(push_constant) uniform Push {
+    uint in_dim, out_dim, n_tok, blocks, row_bytes, type;
+    float scale;
+} pc;
+#else
 layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
+#ifndef Q36_IQ2_S
 layout(set = 0, binding = 4) readonly buffer B16 { uint b16[]; };
+#endif
 
 layout(push_constant) uniform Push {
     uint out_dim;
     uint n_tok;
     uint blocks;
     uint row_bytes;
+#ifdef Q36_IQ2_S
+    uint type;
+#endif
     float scale;
 } pc;
+#endif
 
 #ifndef Q36_BN
 #define Q36_BN 128
@@ -52,12 +73,44 @@ const uint Q8K_WORDS = 74u;
 const uint TAB_IQ3S_GRID = 2592u;
 
 shared f16vec2 buf_a[BM * STRIDE];
-#ifdef Q36_TOKEN_PAIRS
+#ifdef Q36_IQ2_S
+const uint B_STRIDE = BN / 2u + 1u;
+shared f16vec2 buf_b[BK * B_STRIDE];
+#elif defined(Q36_TOKEN_PAIRS)
 #include "dense_token_pairs.glsl"
 #else
 shared f16vec2 buf_b[BN * STRIDE];
 #endif
+#ifdef Q36_Q4K_ONLY
+/* Two lanes unpack each 32-channel group into the same shared tile
+ * used by IQ3_S. Both formats then share the entire inner FMA loop. */
+void stage_q4k(uint lid, uint row0, uint qb, uint g) {
+    for (uint i = lid; i < BM * 2u; i += gl_WorkGroupSize.x) {
+        uint row = row0 + i / 2u, part = i % 2u;
+        if (row >= pc.out_dim) continue;
+        uint base = (row * pc.blocks + qb) * 36u;
+        uint sc, mn;
+        q4k_scales(wb[base+1], wb[base+2], wb[base+3], g, sc, mn);
+        vec2 d = unpackHalf2x16(wb[base]) * vec2(sc, mn);
+        uint dst = (i / 2u) * STRIDE + part * 8u;
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            uint word = wb[base + 4u + (g / 2u) * 8u + part * 4u + j];
+            uint w = (word >> ((g & 1u) * 4u)) & 0x0f0f0f0fu;
+            vec4 v = (d.x * vec4(w & 255u, (w >> 8u) & 255u,
+                                (w >> 16u) & 255u, w >> 24u) - d.y) * pc.scale;
+            buf_a[dst + j*2] = f16vec2(v.xy);
+            buf_a[dst + j*2 + 1] = f16vec2(v.zw);
+        }
+    }
+}
+#else
+#ifdef Q36_IQ2_S
+const uint BLOCK_BYTES = 82u, SIGN_BITS = 255u;
+const uint TAB_IQ2S = 544u;
+#else
+const uint BLOCK_BYTES = 110u, SIGN_BITS = 254u;
 shared uint grid_lut[512];
+#endif
 shared uint sign_lut[16];
 shared float weight_scale[BM];
 
@@ -86,6 +139,7 @@ vec4 unpack_i8(uint v) {
 uint sign_mask(uint signs) {
     return sign_lut[signs & 15u];
 }
+#endif
 
 void main(void) {
     uint lid = gl_LocalInvocationID.x;
@@ -114,20 +168,29 @@ void main(void) {
         sum[i] = f16vec2(0.0);
 #endif
 #endif
+#ifndef Q36_Q4K_ONLY
+#ifndef Q36_IQ2_S
     for (uint i = lid; i < 512u; i += 128u)
         grid_lut[i] = q36_iq3s_grid[i];
-    if (lid < 16u) sign_lut[lid] = (((lid * 0x00204081u) & 0x01010101u) * 254u);
+#endif
+    if (lid < 16u) sign_lut[lid] = (((lid * 0x00204081u) & 0x01010101u) * SIGN_BITS);
     barrier();
+#endif
 
     for (uint qb = 0u; qb < pc.blocks; qb++) {
+#ifndef Q36_Q4K_ONLY
         if (lid < BM) {
             uint row = row0 + lid;
             weight_scale[lid] = row < pc.out_dim ?
-                unpackHalf2x16(load_u16(row * pc.row_bytes + 110u * qb)).x *
+                unpackHalf2x16(load_u16(row * pc.row_bytes + BLOCK_BYTES * qb)).x *
                     pc.scale : 0.0;
         }
         barrier();
+#endif
         for (uint slice_tile = 0u; slice_tile < 8u / SLICES_PER_TILE; slice_tile++) {
+#ifdef Q36_Q4K_ONLY
+            stage_q4k(lid, row0, qb, slice_tile);
+#else
             for (uint i = lid; i < BM * 2u * SLICES_PER_TILE; i += 128u) {
                 uint lr = i / (2u * SLICES_PER_TILE);
                 uint part = i % (2u * SLICES_PER_TILE);
@@ -138,8 +201,24 @@ void main(void) {
                 vec4 v[4];
                 [[unroll]] for (uint p = 0u; p < 4u; p++) v[p] = vec4(0.0);
                 if (row < pc.out_dim) {
-                    uint base = row * pc.row_bytes + 110u * qb;
+                    uint base = row * pc.row_bytes + BLOCK_BYTES * qb;
                     uint qh = load_u8(base + 66u + slice);
+#ifdef Q36_IQ2_S
+                    /* Each 10-bit index selects eight magnitudes. Read the
+                     * two halves directly to leave shared space for tiles. */
+                    uint sc = load_u8(base + 74u + slice);
+                    uint qs = load_u32(base + 2u + 4u * slice);
+                    uint signs = load_u32(base + 34u + 4u * slice);
+                    [[unroll]] for (uint p = 0u; p < 4u; p++) {
+                        uint entry = ((qs >> (8u * p)) & 255u) |
+                                     ((qh << (8u - 2u * p)) & 0x300u);
+                        uint mask = sign_mask(signs >> (8u * p + 4u * kw));
+                        uint grid = tables[TAB_IQ2S + 2u * entry + kw];
+                        uint ls = p < 2u ? sc & 15u : sc >> 4u;
+                        float d = weight_scale[lr] * (0.5 + float(ls)) * 0.25;
+                        v[p] = d * unpack_i8((grid ^ mask) + (mask & 0x01010101u));
+                    }
+#else
                     uint sc = load_u8(base + 106u + (slice >> 1u));
                     uint ls = 2u * ((slice & 1u) == 0u ? sc & 15u : sc >> 4u) + 1u;
                     float d = weight_scale[lr] * float(ls);
@@ -158,6 +237,7 @@ void main(void) {
                         uint grid = grid_lut[entry];
                         v[p] = d * unpack_i8(grid ^ mask);
                     }
+#endif
                 }
                 [[unroll]] for (uint p = 0u; p < 4u; p++) {
                     uint dst = lr * STRIDE + 16u * slice_half +
@@ -166,8 +246,26 @@ void main(void) {
                     buf_a[dst + 1u] = f16vec2(v[p].zw);
                 }
             }
-
-#ifdef Q36_TOKEN_PAIRS
+#endif
+#ifdef Q36_IQ2_S
+            /* Keep the bounded Q8_K expansion of dense_extra_mmq. Moving
+             * the half conversion across the bounds check changes rounding
+             * on BC-250. Transpose the two tokens after conversion. */
+            uint pair = lid >> 1u;
+            uint tok = tok0 + 2u * pair;
+            uint qbase = (tok * pc.blocks + qb) * Q8K_WORDS;
+            uint qnext = qbase + pc.blocks * Q8K_WORDS;
+            float dx = uintBitsToFloat(q8[qbase]), dy = uintBitsToFloat(q8[qnext]);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint word = (lid & 1u) + 2u * j;
+                uint offset = 2u + slice_tile * 8u + word;
+                vec4 ax = tok < pc.n_tok ? dx * unpack_i8(q8[qbase + offset]) : vec4(0.0);
+                vec4 ay = tok + 1u < pc.n_tok ? dy * unpack_i8(q8[qnext + offset]) : vec4(0.0);
+                f16vec4 a = f16vec4(ax), b = f16vec4(ay);
+                [[unroll]] for (uint k = 0u; k < 4u; k++)
+                    buf_b[(4u * word + k) * B_STRIDE + pair] = f16vec2(a[k], b[k]);
+            }
+#elif defined(Q36_TOKEN_PAIRS)
             stage_token_pairs(lid, tok0, qb, slice_tile);
 #else
             for (uint i = lid; i < BN * 2u * SLICES_PER_TILE; i += 128u) {

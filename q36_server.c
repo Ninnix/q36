@@ -2729,6 +2729,13 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
 static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools) {
     if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,NULL);
+    if (q36_engine_is_muse(e)) {
+        q36_chat_begin_mode(e,&r->prompt,r->think_mode);
+        for (int i=0;i<msgs->len;i++)
+            q36_chat_append_message(e,&r->prompt,msgs->v[i].role,msgs->v[i].content);
+        q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+        return render_tokens_text(e,&r->prompt,NULL);
+    }
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
                                              r->qwen38,r->preserve_thinking);
@@ -2791,6 +2798,10 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
                                 const chat_msgs *msgs, const char *tools,
                                 char *err, size_t errlen) {
     size_t count = 0;
+    if (q36_engine_is_muse(e) && r->has_tools) {
+        snprintf(err,errlen,"Muse supports text chat only");
+        return false;
+    }
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (m->images.len && q36_engine_is_inkling(e) && strcmp(m->role, "user") &&
@@ -9147,7 +9158,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     const bool show_thinking = q36_think_mode_enabled(j->req.think_mode);
-    bool native_thinking = false;
+    bool native_thinking = false, message_body = false;
     inkling_tool_stream native_tools = {0};
     bool inkling = q36_engine_is_inkling(s->engine);
     bool guard_reasoning = inkling && !j->req.ignore_eos;
@@ -9280,6 +9291,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             char *piece;
             if (j->req.has_tools && inkling)
                 piece = inkling_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
+            else if (j->req.kind==REQ_CHAT)
+                piece = q36_chat_stream_text(s->engine, token, show_thinking, &native_thinking,
+                                             &message_body, &piece_len);
             else
                 piece = q36_chat_token_text(s->engine, token, show_thinking, &native_thinking, &piece_len);
             bool repeated_tool = j->req.repeated_inkling_call &&
@@ -10118,6 +10132,7 @@ static void set_client_socket_nonblocking(int fd) {
 
 typedef struct {
     q36_engine_options engine;
+    bool auto_kv;
     const char *host;
     int port;
     int ctx_size;
@@ -10544,6 +10559,7 @@ static server_config parse_options(int argc, char **argv) {
                    "q36-server: --ctx must not exceed %d", Q36_CONTEXT_MAX);
         exit(2);
     }
+    c.auto_kv=!cache_type_k_set && !cache_type_v_set;
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -10580,6 +10596,7 @@ int main(int argc, char **argv) {
     cfg.engine.session_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
 
+    if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.engine.cache_type_k,&cfg.engine.cache_type_v);
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     log_context_memory(cfg.engine.backend, cfg.ctx_size,
                        cfg.engine.prefill_chunk, slot_count,

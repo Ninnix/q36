@@ -506,7 +506,8 @@ static void test_encode_prompt_mode(q36_engine *engine,
                                     q36_think_mode think_mode,
                                     bool hf_template,
                                     q36_tokens *prompt) {
-    if (!hf_template || !strcmp(q36_engine_model_name(engine),"inkling-2-mini") ||
+    if (!hf_template || q36_engine_is_muse(engine) ||
+        !strcmp(q36_engine_model_name(engine),"inkling-2-mini") ||
         !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
         q36_encode_chat_prompt(engine, system, prompt_text, think_mode, prompt);
         return;
@@ -681,10 +682,15 @@ done:
     return rc;
 }
 
+/* Most of Muse's first few chat tokens encode the recipient. Also test
+ * ordinary completion logits with no chat template or recipient header. */
+static const char muse_cities[]="<|begin_of_text|>The capital of Italy is Rome. The capital of France is";
+static const char muse_days[]="<|begin_of_text|>The first five days of the week are Monday, Tuesday, Wednesday,";
+
 static bool test_vector_case_selected(const char *id) {
     const char *filter = test_case_override ? test_case_override : getenv("Q36_TEST_VECTOR_CASE");
     char buf[256];
-    if (!filter || !filter[0]) return true;
+    if (!filter || !filter[0]) return strncmp(id,"muse_",5)!=0;
     snprintf(buf, sizeof(buf), "%s", filter);
     for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
         while (*tok && isspace((unsigned char)*tok)) tok++;
@@ -2025,7 +2031,7 @@ static void test_vulkan_rms_norm(void) {
 
 static void test_vulkan_split_norm(void) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    enum { max_n = 5157, max_rows = 9, guard = 64 };
+    enum { max_n = 6656, max_rows = 9, guard = 64 };
     size_t bytes = (size_t)max_n * max_rows * sizeof(float);
     size_t weight_bytes = test_round_up_u64(max_n * sizeof(float), getpagesize());
     float *weights = NULL, *input = malloc(bytes), *want = malloc(bytes), *got = malloc(bytes);
@@ -2046,7 +2052,7 @@ static void test_vulkan_split_norm(void) {
         TEST_ASSERT(t[i] != NULL);
         if (!t[i]) goto done;
     }
-    const unsigned widths[] = {2047, 2048, 4095, 4096, 5120, 5157};
+    const unsigned widths[] = {2047, 2048, 4095, 4096, 5120, 5157, 6656};
     for (unsigned wi = 0; wi < sizeof(widths) / sizeof(*widths); wi++) {
         unsigned n = widths[wi];
         q36_gpu_set_dense_model(n >= 4095u);
@@ -2107,7 +2113,7 @@ static void test_vulkan_add_rms_q8(void) {
 #if defined(Q36_NO_GPU) || defined(Q36_METAL)
     test_skip("vulkan-add-rms-q8", "Vulkan-only test");
 #else
-    enum { max_n = 5120, bytes = max_n * 4, qbytes = max_n / 256 * 296 + 16 };
+    enum { max_n = 6656, bytes = max_n * 4, qbytes = max_n / 256 * 296 + 16 };
     float *weights = NULL;
     float input[max_n], got[max_n], want[max_n];
     uint8_t qgot[qbytes], qwant[qbytes];
@@ -2128,7 +2134,7 @@ static void test_vulkan_add_rms_q8(void) {
     ref_q = q36_gpu_tensor_alloc(qbytes);
     TEST_ASSERT(a && b && sum && norm && q && ref_sum && ref_norm && ref_q);
     if (!a || !b || !sum || !norm || !q || !ref_sum || !ref_norm || !ref_q) goto cleanup;
-    const unsigned widths[] = {256, 768, 3840, 4096, 5120};
+    const unsigned widths[] = {256, 768, 3840, 4096, 5120, 6656};
     for (unsigned wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
         unsigned n = widths[wi], nb = n * 4, nq = n / 256 * 296;
         for (unsigned fixture = 0; fixture < 3; fixture++) {
@@ -3492,7 +3498,8 @@ static void test_vulkan_small_dims_mode(uint32_t type, uint32_t block_bytes,
     /* Nine tokens select the large tile as an independent oracle. Odd block
      * counts and row counts cross alignment and every small tile boundary.
      * Q8 uses padded reference rows to select the original wide kernel. */
-    const uint32_t tokens = exact_prefill ? 129u : 9u;
+    const bool muse = in_dim == 6656u || out_dim == 6656u;
+    const uint32_t tokens = exact_prefill || muse ? 129u : 9u;
     const uint32_t blocks = (type == 8 || type == 20) ? in_dim / 32u : in_dim / 256u;
     const uint32_t ref_rows = type == 8 && out_dim < 131u ? 131u : out_dim;
     const size_t ref_bytes = (size_t)tokens * ref_rows * sizeof(float);
@@ -3576,6 +3583,15 @@ static void test_vulkan_small_dims_mode(uint32_t type, uint32_t block_bytes,
             matmul(ref, weights, weight_bytes, 0, type,
                 in_dim, ref_rows, x, tokens, scales[s]) != 0);
         TEST_ASSERT(q36_gpu_tensor_read(ref, 0, want, ref_bytes) != 0);
+        if (muse) {
+            /* Adding one token selects the original bounded MMQ kernel.
+             * Its first 128 outputs must match the transposed panel. */
+            TEST_ASSERT(matmul(out, weights, weight_bytes, 0, type,
+                in_dim, out_dim, x, 128, scales[s]) != 0);
+            size_t bytes = 128u * out_dim * sizeof(float);
+            TEST_ASSERT(q36_gpu_tensor_read(out, 0, got, bytes) != 0);
+            TEST_ASSERT(memcmp(got, want, bytes) == 0);
+        }
         for (uint32_t n = 2; n <= (type == 8 ? 9u : 8u); n++) {
             for (uint32_t i = 0; i < tokens * out_dim; i++) got[i] = 12345.0f;
             TEST_ASSERT(q36_gpu_tensor_write(out, 0, got, y_bytes) != 0);
@@ -3749,6 +3765,11 @@ static void test_vulkan_small_tiles(void) {
     test_vulkan_small_dims(23, 136, 1024, 5120);
     test_vulkan_small_dims(19, 50, 1024, 5120);
     test_vulkan_small_dims(19, 50, 17408, 5120);
+    test_vulkan_small_dims(12, 144, 256, 6656);
+    test_vulkan_small_dims(12, 144, 4100, 6656);
+    test_vulkan_small_dims(22, 82, 19968, 6656);
+    test_vulkan_small_dims(18, 98, 4096, 6656);
+    test_vulkan_small_dims(21, 110, 6656, 8192);
 #endif
 }
 
@@ -5338,6 +5359,101 @@ static void test_vulkan_inkling_flash(void) {
 #endif
 }
 
+static void test_vulkan_muse_window(void) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (!q36_gpu_init()) return;
+    /* Row zero wraps into the second query, row n expires after the
+     * first, and no query should see row n-1. Weight all three heavily. */
+    enum { n=8, ring=2048+n, width=4096, spans=4 };
+    float q[n*width]={0}, gate[n*width]={0}, got[n*width];
+    for (int i=0;i<n*width;i+=128) q[i]=0.75f+(i/128%16+i/width)/32.f;
+    q36_gpu_tensor *query=q36_gpu_tensor_alloc(sizeof(q));
+    q36_gpu_tensor *g=q36_gpu_tensor_alloc(sizeof(gate));
+    q36_gpu_tensor *out=q36_gpu_tensor_alloc(sizeof(got));
+    q36_gpu_tensor *parts=q36_gpu_tensor_alloc(n*32*spans*130*4);
+    TEST_ASSERT(query && g && out && parts);
+    TEST_ASSERT(q36_gpu_tensor_write(query,0,q,sizeof(q)));
+    TEST_ASSERT(q36_gpu_tensor_write(g,0,gate,sizeof(gate)));
+    for (unsigned kt=0;kt<3;kt++) for (unsigned vt=0;vt<3;vt++) {
+        unsigned kb=test_kv_row_bytes(kt,256), vb=test_kv_row_bytes(vt,256);
+        uint8_t *keys=test_xcalloc(ring,kb), *values=test_xcalloc(ring,vb);
+        for (int r=0;r<ring;r++) {
+            float k[256]={0}, v[256];
+            int mark=r==0 ? 1 : r==n ? 5 : r==n-1 ? 3 : 0;
+            k[0]=k[128]=mark ? 100 : 0;
+            for (int j=0;j<256;j++) v[j]=(j<128 ? 1 : -1)*(mark ? mark : j%9);
+            test_kv_store_row(keys+r*kb,kt,k,256);
+            test_kv_store_row(values+r*vb,vt,v,256);
+        }
+        q36_gpu_tensor *k=q36_gpu_tensor_alloc(ring*kb), *v=q36_gpu_tensor_alloc(ring*vb);
+        bool ok=k && v && q36_gpu_tensor_write(k,0,keys,ring*kb) &&
+            q36_gpu_tensor_write(v,0,values,ring*vb);
+        /* Compare decode with the first query of a batch. A single key
+         * in the last tile must get its own weight exactly once. */
+        float single[width];
+        uint32_t tail[8]={1,256,0,kt,vt,1,512,0};
+        ok=ok && q36_gpu_muse_op(out,query,k,v,g,tail,32,1,1) &&
+            q36_gpu_tensor_read(out,0,single,sizeof(single)) &&
+            q36_gpu_muse_op(out,query,k,v,g,tail,32,2,1) &&
+            q36_gpu_tensor_read(out,0,got,sizeof(single)) &&
+            !memcmp(single,got,sizeof(single));
+        /* Exercise decode and both batched head counts across a wrap. */
+        for (int batch=1;ok && batch<=n;batch*=2) {
+            uint32_t p[8]={1,ring-1,ring,kt,vt,spans,512,0};
+            ok=q36_gpu_muse_op(parts,query,k,v,g,p,32,batch,spans);
+            p[0]=2;
+            ok=ok && q36_gpu_muse_op(out,parts,NULL,NULL,g,p,32,batch,1) &&
+                q36_gpu_tensor_read(out,0,got,batch*width*sizeof(float));
+            for (int t=0;ok && t<batch;t++) {
+                int r=t ? 0 : n;
+                double key=test_kv_at(keys+r*kb,kt,0)/sqrt(128);
+                for (int j=0;j<width;j++) {
+                    int col=j%128+(j/2048)*128;
+                    double w=exp(q[t*width+j/128*128]*key);
+                    double want=(test_kv_at(values+r*vb,vt,col)*w+
+                                 test_kv_at(values+3*vb,vt,col)*2047)/(w+2047)*0.5;
+                    if (!(fabs(want-got[t*width+j])<2e-5)) {
+                        fprintf(stderr,"muse window K=%u V=%u batch=%d token=%d channel=%d got=%g expected=%g\n",
+                                kt,vt,batch,t,j,got[t*width+j],want);
+                        ok=false;
+                        break;
+                    }
+                }
+            }
+        }
+        TEST_ASSERT(ok);
+        q36_gpu_tensor_free(k);
+        q36_gpu_tensor_free(v);
+        free(keys);
+        free(values);
+    }
+    if (q36_gpu_muse_aligned()) {
+        enum { rows=97 };
+        for (int i=0;i<n*width;i++) q[i]=sinf(i*0.037f)+cosf(i*0.19f);
+        TEST_ASSERT(q36_gpu_tensor_write(query,0,q,sizeof(q)));
+        q36_gpu_tensor *k=q36_gpu_tensor_alloc(rows*test_kv_row_bytes(1,256));
+        q36_gpu_tensor *v=q36_gpu_tensor_alloc(rows*test_kv_row_bytes(2,256));
+        for (int batch=1;batch<=n;batch*=n) {
+            unsigned bytes=batch*width*sizeof(float);
+            for (int a=0;a<2;a++) {
+                uint32_t p[8]={1,rows-batch,0,1,2,1,512,a};
+                TEST_ASSERT(q36_gpu_muse_kv_store(k,v,query,query,0,rows,rows,256,1,2,a));
+                TEST_ASSERT(q36_gpu_muse_op(out,query,k,v,g,p,32,batch,1));
+                TEST_ASSERT(q36_gpu_tensor_read(out,0,a ? got : gate,bytes));
+            }
+            TEST_ASSERT(!memcmp(gate,got,bytes));
+        }
+        q36_gpu_tensor_free(k);
+        q36_gpu_tensor_free(v);
+    }
+    q36_gpu_tensor_free(query);
+    q36_gpu_tensor_free(g);
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(parts);
+    q36_gpu_cleanup();
+#endif
+}
+
 static void test_vulkan_kernels(void) {
     test_vulkan_scratch_reuse();
     test_vulkan_router_subgroups();
@@ -5365,6 +5481,7 @@ static void test_vulkan_kernels(void) {
     test_vulkan_directional_steering();
     test_vulkan_attn_decode_fused();
     test_vulkan_inkling_flash();
+    test_vulkan_muse_window();
     const uint32_t wide_types[] = {10, 11, 12, 13, 16, 17, 18, 19, 20, 22, 23},
                    wide_bytes[] = {84, 110, 144, 176, 66, 74, 98, 50, 18, 82, 136};
     for (unsigned i = 0; i < sizeof(wide_types) / sizeof(wide_types[0]); i++)
@@ -6393,6 +6510,7 @@ typedef struct {
     const char *prompt_path;
     int steps;
     int ctx;
+    const char *rendered;
 } test_llama_case;
 #endif
 
@@ -6671,10 +6789,32 @@ static void test_llama_parity_case(q36_engine *engine,
     TEST_ASSERT(engine != NULL);
     TEST_ASSERT(llama_model != NULL);
     TEST_ASSERT(tc != NULL);
-    prompt_text = test_read_file(tc->prompt_path);
-    TEST_ASSERT(prompt_text != NULL);
-    if (!prompt_text) goto done;
-    if (!strcmp(q36_engine_model_name(engine),"inkling-2-mini")) {
+    if (!tc->rendered) {
+        prompt_text=test_read_file(tc->prompt_path);
+        TEST_ASSERT(prompt_text!=NULL);
+        if (!prompt_text) goto done;
+    }
+    if (tc->rendered) {
+        rendered=test_strdup(tc->rendered);
+    } else if (q36_engine_is_muse(engine)) {
+        char date[16];
+        time_t now=time(NULL);
+        struct tm tm;
+        localtime_r(&now,&tm);
+        strftime(date,sizeof(date),"%Y-%m-%d",&tm);
+        const char *fmt="<|begin_of_text|><|start|>system<|message|>"
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            "Knowledge cutoff: 2026-02-28.\n\nCurrent date: %s.\n\nReasoning strength: 8.\n\n"
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply.\n"
+            "\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"
+            "<|start|>user<|message|>%s<|eot|><|start|>assistant";
+        size_t n=strlen(fmt)+strlen(date)+strlen(prompt_text)+1;
+        rendered=test_xcalloc(n,1);
+        snprintf(rendered,n,fmt,date,prompt_text);
+    } else if (!strcmp(q36_engine_model_name(engine),"inkling-2-mini")) {
         const char *fmt = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
                           "<|message_user|><|content_text|>%s<|end_message|>";
         size_t n = strlen(fmt)+strlen(prompt_text)+1;
@@ -6689,7 +6829,8 @@ static void test_llama_parity_case(q36_engine *engine,
     } else rendered = test_render_hf_chat_prompt("", prompt_text, Q36_THINK_NONE);
     TEST_ASSERT(rendered != NULL);
     if (!rendered) goto done;
-    q36_encode_chat_prompt(engine, "", prompt_text, Q36_THINK_NONE, &prompt);
+    if (tc->rendered) q36_tokenize_rendered_chat(engine,rendered,&prompt);
+    else q36_encode_chat_prompt(engine, "", prompt_text, Q36_THINK_NONE, &prompt);
     TEST_ASSERT(prompt.len > 0);
     vocab = llama_model_get_vocab(llama_model);
     TEST_ASSERT(test_llama_tokenize_exact(vocab, rendered, &llama_tokens, &llama_len));
@@ -6832,9 +6973,11 @@ static struct llama_model *test_llama_load_model(q36_engine *engine, struct llam
 
 static void test_llama_parity_seq(void) {
     static const test_llama_case cases[] = {
-        {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096},
-        {"short_code_completion", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_code_completion.txt", 2, 4096},
-        {"short_reasoning_plain", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_reasoning_plain.txt", 3, 4096},
+        {"muse_cities", NULL, 1, 4096, muse_cities},
+        {"muse_days", NULL, 4, 4096, muse_days},
+        {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096, NULL},
+        {"short_code_completion", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_code_completion.txt", 2, 4096, NULL},
+        {"short_reasoning_plain", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_reasoning_plain.txt", 3, 4096, NULL},
     };
     q36_engine *engine = NULL;
     struct llama_model *llama_model = NULL;
@@ -6888,8 +7031,8 @@ done:
 
 static void test_llama_parity_seq_long(void) {
     static const test_llama_case cases[] = {
-        {"long_memory_archive", "tests/test-vectors/qwen3.6-35b-a3b/prompts/long_memory_archive.txt", 4, 4096},
-        {"long_code_audit", "tests/test-vectors/qwen3.6-35b-a3b/prompts/long_code_audit.txt", 4, 4096},
+        {"long_memory_archive", "tests/test-vectors/qwen3.6-35b-a3b/prompts/long_memory_archive.txt", 4, 4096, NULL},
+        {"long_code_audit", "tests/test-vectors/qwen3.6-35b-a3b/prompts/long_code_audit.txt", 4, 4096, NULL},
     };
     q36_engine *engine = NULL;
     struct llama_model *llama_model = NULL;
@@ -6928,9 +7071,9 @@ done:
 
 static void test_llama_parity_batch_loose(void) {
     static const test_llama_case cases[] = {
-        {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096},
-        {"short_code_completion", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_code_completion.txt", 2, 4096},
-        {"short_reasoning_plain", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_reasoning_plain.txt", 3, 4096},
+        {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096, NULL},
+        {"short_code_completion", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_code_completion.txt", 2, 4096, NULL},
+        {"short_reasoning_plain", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_reasoning_plain.txt", 3, 4096, NULL},
     };
     q36_engine *engine = NULL;
     struct llama_model *llama_model = NULL;
@@ -7836,8 +7979,9 @@ static void test_backend_parity_capture_cpu(q36_engine *engine,
     TEST_ASSERT(prompt_text != NULL);
     if (!prompt_text) goto done;
 
-    test_encode_prompt_mode(engine, "", prompt_text, tc->think_mode,
-                            tc->hf_template, &out->prompt);
+    if (tc->prompt_text) q36_tokenize_rendered_chat(engine,prompt_text,&out->prompt);
+    else test_encode_prompt_mode(engine, "", prompt_text, tc->think_mode,
+                                 tc->hf_template, &out->prompt);
     TEST_ASSERT(out->prompt.len > 0);
     TEST_ASSERT(q36_session_create(&session, engine, tc->ctx) == 0);
     TEST_ASSERT(session != NULL);
@@ -7921,8 +8065,32 @@ static void test_parity_cache_env(const char *k, const char *v) {
     else unsetenv("Q36_TEST_CACHE_TYPE_V");
 }
 
+static void test_muse_chat(q36_engine *e) {
+    q36_tokens reply={0};
+    q36_tokenize_rendered_chat(e," to=self<|message|>private<|eom|>"
+        "<|start|>assistant to=user<|message|>A=self<|eot|>",&reply);
+    for (int show=0;show<2;show++) {
+        bool thinking=false, body=false;
+        size_t len=0, cap=0;
+        char *text=NULL;
+        for (int i=0;i<reply.len;i++) {
+            size_t n;
+            char *part=q36_chat_stream_text(e,reply.v[i],show,&thinking,&body,&n);
+            TEST_ASSERT(n==strlen(part));
+            test_append_cstr(&text,&len,&cap,part);
+            free(part);
+        }
+        TEST_ASSERT(text && !strcmp(text,show ? "<think>private</think>A=self" : "A=self"));
+        TEST_ASSERT(!thinking && !body);
+        free(text);
+    }
+    q36_tokens_free(&reply);
+}
+
 static void test_gpu_cpu_parity(void) {
     static const test_backend_parity_case cases[] = {
+        {"muse_cities", NULL, muse_cities, Q36_THINK_NONE, false, 1, 4096},
+        {"muse_days", NULL, muse_days, Q36_THINK_NONE, false, 4, 4096},
         {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", NULL, Q36_THINK_NONE, true, 4, 4096},
         {"short_code_completion", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_code_completion.txt", NULL, Q36_THINK_NONE, true, 2, 4096},
         {"short_reasoning_plain", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_reasoning_plain.txt", NULL, Q36_THINK_NONE, true, 3, 4096},
@@ -8026,6 +8194,7 @@ replay:
     }
     if (!test_require_session_backend("gpu-cpu-parity", gpu_engine, 4096))
         goto done;
+    if (q36_engine_is_muse(gpu_engine)) test_muse_chat(gpu_engine);
     for (size_t i = 0; i < N_CASES; i++) {
         if (!selected[i]) continue;
         fprintf(stderr, "q36-test: gpu-cpu-parity GPU replay %s\n", cases[i].id);

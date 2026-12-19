@@ -125,6 +125,11 @@ static void check_token_alignment(void) {
 int main(void) {
     check_token_alignment();
     check_top1();
+    api_ref reasoning;
+    assert(api_ref_parse("{\"choices\":[{\"logprobs\":{\"content\":null,\"reasoning\":["
+                         "{\"bytes\":[65],\"logprob\":-1}]}}]}", &reasoning));
+    assert(reasoning.n_pos == 1 && reasoning.pos[0].logprob == -1);
+    api_ref_free(&reasoning);
     const char *invalid[] = {
         "{}",
         "{\"choices\":[]}",
