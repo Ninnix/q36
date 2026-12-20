@@ -17,6 +17,7 @@ Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for su
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
 | `muse-glimmer-1.5` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
+| `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
 | `muse-dflash-bf16` | Muse Glimmer 1.5 DFlash2 BF16 | 5.18 GiB | [Source for the native Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |

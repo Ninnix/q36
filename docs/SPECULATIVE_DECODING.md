@@ -75,18 +75,16 @@ DSpark runs on single-board Vulkan.
 
 ## Muse Glimmer 1.5 on the BC-250
 
-The 596.8 MB Q2 DFlash2 head shares embeddings and output weights with
-[Muse](MODELS.md#muse-glimmer-15-30b) and keeps all 202,048 tokens. Build it once
-from [Unsloth BF16](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/main/dflash)
-with Python 3.11+ and NumPy. Choose a new output path.
+The [596.8 MB Q2-600M head](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF)
+shares embeddings and output weights with [Muse](MODELS.md#muse-glimmer-15-30b)
+and keeps all 202,048 tokens. QuarkStar officially supports this head only.
+The 787.3 MB full-width variant is an experimental manual download.
 
 ```sh
 ./download_model.sh muse-glimmer-1.5
-./download_model.sh muse-dflash-bf16
+./download_model.sh muse-dflash2
 model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
-src=gguf/dflash-Muse-Glimmer-1.5-30B-BF16.gguf
 small=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf
-python3 gguf-tools/muse_dflash.py "$src" "$small"
 ./q36 --vulkan -m "$model" --mtp "$small" --mtp-draft 4 --mtp-margin 0 \
   --ctx 8192 --prefill-chunk 256 -ctk q8_0 -ctv q4_0 --temp 0 \
   -p "Write a Python function to merge two sorted lists."
