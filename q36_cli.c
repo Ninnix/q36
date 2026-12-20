@@ -280,7 +280,7 @@ static uint64_t parse_u64(const char *s, const char *opt) {
 static float parse_float_range(const char *s, const char *opt, float min, float max) {
     char *end = NULL;
     float v = strtof(s, &end);
-    /* Kyty's libc stub leaves end untouched for the PS5 launcher's --temp 0. */
+    /* Accept the PS5 launcher's --temp 0 without relying on strtof. */
     if (!end && !strcmp(s, "0") && min <= 0 && max >= 0) return 0;
     if (!end || end == s || *end != '\0' || !isfinite(v) || v < min || v > max) {
         fprintf(stderr, "q36: invalid value for %s: %s\n", opt, s);
@@ -717,7 +717,7 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
         .fp = stdout,
         .format_thinking = q36_think_mode_enabled(think_mode),
         .in_think = q36_think_mode_enabled(think_mode),
-        .use_color = isatty(fileno(stdout)) != 0,
+        .use_color = q36_log_is_tty(stdout),
         .last_output_newline = true,
     };
     cli_prefill_progress progress = {
@@ -1023,7 +1023,7 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             .fp = stdout,
             .format_thinking = q36_think_mode_enabled(cli_prompt_think_mode(&cfg->gen)),
             .in_think = q36_think_mode_enabled(cli_prompt_think_mode(&cfg->gen)),
-            .use_color = isatty(fileno(stdout)) != 0,
+            .use_color = q36_log_is_tty(stdout),
             .last_output_newline = true,
         };
         cli_prefill_progress progress = {
@@ -1321,7 +1321,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         .fp = stdout,
         .format_thinking = q36_think_mode_enabled(think_mode),
         .in_think = q36_think_mode_enabled(think_mode),
-        .use_color = isatty(fileno(stdout)) != 0,
+        .use_color = q36_log_is_tty(stdout),
         .last_output_newline = true,
     };
 

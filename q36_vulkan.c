@@ -2,6 +2,9 @@
 #include "q36_quant.h"
 #include "q36_iq2_tables_vulkan.inc"
 #include "q36_ssd.h"
+#ifdef Q36_PS5_DIRECT
+#include "ps5/loader.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -473,6 +476,10 @@ typedef char q36_vk_block_q6_kx8_size[(sizeof(q36_vk_block_q6_Kx8) == 1680) ? 1 
 static q36_vulkan_runtime q36_vk;
 static pthread_mutex_t q36_vk_mu = PTHREAD_MUTEX_INITIALIZER;
 static const void *q36_gpu_model_map;
+#ifdef Q36_PS5_DIRECT
+static q36_ps5_span *ps5_spans;
+static uint32_t ps5_count;
+#endif
 static uint64_t q36_gpu_model_size;
 static int q36_gpu_model_fd = -1;
 static bool q36_gpu_dense_model;
@@ -1503,7 +1510,12 @@ static const unsigned char *q36_gpu_weight_bytes(const void *model_map,
     const uint64_t size = model_map ? model_size : q36_gpu_model_size;
     if (!map) return NULL;
     if (weight_offset > size || bytes > size - weight_offset) return NULL;
+#ifdef Q36_PS5_DIRECT
+    if (map != q36_gpu_model_map) return NULL;
+    return q36_ps5_lookup(ps5_spans, ps5_count, weight_offset, bytes);
+#else
     return map + weight_offset;
+#endif
 }
 
 static uint32_t q36_vk_find_memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -1603,6 +1615,9 @@ static bool q36_vk_shader_has_capability(const char *path,uint32_t capability) {
 
 static int q36_vk_kernel_init(q36_vk_kernel *k) {
     if (k->ready) return 1;
+#ifdef Q36_PS5_DIRECT
+    Q36_PS5_LOG("q36-ps5: preparing %s\n", k->path);
+#endif
     if (k->bindings > 16 ||
         k->bindings > q36_vk.props.limits.maxPerStageDescriptorStorageBuffers ||
         k->bindings > q36_vk.props.limits.maxDescriptorSetStorageBuffers) return 0;
@@ -2220,6 +2235,11 @@ static void q36_vk_weight_insert_unlocked(q36_vk_weight *w) {
 }
 
 static void q36_vk_weight_cache_free_unlocked(void) {
+#ifdef Q36_PS5_DIRECT
+    free(ps5_spans);
+    ps5_spans = NULL;
+    ps5_count = 0;
+#endif
     q36_vk_weight *w = q36_vk.weights;
     q36_vk_packed_weight *pw = q36_vk.packed_weights;
     q36_vk_arena_block *b = q36_vk.arena;
@@ -4962,6 +4982,62 @@ int q36_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64
     return ok;
 }
 
+/* Publish a file or stream upload only after every byte has arrived. */
+static bool q36_vk_cache_filled_weight_unlocked(q36_gpu_tensor *tensor, const void *source, uint64_t bytes) {
+    q36_vk_weight *w = calloc(1, sizeof(*w));
+    if (!w) return false;
+    w->source = source;
+    w->bytes = bytes;
+    w->tensor = tensor;
+    q36_vk_weight_insert_unlocked(w);
+    q36_vk_weight_upload_bytes += bytes;
+    return true;
+}
+
+#ifdef Q36_PS5_DIRECT
+bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes, uint32_t count) {
+    if (fd < 0 || !count || !offsets || !sizes) return false;
+    pthread_mutex_lock(&q36_vk_mu);
+    bool ok = false;
+    uint64_t total = 0;
+    if (ps5_spans || !(ps5_spans = calloc(count, sizeof(*ps5_spans)))) goto done;
+    Q36_PS5_LOG("q36-ps5: loading %u tensors into Vulkan\n", count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t offset = offsets[i], bytes = sizes[i];
+        q36_ps5_span *span = q36_ps5_insert(ps5_spans, i, q36_gpu_model_size, offset, bytes);
+        if (!span) {
+            Q36_PS5_LOG("q36-ps5: invalid or overlapping tensor %u\n", i);
+            goto done;
+        }
+
+        q36_gpu_tensor *tensor = q36_vk_arena_alloc_unlocked(bytes);
+        uint64_t base = 0;
+        q36_gpu_tensor *root = q36_gpu_tensor_root(tensor, &base);
+        if (!root || !root->data) {
+            Q36_PS5_LOG("q36-ps5: Vulkan allocation failed at tensor %u, %zu bytes\n", i, (size_t)bytes);
+            q36_vk_tensor_free_unlocked(tensor);
+            goto done;
+        }
+        uint8_t *data = root->data + base;
+        if (!q36_ps5_read(fd, offset, data, bytes) ||
+            !q36_vk_cache_filled_weight_unlocked(tensor, data, bytes)) {
+            q36_vk_tensor_free_unlocked(tensor);
+            goto done;
+        }
+        span->data = data;
+        total += bytes;
+        if ((i+1)%128 == 0 || i+1 == count)
+            Q36_PS5_LOG("q36-ps5: %u/%u tensors, %zu bytes resident\n", i+1, count, (size_t)total);
+    }
+    ps5_count = count;
+    ok = true;
+done:
+    if (!ok) q36_vk_weight_cache_free_unlocked();
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+#endif
+
 int q36_gpu_finish_model_cache(void) {
     pthread_mutex_lock(&q36_vk_mu);
     q36_vk.arena_plan = NULL;
@@ -5006,16 +5082,10 @@ int q36_gpu_cache_model_range_from_fd(const void *map, uint64_t size,
         if (n <= 0) break;
         have += n;
     }
-    q36_vk_weight *w = have == bytes ? calloc(1,sizeof(*w)) : NULL;
-    if (w) {
-        w->source = source;
-        w->bytes = bytes;
-        w->tensor = tensor;
-        q36_vk_weight_insert_unlocked(w);
-        q36_vk_weight_upload_bytes += bytes;
-    } else q36_vk_tensor_free_unlocked(tensor);
+    bool ok = have == bytes && q36_vk_cache_filled_weight_unlocked(tensor, source, bytes);
+    if (!ok) q36_vk_tensor_free_unlocked(tensor);
     pthread_mutex_unlock(&q36_vk_mu);
-    return w != NULL;
+    return ok;
 }
 
 int q36_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label) {
@@ -5025,6 +5095,11 @@ int q36_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint6
 }
 
 static void q36_vk_prepare_dense_kernels(void) {
+#ifdef Q36_PS5_DIRECT
+    /* A title shares its direct memory with the shader compiler. Only
+     * compile pipelines used by this model, at their first dispatch. */
+    return;
+#endif
     /* RADV pipeline creation can take seconds.  Do it while the dense model
      * opens instead of charging the first prompt that reaches each shape. */
     q36_vk_kernel *kernels[] = {

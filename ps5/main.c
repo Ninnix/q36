@@ -1,10 +1,10 @@
 #include "shaders.h"
+#include "loader.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,7 +19,7 @@ int sceSystemServiceHideSplashScreen(void);
 /* The launcher can still report progress when the runtime has no stdio. */
 static int log_fd = -1;
 
-static void log_text(const char *text) {
+void q36_ps5_log(const char *text) {
     size_t left = strlen(text);
     while (left && log_fd >= 0) {
         ssize_t n = write(log_fd, text, left);
@@ -28,14 +28,6 @@ static void log_text(const char *text) {
         text += n;
         left -= n;
     }
-}
-
-/* An unsupported file mapping can stop the guest inside the syscall. */
-void *q36_ps5_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
-    char line[96];
-    snprintf(line, sizeof(line), "q36-ps5: file-backed mmap, %zu bytes\n", size);
-    log_text(line);
-    return mmap(addr, size, prot, flags, fd, offset);
 }
 
 static _Noreturn void close_title(void) {
@@ -48,7 +40,7 @@ static _Noreturn void leave(int status) {
     fflush(NULL);
     char line[64];
     snprintf(line, sizeof(line), "\nq36-ps5: finished status=%d\n", status);
-    log_text(line);
+    q36_ps5_log(line);
     close_title();
 }
 
@@ -121,9 +113,9 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
     char line[1152];
     snprintf(line, sizeof(line), "q36-ps5: revision %s, log %s\n"
              "q36-ps5: checked %zu embedded shader headers\n", Q36_REVISION, log_path, shaders);
-    log_text(line);
+    q36_ps5_log(line);
     if (!shaders) {
-        log_text("q36-ps5: invalid shader bundle\n");
+        q36_ps5_log("q36-ps5: invalid shader bundle\n");
         return 1;
     }
 
@@ -133,21 +125,22 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
     if (stream && setvbuf(stream, NULL, _IONBF, 0) == 0) {
         stdout = stderr = stream;
     } else {
-        log_text("q36-ps5: stdio capture unavailable, launcher log only\n");
+        q36_ps5_log("q36-ps5: stdio capture unavailable, launcher log only\n");
     }
     sceSystemServiceHideSplashScreen();
     setenv("radv_enable_unified_heap_on_apu", "true", 1);
     setenv("Q36_THREADS", "2", 1);
 
-    char model[1024] = "/data/PS5LM/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf";
+    char model[1024];
+    snprintf(model, sizeof(model), "%s/model.gguf", directory);
     char path[256];
     snprintf(path, sizeof(path), "%s/model.txt", directory);
     if (!read_model_path(path, model, sizeof(model))) {
-        log_text("q36-ps5: invalid or unreadable model.txt\n");
+        q36_ps5_log("q36-ps5: invalid or unreadable model.txt\n");
         return 1;
     }
     if (model[0] != '/') {
-        log_text("q36-ps5: model path must be absolute\n");
+        q36_ps5_log("q36-ps5: model path must be absolute\n");
         return 1;
     }
     char *argv[] = {
@@ -156,12 +149,12 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
     };
     for (size_t i = 0; argv[i]; i++) {
         snprintf(line, sizeof(line), "q36-ps5: arg %s\n", argv[i]);
-        log_text(line);
+        q36_ps5_log(line);
     }
-    log_text("q36-ps5: starting CLI\n");
+    q36_ps5_log("q36-ps5: starting CLI\n");
     int rc = q36_cli_main((int)(sizeof(argv) / sizeof(argv[0])) - 1, argv);
     snprintf(line, sizeof(line), "\nq36-ps5: one-prompt returned %d\n", rc);
-    log_text(line);
+    q36_ps5_log(line);
     return rc;
 }
 

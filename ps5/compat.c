@@ -3,6 +3,54 @@
 #include <stdlib.h>
 #include <string.h>
 
+int __wrap___isfinitef(float value) {
+    return __builtin_isfinite(value);
+}
+
+/* Mesa scans SPIR-V strings for a terminator. */
+void *__wrap_memchr(const void *src, int c, size_t n) {
+    const unsigned char *p = src;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == (unsigned char)c) return (void *)(p+i);
+    }
+    return NULL;
+}
+
+/* Keep SPIR-V interface sorting and lookup independent of libc exports. */
+typedef int (*compare_fn)(const void *, const void *);
+
+void *__wrap_bsearch(const void *key, const void *base, size_t n, size_t size, compare_fn cmp) {
+    const unsigned char *p = base;
+    while (n) {
+        const unsigned char *mid = p + (n/2)*size;
+        int c = cmp(key, mid);
+        if (!c) return (void *)mid;
+        if (c > 0) {
+            p = mid + size;
+            n--;
+        }
+        n /= 2;
+    }
+    return NULL;
+}
+
+void __wrap_qsort(void *base, size_t n, size_t size, compare_fn cmp) {
+    unsigned char *p = base;
+    for (size_t gap = n/2; gap; gap /= 2) {
+        for (size_t i = gap; i < n; i++) {
+            for (size_t j = i; j >= gap; j -= gap) {
+                unsigned char *a = p + (j-gap)*size, *b = p + j*size;
+                if (cmp(a, b) <= 0) break;
+                for (size_t k = 0; k < size; k++) {
+                    unsigned char tmp = a[k];
+                    a[k] = b[k];
+                    b[k] = tmp;
+                }
+            }
+        }
+    }
+}
+
 /* Mesa compares this name with its per-application rules. */
 const char *__real_getprogname(void);
 const char *__wrap_getprogname(void) {
@@ -11,7 +59,7 @@ const char *__wrap_getprogname(void) {
 }
 
 /* RADV duplicates option names at startup. Keep them on the same heap as
- * the title's wrapped free, even when the guest libc has no strdup. */
+ * the title's wrapped free. */
 char *__wrap_strdup(const char *s) {
     size_t n = strlen(s) + 1;
     char *copy = malloc(n);

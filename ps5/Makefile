@@ -14,7 +14,8 @@ objects: $(PS5_OBJECTS) engine-shaders.o main.o dispatch.o
 engine-%.o: $(ROOT)/%.c
 	$(CC) $(PS5_FLAGS) -c $< -o $@
 
-engine-q36.o: PS5_FLAGS += -Dmmap=q36_ps5_mmap
+engine-q36.o engine-q36_vulkan.o: PS5_FLAGS += -DQ36_PS5_DIRECT
+engine-q36.o engine-q36_vulkan.o main.o: $(ROOT)/ps5/loader.h
 
 engine-q36_cli.o: $(ROOT)/q36_cli.c
 	$(CC) $(PS5_FLAGS) -Dmain=q36_cli_main -c $< -o $@

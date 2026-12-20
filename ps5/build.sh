@@ -44,7 +44,7 @@ cxx -fno-exceptions -fno-rtti -c "$vk/tooling/native/app_cpp_runtime.cpp" -o "$o
 "$root/ps5/cc" -O2 -c "$root/ps5/compat.c" -o "$out/compat.o"
 "$sdk/bin/llvm-ar" rcs "$out/libq36_compat.a" "$out/compat.o"
 
-# The driver calls AGC through system-module imports, as PS5LM does.
+# The driver calls AGC through system-module imports.
 imports=$("$sdk/bin/llvm-nm" -u "$archive" | awk '{print $NF}' | grep '^sceAgc' | sort -u)
 for lib in libSceAgc libSceAgcDriver; do
     stub="$out/stubs/$lib.c"
@@ -72,7 +72,8 @@ source "$vk/tools/radv-link.sh"
 PS5_CLANG="$out/clang/clang" radv_link_recipe "$vk" "$sdk" "$archive"
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" "${radv_link_flags[@]}" \
     --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL \
-    --wrap=exit --wrap=getprogname --wrap=strdup --wrap=mbtowc \
+    --wrap=exit --wrap=getprogname --wrap=strdup --wrap=mbtowc --wrap=__isfinitef --wrap=memchr \
+    --wrap=bsearch --wrap=qsort \
     -e _start -o "$out/llvm-pie.elf" "$out/app_crt.o" "$out/app_cpp_runtime.o" \
     "$out/main.o" "$out/dispatch.o" "$out"/engine-*.o "$out/libq36_compat.a" \
     "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" \
@@ -94,7 +95,7 @@ param = {
     'applicationCategoryType': 0, 'applicationDrmType': 'free', 'contentBadgeType': 1,
     'attribute': 0, 'attribute2': 0, 'attribute3': 0, 'downloadDataSize': 16384,
     'requiredSystemSoftwareVersion': '0x0000000000000000', 'sdkVersion': '0x0000000000000000',
-    'localizedParameters': {'defaultLanguage': 'en-US', 'en-US': {'titleName': 'q36 smoke test'}},
+    'localizedParameters': {'defaultLanguage': 'en-US', 'en-US': {'titleName': 'QuarkStar'}},
 }
 Path(sys.argv[1]).write_text(json.dumps(param, indent=2) + '\n')
 PY
@@ -104,7 +105,7 @@ cp "$root/LICENSE" "$app/q36-LICENSE.txt"
 "$tool" self --inspect --file "$app/eboot.bin"
 printf 'q36 %s\nPS5_Vulkan %s\nSDK %s\n' "$revision" \
     "$(git -C "$vk" rev-parse HEAD)" "$(cat "$sdk/.ps5-sdk-revision")" > "$app/build-info.txt"
-cp "$vk/.deps/native/radv-release/PROVENANCE.txt" "$app/radv-PROVENANCE.txt"
+sed 's|^fork: /.*/|fork: |' "$vk/.deps/native/radv-release/PROVENANCE.txt" > "$app/radv-PROVENANCE.txt"
 bash "$vk/tools/inspect.sh" "$out/eboot.elf"
 bash "$vk/tools/inspect.sh" "$app/eboot.bin"
 echo "ps5: title packaged in $app; console execution untested"

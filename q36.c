@@ -45,6 +45,9 @@
 #include "q36_iq_tables.h"
 #include "q36_quant.h"
 #include "q36_ssd.h"
+#ifdef Q36_PS5_DIRECT
+#include "ps5/loader.h"
+#endif
 
 #define Q36_GGUF_MAGIC 0x46554747u
 #define Q36_GGUF_FTYPE_Q6_K 18u
@@ -261,6 +264,9 @@ typedef struct {
     uint64_t size;
     uint64_t pos;
     char error[256];
+#ifdef Q36_PS5_DIRECT
+    q36_ps5_header *header;
+#endif
 } q36_cursor;
 
 enum {
@@ -363,6 +369,9 @@ typedef struct {
     char *ngram_path;
     q36_tensor ngram;
     q36_tensor (*projection_views)[8];
+#ifdef Q36_PS5_DIRECT
+    q36_ps5_header *header;
+#endif
     const uint8_t *map;
     uint64_t size;
     uint32_t version;
@@ -1288,12 +1297,20 @@ static bool q36_engine_uses_vulkan_runtime(const q36_engine *e) {
 }
 
 static void q36_die(const char *msg) {
+#ifdef Q36_PS5_DIRECT
+    Q36_PS5_LOG("q36: %s\n", msg);
+#else
     fprintf(stderr, "q36: %s\n", msg);
+#endif
     exit(1);
 }
 
 static void q36_die_errno(const char *what, const char *path) {
+#ifdef Q36_PS5_DIRECT
+    Q36_PS5_LOG("q36: %s, errno %d, %s\n", what, errno, path);
+#else
     fprintf(stderr, "q36: %s '%s': %s\n", what, path, strerror(errno));
+#endif
     exit(1);
 }
 
@@ -1382,6 +1399,7 @@ static const char *q36_log_color_code(q36_log_type type) {
 }
 
 bool q36_log_is_tty(FILE *fp) {
+    if (!fp) return false;
     int fd = fileno(fp);
     return fd >= 0 && isatty(fd) != 0;
 }
@@ -2943,7 +2961,15 @@ static bool q36_tensor_row_to_float(const q36_model *m, const q36_tensor *t, uin
     if (!m || !t || !dst || t->ndim == 0 || t->dim[0] != (uint64_t)n) return false;
     row_count = t->elements / t->dim[0];
     if (row >= row_count || !tensor_nbytes(t->type, t->dim[0], &row_bytes)) return false;
+#ifdef Q36_PS5_DIRECT
+    /* The CPU needs one embedding row per token. Keep the table on disk. */
+    _Alignas(64) uint8_t buf[32768];
+    if (row_bytes > sizeof(buf) || row_bytes > t->bytes / row_count ||
+        !q36_ps5_read(m->fd, t->abs_offset + row * row_bytes, buf, row_bytes)) return false;
+    src = buf;
+#else
     src = m->map + t->abs_offset + row * row_bytes;
+#endif
     return q36_dequantize_row_from_ptr(t->type, src, dst, n);
 }
 
@@ -4159,9 +4185,21 @@ static void cursor_error(q36_cursor *c, const char *msg) {
 
 static bool cursor_has(q36_cursor *c, uint64_t n) {
     if (n > c->size || c->pos > c->size - n) {
+#ifdef Q36_PS5_DIRECT
+        if (c->header && c->size == Q36_PS5_HEADER_LIMIT) {
+            cursor_error(c, "GGUF metadata exceeds the PS5 32 MiB limit");
+            return false;
+        }
+#endif
         cursor_error(c, "truncated GGUF file");
         return false;
     }
+#ifdef Q36_PS5_DIRECT
+    if (c->header && !q36_ps5_fill(c->header, c->size, c->pos + n)) {
+        cursor_error(c, "cannot read GGUF metadata");
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -4290,6 +4328,10 @@ static q36_cursor cursor_at(const q36_model *m, uint64_t pos) {
     q36_cursor c;
     c.base = m->map;
     c.size = m->size;
+#ifdef Q36_PS5_DIRECT
+    c.header = m->header;
+    if (c.header && c.size > Q36_PS5_HEADER_LIMIT) c.size = Q36_PS5_HEADER_LIMIT;
+#endif
     c.pos = pos;
     c.error[0] = '\0';
     return c;
@@ -4388,7 +4430,11 @@ static void model_close(q36_model *m) {
     free(m->projection_views);
     free(m->kv);
     free(m->tensors);
+#ifdef Q36_PS5_DIRECT
+    free(m->header);
+#else
     if (m->map) munmap((void *)m->map, (size_t)m->size);
+#endif
     if (m->fd >= 0) close(m->fd);
     if (m->ngram_fd > 0) close(m->ngram_fd);
     memset(m, 0, sizeof(*m));
@@ -4466,8 +4512,18 @@ static void model_open(q36_model *m, const char *path, bool graph_mapping) {
     if (fstat(fd, &st) == -1) q36_die_errno("cannot stat model", path);
     if (st.st_size < 32) q36_die("model file is too small to be GGUF");
     if ((uintmax_t)st.st_size > SIZE_MAX) q36_die("model file is too large to map");
+#ifdef Q36_PS5_DIRECT
+    if (!graph_mapping) q36_die("the PS5 loader requires Vulkan");
+    size_t cap = (size_t)st.st_size;
+    if (cap > Q36_PS5_HEADER_LIMIT) cap = Q36_PS5_HEADER_LIMIT;
+    m->header = xmalloc(sizeof(*m->header) + cap);
+    m->header->fd = fd;
+    m->header->loaded = 0;
+    map = m->header->data;
+#else
     map = mmap(NULL, (size_t)st.st_size, PROT_READ, graph_mapping ? MAP_SHARED : MAP_PRIVATE, fd, 0);
     if (map == MAP_FAILED) q36_die_errno("cannot mmap model", path);
+#endif
     m->fd = fd;
     m->map = map;
     m->size = (uint64_t)st.st_size;
@@ -4480,6 +4536,11 @@ static void model_open(q36_model *m, const char *path, bool graph_mapping) {
     if (m->version != 3) q36_die("only GGUF v3 is supported");
     parse_metadata(m, &c);
     parse_tensors(m, &c);
+#ifdef Q36_PS5_DIRECT
+    if (!cursor_has(&c, m->tensor_data_pos - c.pos)) q36_die(c.error);
+    Q36_PS5_LOG("q36-ps5: GGUF header %zu bytes, %zu tensors, file %zu bytes\n",
+                (size_t)m->tensor_data_pos, (size_t)m->n_tensors, (size_t)m->size);
+#endif
 }
 
 static q36_tensor *model_find_tensor(const q36_model *m, const char *name) {
@@ -5711,9 +5772,18 @@ static uint64_t q36_model_fingerprint(const q36_model *m, bool skip_draft) {
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const q36_tensor *t = &m->tensors[i];
         if (t->bytes < 32 || (skip_draft && q36_tensor_in_draft_layer(t))) continue;
+#ifdef Q36_PS5_DIRECT
+        uint8_t sample[64];
+        if (!q36_ps5_read(m->fd, t->abs_offset, sample, 32) ||
+            !q36_ps5_read(m->fd, t->abs_offset + t->bytes - 32, sample+32, 32)) return 0;
+        hash ^= hash_bytes(sample, 32);
+        hash *= UINT64_C(1099511628211);
+        hash ^= hash_bytes(sample+32, 32);
+#else
         hash ^= hash_bytes(m->map + t->abs_offset, 32);
         hash *= UINT64_C(1099511628211);
         hash ^= hash_bytes(m->map + t->abs_offset + t->bytes - 32, 32);
+#endif
     }
     return hash;
 }
@@ -6391,6 +6461,9 @@ static bool q36_vulkan_set_model_spans(const q36_engine *e) {
     }
     ok = q36_gpu_set_model_map_spans(e->model.map, e->model.size,
                                       offsets, sizes, count, max_bytes) != 0;
+#ifdef Q36_PS5_DIRECT
+    if (ok) ok = q36_ps5_upload_weights(e->model.fd, offsets, sizes, count);
+#endif
     free(sizes);
     free(offsets);
     return ok;
@@ -11962,6 +12035,10 @@ static bool q36_gpu_prepare_model_weights(q36_engine *e) {
         !q36_gpu_set_model_fd(e->model.fd)) {
         return false;
     }
+#ifdef Q36_PS5_DIRECT
+    /* Setting the spans has already filled the arena from the file. */
+    return q36_gpu_finish_model_cache();
+#endif
 #ifdef Q36_METAL
     if (e->ssd_streaming && e->ssd_streaming_full_layers != 0) {
         for (uint32_t il = 0;
@@ -12095,6 +12172,14 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     e->variant = g_q36_shape.variant;
+#ifdef Q36_PS5_DIRECT
+    if (e->backend != Q36_BACKEND_VULKAN || opt->mtp_path || opt->vision_path ||
+        e->ssd_streaming || q36_dist_enabled(&e->distributed) ||
+        (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_MUSE &&
+         e->variant != Q36_VARIANT_35B_A3B)) {
+        q36_die("the PS5 title requires a resident Qwen3 or Muse text model");
+    }
+#endif
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
         (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {
         fprintf(stderr,"q36: qwen4exp CPU requires f16 K and V caches\n");
@@ -12746,7 +12831,6 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
     q36_tensor *t;
     uint64_t got_row_bytes;
     uint64_t row_count;
-    const uint8_t *src;
     if (!e || !tensor_name) return 1;
     t = model_find_tensor(&e->model, tensor_name);
     if (!t || t->ndim == 0) return 1;
@@ -12757,9 +12841,13 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
     if (n) *n = (uint32_t)t->dim[0];
     if (!dst) return 0;
     if (dst_cap < got_row_bytes) return 1;
-    src = e->model.map + t->abs_offset + row * got_row_bytes;
+#ifdef Q36_PS5_DIRECT
+    return q36_ps5_read(e->model.fd, t->abs_offset + row * got_row_bytes, dst, got_row_bytes) ? 0 : 1;
+#else
+    const uint8_t *src = e->model.map + t->abs_offset + row * got_row_bytes;
     memcpy(dst, src, (size_t)got_row_bytes);
     return 0;
+#endif
 }
 
 int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
