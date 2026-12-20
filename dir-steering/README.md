@@ -1,7 +1,7 @@
 # Directional Steering
 
 Directional steering is a runtime activation edit for Q36's dense and MoE Qwen
-models and Inkling 2 Mini.
+models, Inkling 2 Mini and Muse Glimmer 1.5.
 A steering file is a flat `f32` matrix with one normalized hidden-width direction
 per transformer layer. During inference, q36 can apply the edit after attention outputs,
 FFN outputs, or both:
@@ -25,6 +25,22 @@ Load a file at scale zero to enable it later with `/steer`.
 The FFN output is usually the best first target because it is late enough in
 each layer to represent behavior, style, and topic signals. Attention steering
 is available for experiments, but it can be more fragile.
+
+## Muse Glimmer 1.5
+
+The [IQ3_XXS example](muse-glimmer-1.5-iq3-factual.f32) uses the 20 factual
+and control pairs below. Layer 22 had the highest mean cosine similarity
+to the held-out pair difference when fitting on the other 19 pairs.
+Answer quality needs a separate evaluation.
+
+```sh
+python3 dir-steering/tools/build_direction.py --profile muse-glimmer-1.5 \
+  --model gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --layers 22 \
+  --system "You are a helpful assistant" --component ffn_out \
+  --good-file dir-steering/examples/qwen4-factual.txt \
+  --bad-file dir-steering/examples/qwen4-controls.txt \
+  --out dir-steering/out/muse-glimmer-1.5-iq3-factual.json
+```
 
 ## Qwen4 35B A3B
 

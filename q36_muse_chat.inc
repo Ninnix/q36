@@ -41,7 +41,21 @@ int q36_muse_prepare_system(q36_engine *e,q36_tokens *t,q36_think_mode mode,cons
                  "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
                  "Knowledge cutoff: 2026-02-28.\n\nCurrent date:",&prefix);
         bool installed=at>=prefix.len && !memcmp(t->v,prefix.v,prefix.len*sizeof(int));
-        if (!installed) {
+        const char *level=mode==Q36_THINK_MEDIUM ? "32" : mode==Q36_THINK_HIGH ? "256" :
+                          mode==Q36_THINK_XHIGH || mode==Q36_THINK_MAX ? "512" : "8";
+        if (installed) {
+            /* Each strength is one token. The last label in the system
+             * message follows any instructions supplied by the user. */
+            int start=prefix.len;
+            prefix.len=0;
+            q36_tokenize_text(e,"Reasoning strength: ",&prefix);
+            for (int i=at-1-prefix.len;i>=start;i--) {
+                if (memcmp(t->v+i,prefix.v,prefix.len*sizeof(int))) continue;
+                t->v[i+prefix.len]=vocab_lookup(&e->vocab,level);
+                break;
+            }
+            q36_tokens_free(&prefix);
+        } else {
             char text[64];
             time_t now=time(NULL);
             struct tm tm;
@@ -52,9 +66,7 @@ int q36_muse_prepare_system(q36_engine *e,q36_tokens *t,q36_think_mode mode,cons
                 for (int i=4;i<at-1;i++) q36_tokens_push(&prefix,t->v[i]);
                 q36_tokenize_text(e,"\n\n",&prefix);
             }
-            int level=mode==Q36_THINK_MEDIUM ? 32 : mode==Q36_THINK_HIGH ? 256 :
-                      mode==Q36_THINK_XHIGH || mode==Q36_THINK_MAX ? 512 : 8;
-            snprintf(text,sizeof(text),"Reasoning strength: %d.\n\n",level);
+            snprintf(text,sizeof(text),"Reasoning strength: %s.\n\n",level);
             q36_tokenize_text(e,text,&prefix);
             const char *recipients=
                 "Use the appropriate recipient for each message:\n\n"
@@ -74,7 +86,7 @@ int q36_muse_prepare_system(q36_engine *e,q36_tokens *t,q36_think_mode mode,cons
             for (int i=at;i<t->len;i++) q36_tokens_push(&prefix,t->v[i]);
             q36_tokens_free(t);
             *t=prefix;
-        } else q36_tokens_free(&prefix);
+        }
     }
     return shift;
 }

@@ -664,6 +664,7 @@ static void request_set_model_profile(request *r, q36_engine *e) {
     free(r->model);
     r->model = xstrdup(q36_engine_model_name(e));
     r->qwen38 = q36_engine_is_qwen38(e);
+    if (q36_engine_is_muse(e)) r->think_mode = Q36_THINK_XHIGH;
 }
 
 static void request_apply_model_sampling_defaults(q36_engine *engine, request *r) {

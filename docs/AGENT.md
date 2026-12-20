@@ -36,21 +36,21 @@ the next `min(N/2, 8192)` tokens, where `N` is `--thinking-budget`. Smaller
 budgets keep the previous ranking schedule. The rank can rise further if
 thinking continues. This is a soft budget; `--tokens` is the hard output limit.
 
-Press **Tab** at an empty idle prompt to change the next turn's effort.
+Press **Tab** at an empty idle prompt to cycle the model's supported thinking levels.
 The footer shows the selected level and, while thinking is on, the budget.
 Tab leaves `--thinking-budget` unchanged.
 
 | Model | Tab cycle |
 |---|---|
 | Qwen4-35B-A3B | off → low → high → xhigh → off |
-| Qwen3.8 | low → medium → high → xhigh → low |
+| Qwen3.8, Muse Glimmer 1.5 | low → medium → high → xhigh → low |
 | Inkling 2 Mini | off → minimal → low → medium → high → xhigh → off |
 | Qwen3.6 | off ↔ on |
 
 Qwen4 starts at `high`. Use `--nothink`, `--think-low`, `--think` or
 `--think-xhigh` to choose the initial level. Qwen4 maps `--think-minimal`
-to low, `--think-medium` to high and `--think-max` to xhigh. Qwen4 and
-Inkling put effort near the start of the prompt. After a change the next
+to low, `--think-medium` to high and `--think-max` to xhigh. Qwen4,
+Muse and Inkling put effort near the start of the prompt. After a change the next
 reply can take longer because the model reads the conversation again.
 
 With Qwen3.8-27B, `--thinking-budget` selects `low` through 8000 tokens,

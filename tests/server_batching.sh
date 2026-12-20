@@ -118,7 +118,11 @@ done
 grep -q 'resident_sessions=4' "$tmp/server.log"
 if [ "$streaming" = "--ssd-streaming" ]; then
     grep -Eq 'session batch rows=[2-8] native=0 ordered=1' "$tmp/server.log"
-    grep -q 'SSD expert cache allocated' "$tmp/server.log"
+    if [ "$backend" = "--metal" ]; then
+        grep -q 'SSD expert cache allocated' "$tmp/server.log"
+    else
+        grep -Eq 'SSD streaming budget: .*cache [1-9][0-9]* experts' "$tmp/server.log"
+    fi
 else
     grep -Eq '(metal|vulkan) session batch rows=[2-8] native=1' "$tmp/server.log"
 fi

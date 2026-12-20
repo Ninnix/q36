@@ -69,6 +69,11 @@ Supplying a file alone sets the FFN scale to `1` by default.
 file, or with both scales set to zero, inference follows the normal path. CPU
 and both GPU runtimes apply the same operation during prefill and decode; Metal
 and Vulkan keep the matrix resident and project activations in place.
+Muse Glimmer 1.5 uses a [52 × 6656 bank](../dir-steering/muse-glimmer-1.5-iq3-factual.f32).
+CPU and Vulkan project each post-normalized branch before residual addition.
+DFlash2 receives the steered target features. Run `make test-muse-steering` to verify.
+Set `Q36_TEST_STEERING_FILE` to the bank path when running the
+[DFlash2 replay test](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250).
 Inkling 2 Mini and Qwen4 run on CPU and Vulkan. Qwen4 projects attention
 before scattering it to the four residual branches, and projects each
 branch independently after the FFN update.

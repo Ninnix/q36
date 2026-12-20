@@ -16,7 +16,8 @@ def main():
     ap.add_argument("--q36", default="./q36")
     ap.add_argument("--model", default="gguf/Qwen3.8-27B-UD-IQ3_S.gguf")
     profiles = {"qwen3.8-27b": (64, 5120), "qwen3.6-35b-a3b": (40, 2048),
-                "inkling-2-mini": (48, 2304), "qwen4-35b-a3b": (40, 2048)}
+                "inkling-2-mini": (48, 2304), "qwen4-35b-a3b": (40, 2048),
+                "muse-glimmer-1.5": (52, 6656)}
     ap.add_argument("--profile", choices=profiles,
                     default="qwen3.8-27b")
     ap.add_argument("--backend", choices=("cpu", "vulkan", "metal"))
@@ -24,6 +25,8 @@ def main():
     layers, width = profiles[args.profile]
     qwen4 = args.profile == "qwen4-35b-a3b"
     inkling = args.profile == "inkling-2-mini"
+    muse = args.profile == "muse-glimmer-1.5"
+    batched = inkling or qwen4 or muse
     base = [str(Path(args.q36).resolve()), "-m", str(Path(args.model).resolve()),
             "--ctx", "256", "--nothink", "--temp", "0"]
     if args.backend:
@@ -87,10 +90,11 @@ def main():
         vectors[0] = math.nan
         bank.write_bytes(vectors.tobytes())
         output = run(steering + ["--inspect"], success=False)
-        assert "failed to read directional steering vectors" in output, output
+        assert "failed to load directional steering vectors" in output, output
 
-        chunk = "8" if inkling or qwen4 else "1"
-        prompt = ["-p", "Explain DNS.", "--prefill-chunk", chunk, "-n", "1"]
+        chunk = "8" if batched else "1"
+        text = "<|begin_of_text|>Explain DNS." if muse else "Explain DNS."
+        prompt = ["-p", text, "--prefill-chunk", chunk, "-n", "1"]
         targets = [("ffn_out", "--dir-steering-ffn", 18 if inkling else 0),
                    ("attn_out", "--dir-steering-attn", 0),
                    ("attn_out", "--dir-steering-attn", 47 if inkling else 3)]
@@ -112,7 +116,7 @@ def main():
                            zip(actual[layer][1:], baseline[layer][1:])) < 1e-4
                 if scale == 0:
                     assert all(a == b for a, b in zip(actual, baseline))
-                if (inkling or qwen4) and layer:
+                if batched and layer:
                     assert actual[:layer] == baseline[:layer]
 
         prefix = root / "all-positions"
@@ -153,7 +157,7 @@ def main():
         assert len(list(root.glob("selected-position_*.bin"))) == len(names)
         for name in names:
             assert row_at(selected, name, 1) == row_at(prefix, name, 1)
-        if inkling or qwen4:
+        if batched:
             selected = root / "final-slot"
             run(prompt, capture=(selected, "all"), filters={
                 "Q36_GRAPH_DUMP_LAYER": str(layers - 1), "Q36_GRAPH_DUMP_POS": "1"})

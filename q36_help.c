@@ -287,7 +287,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--thinking-budget N", "Begin adaptive </think> rank closing after N thinking tokens. Default: 50000.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select the initial reasoning effort without changing the budget.");
     opt(fp, c, "--nothink", "Start with thinking off.");
-    opt(fp, c, "Tab", "Cycle thinking levels at an empty idle prompt. Qwen4 cycles off, low, high, xhigh.");
+    opt(fp, c, "Tab", "Cycle the model's supported thinking levels at an empty idle prompt.");
     para(fp, c, "User and system messages accept persistent <|think_on|> and <|think_off|> controls.");
     fputc('\n', fp);
 }

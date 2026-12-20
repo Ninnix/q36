@@ -109,7 +109,7 @@ typedef enum {
 
 typedef enum {
     AGENT_THINK_TOGGLE,
-    AGENT_THINK_QWEN38,
+    AGENT_THINK_FOUR_LEVELS,
     AGENT_THINK_QWEN4,
     AGENT_THINK_INKLING,
 } agent_think_profile;
@@ -956,7 +956,7 @@ static q36_think_mode agent_next_think_mode(q36_think_mode mode, agent_think_pro
         return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
     switch (mode) {
     case Q36_THINK_NONE: return profile == AGENT_THINK_INKLING ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
-    case Q36_THINK_XHIGH: return profile == AGENT_THINK_QWEN38 ? Q36_THINK_LOW : Q36_THINK_NONE;
+    case Q36_THINK_XHIGH: return profile == AGENT_THINK_FOUR_LEVELS ? Q36_THINK_LOW : Q36_THINK_NONE;
     case Q36_THINK_LOW: return profile == AGENT_THINK_QWEN4 ? Q36_THINK_HIGH : Q36_THINK_MEDIUM;
     case Q36_THINK_MEDIUM: return Q36_THINK_HIGH;
     case Q36_THINK_HIGH: return Q36_THINK_XHIGH;
@@ -7619,7 +7619,7 @@ static void test_agent_thinking_budget_modes(void) {
     AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_MINIMAL, AGENT_THINK_INKLING) == Q36_THINK_LOW);
     AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_XHIGH, AGENT_THINK_INKLING) == Q36_THINK_NONE);
 
-    agent_worker w = {.cfg = &cfg, .status.think_profile = AGENT_THINK_QWEN38};
+    agent_worker w = {.cfg = &cfg, .status.think_profile = AGENT_THINK_FOUR_LEVELS};
     const q36_think_mode dense[] = {Q36_THINK_LOW, Q36_THINK_MEDIUM, Q36_THINK_HIGH,
                                     Q36_THINK_XHIGH, Q36_THINK_LOW};
     for (size_t i = 0; i < sizeof(dense)/sizeof(*dense); i++) {
@@ -12282,7 +12282,7 @@ static void runtime_help(void) {
     puts("  /new         Start a fresh session from the system prompt.");
     puts("  /quit, /exit Exit.");
     puts("  Ctrl+C       Interrupt generation; clear edited text.");
-    puts("  Tab          Cycle thinking mode at an empty idle prompt; keep budget.");
+    puts("  Tab          Cycle the model's supported thinking levels at an empty idle prompt.");
     puts("  Enter        Queue text while the agent is busy.");
     puts("  Ctrl+X       Edit the first queued prompt.");
     puts("  ESC          Interrupt and send queued prompt immediately.");
@@ -12328,7 +12328,7 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     w->engine = engine;
     w->cfg = cfg;
     w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
-                              q36_engine_is_qwen38(engine) ? AGENT_THINK_QWEN38 :
+                              q36_engine_is_qwen38(engine) || q36_engine_is_muse(engine) ? AGENT_THINK_FOUR_LEVELS :
                               q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
     w->status.think_mode = effective_think_mode(cfg);
     w->status.thinking_budget = cfg->gen.thinking_budget;
@@ -13296,6 +13296,7 @@ int main(int argc, char **argv) {
     q36_engine *engine = NULL;
     cfg.engine.context_size = cfg.gen.ctx_size;
     if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
+    if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     agent_resolve_thinking_config(&cfg, q36_engine_is_qwen38(engine));
     if (cfg.chdir_path) {

@@ -138,6 +138,10 @@ int main(int argc,char **argv) {
         .context_size=collect ? 2048 : 8192,.prefill_chunk=256,.mtp_path=argv[2],.mtp_draft_tokens=width,
         .cache_type_k=Q36_KV_CACHE_Q8_0,.cache_type_v=Q36_KV_CACHE_Q4_0
     };
+    if (!collect && getenv("Q36_TEST_STEERING_FILE")) {
+        opt.directional_steering_file=getenv("Q36_TEST_STEERING_FILE");
+        opt.directional_steering_ffn=1;
+    }
     q36_engine *e=NULL;
     check(!q36_engine_open(&e,&opt) && e->dflash,"open");
     if (collect) {

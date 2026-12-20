@@ -1443,6 +1443,7 @@ q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode) {
         if (mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
     }
     if (q36_engine_is_inkling(e)) return mode == Q36_THINK_MAX ? Q36_THINK_XHIGH : mode;
+    if (q36_engine_is_muse(e) && mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
     return mode == Q36_THINK_MINIMAL ? Q36_THINK_LOW : mode;
 }
 
@@ -12107,7 +12108,6 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     if (e->variant == Q36_VARIANT_MUSE) {
         if (e->backend==Q36_BACKEND_METAL || ((opt->mtp_path || opt->vision_path) && e->backend!=Q36_BACKEND_VULKAN) ||
             e->ssd_streaming || q36_dist_enabled(&e->distributed) ||
-            opt->directional_steering_file || e->activation_dump_prefix ||
             !q36_kv_cache_row_bytes(e->cache_type_k,MUSE_K) ||
             !q36_kv_cache_row_bytes(e->cache_type_v,MUSE_K)) {
             fprintf(stderr,"q36: unsupported Muse engine options\n");
@@ -13357,7 +13357,9 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
                     ok = ink_vk_forward(s, NULL, embedding, n, pos, logits);
                     s->dump_active = false;
                 } else if (muse) {
+                    q36_dump_select(s, pos, n, logits);
                     ok = muse_gpu_forward_input(s, NULL, embedding, n, pos, logits);
+                    s->dump_active = false;
                 } else if (qwen4) {
                     q36_dump_select(s, pos, n, logits);
                     int tokens[Q36_GPU_QWEN4_BATCH_MAX];

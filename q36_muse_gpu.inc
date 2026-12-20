@@ -133,6 +133,16 @@ static bool muse_gpu_residual(muse_gpu *g,const q36_model *m,const q36_tensor *w
            q36_gpu_quantize_q8_k_tensor(g->packed,g->tmp,MUSE_D,n);
 }
 
+/* Both branches contribute their post-normalized output to the residual. */
+static bool muse_gpu_branch(q36_session *s,unsigned i,unsigned n,bool ffn) {
+    muse_gpu *g=s->runtime;
+    float scale=ffn ? s->directional_steering_ffn_scale : s->directional_steering_attn_scale;
+    if (scale && (s->engine->directional_steering_layers & (UINT64_C(1)<<i)) &&
+        !q36_gpu_directional_steering_project_tensor(g->norm,s->engine->directional_steering_gpu,
+                                                     i,MUSE_D,n,scale)) return false;
+    return q36_dump_activation_gpu(s,ffn ? Q36_DUMP_FFN_OUT : Q36_DUMP_ATTN_OUT,i,g->norm);
+}
+
 static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *image,
                                    unsigned n,unsigned pos,bool logits) {
     q36_engine *e=s->engine;
@@ -157,6 +167,10 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
         /* Carry the FFN output into the next attention norm so decode
          * can add, normalize and pack the residual in two dispatches. */
         if (i && !muse_gpu_residual(g,m,l->attn_norm,n)) return false;
+        if (s->dump_active &&
+            ((i && !q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_POST,i-1,g->x)) ||
+             !q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_PRE,i,g->x) ||
+             !q36_dump_activation_gpu(s,Q36_DUMP_ATTN_NORM,i,i ? g->tmp : g->norm))) return false;
         if (g->draft && i%12==2 && !q36_gpu_dflash_op(g->draft->taps,g->x,NULL,NULL,
                 (uint32_t[8]){0,0,0,i/12},MUSE_D/64,1,n)) return false;
         if (!MM(l->attn_q,g->q,n) || !MM(l->attn_k,g->key,n) ||
@@ -167,15 +181,27 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
             !q36_gpu_quantize_q8_k_tensor(g->packed,g->up,MUSE_Q,n) ||
             !MM(l->attn_output,g->tmp,n) ||
             !NORM(g->norm,g->tmp,l->post_attention_norm,MUSE_D,n,MUSE_POST_EPS) ||
+            !muse_gpu_branch(s,i,n,false) ||
             !muse_gpu_residual(g,m,l->ffn_norm,n) ||
+            !q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_ATTN,i,g->x) ||
+            !q36_dump_activation_gpu(s,Q36_DUMP_FFN_NORM,i,g->tmp) ||
             !MM(l->ffn_gate_shexp,g->gate,n) || !MM(l->ffn_up_shexp,g->up,n)) return false;
         if (!q36_gpu_swiglu_q8_k_tensor(g->mid,g->packed,g->gate,g->up,MUSE_F,n,0,1) &&
             (!q36_gpu_swiglu_tensor(g->mid,g->gate,g->up,n*MUSE_F,0,1) ||
              !q36_gpu_quantize_q8_k_tensor(g->packed,g->mid,MUSE_F,n))) return false;
         if (!MM(l->ffn_down_shexp,g->tmp,n) ||
-            !NORM(g->norm,g->tmp,l->post_ffn_norm,MUSE_D,n,MUSE_POST_EPS)) return false;
+            !NORM(g->norm,g->tmp,l->post_ffn_norm,MUSE_D,n,MUSE_POST_EPS) ||
+            !muse_gpu_branch(s,i,n,true)) return false;
     }
     if (!q36_gpu_add_tensor(g->x,g->x,g->norm,MUSE_D*n)) return false;
+    if (s->dump_active) {
+        unsigned last=MUSE_LAYERS-1;
+        if (!q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_POST,last,g->x)) return false;
+        if (q36_dump_wants(s,Q36_DUMP_OUTPUT_NORM,last) &&
+            (!NORM(g->norm,g->x,e->weights.output_norm,MUSE_D,n,MUSE_EPS) ||
+             !q36_dump_activation_gpu(s,Q36_DUMP_OUTPUT_NORM,last,g->norm))) return false;
+        if (!q36_dump_activations_gpu(s)) return false;
+    }
     if (g->draft && !g->draft->verify) {
         g->draft->depth=g->draft->full_blocks=0;
         if (!df_inject(s,pos,n)) return false;

@@ -683,10 +683,12 @@ done:
     return rc;
 }
 
+#if !defined(Q36_NO_GPU) || defined(Q36_WITH_LLAMA)
 /* Most of Muse's first few chat tokens encode the recipient. Also test
  * ordinary completion logits with no chat template or recipient header. */
 static const char muse_cities[]="<|begin_of_text|>The capital of Italy is Rome. The capital of France is";
 static const char muse_days[]="<|begin_of_text|>The first five days of the week are Monday, Tuesday, Wednesday,";
+#endif
 
 static bool test_vector_case_selected(const char *id) {
     const char *filter = test_case_override ? test_case_override : getenv("Q36_TEST_VECTOR_CASE");
@@ -8092,6 +8094,12 @@ static void test_muse_recipient(q36_engine *e,const char **parts) {
 }
 
 static void test_muse_chat(q36_engine *e) {
+    request r;
+    char err[256]={0};
+    TEST_ASSERT(parse_chat_request(e,NULL,"{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+                                   128,4096,&r,err,sizeof(err)));
+    TEST_ASSERT(r.think_mode==Q36_THINK_XHIGH);
+    request_free(&r);
     test_muse_recipient(e,(const char *[]){" to=self",NULL});
     test_muse_recipient(e,(const char *[]){" to=","self",NULL});
     test_muse_recipient(e,(const char *[]){" to","=","s","e","l","f",NULL});
@@ -8111,7 +8119,7 @@ static void test_muse_chat(q36_engine *e) {
     q36_tokens_free(&t);
 
     q36_chat_begin(e,&t);
-    q36_chat_append_message(e,&t,"system","Keep this instruction.");
+    q36_chat_append_message(e,&t,"system","Keep this instruction. Reasoning strength: 8.");
     q36_muse_prepare_system(e,&t,Q36_THINK_NONE,"read");
     q36_chat_append_message(e,&t,"user","Hello");
     char *saved=render_tokens_text(e,&t,NULL);
@@ -8125,6 +8133,24 @@ static void test_muse_chat(q36_engine *e) {
         char *restored=render_tokens_text(e,&t,NULL);
         TEST_ASSERT(!strcmp(restored,saved));
         free(restored);
+        TEST_ASSERT(q36_model_think_mode(e,Q36_THINK_MAX)==Q36_THINK_XHIGH);
+        const q36_think_mode modes[]={Q36_THINK_LOW,Q36_THINK_MEDIUM,Q36_THINK_HIGH,
+                                      Q36_THINK_XHIGH,Q36_THINK_NONE};
+        const char *strengths[]={"8","32","256","512","8"};
+        for (size_t i=0;i<sizeof(modes)/sizeof(*modes);i++) {
+            int len=t.len;
+            TEST_ASSERT(q36_chat_append_assistant_prefix(e,&t,modes[i])==0);
+            t.len=len;
+            restored=render_tokens_text(e,&t,NULL);
+            char needle[128];
+            snprintf(needle,sizeof(needle),"Keep this instruction. Reasoning strength: 8.\n\n"
+                     "Reasoning strength: %s.\n\nUse the appropriate recipient",strengths[i]);
+            TEST_ASSERT(strstr(restored,needle)!=NULL);
+            TEST_ASSERT(strstr(restored,"2000-01-01") && strstr(restored,"(e.g., read)") &&
+                        strstr(restored,"Hello"));
+            if (modes[i]==Q36_THINK_NONE) TEST_ASSERT(!strcmp(restored,saved));
+            free(restored);
+        }
         q36_tokens_free(&t);
     }
     free(saved);

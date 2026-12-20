@@ -47,6 +47,7 @@ typedef struct {
     int dump_logprobs_top_k;
     const char *perplexity_file;
     q36_think_mode think_mode;
+    bool think_mode_set;
     bool temperature_set;
     bool top_k_set;
     bool top_p_set;
@@ -578,6 +579,14 @@ static int cli_sample(q36_session *session, const cli_generation_options *gen,
     return q36_session_sample(session, gen->temperature, gen->top_k, gen->top_p, gen->min_p, rng);
 }
 
+static void append_injection(q36_engine *engine, q36_tokens *out, q36_think_mode mode, const char *text) {
+    if (!text) return;
+    if (q36_engine_is_muse(engine))
+        q36_tokenize_rendered_chat(engine, mode == Q36_THINK_NONE ?
+                " to=user<|message|>" : " to=self<|message|>", out);
+    q36_tokenize_rendered_chat(engine, text, out);
+}
+
 static void build_prompt(q36_engine *engine, const cli_generation_options *gen, q36_tokens *out) {
     bool inkling = q36_engine_is_inkling(engine);
     const char *prompt = gen->prompt;
@@ -605,7 +614,7 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
         q36_encode_chat_prompt(engine, gen->system, gen->prompt,
                                cli_prompt_think_mode(gen), out);
     }
-    if (gen->inject) q36_tokenize_rendered_chat(engine, gen->inject, out);
+    append_injection(engine, out, cli_prompt_think_mode(gen), gen->inject);
 }
 
 /* The opening belongs to prefill. The first sampled token uses the
@@ -627,6 +636,10 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
                         token_printer *printer, q36_tokens *transcript) {
     char err[160];
     if (cfg->gen.inject) {
+        if (q36_engine_is_muse(engine)) {
+            printer->chat.body = true;
+            printer->chat.thinking = printer->format_thinking;
+        }
         token_printer_write_text(printer, cfg->gen.inject, strlen(cfg->gen.inject));
         fflush(printer->fp);
     }
@@ -1267,7 +1280,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         q36_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
     int shift = q36_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
-    if (cfg->gen.inject) q36_tokenize_rendered_chat(engine, cfg->gen.inject, &chat->transcript);
+    append_injection(engine, &chat->transcript, think_mode, cfg->gen.inject);
     rollback_len += shift;
     for (size_t i = 0; i < chat->image_count; i++)
         chat->images[i].token_start += shift;
@@ -1748,7 +1761,7 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--logprobs-top-k")) {
             c.gen.dump_logprobs_top_k = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strncmp(arg, "--", 2) && q36_parse_think_option(arg + 2, &c.gen.think_mode)) {
-            continue;
+            c.gen.think_mode_set = true;
         } else if (!strcmp(arg, "--head-test")) {
             c.gen.head_test = true;
         } else if (!strcmp(arg, "--first-token-test")) {
@@ -1925,6 +1938,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.engine.cache_type_k,&cfg.engine.cache_type_v);
+    if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (!cfg.inspect && cfg.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {

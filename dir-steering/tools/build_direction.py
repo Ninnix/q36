@@ -29,6 +29,7 @@ MODEL_PROFILES = {
     "qwen3.6-27b": (64, 5120),
     "qwen3.6-35b-a3b": (40, 2048),
     "qwen4-35b-a3b": (40, 2048),
+    "muse-glimmer-1.5": (52, 6656),
     "inkling-2-mini": (48, 2304),
 }
 

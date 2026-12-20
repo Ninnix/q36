@@ -54,7 +54,9 @@ model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 ./q36 --vulkan -m "$model" --nothink --temp 0 -n 256 -p "What is the capital of Italy?"
 ```
 
-Use `--cpu` for reference text generation. Muse always reasons. `--nothink`
+Use `--cpu` for reference text generation. Muse always reasons. The CLI, agent
+and server default to `xhigh`. Low, medium, high and xhigh select native
+strengths 8, 32, 256 and 512. `--nothink`
 selects the lowest effort and hides private messages. Headers and reasoning
 still count toward the output limit.
 
