@@ -1535,7 +1535,10 @@ static void q36_vk_kernel_destroy(q36_vk_kernel *k) {
     k->ready = false;
 }
 
-static void *q36_read_file(const char *path, size_t *len_out) {
+#ifdef Q36_EMBED_SHADERS
+#include "ps5/shaders.h"
+#else
+static void *q36_vk_read_shader(const char *path, size_t *len_out) {
     char rooted[PATH_MAX];
     FILE *fp = NULL;
     if (path && path[0] != '/' && q36_vk.shader_root[0] &&
@@ -1569,10 +1572,11 @@ static void *q36_read_file(const char *path, size_t *len_out) {
     *len_out = (size_t)len;
     return buf;
 }
+#endif
 
 static bool q36_vk_shader_has_capability(const char *path,uint32_t capability) {
     size_t size;
-    uint32_t *code=q36_read_file(path,&size);
+    uint32_t *code=q36_vk_read_shader(path,&size);
     if (!code) return false;
     bool found=false;
     /* Optional shader builds can substitute a portable SPIR-V module. */
@@ -1590,7 +1594,7 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         k->bindings > q36_vk.props.limits.maxDescriptorSetStorageBuffers) return 0;
 
     size_t code_size = 0;
-    void *code = q36_read_file(k->path, &code_size);
+    void *code = q36_vk_read_shader(k->path, &code_size);
     if (!code) {
         fprintf(stderr, "q36: failed to read Vulkan shader %s\n", k->path);
         return 0;
@@ -3306,8 +3310,10 @@ int q36_gpu_init(void) {
     }
 
     memset(&q36_vk, 0, sizeof(q36_vk));
+#ifndef Q36_EMBED_SHADERS
     if (!getcwd(q36_vk.shader_root, sizeof(q36_vk.shader_root)))
         q36_vk.shader_root[0] = '\0';
+#endif
     q36_vk.prof_ops = getenv("Q36_VK_PROF_OP") || getenv("Q36_VK_PROF") || getenv("Q36_VK_PROF_KERNEL");
     /* write_mask marks the bindings each shader writes; the lazy-flush
      * tracker uses it so host reads of input-only tensors do not submit

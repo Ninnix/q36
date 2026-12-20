@@ -9,7 +9,7 @@ PS5_SOURCES := q36 q36_cli q36_vulkan q36_image q36_ssd q36_prompt_prefix q36_di
 PS5_OBJECTS := $(addprefix engine-,$(addsuffix .o,$(PS5_SOURCES)))
 
 .PHONY: objects
-objects: $(PS5_OBJECTS) main.o dispatch.o
+objects: $(PS5_OBJECTS) engine-shaders.o main.o dispatch.o
 
 engine-%.o: $(ROOT)/%.c
 	$(CC) $(PS5_FLAGS) -c $< -o $@
@@ -17,10 +17,16 @@ engine-%.o: $(ROOT)/%.c
 engine-q36_cli.o: $(ROOT)/q36_cli.c
 	$(CC) $(PS5_FLAGS) -Dmain=q36_cli_main -c $< -o $@
 
-engine-q36_vulkan.o: $(ROOT)/q36_vulkan.c dispatch.h $(VULKAN_SHADERS)
-	$(CC) $(PS5_FLAGS) -include dispatch.h -c $< -o $@
+shaders.inc: $(VULKAN_SHADERS) $(ROOT)/ps5/gen_shaders.py
+	python3 $(ROOT)/ps5/gen_shaders.py $@ $(VULKAN_SHADERS)
 
-main.o: $(ROOT)/ps5/main.c
+engine-shaders.o: $(ROOT)/ps5/shaders.c $(ROOT)/ps5/shaders.h shaders.inc
+	$(CC) $(PS5_FLAGS) -c $< -o $@
+
+engine-q36_vulkan.o: $(ROOT)/q36_vulkan.c dispatch.h $(ROOT)/ps5/shaders.h
+	$(CC) $(PS5_FLAGS) -DQ36_EMBED_SHADERS -include dispatch.h -c $< -o $@
+
+main.o: $(ROOT)/ps5/main.c $(ROOT)/ps5/shaders.h
 	$(CC) $(PS5_FLAGS) -DQ36_REVISION='"$(REVISION)"' -c $< -o $@
 
 dispatch.o: $(ROOT)/ps5/dispatch.c dispatch.h vk_functions.inc

@@ -1,3 +1,5 @@
+#include "shaders.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,12 +14,16 @@ int q36_cli_main(int argc, char **argv);
 int sceSystemServiceLoadExec(const char *, const char *const *);
 int sceSystemServiceHideSplashScreen(void);
 
+static _Noreturn void close_title(void) {
+    /* A native title leaves through LoadExec, including engine error exits. */
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;) usleep(250000);
+}
+
 static _Noreturn void leave(int status) {
     fprintf(stderr, "\nq36-ps5: finished status=%d\n", status);
     fflush(NULL);
-    /* A native title leaves through LoadExec, including engine error exits. */
-    sceSystemServiceLoadExec("exit", NULL);
-    for (;;) sleep(1);
+    close_title();
 }
 
 _Noreturn void __wrap_exit(int status) {
@@ -47,51 +53,47 @@ static void open_data(void) {
     }
 }
 
-static int shader_directory(char *storage, size_t size) {
-    snprintf(storage, size, "/download0/q36");
-    if (chdir("/app0") == 0) return 1;
-    /* A HEN may move the process outside its title sandbox. */
-    for (int slot = 0; slot <= 50; slot++) {
-        char app[128];
-        snprintf(app, sizeof(app), "/mnt/sandbox/PPSA99576_%03d/app0", slot);
-        if (chdir(app) != 0) continue;
-        snprintf(storage, size, "/mnt/sandbox/PPSA99576_%03d/download0/q36", slot);
-        return 1;
-    }
-    return 0;
+static int open_log(const char *directory, char *path, size_t size) {
+    mkdir(directory, 0777);
+    snprintf(path, size, "%s/smoke.log", directory);
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 }
 
 int main(void) {
     open_data();
-    char storage[256];
-    int shaders_found = shader_directory(storage, sizeof(storage));
-    const char *directories[] = {"/data/q36", storage};
-    const char *directory = NULL;
-    char path[1024];
-    FILE *log = NULL;
-    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); i++) {
-        mkdir(directories[i], 0777);
-        snprintf(path, sizeof(path), "%s/smoke.log", directories[i]);
-        log = fopen(path, "w");
-        if (log) {
-            directory = directories[i];
-            break;
+    char storage[128], path[1024];
+    const char *directory = "/data/q36";
+    int fd = open_log(directory, path, sizeof(path));
+    if (fd < 0) {
+        directory = "/download0/q36";
+        fd = open_log(directory, path, sizeof(path));
+        /* A HEN may move the process outside its title sandbox. */
+        for (int slot = 0; fd < 0 && slot <= 50; slot++) {
+            snprintf(storage, sizeof(storage), "/mnt/sandbox/PPSA99576_%03d/download0/q36", slot);
+            directory = storage;
+            fd = open_log(directory, path, sizeof(path));
         }
     }
-    if (!log) leave(1);
-    fclose(log);
-    if (!freopen(path, "a", stdout)) leave(1);
-    if (!freopen(path, "a", stderr)) leave(1);
+    if (fd < 0) leave(1);
+
+    /* Kyty can write to /download0 even when the stdio imports are stubs. */
+    size_t shaders = q36_ps5_check_shaders();
+    char line[512];
+    int n = snprintf(line, sizeof(line), "q36-ps5: revision %s, log %s\n"
+                     "q36-ps5: checked %zu embedded shader headers\n", Q36_REVISION, path, shaders);
+    if (n > 0 && (size_t)n < sizeof(line)) write(fd, line, n);
+    if (!shaders || !freopen(path, "a", stdout) || !freopen(path, "a", stderr)) {
+        const char *error = shaders ? "q36-ps5: freopen failed\n" : "q36-ps5: invalid shader bundle\n";
+        write(fd, error, strlen(error));
+        close(fd);
+        close_title();
+    }
+    close(fd);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    fprintf(stderr, "q36-ps5: revision %s, log %s\n", Q36_REVISION, path);
     sceSystemServiceHideSplashScreen();
     setenv("radv_enable_unified_heap_on_apu", "true", 1);
     setenv("Q36_THREADS", "2", 1);
-    if (!shaders_found) {
-        perror("q36-ps5: /app0 (shader directory)");
-        leave(1);
-    }
 
     char model[1024] = "/data/PS5LM/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf";
     snprintf(path, sizeof(path), "%s/model.txt", directory);

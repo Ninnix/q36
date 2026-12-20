@@ -787,10 +787,15 @@ ps5:
 
 .PHONY: test-ps5
 test-ps5:
-	mkdir -p build/ps5/host-test
+	mkdir -p build/ps5/host-test/vulkan build/ps5/empty
 	python3 ps5/gen_dispatch.py q36_vulkan.c build/ps5/host-test
 	$(CC) -std=c11 -Wall -Wextra -Ibuild/ps5/host-test tests/ps5_dispatch_test.c ps5/dispatch.c -o build/ps5/host-test/dispatch_test
 	build/ps5/host-test/dispatch_test
+	$(GLSLC) -O -o build/ps5/host-test/vulkan/add.spv vulkan/add.comp
+	$(GLSLC) -O -o build/ps5/host-test/vulkan/flash_copy.spv vulkan/flash_copy.comp
+	cd build/ps5/host-test && python3 ../../../ps5/gen_shaders.py shaders.inc vulkan/add.spv vulkan/flash_copy.spv
+	$(CC) -std=c11 -Wall -Wextra -Ibuild/ps5/host-test tests/ps5_shaders_test.c -o build/ps5/host-test/shaders_test
+	cd build/ps5/empty && ../host-test/shaders_test ../host-test
 
 vulkan: vulkan-generic
 

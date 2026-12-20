@@ -81,7 +81,7 @@ PS5_CLANG="$out/clang/clang" radv_link_recipe "$vk" "$sdk" "$archive"
     --stub "$out/stubs/libSceAgcDriver.so" --module-sdk 0x02000009 \
     --companion-sdk 0x08050001 --file-name eboot.elf
 app="$out/title/PPSA99576"
-mkdir -p "$app/sce_sys" "$app/sce_module" "$app/vulkan"
+mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$out/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 python3 - "$app/sce_sys/param.json" <<'PY'
 import json
@@ -98,7 +98,7 @@ param = {
 Path(sys.argv[1]).write_text(json.dumps(param, indent=2) + '\n')
 PY
 cp "$vk/runtime/libc.prx" "$app/sce_module/"
-cp "$out"/vulkan/*.spv "$app/vulkan/"
+cp "$root/ps5/icon0.png" "$app/sce_sys/"
 cp "$root/LICENSE" "$app/q36-LICENSE.txt"
 "$tool" self --inspect --file "$app/eboot.bin"
 printf 'q36 %s\nPS5_Vulkan %s\nSDK %s\n' "$revision" \
