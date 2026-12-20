@@ -2,7 +2,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef Q36_I16
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#else
 #extension GL_EXT_integer_dot_product : require
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 64) in;
@@ -46,6 +50,17 @@ shared uvec4 masks[N_SIGNS];
 uint load_word(uint off) {
     return uint(wh[off >> 1u]) | (uint(wh[(off >> 1u) + 1u]) << 16u);
 }
+
+#ifdef Q36_I16
+/* IQ2_S magnitudes are at most 43, so even 4 * 43 * 128 fits in int16. */
+i16vec2 pair8(int x, int shift) {
+    return i16vec2(bitfieldExtract(x,shift,8),bitfieldExtract(x,shift+8,8));
+}
+int dot4(i16vec2 lo, i16vec2 hi, int x) {
+    i16vec2 v = lo * pair8(x,0) + hi * pair8(x,16);
+    return int(v.x + v.y);
+}
+#endif
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -116,10 +131,19 @@ void main() {
                 uvec4 m = masks[sign];
                 ivec2 w = ivec2((grids[GRID + index] ^ m.xy) + m.zw);
 #endif
+#ifdef Q36_I16
+                i16vec2 a = pair8(w.x,0), b1 = pair8(w.x,16);
+                i16vec2 c = pair8(w.y,0), d = pair8(w.y,16);
+#endif
                 [[unroll]] for (uint t = 0; t < NT; t++) {
                     uint word = t * pc.blocks * 74u + q + 2u * l;
+#ifdef Q36_I16
+                    int lo = dot4(a, b1, int(q8[word]));
+                    int hi = dot4(c, d, int(q8[word + 1u]));
+#else
                     int lo = dotPacked4x8EXT(w.x, int(q8[word]));
                     int hi = dotPacked4x8EXT(w.y, int(q8[word + 1u]));
+#endif
 #if Q36_TYPE == 16 || Q36_TYPE == 19
                     isum[t] += lo + hi;
 #else

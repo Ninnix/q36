@@ -507,7 +507,7 @@ typedef struct {
     char *prompt_text;
     char **continuation_ids;
     size_t continuation_count;
-    int qwen4_tool_suffix;
+    int native_tool_suffix;
     char *tool_schema_key;
     char *repeated_inkling_call;
     tool_schema_orders tool_orders;
@@ -2581,7 +2581,7 @@ static void append_inkling_assistant(buf *out, const char *content, const char *
     buf_puts(out, "<|content_model_end_sampling|>");
 }
 
-static const char *inkling_tool_name(const chat_msgs *msgs, int before, const char *id) {
+static const char *chat_tool_name(const chat_msgs *msgs, int before, const char *id) {
     if (id) for (int i = before - 1; i >= 0; i--)
         for (int j = 0; j < msgs->v[i].calls.len; j++) {
             const tool_call *tc = &msgs->v[i].calls.v[j];
@@ -2624,10 +2624,10 @@ typedef struct {
     size_t count;
     char *err;
     size_t errlen;
-} qwen4_chat_images;
+} chat_images;
 
-static bool qwen4_append_chat_content(q36_engine *e, request *r, const char *role,
-                                      const char *text, qwen4_chat_images *images) {
+static bool append_chat_content(q36_engine *e, request *r, const char *role,
+                                const char *text, chat_images *images) {
     if (!text) text = "";
     size_t first = r->image_count, n = 0;
     const char *parts[SERVER_MAX_PROMPT_IMAGES+1];
@@ -2666,7 +2666,7 @@ static bool qwen4_append_chat_content(q36_engine *e, request *r, const char *rol
 }
 
 static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
-                               const char *tools, qwen4_chat_images *images) {
+                               const char *tools, chat_images *images) {
     buf header = {0};
     buf_printf(&header,"Reasoning effort is set to %s.",q36_qwen4_effort(r->think_mode));
     if (tools && *tools) {
@@ -2679,7 +2679,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
     }
     q36_chat_append_message(e,&r->prompt,"system",header.ptr);
     buf_free(&header);
-    if (r->continuation_count) r->qwen4_tool_suffix = r->prompt.len;
+    if (r->continuation_count) r->native_tool_suffix = r->prompt.len;
     int last_query = last_chat_query(msgs);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = msgs->v+i;
@@ -2688,7 +2688,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
             q36_tokenize_rendered_chat(e,"<|im_start|>assistant\n<think>",&r->prompt);
             if (r->preserve_thinking || i > last_query) q36_tokenize_text(e,reasoning,&r->prompt);
             q36_tokenize_rendered_chat(e,"</think>",&r->prompt);
-            bool ok = qwen4_append_chat_content(e, r, NULL, content, images);
+            bool ok = append_chat_content(e, r, NULL, content, images);
             free(content);
             free(reasoning);
             if (!ok) return NULL;
@@ -2711,31 +2711,129 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 if (pos < span->start) {
                     char *part = xstrndup(m->content+pos,span->start-pos);
                     bool ok = !text_has_trimmed_content(part) ||
-                              qwen4_append_chat_content(e,r,"user",part,images);
+                              append_chat_content(e,r,"user",part,images);
                     free(part);
                     if (!ok) return NULL;
                 }
-                if (!qwen4_append_chat_content(e,r,"tool",span->text,images)) return NULL;
+                if (!append_chat_content(e,r,"tool",span->text,images)) return NULL;
                 pos = span->end;
             }
             if (text_has_trimmed_content(m->content+pos) &&
-                !qwen4_append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
-        } else if (!qwen4_append_chat_content(e,r,m->role,m->content,images)) return NULL;
+                !append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
+        } else if (!append_chat_content(e,r,m->role,m->content,images)) return NULL;
     }
     q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
     return render_tokens_text(e,&r->prompt,NULL);
 }
 
-static char *render_request_chat(q36_engine *e, request *r,
-                                 const chat_msgs *msgs, const char *tools) {
-    if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,NULL);
-    if (q36_engine_is_muse(e)) {
-        q36_chat_begin_mode(e,&r->prompt,r->think_mode);
-        for (int i=0;i<msgs->len;i++)
-            q36_chat_append_message(e,&r->prompt,msgs->v[i].role,msgs->v[i].content);
-        q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
-        return render_tokens_text(e,&r->prompt,NULL);
+static bool muse_append_call(q36_engine *e,q36_tokens *t,const tool_call *tc,bool last) {
+    json_args args={0};
+    if (!muse_tool_name(tc->name) || !json_args_parse(tc->arguments,&args)) return false;
+    buf body={0};
+    buf_printf(&body,"<atem:function_calls>\n<atem:invoke name=\"%s\">\n",tc->name);
+    for (int j=0;j<args.len;j++) {
+        if (!muse_tool_name(args.v[j].key)) {
+            json_args_free(&args);
+            buf_free(&body);
+            return false;
+        }
+        buf_printf(&body,"<atem:parameter name=\"%s\">%s</atem:parameter>\n",
+                   args.v[j].key,args.v[j].value);
     }
+    buf_puts(&body,"</atem:invoke>\n</atem:function_calls>");
+    q36_tokenize_rendered_chat(e,"<|start|>assistant to=",t);
+    q36_tokenize_text(e,tc->name,t);
+    q36_tokenize_rendered_chat(e,"<|message|>",t);
+    q36_tokenize_text(e,body.ptr,t);
+    q36_tokenize_rendered_chat(e,last ? "<|eot|>" : "<|eom|>",t);
+    json_args_free(&args);
+    buf_free(&body);
+    return true;
+}
+
+static bool muse_append_result(q36_engine *e,request *r,const char *name,const char *text,
+                               chat_images *images) {
+    muse_result_begin(e,&r->prompt,name);
+    if (!append_chat_content(e,r,NULL,text,images)) return false;
+    muse_result_end(e,&r->prompt);
+    return true;
+}
+
+static char *render_muse_chat(q36_engine *e,request *r,const chat_msgs *msgs,
+                              const char *tools,chat_images *images) {
+    q36_tokens *t=&r->prompt;
+    q36_chat_begin_mode(e,t,r->think_mode);
+    int i=0;
+    if (tools && *tools) {
+        buf sys={0};
+        while (i<msgs->len && role_is_system(msgs->v[i].role)) {
+            buf_puts(&sys,msgs->v[i++].content);
+            buf_puts(&sys,"\n\n");
+        }
+        muse_tool_prompt(&sys,tools);
+        q36_chat_append_message(e,t,"system",sys.ptr);
+        buf_free(&sys);
+        const char *first=r->tool_orders.len ? r->tool_orders.v[0].name : "tool";
+        q36_muse_prepare_system(e,t,r->think_mode,first);
+    }
+    if (r->continuation_count) r->native_tool_suffix=t->len;
+    for (;i<msgs->len;i++) {
+        const chat_msg *m=msgs->v+i;
+        if (!strcmp(m->role,"assistant")) {
+            const char *raw=m->calls.raw_tool_text;
+            if (r->preserve_thinking && m->calls.len==1 && raw && !strncmp(raw," to=",4)) {
+                q36_tokenize_rendered_chat(e,"<|start|>assistant",t);
+                q36_tokenize_rendered_chat(e,raw,t);
+                q36_tokens_push(t,q36_token_eos(e));
+                continue;
+            }
+            if (r->preserve_thinking && m->reasoning && *m->reasoning) {
+                q36_tokenize_rendered_chat(e,"<|start|>assistant to=self<|message|>",t);
+                q36_tokenize_text(e,m->reasoning,t);
+                q36_tokenize_rendered_chat(e,"<|eom|>",t);
+            }
+            if (!m->calls.len) {
+                if (!append_chat_content(e,r,m->role,m->content,images)) return NULL;
+                continue;
+            }
+            if (m->content && *m->content) {
+                q36_tokenize_rendered_chat(e,"<|start|>assistant to=commentary<|message|>",t);
+                q36_tokenize_text(e,m->content,t);
+                q36_tokenize_rendered_chat(e,"<|eom|>",t);
+            }
+            for (int k=0;k<m->calls.len;k++)
+                if (!muse_append_call(e,t,m->calls.v+k,k+1==m->calls.len)) return NULL;
+        } else if (!strcmp(m->role,"tool") || !strcmp(m->role,"function")) {
+            const char *name=chat_tool_name(msgs,i,m->tool_call_id);
+            if (!muse_append_result(e,r,name,m->content,images)) return NULL;
+        } else if (m->result_count && !strcmp(m->role,"user")) {
+            size_t pos=0;
+            for (size_t j=0;j<m->result_count;j++) {
+                const tool_result_span *span=m->results+j;
+                if (pos<span->start) {
+                    char *part=xstrndup(m->content+pos,span->start-pos);
+                    bool ok=!text_has_trimmed_content(part) || append_chat_content(e,r,"user",part,images);
+                    free(part);
+                    if (!ok) return NULL;
+                }
+                if (!muse_append_result(e,r,chat_tool_name(msgs,i,span->id),span->text,images))
+                    return NULL;
+                pos=span->end;
+            }
+            if (text_has_trimmed_content(m->content+pos) &&
+                !append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
+        } else if (!append_chat_content(e,r,m->role,m->content,images)) return NULL;
+    }
+    int shift=q36_chat_append_assistant_prefix(e,t,r->think_mode);
+    if (r->native_tool_suffix) r->native_tool_suffix+=shift;
+    for (size_t j=0;j<r->image_count;j++) r->images[j].token_start+=shift;
+    return render_tokens_text(e,t,NULL);
+}
+
+static char *render_request_chat(q36_engine *e, request *r,
+                                 const chat_msgs *msgs, const char *tools, chat_images *images) {
+    if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,images);
+    if (q36_engine_is_muse(e)) return render_muse_chat(e,r,msgs,tools,images);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
                                              r->qwen38,r->preserve_thinking);
@@ -2749,7 +2847,7 @@ static char *render_request_chat(q36_engine *e, request *r,
             q36_tokenize_rendered_chat(e, frame.ptr, &tokens);
             buf_free(&frame);
         } else if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) {
-            const char *name = inkling_tool_name(msgs, i, m->tool_call_id);
+            const char *name = chat_tool_name(msgs, i, m->tool_call_id);
             if (m->images.len)
                 render_inkling_image_parts(e, &tokens, m, m->content, strlen(m->content), name);
             else inkling_append_result(e, &tokens, name, m->content);
@@ -2766,7 +2864,7 @@ static char *render_request_chat(q36_engine *e, request *r,
                         free(part);
                     }
                 }
-                const char *name = inkling_tool_name(msgs, i, result->id);
+                const char *name = chat_tool_name(msgs, i, result->id);
                 if (m->images.len)
                     render_inkling_image_parts(e, &tokens, m, result->text, strlen(result->text), name);
                 else inkling_append_result(e, &tokens, name, result->text);
@@ -2798,21 +2896,22 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
                                 const chat_msgs *msgs, const char *tools,
                                 char *err, size_t errlen) {
     size_t count = 0;
-    if (q36_engine_is_muse(e) && r->has_tools) {
-        snprintf(err,errlen,"Muse supports text chat only");
-        return false;
-    }
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
-        if (m->images.len && q36_engine_is_inkling(e) && strcmp(m->role, "user") &&
+        if (m->images.len && (q36_engine_is_inkling(e) || q36_engine_is_muse(e)) &&
+            strcmp(m->role, "user") &&
             strcmp(m->role, "tool") && strcmp(m->role, "function")) {
-            snprintf(err, errlen, "Inkling accepts images in user and tool messages");
+            snprintf(err, errlen, "Images are supported in user and tool messages");
             return false;
         }
         count += m->images.len;
     }
     if (count == 0) {
-        r->prompt_text = render_request_chat(e,r,msgs,tools);
+        r->prompt_text = render_request_chat(e,r,msgs,tools,NULL);
+        if (!r->prompt_text) {
+            snprintf(err,errlen,"invalid tool call in message history");
+            return false;
+        }
         if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
         return true;
     }
@@ -2847,15 +2946,17 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
-    if (q36_engine_is_qwen4(e)) {
-        qwen4_chat_images images = {inputs, embeddings, count, err, errlen};
-        r->prompt_text = render_qwen4_chat(e,r,msgs,tools,&images);
+    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e)) {
+        chat_images images = {inputs, embeddings, count, err, errlen};
+        r->prompt_text = render_request_chat(e,r,msgs,tools,&images);
         ok = r->prompt_text != NULL && r->image_count == count;
         if (r->prompt_text && !ok)
             snprintf(err, errlen, "image marker was lost while rendering the request");
+        if (!r->prompt_text && !err[0])
+            snprintf(err, errlen, "invalid tool call in message history");
         goto done;
     }
-    r->prompt_text = render_request_chat(e,r,msgs,tools);
+    r->prompt_text = render_request_chat(e,r,msgs,tools,NULL);
     const char *cursor = r->prompt_text;
     for (size_t i = 0; i < count; i++) {
         const char *marker = strstr(cursor, inputs[i]->marker);
@@ -3804,7 +3905,7 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
     chat_msgs_push(&msgs, system);
     chat_msgs_push(&msgs, user);
     resolve_request_thinking(e, r, &msgs, thinking, ctx_size);
-    r->prompt_text = render_request_chat(e,r,&msgs,NULL);
+    r->prompt_text = render_request_chat(e,r,&msgs,NULL,NULL);
     if (!r->prompt.len) q36_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
     chat_msgs_free(&msgs);
     return true;
@@ -5991,6 +6092,7 @@ typedef struct {
 
 struct tool_memory_entry {
     char *id;
+    char *muse_key;
     tool_memory_block *block;
     size_t bytes;
     uint64_t stamp;
@@ -6352,6 +6454,7 @@ static void tool_memory_remove_entry_locked(tool_memory *m, tool_memory_entry *e
     else m->bytes = 0;
     if (m->entries > 0) m->entries--;
     free(e->id);
+    free(e->muse_key);
     tool_memory_release_block_locked(m, e->block);
     free(e);
 }
@@ -6372,13 +6475,14 @@ static tool_memory_entry *tool_memory_find_entry_locked(tool_memory *m,
 }
 
 static void tool_memory_put_locked(tool_memory *m, const char *id,
-                                   const char *qwen_tool, tool_memory_source source) {
+                                   const char *qwen_tool, tool_memory_source source,
+                                   const char *muse_key) {
     if (!id || !id[0] || !qwen_tool || !qwen_tool[0]) return;
     tool_memory_init_locked(m);
 
     size_t qwen_tool_len = strlen(qwen_tool);
     tool_memory_entry *old = tool_memory_find_entry_locked(m, id);
-    if (old && old->block && old->block->len == qwen_tool_len &&
+    if (old && !muse_key && !old->muse_key && old->block && old->block->len == qwen_tool_len &&
         !memcmp(old->block->qwen_tool, qwen_tool, qwen_tool_len))
     {
         if (source == TOOL_MEMORY_RAM) old->source = TOOL_MEMORY_RAM;
@@ -6394,6 +6498,10 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
     e->id = xstrdup(id);
     e->block = b;
     e->bytes = strlen(id) + 1 + sizeof(*e);
+    if (muse_key) {
+        e->muse_key = xstrdup(muse_key);
+        e->bytes += strlen(muse_key) + 1;
+    }
     e->stamp = ++m->clock;
     e->source = source;
     e->block_next = b->entries;
@@ -6403,6 +6511,7 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
     if (!raxInsert(m->by_id, (unsigned char *)e->id, strlen(e->id), e, NULL)) {
         tool_block_unlink_entry(b, e);
         free(e->id);
+        free(e->muse_key);
         free(e);
         tool_memory_release_block_locked(m, b);
         die("out of memory");
@@ -6428,28 +6537,46 @@ static bool tool_memory_has_id(server *s, const char *id) {
     return found;
 }
 
-static const char *tool_memory_lookup_locked(tool_memory *m, const char *id,
-                                             tool_memory_source *source,
-                                             tool_memory_block **block) {
-    tool_memory_entry *e = tool_memory_find_entry_locked(m, id);
-    if (!e || !e->block) return NULL;
-    tool_memory_touch(m, e);
-    if (source) *source = e->source;
-    if (block) *block = e->block;
-    return e->block->qwen_tool;
+static int muse_arg_order(const void *a, const void *b) {
+    return strcmp(((const json_arg *)a)->key, ((const json_arg *)b)->key);
+}
+
+/* A Muse replay replaces the whole assistant turn. Clients may edit a call
+ * in place, or just reserialize its arguments in a different order. */
+static char *muse_call_key(const tool_call *tc) {
+    json_args args = {0};
+    if (!muse_tool_name(tc->name) || !json_args_parse(tc->arguments, &args)) return NULL;
+    if (args.len > 1) qsort(args.v, args.len, sizeof(*args.v), muse_arg_order);
+    buf key = {0};
+    json_escape(&key, tc->name);
+    buf_putc(&key, '{');
+    for (int i = 0; i < args.len; i++) {
+        if (i) buf_putc(&key, ',');
+        append_json_arg_pair(&key, &args.v[i]);
+    }
+    buf_putc(&key, '}');
+    json_args_free(&args);
+    return buf_take(&key);
 }
 
 static void tool_memory_remember(server *s, const tool_calls *calls) {
     if (!s || s->disable_exact_tool_replay ||
         !calls || !calls->raw_tool_text || !calls->raw_tool_text[0]) return;
+    char *key = NULL;
+    if (!strncmp(calls->raw_tool_text, " to=", 4)) {
+        if (calls->len != 1) return;
+        key = muse_call_key(calls->v);
+        if (!key) return;
+    }
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < calls->len; i++) {
         tool_memory_put_locked(&s->tool_mem, calls->v[i].id, calls->raw_tool_text,
-                               TOOL_MEMORY_RAM);
+                               TOOL_MEMORY_RAM, key);
         tool_memory_entry *entry = tool_memory_find_entry_locked(&s->tool_mem, calls->v[i].id);
         if (entry) entry->empty_think = calls->replay_empty_think;
     }
     pthread_mutex_unlock(&s->tool_mu);
+    free(key);
 }
 
 static bool qwen_tool_text_valid(const char *text) {
@@ -6470,7 +6597,7 @@ static void tool_memory_put_source(server *s, const char *id, const char *tool_t
         !id || !id[0] || !tool_text || !tool_text[0] ||
         !qwen_tool_text_valid(tool_text)) return;
     pthread_mutex_lock(&s->tool_mu);
-    tool_memory_put_locked(&s->tool_mem, id, tool_text, source);
+    tool_memory_put_locked(&s->tool_mem, id, tool_text, source, NULL);
     pthread_mutex_unlock(&s->tool_mu);
 }
 
@@ -6504,24 +6631,25 @@ static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
         int missing = 0;
         for (int j = 0; j < calls->len; j++) {
             tool_memory_entry *entry = tool_memory_find_entry_locked(&s->tool_mem, calls->v[j].id);
-            if (!entry || !entry->empty_think) empty_think = false;
-            tool_memory_source source = TOOL_MEMORY_DISK;
-            tool_memory_block *block = NULL;
-            const char *tool_text =
-                tool_memory_lookup_locked(&s->tool_mem, calls->v[j].id,
-                                          &source, &block);
-            if (!tool_text) {
+            if (!entry || !entry->block) {
                 exact = false;
                 missing++;
                 continue;
             }
-            if (!matched) {
-                matched = block;
-                matched_source = source;
-            } else if (matched != block) {
-                exact = false;
+            if (entry->muse_key) {
+                char *key = calls->len == 1 ? muse_call_key(calls->v) : NULL;
+                bool same = key && !strcmp(key, entry->muse_key);
+                free(key);
+                if (!same) {
+                    exact = false;
+                    continue;
+                }
             }
-            if (source == TOOL_MEMORY_RAM) matched_source = TOOL_MEMORY_RAM;
+            tool_memory_touch(&s->tool_mem, entry);
+            if (!entry->empty_think) empty_think = false;
+            if (!matched) matched = entry->block;
+            else if (matched != entry->block) exact = false;
+            if (entry->source == TOOL_MEMORY_RAM) matched_source = TOOL_MEMORY_RAM;
         }
         if (exact && matched) {
             calls->raw_tool_text = xstrdup(matched->qwen_tool);
@@ -8882,9 +9010,9 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     const q36_tokens *live = q36_session_tokens(slot->session);
     q36_tokens next = {0};
     q36_tokens_copy(&next, live);
-    if (r->qwen4_tool_suffix) {
-        q36_tokens suffix = {.v = r->prompt.v + r->qwen4_tool_suffix,
-                             .len = r->prompt.len - r->qwen4_tool_suffix};
+    if (r->native_tool_suffix) {
+        q36_tokens suffix = {.v = r->prompt.v + r->native_tool_suffix,
+                             .len = r->prompt.len - r->native_tool_suffix};
         tokens_append(&next, &suffix);
     } else {
         const char *suffix = strstr(r->prompt_text, q36_engine_is_inkling(s->engine) ?
@@ -8927,7 +9055,9 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     q36_tokens_copy(&closed, live);
     bool ink = q36_engine_is_inkling(s->engine);
     int eos = q36_token_eos(s->engine);
-    if (!ink || !live->len || live->v[live->len - 1] != eos) {
+    if (q36_engine_is_muse(s->engine)) {
+        if (!live->len || live->v[live->len-1]!=eos) q36_tokens_push(&closed,eos);
+    } else if (!ink || !live->len || live->v[live->len - 1] != eos) {
         const char *end = ink ? "<|end_message|>" : "<|im_end|>\n";
         char *text = render_tokens_text(s->engine, live, NULL);
         size_t len = strlen(text), end_len = strlen(end);
@@ -8971,6 +9101,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         return;
     }
     const bool multimodal = j->req.image_count != 0;
+    const bool muse = q36_engine_is_muse(s->engine);
+    const bool muse_image = multimodal && muse;
     if ((multimodal || q36_session_has_vision_state(slot->session)) &&
         !q36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
         pthread_mutex_lock(&s->inference_mu);
@@ -9158,8 +9290,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     const bool show_thinking = q36_think_mode_enabled(j->req.think_mode);
-    bool native_thinking = false, message_body = false;
-    inkling_tool_stream native_tools = {0};
+    native_tool_stream native_tools = {0};
     bool inkling = q36_engine_is_inkling(s->engine);
     bool guard_reasoning = inkling && !j->req.ignore_eos;
     int generation_start = q36_session_pos(slot->session);
@@ -9195,7 +9326,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             presence_penalty = 0.0f;
             frequency_penalty = 0.0f;
         }
-        bool in_think = inkling ? (j->req.has_tools ? native_tools.thinking : native_thinking) :
+        bool in_think = inkling ? native_tools.chat.thinking :
             think_close_id >= 0 && q36_session_in_think(slot->session);
         bool reasoning_loop = guard_reasoning && in_think &&
             q36_session_inkling_reasoning_loop(slot->session, generation_start);
@@ -9239,7 +9370,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         const int block_start = q36_session_pos(slot->session);
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if (!multimodal && !s->batched_mode && excluded_token < 0 &&
+        if ((!multimodal || (muse_image && !j->req.ignore_eos)) &&
+            !s->batched_mode && excluded_token < 0 &&
             !j->req.has_tools &&
             (temperature <= 0.0f || s->mtp_opportunistic) &&
             presence_penalty == 0.0f && frequency_penalty == 0.0f &&
@@ -9278,10 +9410,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             token = toks[ti];
             if (token == q36_token_eos(s->engine)) {
                 if (j->req.ignore_eos) break;
-                /* Qwen4 chat replays <|im_end|> on the next turn. Keep it in
-                 * the checkpoint without emitting it or charging a token. */
-                if (j->req.kind == REQ_CHAT &&
-                    q36_engine_is_qwen4(s->engine)) kept++;
+                /* Keep the closing marker for the next turn. A vision
+                 * checkpoint cannot rewind by replaying the pad tokens. */
+                if (muse_image || (j->req.kind == REQ_CHAT && q36_engine_is_qwen4(s->engine)))
+                    kept++;
                 finish = "stop";
                 stop_decode = true;
                 break;
@@ -9289,13 +9421,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece;
-            if (j->req.has_tools && inkling)
+            if (j->req.has_tools && muse)
+                piece = muse_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
+            else if (j->req.has_tools && inkling)
                 piece = inkling_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
-            else if (j->req.kind==REQ_CHAT)
-                piece = q36_chat_stream_text(s->engine, token, show_thinking, &native_thinking,
-                                             &message_body, &piece_len);
             else
-                piece = q36_chat_token_text(s->engine, token, show_thinking, &native_thinking, &piece_len);
+                piece = q36_chat_stream_text(s->engine, token, show_thinking, &native_tools.chat, &piece_len);
             bool repeated_tool = j->req.repeated_inkling_call &&
                 !strcmp(piece, j->req.repeated_inkling_call);
             if (repeated_tool) {
@@ -9549,6 +9680,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * preserving recurrent and vision state without a full rebuild. */
             parsed_calls.replay_empty_think = !s->disable_exact_tool_replay &&
                 !q36_think_mode_enabled(j->req.think_mode);
+            /* The XML seen by the parser is synthetic. Replay the native
+             * recipient sequence for the next turn with the same call ID. */
+            if (muse && !s->disable_exact_tool_replay && j->req.preserve_thinking) {
+                free(parsed_calls.raw_tool_text);
+                parsed_calls.raw_tool_text=render_tokens_text(s->engine,&generated_tokens,NULL);
+            }
             tool_memory_remember(s, &parsed_calls);
             final_finish = "tool_calls";
         }
@@ -9560,11 +9697,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
 
-    if (j->req.kind == REQ_CHAT && parsed_calls.len) {
+    if (!muse && j->req.kind == REQ_CHAT && parsed_calls.len) {
         canonicalize_tool_checkpoint(s, slot, j, ctx_span, trace_id,
                                      parsed_content ? parsed_content : "",
                                      parsed_reasoning, &parsed_calls);
-    } else if (!parsed_calls.len &&
+    } else if (!muse && !parsed_calls.len &&
                should_canonicalize_thinking_checkpoint(&j->req, &thinking, final_finish)) {
         canonicalize_thinking_checkpoint(s, slot, j, ctx_span, trace_id,
                                          parsed_content ? parsed_content : "");
@@ -9686,7 +9823,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     tool_calls_free(&parsed_calls);
     openai_stream_free(&openai_live);
     buf_free(&text);
-    inkling_tool_reset(&native_tools);
+    native_tool_reset(&native_tools);
     q36_tokens_free(&generated_tokens);
     q36_tokens_free(&effective_prompt);
 }
@@ -10246,7 +10383,7 @@ static void usage(FILE *fp) {
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Use the Inkling DSpark file or a Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
+        "      Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --mtp-draft N\n"
         "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"
@@ -12557,6 +12694,70 @@ static void test_tool_memory_max_ids_prunes_oldest(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_muse_tool_replay(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    tool_call call = {.id="call_1", .name="read", .arguments="{\"path\":\"old.txt\",\"limit\":1}"};
+    tool_calls sampled = {.v=&call, .len=1, .raw_tool_text=
+        " to=read<|message|><atem:function_calls><atem:invoke name=\"read\">"
+        "<atem:parameter name=\"path\">old.txt</atem:parameter>"
+        "<atem:parameter name=\"limit\">1</atem:parameter>"
+        "</atem:invoke></atem:function_calls>"};
+    tool_memory_remember(&s, &sampled);
+    struct { char *name, *args; bool replay; } cases[] = {
+        {"read", "{\"path\":\"new.txt\",\"limit\":1}", false},
+        {"read", "{\"path\":\"old.txt\",\"limit\":\"1\"}", false},
+        {"edit", call.arguments, false},
+        {"read", "{ \"limit\": 1, \"path\": \"old.txt\" }", true},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        tool_call tc = {.id=call.id, .name=cases[i].name, .arguments=cases[i].args};
+        chat_msg msg = {.role="assistant", .calls={.v=&tc, .len=1}};
+        chat_msgs msgs = {.v=&msg, .len=1};
+        tool_replay_stats stats = {0};
+        tool_memory_attach_to_messages(&s, &msgs, &stats);
+        TEST_ASSERT(stats.mem == cases[i].replay && stats.canonical == !cases[i].replay);
+        TEST_ASSERT((msg.calls.raw_tool_text != NULL) == cases[i].replay);
+        free(msg.calls.raw_tool_text);
+    }
+    tool_memory_remove_entry_locked(&s.tool_mem, s.tool_mem.tail);
+    TEST_ASSERT(s.tool_mem.bytes == 0);
+    tool_memory_free(&s.tool_mem);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_muse_tool_calls(void) {
+    const char *call="<atem:function_calls>\n<atem:invoke name=\"edit\">\n"
+        "<atem:parameter name=\"path\">a b.txt</atem:parameter>\n"
+        "<atem:parameter name=\"new\">  A\nB</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    char *xml=muse_call_xml("edit",call);
+    TEST_ASSERT(xml && !strcmp(xml,"<tool_call>\n<function=edit>\n"
+        "<parameter=path>\na b.txt\n</parameter>\n"
+        "<parameter=new>\n  A\nB\n</parameter>\n</function>\n</tool_call>"));
+    free(xml);
+    TEST_ASSERT(!muse_call_xml("read",call));
+    TEST_ASSERT(!muse_call_xml("edit","<atem:function_calls><atem:invoke name=\"edit\">"));
+    TEST_ASSERT(!muse_call_xml("tool","<atem:function_calls><atem:invoke name=\"read\">"
+        "<atem:parameter name=\"path\">a</atem:parameter>"
+        "<atem:parameter name=\"path\">b</atem:parameter></atem:invoke></atem:function_calls>"));
+    TEST_ASSERT(!muse_call_xml("tool","<atem:function_calls><atem:invoke name=\"a b\">"
+        "</atem:invoke></atem:function_calls>"));
+    xml=muse_call_xml("tool","<atem:function_calls><atem:invoke name=\"clock\">"
+                      "</atem:invoke></atem:function_calls>");
+    TEST_ASSERT(xml && strstr(xml,"<function=clock>"));
+    free(xml);
+    native_tool_stream s={0};
+    size_t n=6;
+    char *text=muse_literal(&s,xstrdup("<tool_"),&n);
+    TEST_ASSERT(!strcmp(text,"<tool_"));
+    free(text);
+    n=8;
+    text=muse_literal(&s,xstrdup("call>1<2"),&n);
+    TEST_ASSERT(!strcmp(text,"call&gt;1<2") && n==strlen(text));
+    free(text);
+}
+
 static void test_qwen_tool_call_rendering(void) {
     tool_calls calls = {0};
     tool_call tc = {0};
@@ -14439,6 +14640,8 @@ static void q36_server_unit_tests_run(void) {
     test_reasoning_message_aliases();
     test_chat_template_kwargs_parse();
     test_qwen_tool_call_rendering();
+    test_muse_tool_calls();
+    test_muse_tool_replay();
     test_tool_separator_whitespace_is_not_content();
     test_qwen_tool_prompt_preserves_tool_supplied_text();
     test_stop_list_parses_all_sequences();

@@ -4195,7 +4195,7 @@ static eval_run_result run_one_case(q36_engine *engine, q36_session *session,
     byte_buf raw = {0};
     bool plain_in_think = q36_think_mode_enabled(think_mode);
     bool generation_in_think = q36_session_in_think(session);
-    bool native_thinking = false;
+    q36_chat_stream chat = {0};
     eval_think_close_info think_close = {0};
     int close_id = q36_token_think_end(engine);
     if (!tty && plain_in_think) plain_set_thinking_color(use_plain_color);
@@ -4320,13 +4320,14 @@ static eval_run_result run_one_case(q36_engine *engine, q36_session *session,
         }
 
         size_t len = 0;
-        char *text = q36_chat_token_text(engine, token, q36_think_mode_enabled(think_mode),
-                                         &native_thinking, &len);
+        char *text = q36_chat_stream_text(engine, token, q36_think_mode_enabled(think_mode),
+                                           &chat, &len);
         buf_append(&raw, text, len);
         ui->generated++;
         ui->generated_tokens[idx] = ui->generated;
         tui_run_clock_tick(ui);
-        if (native_thinking) generation_in_think = true;
+        if (q36_engine_is_muse(engine)) generation_in_think = chat.thinking;
+        else if (chat.thinking) generation_in_think = true;
         if (generation_in_think && token == close_id) {
             generation_in_think = false;
             if (think_close.kind == EVAL_THINK_CLOSE_NONE) {

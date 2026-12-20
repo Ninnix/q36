@@ -100,7 +100,7 @@ static void usage(FILE *fp) {
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Use the Inkling DSpark file or a Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
+        "      Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --prefix-file FILE\n"
         "      Preload complete USER:/ASSISTANT: conversation pairs.\n"
         "  --vision FILE\n"
@@ -428,8 +428,7 @@ typedef struct {
     FILE *fp;
     bool format_thinking;
     bool in_think;
-    bool native_thinking;
-    bool message_body;
+    q36_chat_stream chat;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -561,8 +560,7 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
 static void print_generated_token(void *ud, int token) {
     token_printer *p = ud;
     size_t len = 0;
-    char *text = q36_chat_stream_text(p->engine, token, p->format_thinking,
-                                      &p->native_thinking, &p->message_body, &len);
+    char *text = q36_chat_stream_text(p->engine, token, p->format_thinking, &p->chat, &len);
     token_printer_write_text(p, text, len);
     fflush(p->fp);
     free(text);
@@ -570,7 +568,7 @@ static void print_generated_token(void *ud, int token) {
 
 static int cli_sample(q36_session *session, const cli_generation_options *gen,
                       const token_printer *printer, int start, int *excluded_token, uint64_t *rng) {
-    if (printer->native_thinking && q36_session_inkling_reasoning_loop(session, start)) {
+    if (printer->chat.thinking && q36_session_inkling_reasoning_loop(session, start)) {
         *excluded_token = q36_token_think_start(printer->engine);
         return q36_token_think_end(printer->engine);
     }
@@ -722,7 +720,7 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
         return 1;
     }
     q36_session_set_progress(session, NULL, NULL);
-    if (q36_engine_is_inkling(engine)) printer.native_thinking = q36_session_in_think(session);
+    if (q36_engine_is_inkling(engine)) printer.chat.thinking = q36_session_in_think(session);
     const double t_prefill1 = cli_now_sec();
 
     const double t_decode0 = cli_now_sec();

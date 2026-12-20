@@ -25,6 +25,9 @@ TARGETS = {
     'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
     'muse-glimmer-1.5': ['MUSE_FILE'],
     'muse': ['MUSE_FILE'],
+    'muse-vision': ['MUSE_VISION_FILE'],
+    'muse-glimmer-1.5-vision': ['MUSE_VISION_FILE'],
+    'muse-dflash-bf16': ['MUSE_DFLASH_FILE'],
     'inkling-2-mini': ['INKLING_FILE'],
     'inkling-2-mini-gsq': ['INKLING_GSQ_FILE'],
     'inkling-2-mini-dspark': ['INKLING_DSPARK_FILE'],
@@ -98,7 +101,8 @@ with out.open('ab') as dst:
         self.assertEqual(result.returncode, 0, result.stderr)
         targets = (
             'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-35b-q4',
-            'qwen4-vision', 'flash-next', 'muse-glimmer-1.5', 'inkling-2-mini',
+            'qwen4-vision', 'flash-next', 'muse-glimmer-1.5', 'muse-vision',
+            'muse-dflash-bf16', 'inkling-2-mini',
             'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
             'qwen36-vision', 'qwen38-vision',
         )
@@ -116,7 +120,12 @@ with out.open('ab') as dst:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 for key in keys:
                     self.assertEqual((self.out / FILES[key]).read_bytes(), PAYLOAD)
-                if 'vision' in target:
+                if keys[0] in ('MUSE_VISION_FILE', 'MUSE_DFLASH_FILE'):
+                    self.assertFalse(self.link.is_symlink())
+                    base = 'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/'
+                    folder = 'dflash/' if target == 'muse-dflash-bf16' else ''
+                    self.assertEqual(self.log.read_text().splitlines()[-1], base + folder + FILES[keys[0]])
+                elif 'vision' in target:
                     self.assertFalse(self.link.is_symlink())
                     repo = {
                         'inkling-2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',

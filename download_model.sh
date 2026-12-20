@@ -22,6 +22,8 @@ QWEN4_ENGRAM_FILE="Qwen4-35B-A3B-engram-Q8_0.gguf_file"
 FLASH_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf"
 FLASH_NGRAM_FILE="Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00002-of-00002.gguf"
 MUSE_FILE="Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf"
+MUSE_DFLASH_FILE="dflash-Muse-Glimmer-1.5-30B-BF16.gguf"
+MUSE_VISION_FILE="mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
 INKLING_FILE="Inkling-2-Mini-UD-IQ3_XXS.gguf"
 INKLING_GSQ_FILE="Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
 INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
@@ -54,6 +56,8 @@ Usage:
   ./download_model.sh qwen4-vision [--token TOKEN]
   ./download_model.sh flash-next [--token TOKEN]
   ./download_model.sh muse-glimmer-1.5 [--token TOKEN]
+  ./download_model.sh muse-vision [--token TOKEN]
+  ./download_model.sh muse-dflash-bf16 [--token TOKEN]
   ./download_model.sh inkling-2-mini [--token TOKEN]
   ./download_model.sh inkling-2-mini-gsq [--token TOKEN]
   ./download_model.sh inkling-2-mini-dspark [--token TOKEN]
@@ -108,6 +112,14 @@ Targets:
 
   muse-glimmer-1.5
        Muse Glimmer 1.5 30B UD-IQ3_XXS from $MUSE_REPO, about 12.2 GiB.
+
+  muse-vision
+       Muse Glimmer 1.5 Q4_K_M vision projector from $MUSE_REPO, about 1.55 GiB.
+       Pass --vision "$OUT_DIR/$MUSE_VISION_FILE" for disk-streamed Vulkan vision.
+
+  muse-dflash-bf16
+       Original Muse DFlash2 BF16 weights for gguf-tools/muse_dflash.py, about 5.2 GiB.
+       Leaves the current target model link unchanged.
 
   inkling-2-mini
        Inkling-2-Mini UD-IQ3_XXS from $INKLING_REPO, about 10.9 GiB.
@@ -178,6 +190,17 @@ case "$MODEL" in
     27b-gsq) MODEL_REPO=$DENSE_SMALL_REPO; MODEL_FILE=$DENSE_SMALL_FILE ;;
     27b-q6) MODEL_REPO=$DENSE_REPO; MODEL_FILE=$DENSE_Q6_FILE ;;
     muse-glimmer-1.5|muse) MODEL_REPO=$MUSE_REPO; MODEL_FILE=$MUSE_FILE ;;
+    muse-vision|muse-glimmer-1.5-vision)
+        MODEL_REPO=$MUSE_REPO
+        MODEL_FILE=$MUSE_VISION_FILE
+        LINK_MODEL=0
+        ;;
+    muse-dflash-bf16)
+        MODEL_REPO=$MUSE_REPO
+        MODEL_FILE=$MUSE_DFLASH_FILE
+        MODEL_REMOTE=dflash/$MODEL_FILE
+        LINK_MODEL=0
+        ;;
     inkling-2-mini) MODEL_REPO=$INKLING_REPO; MODEL_FILE=$INKLING_FILE ;;
     inkling-2-mini-gsq) MODEL_REPO=$INKLING_GSQ_REPO; MODEL_FILE=$INKLING_GSQ_FILE ;;
     inkling-2-mini-dspark)
@@ -316,6 +339,14 @@ artifact_identity() {
             expected_bytes=13124419872
             expected_sha=918bf98a2073289dae48e07bfcd3de764140a68ae1fda41e472cc99328ad4de1
             ;;
+        "$MUSE_VISION_FILE")
+            expected_bytes=1664293824
+            expected_sha=117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629
+            ;;
+        "$MUSE_DFLASH_FILE")
+            expected_bytes=5558099616
+            expected_sha=0ef1a45525ce9ef643c0b6a5d8d9f42e9abfed4992e3bb46387d73ee2c41e180
+            ;;
         "$INKLING_FILE")
             expected_bytes=11663310784
             expected_sha=fd9ccedae17c1bb89744612fbb46730b5275f2a342133d0419776bd1ae311657
@@ -427,6 +458,10 @@ elif [ "$MODEL" = "qwen38-vision" ]; then
     echo
     echo "Vision projector downloaded. Use it with the dense model:"
     echo "  ./q36 -m $OUT_DIR/$DENSE_FILE --vision $OUT_DIR/$DENSE_VISION_FILE"
+elif [ "$MODEL_FILE" = "$MUSE_VISION_FILE" ]; then
+    echo
+    echo "  ./q36 --vulkan -m \"$OUT_DIR/$MUSE_FILE\" --vision \"$OUT_DIR/$MUSE_VISION_FILE\""
+    echo "  /read photo.png Describe the image."
 elif [ "$MODEL_FILE" = "$INKLING_VISION_FILE" ]; then
     echo
     echo "Vision projector downloaded. Use it with Inkling-2-Mini:"

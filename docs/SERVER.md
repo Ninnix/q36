@@ -24,9 +24,9 @@ repository root. For Apple Silicon and smaller Macs, see [Metal](METAL.md#server
 `/v1/chat/completions` accepts the usual OpenAI-style `messages`,
 `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`,
 `min_p`, `presence_penalty`, `frequency_penalty`, `seed`, `stream`,
-`stream_options.include_usage`, `tools`, and `tool_choice`. Tool schemas and
-calls use the native Qwen3 Coder tagged format, and generated calls are mapped
-back to OpenAI tool calls.
+`stream_options.include_usage`, `tools`, and `tool_choice`. The server renders
+schemas in the model's native format and maps generated calls back to OpenAI
+tool calls.
 
 ### Prompt and thinking controls
 
@@ -149,7 +149,8 @@ batching.
 Start with the matching language model and `--vision FILE`; see
 [models and vision](MODELS.md#vision). OpenAI chat and Responses accept inline
 PNG/JPEG data URIs. Anthropic accepts base64 image sources. Remote image URLs
-are rejected. Vision execution currently requires Vulkan.
+are rejected. Vision execution currently requires Vulkan. For
+[Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector.
 
 ## Thinking modes
 
@@ -183,6 +184,12 @@ through 24000 and xhigh above 24000. Explicit `none` and `max` keep their mode.
 On Qwen4 the budget leaves the requested level unchanged.
 
 ## Tool history
+
+Muse Glimmer emits one ATEM invocation per tool message. Return the original
+call ID so the server can reuse the prompt. If the ID is unknown or the tool
+name or arguments change, the server renders the submitted call from JSON.
+
+### Qwen tool history
 
 Qwen3.6-35B-A3B emits tool calls in its native tagged format. Tool definitions
 are provided in the system prompt inside `<tools>...</tools>`. A call has one

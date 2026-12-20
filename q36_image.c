@@ -527,3 +527,103 @@ oom:
     q36_image_error(error, error_cap, "unable to allocate Inkling vision patches");
     return 0;
 }
+
+/* Muse resizes to a grid of 2x2 patches. Prefer the closest aspect ratio,
+ * breaking ties in favor of the larger grid. */
+static void muse_grid(unsigned width, unsigned height, unsigned *w, unsigned *h) {
+    double x = width / 28.0, y = height / 28.0, ratio = x / y;
+    if (x*y > 1024) {
+        y = sqrt(1024 / ratio);
+        x = y * ratio;
+    }
+    unsigned xs[] = {floor(x),ceil(x)}, ys[] = {floor(y),ceil(y)};
+    double best = HUGE_VAL;
+    *w = *h = 1;
+    for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+            unsigned a = xs[i], b = ys[j];
+            if (!a || !b || a*b > 1024) continue;
+            double d = fabs((double)b/a - (double)height/width);
+            if (d < best || (d == best && a*b > (*w)*(*h))) {
+                *w = a;
+                *h = b;
+                best = d;
+            }
+        }
+    }
+}
+
+/* Match Pillow's separable Lanczos-3, including rounding to bytes between
+ * passes. Transpose the result so both passes can read contiguous pixels. */
+static int muse_resize_axis(uint8_t *dst, const uint8_t *src, int w, int h, int out) {
+    double scale = (double)w / out, radius = fmax(1,scale);
+    double *coeff = malloc((size_t)(ceil(6*radius)+1) * sizeof(*coeff));
+    if (!coeff) return 0;
+    for (int x = 0; x < out; x++) {
+        double center = (x+0.5)*scale, sum = 0;
+        int left = fmax(0,center-3*radius+0.5);
+        int right = fmin(w,center+3*radius+0.5);
+        for (int i = left; i < right; i++) {
+            double t = (i-center+0.5)/radius * 3.141592653589793;
+            double k = t == 0 ? 1 : 3*sin(t)*sin(t/3)/(t*t);
+            sum += k;
+            coeff[i-left] = k;
+        }
+        for (int i = left; i < right; i++)
+            coeff[i-left] = round(coeff[i-left] / sum * (1<<22));
+        for (int y = 0; y < h; y++) {
+            int v[3] = {1<<21,1<<21,1<<21};
+            const uint8_t *p = src + (size_t)y*w*3;
+            for (int i = left; i < right; i++)
+                for (int c = 0; c < 3; c++) v[c] += p[3*i+c]*(int)coeff[i-left];
+            for (int c = 0; c < 3; c++) {
+                int a = v[c] >> 22;
+                *dst++ = a < 0 ? 0 : a > 255 ? 255 : a;
+            }
+        }
+    }
+    free(coeff);
+    return 1;
+}
+
+int q36_image_preprocess_muse(q36_image_patches *out, const q36_image *image,
+                              char *error, size_t error_cap) {
+    if (!out) return 0;
+    memset(out,0,sizeof(*out));
+    if (!image || !image->rgb || !image->width || !image->height ||
+        image->width > Q36_IMAGE_MAX_DIMENSION || image->height > Q36_IMAGE_MAX_DIMENSION) {
+        q36_image_error(error,error_cap,"invalid Muse image parameters");
+        return 0;
+    }
+    unsigned w, h;
+    muse_grid(image->width,image->height,&w,&h);
+    w *= 28;
+    h *= 28;
+    uint8_t *tmp = malloc((size_t)w*image->height*3);
+    uint8_t *rgb = malloc(w*h*3);
+    float *patches = malloc(w*h*3*sizeof(float));
+    int ok = tmp && rgb && patches &&
+        muse_resize_axis(tmp,image->rgb,image->width,image->height,w) &&
+        muse_resize_axis(rgb,tmp,image->height,w,h);
+    free(tmp);
+    if (!ok) {
+        free(rgb);
+        free(patches);
+        q36_image_error(error,error_cap,"unable to allocate Muse vision patches");
+        return 0;
+    }
+    size_t n = 0;
+    for (unsigned py = 0; py < h; py += 14)
+        for (unsigned px = 0; px < w; px += 14)
+            for (unsigned c = 0; c < 3; c++)
+                for (unsigned y = py; y < py+14; y++)
+                    for (unsigned x = px; x < px+14; x++)
+                        patches[n++] = rgb[(y*w+x)*3+c]/127.5f-1;
+    free(rgb);
+    *out = (q36_image_patches){
+        .content_width = w, .content_height = h, .padded_width = w, .padded_height = h,
+        .grid_width = w/14, .grid_height = h/14, .patch_count = w*h/(14*14),
+        .image_token_count = w*h/(28*28), .patches = patches,
+    };
+    return 1;
+}

@@ -3,8 +3,11 @@ typedef struct {
     q36_gpu_tensor *k[MUSE_LAYERS], *v[MUSE_LAYERS];
     q36_gpu_tensor *x, *norm, *tmp, *q, *key, *value, *gate, *up, *mid;
     q36_gpu_tensor *rope, *packed, *partials, *logits;
+    struct muse_draft *draft;
     unsigned kb, vb, cap, ring, batch;
 } muse_gpu;
+
+#include "q36_muse_dflash.inc"
 
 static void muse_gpu_free(muse_gpu *g) {
     for (int i=0;i<MUSE_LAYERS;i++) {
@@ -23,6 +26,7 @@ static void muse_gpu_free(muse_gpu *g) {
     q36_gpu_tensor_free(g->rope);
     q36_gpu_tensor_free(g->packed);
     q36_gpu_tensor_free(g->partials);
+    df_free(g->draft);
     q36_gpu_tensor_free(g->logits);
     free(g);
 }
@@ -49,7 +53,10 @@ static muse_gpu *muse_gpu_create(const q36_engine *e,unsigned ctx) {
     ALLOC(rope,4*n*MUSE_HD);
     ALLOC(packed,n*(MUSE_F/256)*Q36_VK_Q8_K_BYTES);
     ALLOC(partials,muse_partial_bytes(n,ctx));
-    ALLOC(logits,4*MUSE_VOCAB);
+    unsigned width=e->dflash ? e->mtp_draft_tokens : 1;
+    if (width>n) width=n;
+    ALLOC(logits,4*MUSE_VOCAB*width);
+    if (width>1 && !(g->draft=df_create(e,n,width))) goto fail;
 #undef ALLOC
     return g;
 fail:
@@ -118,7 +125,7 @@ static bool muse_gpu_attention(muse_gpu *g,const q36_engine *e,unsigned i,unsign
 }
 
 static bool muse_gpu_residual(muse_gpu *g,const q36_model *m,const q36_tensor *w,unsigned n) {
-    if (n==1)
+    if (n==1 || (n<=4 && g->draft && g->draft->verify))
         return q36_gpu_add_rms_norm_q8_k_tensor(g->tmp,g->x,g->x,g->norm,m->map,m->size,
                                                w->abs_offset,MUSE_D,n,MUSE_EPS,g->packed);
     return q36_gpu_add_rms_norm_tensor(g->tmp,g->x,g->x,g->norm,m->map,m->size,
@@ -126,7 +133,8 @@ static bool muse_gpu_residual(muse_gpu *g,const q36_model *m,const q36_tensor *w
            q36_gpu_quantize_q8_k_tensor(g->packed,g->tmp,MUSE_D,n);
 }
 
-static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned pos,bool logits) {
+static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *image,
+                                   unsigned n,unsigned pos,bool logits) {
     q36_engine *e=s->engine;
     muse_gpu *g=s->runtime;
     const q36_model *m=&e->model;
@@ -134,7 +142,8 @@ static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned p
     float *embedding=q36_gpu_tensor_contents(g->x), *rope=q36_gpu_tensor_contents(g->rope);
     if (!embedding || !rope) return false;
     for (unsigned j=0;j<n;j++) {
-        if (!q36_embed_token(e,ids[j],embedding+j*MUSE_D)) return false;
+        if (image) memcpy(embedding+j*MUSE_D,image+j*MUSE_D,MUSE_D*sizeof(float));
+        else if (!q36_embed_token(e,ids[j],embedding+j*MUSE_D)) return false;
         muse_rope(rope+j*MUSE_HD,pos+j);
     }
     s->logits_host_valid=s->gpu_top2_valid=false;
@@ -148,6 +157,8 @@ static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned p
         /* Carry the FFN output into the next attention norm so decode
          * can add, normalize and pack the residual in two dispatches. */
         if (i && !muse_gpu_residual(g,m,l->attn_norm,n)) return false;
+        if (g->draft && i%12==2 && !q36_gpu_dflash_op(g->draft->taps,g->x,NULL,NULL,
+                (uint32_t[8]){0,0,0,i/12},MUSE_D/64,1,n)) return false;
         if (!MM(l->attn_q,g->q,n) || !MM(l->attn_k,g->key,n) ||
             !MM(l->attn_v,g->value,n) || !MM(l->attn_gate,g->gate,n) ||
             !NORM(g->q,g->q,l->attn_q_norm,MUSE_HD,n*MUSE_H,MUSE_EPS) ||
@@ -165,7 +176,18 @@ static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned p
             !NORM(g->norm,g->tmp,l->post_ffn_norm,MUSE_D,n,MUSE_POST_EPS)) return false;
     }
     if (!q36_gpu_add_tensor(g->x,g->x,g->norm,MUSE_D*n)) return false;
+    if (g->draft && !g->draft->verify) {
+        g->draft->depth=g->draft->full_blocks=0;
+        if (!df_inject(s,pos,n)) return false;
+    }
     if (!logits) return true;
+    if (g->draft && g->draft->verify) {
+        uint32_t p[8]={3,0,0,0,0,0,0,n*MUSE_VOCAB};
+        return NORM(g->norm,g->x,e->weights.output_norm,MUSE_D,n,MUSE_EPS) &&
+               q36_gpu_quantize_q8_k_tensor(g->packed,g->norm,MUSE_D,n) &&
+               MM(e->weights.output,g->logits,n) &&
+               q36_gpu_muse_op(g->logits,NULL,NULL,NULL,NULL,p,(n*MUSE_VOCAB+127)/128,1,1);
+    }
     q36_gpu_tensor *last=q36_gpu_tensor_view(g->x,(n-1)*MUSE_D*4,MUSE_D*4);
     bool ok=last && NORM(g->norm,last,e->weights.output_norm,MUSE_D,1,MUSE_EPS);
     q36_gpu_tensor_free(last);
@@ -178,5 +200,9 @@ static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned p
 #undef MM
     s->logits_host_valid=true;
     return true;
+}
+
+static bool muse_gpu_forward(q36_session *s,const int *ids,unsigned n,unsigned pos,bool logits) {
+    return muse_gpu_forward_input(s,ids,NULL,n,pos,logits);
 }
 #endif

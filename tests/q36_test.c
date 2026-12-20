@@ -2,6 +2,7 @@
 #define Q36_SERVER_TEST_NO_MAIN
 #include "../q36_server.c"
 #include "../q36_quant.h"
+#include "../q36_image.h"
 #include "../q36_mtp.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -8065,26 +8066,68 @@ static void test_parity_cache_env(const char *k, const char *v) {
     else unsetenv("Q36_TEST_CACHE_TYPE_V");
 }
 
-static void test_muse_chat(q36_engine *e) {
+static void test_muse_recipient(q36_engine *e,const char **parts) {
     q36_tokens reply={0};
-    q36_tokenize_rendered_chat(e," to=self<|message|>private<|eom|>"
+    while (*parts) q36_tokenize_text(e,*parts++,&reply);
+    q36_tokenize_rendered_chat(e,"<|message|>private<|eom|>"
         "<|start|>assistant to=user<|message|>A=self<|eot|>",&reply);
-    for (int show=0;show<2;show++) {
-        bool thinking=false, body=false;
+    for (int tools=0;tools<2;tools++) for (int show=0;show<2;show++) {
+        native_tool_stream s={0};
         size_t len=0, cap=0;
         char *text=NULL;
         for (int i=0;i<reply.len;i++) {
             size_t n;
-            char *part=q36_chat_stream_text(e,reply.v[i],show,&thinking,&body,&n);
+            char *part=tools ? muse_tool_piece(&s,e,reply.v[i],show,&n) :
+                               q36_chat_stream_text(e,reply.v[i],show,&s.chat,&n);
             TEST_ASSERT(n==strlen(part));
             test_append_cstr(&text,&len,&cap,part);
             free(part);
         }
         TEST_ASSERT(text && !strcmp(text,show ? "<think>private</think>A=self" : "A=self"));
-        TEST_ASSERT(!thinking && !body);
+        TEST_ASSERT(!s.chat.thinking && !s.chat.body && !s.chat.self_prefix);
+        native_tool_reset(&s);
         free(text);
     }
     q36_tokens_free(&reply);
+}
+
+static void test_muse_chat(q36_engine *e) {
+    test_muse_recipient(e,(const char *[]){" to=self",NULL});
+    test_muse_recipient(e,(const char *[]){" to=","self",NULL});
+    test_muse_recipient(e,(const char *[]){" to","=","s","e","l","f",NULL});
+    test_muse_recipient(e,(const char *[]){" to=self"," ",NULL});
+
+    q36_tokens t={0};
+    q36_tokenize_text(e," to=self",&t);
+    q36_tokenize_rendered_chat(e,"_check<|message|>",&t);
+    native_tool_stream tool={0};
+    for (int i=0;i<t.len;i++) {
+        size_t n;
+        free(muse_tool_piece(&tool,e,t.v[i],true,&n));
+        TEST_ASSERT(n==0);
+    }
+    TEST_ASSERT(tool.in_body && !tool.chat.thinking);
+    native_tool_reset(&tool);
+    q36_tokens_free(&t);
+
+    q36_chat_begin(e,&t);
+    q36_chat_append_message(e,&t,"system","Keep this instruction.");
+    q36_muse_prepare_system(e,&t,Q36_THINK_NONE,"read");
+    q36_chat_append_message(e,&t,"user","Hello");
+    char *saved=render_tokens_text(e,&t,NULL);
+    q36_tokens_free(&t);
+    char *date=strstr(saved,"Current date: ");
+    TEST_ASSERT(date!=NULL);
+    if (date) {
+        memcpy(date+strlen("Current date: "),"2000-01-01",10);
+        q36_tokenize_rendered_chat(e,saved,&t);
+        TEST_ASSERT(q36_muse_prepare_system(e,&t,Q36_THINK_NONE,"read")==0);
+        char *restored=render_tokens_text(e,&t,NULL);
+        TEST_ASSERT(!strcmp(restored,saved));
+        free(restored);
+        q36_tokens_free(&t);
+    }
+    free(saved);
 }
 
 static void test_gpu_cpu_parity(void) {
@@ -9256,7 +9299,32 @@ typedef struct {
     test_fn fn;
 } q36_test_entry;
 
+static void test_muse_image(void) {
+    char err[128];
+    q36_image_patches p;
+    uint8_t rgb[]={255,0,128};
+    q36_image image={.width=1,.height=1,.rgb=rgb};
+    TEST_ASSERT(q36_image_preprocess_muse(&p,&image,err,sizeof(err)));
+    TEST_ASSERT(p.image_token_count==1 && p.patch_count==4);
+    for (unsigned i=0;i<4;i++) {
+        const float *patch=p.patches+588*i;
+        TEST_ASSERT(fabsf(patch[0]-1)<1e-6f && fabsf(patch[196]+1)<1e-6f);
+        TEST_ASSERT(fabsf(patch[392]-1.0f/255)<1e-6f);
+    }
+    q36_image_patches_free(&p);
+    TEST_ASSERT(q36_image_decode_file(&image,"tests/vision-fixtures/spatial.png",err,sizeof(err)));
+    TEST_ASSERT(q36_image_preprocess_muse(&p,&image,err,sizeof(err)));
+    TEST_ASSERT(p.grid_width==70 && p.grid_height==56 && p.image_token_count==980);
+    const float *blue=p.patches+(13*70+15)*588;
+    const float *red=p.patches+(13*70+54)*588;
+    TEST_ASSERT(blue[392]>0.8f && blue[0]<-0.6f);
+    TEST_ASSERT(red[0]>0.6f && red[392]<-0.6f);
+    q36_image_patches_free(&p);
+    q36_image_free(&image);
+}
+
 static const q36_test_entry test_entries[] = {
+    {"--muse-image", "muse-image", "Muse image resizing, patch order and RGB normalization", test_muse_image},
     {"--routed-q4-quants", "routed-q4-quants", "resident and streaming Q4_K/IQ4_XS routed experts", test_routed_q4_quants},
     {"--quant-primitives", "quant-primitives", "Q36 half and activation quantization", test_quant_primitives},
     {"--ssd-cache-shrink", "ssd-cache-shrink", "SSD expert cache runtime shrink policy", test_ssd_cache_shrink},

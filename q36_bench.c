@@ -100,7 +100,7 @@ static void usage(FILE *fp) {
         "                         Default: Vulkan/Metal resident q4_0, otherwise f16\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
-        "  --mtp [FILE]           Use the embedded head or a separate DSpark/MTP GGUF.\n"
+        "  --mtp [FILE]           Use the embedded head or a separate DFlash2, DSpark or MTP GGUF.\n"
         "                         Greedy decode speculates when --mtp-draft > 1.\n"
         "  --mtp-draft N          Max MTP draft tokens per speculative step. Default: 1\n"
         "  --mtp-margin F         MTP draft confidence gate. Default: 3.0\n"

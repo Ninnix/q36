@@ -22,6 +22,23 @@ Qwen4 defaults to `high`. Choose `low`, `high` or `xhigh` in the client.
 To turn thinking off, use `off` in Pi and `none` in OpenCode or Hermes.
 The [server guide](SERVER.md#thinking-modes) covers other models and aliases.
 
+## Muse Glimmer 1.5
+
+Use model ID `muse-glimmer-1.5`. Pi's `off` and the other clients' `none`
+hide reasoning, which still counts toward the output limit.
+
+```sh
+./q36-server --vulkan -m gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --ctx 65536 -ctk q8_0 -ctv q4_0 --prefill-chunk 256
+```
+
+Check tool replay from another terminal. Omit any unavailable clients.
+
+```sh
+python3 tests/test_muse_clients.py --pi "$(command -v pi)" \
+  --opencode "$(command -v opencode)" --hermes "$(command -v hermes)"
+```
+
 ## OpenCode
 
 For OpenCode 2.5.1, put this in the project's `opencode.json`. Each

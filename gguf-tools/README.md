@@ -217,3 +217,17 @@ The output model runs directly across all Q36 binaries using the `-m` option:
   --prompt-file tests/long_context_story_prompt.txt \
   --ctx-start 32 --ctx-max 64 --ctx-alloc 128 --gen-tokens 8
 ```
+
+## Muse Glimmer 1.5 DFlash2
+
+The [default conversion](../docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)
+keeps 13,184 of 19,968 feed-forward channels per layer. To replace the bundled
+selection, reuse `src` and `model` from the build instructions.
+
+```sh
+make tests/test_muse_dflash
+full=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2.gguf
+python3 gguf-tools/muse_dflash.py --mode full "$src" "$full"
+./tests/test_muse_dflash "$model" "$full" --calibrate gguf/muse-energy.bin
+python3 gguf-tools/muse_dflash.py --stats gguf/muse-energy.bin "$src" gguf/muse-recalibrated.gguf
+```

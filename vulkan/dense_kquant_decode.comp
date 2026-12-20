@@ -102,7 +102,7 @@ float load_f16(uint off) {
 #endif
 }
 
-#if defined(Q36_Q4K_ONLY) && defined(Q36_INT_DOT) && Q36_ROWS == 2
+#if defined(Q36_Q4K_ONLY) && defined(Q36_INT_DOT) && (Q36_ROWS == 2 || defined(Q36_I16))
 #define Q36_DOT16
 #include "dense_q4k_scales.glsl"
 void k4_scale_min(uint base, uint j, out uint sc, out uint mn) {
@@ -567,14 +567,14 @@ void main(void) {
                     int isum = bitfieldExtract(int(sums), int((part_id & 1u) * 16u), 16);
                     int idot = 0;
 #ifdef Q36_I16
-                    /* Q5 needs one widening: 8 * 31 * 128 fits an i16 lane.
+                    /* Q4 and Q5 need one widening: 8 * 31 * 128 fits an i16 lane.
                      * Centered Q6 keeps two partials to include -32 * -128. */
                     i16vec2 partial = i16vec2(0);
                     [[unroll]] for (uint i = 0u; i < 4u; i++) {
                         uint off = ((tok0+t)*pc.blocks+b)*128u+part_id*8u+2u*i;
                         partial += w16[2u*i] * unpackInt2x16(int(raw_values[off]));
                         partial += w16[2u*i+1u] * unpackInt2x16(int(raw_values[off+1u]));
-                        if ((i & 1u) != 0u && (QTYPE != Q5_K || i == 3u)) {
+                        if ((i & 1u) != 0u && (QTYPE == Q6_K || i == 3u)) {
                             idot += int(partial.x)+int(partial.y);
                             partial = i16vec2(0);
                         }

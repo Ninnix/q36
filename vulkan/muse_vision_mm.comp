@@ -1,0 +1,77 @@
+#version 460
+
+// One 64x64 tile. Decode the packed disk rows once per tile and keep the
+// projection, bias and output transform together, including the 2D rotation.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0) readonly buffer Weight { uint w[]; };
+layout(binding=1) readonly buffer Input { float x[]; };
+layout(binding=2) buffer Output { vec4 y[]; };
+layout(push_constant) uniform Params {
+    uint k, stride, rows, type;
+    uint cols, first, op, grid;
+} p;
+
+shared float wt[16][65], xt[16][65];
+
+float weight(uint i) {
+    if (p.type==0) return uintBitsToFloat(w[i]);
+    if (p.type==30) return uintBitsToFloat((w[i/2]>>((i&1)*16))<<16);
+    if (p.type==3) {
+        uint b=i/32*5;
+        vec2 dm=unpackHalf2x16(w[b]);
+        uint q=w[b+1+(i%16)/4]>>((i%4)*8+(i%32)/16*4);
+        return dm.x*float(q&15)+dm.y;
+    }
+    uint b=i/32*34;
+    float d=unpackHalf2x16(w[b/4])[b%4/2];
+    uint j=b+2+i%32;
+    return d*float(bitfieldExtract(int(w[j/4]),int(j%4*8),8));
+}
+
+vec4 gelu(vec4 v) {
+    vec4 a=abs(v)*0.7071067812;
+    vec4 t=1.0/(1.0+0.3275911*a);
+    vec4 e=(((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t);
+    return 0.5*v*(1.0+sign(v)*(1.0-e*exp(-a*a)));
+}
+
+void main() {
+    uint i=gl_LocalInvocationID.x, j=gl_LocalInvocationID.y;
+    uint col=gl_WorkGroupID.x*64, row=gl_WorkGroupID.y*64;
+    vec4 sum[4]=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
+    for (uint base=0;base<p.k;base+=16) {
+        uint k=base+i;
+        for (uint s=0;s<64;s+=16) {
+            uint a=col+j+s, b=row+j+s;
+            wt[i][j+s]=a<p.cols && k<p.k ? weight(a*p.k+k) : 0;
+            xt[i][j+s]=b<p.rows && k<p.k ? x[b*p.k+k] : 0;
+        }
+        barrier();
+        for (uint l=0;l<16;l++) {
+            vec4 v=vec4(wt[l][4*i],wt[l][4*i+1],wt[l][4*i+2],wt[l][4*i+3]);
+            for (uint t=0;t<4;t++) sum[t]=fma(v,vec4(xt[l][j+t*16]),sum[t]);
+        }
+        barrier();
+    }
+    col+=4*i;
+    if (col>=p.cols) return;
+    vec4 bias=vec4(0);
+    if (p.type==3 || p.type==8) {
+        uint b=p.cols*(p.k/32)*(p.type==3 ? 20 : 34)/4+col;
+        bias=uintBitsToFloat(uvec4(w[b],w[b+1],w[b+2],w[b+3]));
+    }
+    for (uint t=0;t<4;t++) {
+        uint r=row+j+t*16;
+        if (r>=p.rows) break;
+        uint dst=(r*p.stride+p.first+col)/4;
+        vec4 v=sum[t]+bias;
+        if (p.op==1) v+=y[dst];
+        if (p.op==2) v=gelu(v);
+        if (p.op==3) {
+            uint pos=col%96<48 ? r%p.grid : r/p.grid;
+            vec2 a=float(pos+1)*pow(vec2(10000),-(float(col%48)+vec2(0,2))/48.0);
+            v=v*cos(a).xxyy+v.yxwz*vec4(-1,1,-1,1)*sin(a).xxyy;
+        }
+        y[dst]=v;
+    }
+}

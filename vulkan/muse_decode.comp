@@ -6,10 +6,13 @@
 
 /* Each wave processes 32 keys for the same four heads. Merge the tiles in
  * key order so the softmax rescaling matches the single-wave path. */
-layout(local_size_x=512) in;
+#ifndef Q36_MUSE_WAVES
+#define Q36_MUSE_WAVES 8
+#endif
+layout(local_size_x=64*Q36_MUSE_WAVES) in;
 #include "muse_kv.glsl"
 
-const uint WAVES=8;
+const uint WAVES=Q36_MUSE_WAVES;
 shared vec4 query[128];
 shared vec4 tops[WAVES], rs[WAVES], z[WAVES], pr[WAVES][32];
 shared vec4 px[WAVES][64], py[WAVES][64];

@@ -239,7 +239,8 @@ targets, and matching encoders. Vision currently requires Vulkan. With the
 encoder passed as `--vision FILE`, use `/read image.png` in the CLI or
 `view_image` in the agent.
 
-Use `--mtp` for embedded Qwen heads or `--mtp FILE` for the separate Inkling DSpark head.
+Use `--mtp` for embedded Qwen heads or `--mtp FILE` for a separate Inkling DSpark
+or [Muse DFlash2](docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) head.
 On one or two resident Vulkan boards, Qwen4 normally verifies two tokens at a time.
 When the recent text matches an earlier passage with a unique continuation,
 it checks up to eight tokens together. Use `--mtp-draft 2` to keep pairs only.

@@ -370,7 +370,7 @@ static bool api_ref_parse(const char *json, api_ref *ref) {
     if (!p || *p != '[') return false;
     const char *probs = json_member(json_ws(p + 1), "logprobs");
     p = json_member(probs, "content");
-    if (!p || *p != '[') p = json_member(probs, "reasoning");
+    if (!p || *p != '[' || *json_ws(p + 1) == ']') p = json_member(probs, "reasoning");
     if (!p || *p != '[') return false;
     p++;
     while (1) {

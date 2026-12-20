@@ -73,6 +73,32 @@ with a target token and can propose up to seven more from the full vocabulary.
 The target checks the proposals and commits their matching prefix. Inkling
 DSpark runs on single-board Vulkan.
 
+## Muse Glimmer 1.5 on the BC-250
+
+The 596.8 MB Q2 DFlash2 head shares embeddings and output weights with
+[Muse](MODELS.md#muse-glimmer-15-30b) and keeps all 202,048 tokens. Build it once
+from [Unsloth BF16](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/main/dflash)
+with Python 3.11+ and NumPy. Choose a new output path.
+
+```sh
+./download_model.sh muse-glimmer-1.5
+./download_model.sh muse-dflash-bf16
+model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+src=gguf/dflash-Muse-Glimmer-1.5-30B-BF16.gguf
+small=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf
+python3 gguf-tools/muse_dflash.py "$src" "$small"
+./q36 --vulkan -m "$model" --mtp "$small" --mtp-draft 4 --mtp-margin 0 \
+  --ctx 8192 --prefill-chunk 256 -ctk q8_0 -ctv q4_0 --temp 0 \
+  -p "Write a Python function to merge two sorted lists."
+```
+
+At margin zero the verifier adapts the block size up to four tokens.
+Use `--temp 0` for exact greedy decoding. Sampling can change the output.
+To check tokens and logits against plain decoding, run
+`make tests/test_muse_dflash` then `./tests/test_muse_dflash "$model" "$small" 4 96`.
+See [calibration](../gguf-tools/README.md#muse-glimmer-15-dflash2) and
+[BC-250 results](../speed-bench/README.md#muse-dflash2).
+
 ## Qwen4 35B A3B on Vulkan
 
 On resident Vulkan, `--mtp` in the CLI, server and agent

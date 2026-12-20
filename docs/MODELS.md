@@ -15,7 +15,9 @@ Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for su
 | `q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Recommended for two-machine distributed inference |
 | `27b` | Qwen3.8-27B UD-IQ3_S | 11.21 GiB | Resident dense model |
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
-| `muse-glimmer-1.5` | Muse Glimmer 1.5 30B UD-IQ3_XXS | 12.22 GiB | Text chat on CPU or Vulkan with file-backed embeddings |
+| `muse-glimmer-1.5` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
+| `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
+| `muse-dflash-bf16` | Muse Glimmer 1.5 DFlash2 BF16 | 5.18 GiB | [Source for the native Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
@@ -52,109 +54,36 @@ model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 ./q36 --vulkan -m "$model" --nothink --temp 0 -n 256 -p "What is the capital of Italy?"
 ```
 
-The [Unsloth quantization](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
-uses a mix of IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q5_K weights. Input embeddings
-stay in the mapped GGUF. Vulkan uploads 12.35 GB of weights on a BC-250.
-Use `--cpu` for the reference path. Both paths support text only. Muse always
-reasons, so `--nothink` selects the lowest effort and hides that part of the
-reply. The generation limit includes reasoning and recipient headers.
+Use `--cpu` for reference text generation. Muse always reasons. `--nothink`
+selects the lowest effort and hides private messages. Headers and reasoning
+still count toward the output limit.
 
-Of the 52 layers, 13 retain the full prefix. The other 39 use a 2,048-token
-sliding window. Vulkan keeps up to one extra batch minus one row in those
-layers so earlier queries in a batch can still read their oldest keys.
-KV buffers grow on demand.
-
-On Vulkan, the CLI, server and benchmark choose the following cache types
-when both `-ctk` and `-ctv` are omitted. The server counts the total planned
-tokens across sessions. A single session uses a 512-token prefill batch
-through 32,768 tokens and a 128-token batch above that to leave more room
-for KV. Override this with `--prefill-chunk` up to 512.
-
-| Planned context | Keys | Values | KV at the upper limit, one session |
-| --- | --- | --- | ---: |
-| Through 65,536 | F16 | F16 | 915 MiB |
-| 65,537–131,072 | Q8_0 | Q4_0 | 710 MiB |
-| 131,073–262,144 | Q4_0 | Q4_0 | 959 MiB |
-
-On the BC-250, all three upper limits were checked by allocating the full
-cache, zeroing every row and evaluating the last four positions. All three
-produced finite logits. These synthetic checks measure whether the cache
-fits. They say nothing about retrieval accuracy or sustained throughput
-at those lengths. Memory for the desktop and other applications can reduce
-the usable limit.
-
-F16 is the reference setting. The compressed caches trade logit accuracy
-for room to retain a longer prefix. Q8_0 / Q4_0 matched all nine CPU top
-tokens on the short prompts but missed the strict top-list overlap checks
-against the F16 CPU reference.
-
-On GPUs with 64-lane subgroups, shuffle and arithmetic support, the Vulkan
-attention kernel shares each KV load across 16 query heads, or four when
-there are few queries and spans. It keeps the same 32-key reduction order,
-cache sizes and scratch buffers. Other devices use the single-head kernel.
-
-On the BC-250, single-token decode uses eight waves per four heads for up
-to eight spans. Each wave computes 32 scores, then the group merges the
-results in key order. All sliding layers use this path. Full-context layers
-switch back to the single-wave kernel on longer prefixes. With Q8_0 keys
-and Q4_0 values, these 13 layers store the scales at the start of each row
-and pack four key bytes for the same lane together. The 39 sliding layers
-keep the standard block layout for faster decode over the 2,048-token
-window. Both layouts need the same number of bytes.
-
-For full 128-token prefill tiles, the BC-250 transposes the activation
-panel once so Q4_K and IQ3 projections can load pairs of tokens directly.
-IQ2_S feed-forward projections pair the tokens in shared memory after
-converting the activations to half precision. Partial tiles use the original
-layout. During decode, Q4_K and IQ3_S split each integer dot product into
-two 16-bit sums and combine them in 32 bits before applying the scale.
-See the [Q8_0 / Q4_0 benchmarks](../speed-bench/README.md#muse-glimmer-15-on-vulkan)
-for the combined effect of the matrix and attention changes.
-
-Warmed BC-250 rates in tokens/s with F16 KV and a 512-token batch follow.
-Each cell gives prefill / greedy decode. Prefill measures the added tokens.
-The second step crosses the sliding cache wrap. All four builds produced
-byte-identical dumps of the 202,048 logits before decode at each step.
-
-| Context | Added | Single head | Grouped attention | First tuning pass | Second tuning pass |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 512 | 152.95 / 15.25 | 174.43 / 18.28 | 207.92 / 21.62 | 207.72 / 23.23 |
-| 3,072 | 2,560 | 85.32 / 15.01 | 162.76 / 18.28 | 191.21 / 21.20 | 191.24 / 22.76 |
-| 4,096 | 1,024 | 66.45 / 14.95 | 156.80 / 18.24 | 183.11 / 21.16 | 183.03 / 22.73 |
+### Muse vision
 
 ```sh
-./q36-bench --vulkan -m "$model" --prompt-file tests/long_context_story_prompt.txt \
-    --ctx-start 512 --ctx-max 4096 --step-incr 2560 --ctx-alloc 32768 \
-    --gen-tokens 24 --warmup
+./download_model.sh muse-vision
+vision=gguf/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+./q36 --vulkan -m "$model" --vision "$vision" --nothink -n 256
 ```
 
-In an earlier prefill-only comparison of single-head and grouped attention,
-the initial 128 tokens were 1% slower
-(136.54 to 135.18 tokens/s). Extending a live prefix from 4,096 to 8,192
-tokens improved from 54.79 to 146.46 tokens/s. The seven complete logit
-dumps matched byte for byte. Peak GPU temperature across both runs was
-64 °C before and 65 °C after, with about 12.6 GiB of GTT memory in use.
+Try `/read tests/vision-fixtures/text.png What is the access code?` in the CLI.
+Vulkan streams the projector through a 16 MiB buffer. Allow about 230 MiB
+during encoding and up to 26 MiB and 1,026 context tokens per retained image.
 
-```sh
-./q36-bench --vulkan -m "$model" --prompt-file tests/long_context_story_prompt.txt \
-    --ctx-start 128 --ctx-max 8192 --step-mul 2 --ctx-alloc 32768 --gen-tokens 0
-```
+### Muse context
 
-For parity, build a current CPU llama.cpp with `muse-glimmer` support. Set
-`LLAMA_CPP_DIR` and `LLAMA_BUILD_DIR` if it lives outside `llama.cpp/build`.
+Vulkan grows the cache on demand. Defaults depend on total planned context
+across sessions. Reserve space for both prompt and output.
 
-```sh
-make test-muse-llama-parity
-make test-muse-vulkan-parity
-```
+| Planned tokens | Keys / values | Single-session KV at upper limit |
+| --- | --- | ---: |
+| Up to 65,536 | F16 / F16 | 915 MiB |
+| 65,537–131,072 | Q8_0 / Q4_0 | 710 MiB |
+| 131,073–262,144 | Q4_0 / Q4_0 | 959 MiB |
 
-Both targets run three short chat prompts and two plain completions. Eight
-of the nine greedy chat tokens are part of the recipient header, so the two
-completions check another five tokens without the header. All 14 steps
-passed both CPU versus llama.cpp `075e6c75d97b` and CPU versus Vulkan
-with F16 KV on a BC-250 on 2026-12-19. See the
-[quality test](../gguf-tools/quality-testing/README.md#muse-glimmer-15) for
-hosted continuation scoring.
+Use F16 for [parity](../tests/REGRESSIONS.md#muse-glimmer-15) and
+[continuation scoring](../gguf-tools/quality-testing/README.md#muse-glimmer-15).
+See [BC-250 context limits](PERFORMANCE.md#muse-glimmer-15-30b-ud-iq3_xxs) for DFlash2.
 
 ## Qwen3.6-35B-A3B
 

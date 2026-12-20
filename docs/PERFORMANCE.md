@@ -26,8 +26,8 @@ Apple Silicon commands and results are in [Metal](METAL.md#recorded-measurements
 
 These recorded BC-250 sweeps use resident models, Q8_0 keys and Q4_0 values.
 Prefill measures the newly added interval. Decode measures 128 greedy
-generation tokens per frontier. The charts use the embedded MTP head with
-`--mtp-draft 8 --mtp-margin 0`. All rates are in tokens per second.
+generation tokens per frontier. The Qwen charts use the embedded MTP head
+with `--mtp-draft 8 --mtp-margin 0`. All rates are in tokens per second.
 
 ### Qwen3.6-35B-A3B
 
@@ -105,6 +105,21 @@ also includes `--mtp-draft 2` for comparison with the previous sweep.
 | 65,536 | 453.55 | 61.60 | 114.81 | 82.16 |
 
 ![Single BC-250 Qwen4-35B-A3B UD-IQ2_XXS prefill, decode, and adaptive MTP decode](../speed-bench/qwen4-q2_ts.svg)
+
+### Muse Glimmer 1.5 30B (UD-IQ3_XXS)
+
+![BC-250 Muse prefill, plain decode and DFlash2 decode to 64K](../speed-bench/muse_glimmer_1_5_ts.svg)
+
+The [596.8 MB DFlash2 head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)
+raised aggregate decode from 20.99 to 35.21 tokens/s (1.68×). All 4,096
+greedy tokens matched. The repeated story favors speculation. See the
+[short prompts and test method](../speed-bench/README.md#muse-dflash2).
+
+At 65,536 prompt tokens, plain prefill reached 99.22 tokens/s and decode
+rose from 19.09 to 33.01 with DFlash2, leaving 1.37 GiB available.
+A separate DFlash2 run reached 131,072 tokens including output at 28.66
+tokens/s with 1.03 GiB available. The 155,648-token allocation test used
+partly synthetic KV and measured memory capacity only.
 
 ## Earlier measurements
 

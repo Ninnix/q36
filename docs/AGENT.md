@@ -4,7 +4,7 @@
 
 `q36-agent` runs inference directly, without a separate HTTP server. It
 keeps the transcript and live model state together, shows prefill progress,
-and uses Qwen's native tagged tool format. Built-in tools cover files,
+and uses the loaded model's native tool format. Built-in tools cover files,
 search, shell commands, processes, and the web.
 
 Start the agent in your project:
@@ -19,6 +19,9 @@ another [supported model](MODELS.md). For a single task:
 ```sh
 ./q36-agent --non-interactive -p "Inspect the tests and fix the failure."
 ```
+
+For [Muse Glimmer](MODELS.md#muse-glimmer-15-30b) on Vulkan, pass `--vision FILE`
+to enable `view_image` and `--mtp FILE` to use the DFlash2 head.
 
 ## Generation and thinking
 
