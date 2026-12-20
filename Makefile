@@ -20,6 +20,7 @@ CFLAGS ?= -O3 -ffast-math $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99
 LLAMA_CPP_DIR ?= llama.cpp
 LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
 REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
+MUSE_MODEL ?= gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 INKLING_MODEL ?= gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf
 INKLING_DSPARK ?= gguf/Inkling-2-Mini-DSpark-333M.gguf
 QWEN4_MODEL ?= gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
@@ -77,6 +78,8 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
+	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv \
+	vulkan/muse_q4k_verify.spv vulkan/muse_iq2_s_verify.spv vulkan/muse_iq3_s_verify.spv \
 	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \
 	vulkan/quant_matmul_tile_min.spv vulkan/quant_matvec_i16_tile.spv vulkan/inkling_situ_i16.spv vulkan/inkling_expert_verify.spv \
@@ -90,7 +93,7 @@ VULKAN_SHADERS := \
 	vulkan/matmul_bf16.spv \
 	vulkan/matmul_bf16_fast.spv \
 	vulkan/vision_matmul_f16.spv \
-	vulkan/vision_attention.spv \
+	vulkan/vision_attention.spv vulkan/muse_vision_mm.spv vulkan/muse_vision_attn.spv \
 	vulkan/matmul_f32.spv \
 	vulkan/matmul_f32_fast.spv \
 	vulkan/add.spv \
@@ -119,7 +122,11 @@ VULKAN_SHADERS := \
 	vulkan/delta_gates.spv \
 	vulkan/quantize_q8_0.spv \
 	vulkan/quantize_q8_k.spv \
-	vulkan/predequant_b16.spv \
+	vulkan/predequant_b16.spv vulkan/predequant_pairs.spv \
+	vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv \
+	vulkan/dense_pack_q4k_kv_mmq.spv vulkan/dense_pack_iq3_xxs_bm64_mmq.spv \
+	vulkan/dense_pack_iq3_s_bm64_mmq.spv vulkan/dense_pack_iq3_s_bm96_mmq.spv vulkan/dense_pack_iq2_s_bm96_mmq.spv \
+	vulkan/dense_q4k_decode_r2.spv vulkan/dense_iq3_s_decode_packed.spv \
 	vulkan/preexpand_i16.spv \
 	vulkan/matmul_q8_0.spv \
 	vulkan/matmul_q8_0_q36.spv \
@@ -415,6 +422,15 @@ vulkan/dense_iq2_xs_verify.spv: vulkan/dense_extra_decode.comp
 vulkan/dense_iq2_xxs_verify.spv: vulkan/dense_extra_decode.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_TOKENS=8 -DQ36_TYPE=16 $< -o $@
 
+vulkan/muse_q4k_verify.spv: vulkan/dense_kquant_decode.comp vulkan/dense_q4k_scales.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_TOKENS=8 -DQ36_BOUNDS=0 -DQ36_I16 -DQ36_Q4K_ONLY -DQ36_INT_DOT $< -o $@
+
+vulkan/muse_iq2_s_verify.spv: vulkan/dense_iq_packed_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_TYPE=22 -DQ36_VERIFY -DQ36_I16 $< -o $@
+
+vulkan/muse_iq3_s_verify.spv: vulkan/dense_iq3_s_decode.comp q36_iq3s_grid_values.inc
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_TOKENS=8 -DQ36_BOUNDS=0 -DQ36_PACKED16 $< -o $@
+
 vulkan/dense_iq3_s_verify.spv: vulkan/dense_iq3_s_decode.comp q36_iq3s_grid_values.inc
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_TOKENS=8 $< -o $@
 
@@ -529,6 +545,29 @@ vulkan/dense_iq1_m_bm64_mmq.spv: vulkan/dense_extra_mmq.comp
 
 vulkan/preexpand_i16.spv: vulkan/preexpand_i16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/predequant_pairs.spv: vulkan/predequant_b16.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_TOKEN_PAIRS -o $@ $<
+
+vulkan/dense_iq3_s_decode_packed.spv: vulkan/dense_iq3_s_decode.comp q36_iq3s_grid_values.inc
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=4 -DQ36_BOUNDS=0 -DQ36_PACKED16 -o $@ $<
+
+vulkan/dense_q4k_decode_r2.spv: vulkan/dense_kquant_decode.comp vulkan/dense_q4k_scales.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_ROWS=2 -DQ36_BOUNDS=0 -DQ36_INT_DOT -DQ36_Q4K_ONLY -o $@ $<
+
+vulkan/dense_pack_q4k_kv_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_Q4K_ONLY -DQ36_BM=16 -DQ36_BN=32 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=8 -DQ36_K_CHUNK=16 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_iq3_xxs_bm64_mmq.spv: vulkan/dense_iq3_xxs_mmq.comp vulkan/dense_token_pairs.glsl Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_BM=64 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=4 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_iq2_s_bm96_mmq.spv: PACK_TYPE = -DQ36_IQ2_S
+vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv: PACK_TYPE = -DQ36_Q4K_ONLY
+vulkan/dense_pack_%_bm64_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl q36_iq3s_grid_values.inc Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 $(PACK_TYPE) -DQ36_BM=64 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=4 -DQ36_PAIR_LOAD=1 -o $@ $<
+
+vulkan/dense_pack_%_bm96_mmq.spv: vulkan/dense_iq3_s_mmq.comp vulkan/dense_token_pairs.glsl vulkan/dense_q4k_scales.glsl q36_iq3s_grid_values.inc Makefile
+	$(GLSLC) -O --target-env=vulkan1.1 $(PACK_TYPE) -DQ36_BM=96 -DQ36_TOKEN_PAIRS -DQ36_ROW_LANES=16 -DQ36_K_CHUNK=8 -DQ36_PAIR_LOAD=4 -o $@ $<
 
 vulkan/predequant_b16.spv: vulkan/predequant_b16.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
@@ -730,6 +769,12 @@ vulkan/attn_prefill_qtile1_gqa6.spv: vulkan/attn_prefill_qtile2.comp
 vulkan/attn_prefill_qtile1_gqa6_q4.spv: vulkan/attn_prefill_qtile2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_QT=1 -DQ36_GQA_HEADS=6 -DQ36_K_Q4=1 -o $@ $<
 
+vulkan/muse_verify.spv: vulkan/muse_decode.comp vulkan/muse_kv.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_MUSE_WAVES=4 -o $@ $<
+
+vulkan/muse_gqa.spv vulkan/muse_decode.spv: vulkan/%.spv: vulkan/%.comp vulkan/muse_kv.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
 vulkan/attn_prefill_qtile2.spv: vulkan/attn_prefill_qtile2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
@@ -761,6 +806,8 @@ help:
 	@echo "  make q36-quality-score  Build the OpenRouter/Q36 local scorer"
 	@echo "  make test         Build and run tests"
 	@echo "  make test-steering  Test per-session steering and activation captures on the 27B model"
+	@echo "  make test-qwen4-steering  Test Qwen4 steering, injection, fade and MTP"
+	@echo "  make test-muse-steering  Test Muse steering and activation captures"
 	@echo "  make test-inkling-steering  Test steering and activation captures on Inkling 2 Mini"
 	@echo "  make test-steering-agent  Test agent tools and cache isolation with the trained 27B direction"
 	@echo "  make test-steering-security  Test a local SQL-injection audit, repair, and regression test"
@@ -898,10 +945,10 @@ q36_ssd.o: q36_ssd.c q36_ssd.h
 q36_web.o: q36_web.c q36_web.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ q36_web.c
 
-q36_test.o: tests/q36_test.c q36_server.c q36.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
+q36_test.o: tests/q36_test.c q36_server.c q36.h q36_image.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
 	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/q36_test.c
 
-q36_test_metal.o: tests/q36_test.c q36_server.c q36.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
+q36_test_metal.o: tests/q36_test.c q36_server.c q36.h q36_image.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
 	$(CC) $(GPU_CFLAGS) -DQ36_METAL -Wno-unused-function -c -o $@ tests/q36_test.c
 
 gguf-tools/quality-testing/score_openrouter.o: gguf-tools/quality-testing/score_openrouter.c q36.h q36_ssd.h q36_prompt_prefix.h
@@ -947,7 +994,7 @@ vulkan/quant_matvec_dot.spv: vulkan/quant_matvec.comp
 vulkan/%.spv: vulkan/%.comp
 	$(GLSLC) -O -o $@ $<
 
-vulkan/inkling_dspark.spv: vulkan/inkling_dspark.comp
+vulkan/inkling_dspark.spv vulkan/muse_dflash.spv: vulkan/%.spv: vulkan/%.comp vulkan/draft_attention.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/q8_matmul_verify.spv: vulkan/q8_matmul.comp vulkan/expf.glsl
@@ -1038,7 +1085,7 @@ q36_ssd_cpu.o: q36_ssd.c q36_ssd.h
 q36_web_cpu.o: q36_web.c q36_web.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_web.c
 
-q36_test_cpu.o: tests/q36_test.c q36_server.c q36.h q36_mtp.h rax.h q36_tool_text.h q36_tool_json.h
+q36_test_cpu.o: tests/q36_test.c q36_server.c q36.h q36_image.h q36_mtp.h rax.h q36_tool_text.h q36_tool_json.h
 	$(CC) $(CPU_CFLAGS) -Wno-unused-function -c -o $@ tests/q36_test.c
 
 q36_sampling_test_core.o: q36.c q36.h q36_mtp.h q36_gpu.h q36_quant.h q36_ssd.h q36_iq_tables.h q36_iq3s_grid_values.inc q36_streaming_hotlist.inc
@@ -1063,7 +1110,7 @@ test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwe
 	python3 tests/test_agent_password.py ./q36_agent_test
 	python3 tests/test_agent_terminal.py ./q36_agent_test
 	./tests/test_sampling
-	./q36_test --mtp-lookup --quant-primitives --routed-q4-quants --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --server
+	./q36_test --mtp-lookup --quant-primitives --muse-image --routed-q4-quants --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --server
 
 .PHONY: test-download
 test-download:
@@ -1076,6 +1123,16 @@ test-quick: test
 test-steering: all
 	./q36_test --steering-sessions --model $(QWEN27B_MODEL)
 	python3 tests/test_directional_steering.py --model $(QWEN27B_MODEL)
+
+.PHONY: test-qwen4-steering
+test-qwen4-steering: q36 q36_test
+	./q36_test --steering-sessions --model "$(QWEN4_MODEL)"
+	python3 tests/test_qwen4_steering.py "$(QWEN4_MODEL)"
+
+.PHONY: test-muse-steering
+test-muse-steering: q36 q36_test
+	./q36_test --steering-sessions --model "$(MUSE_MODEL)"
+	python3 tests/test_directional_steering.py --backend vulkan --profile muse-glimmer-1.5 --model "$(MUSE_MODEL)"
 
 .PHONY: test-inkling-steering
 test-inkling-steering: q36 q36_test
@@ -1121,6 +1178,16 @@ test-metal: metal q36_agent_test_metal $(SAMPLING_TEST)
 test-metal-model: metal
 	@echo "=== Metal model-dependent tests (requires q36moe.gguf) ==="
 	./q36_test --tool-call-quality --qwen-tool-call-quality --thinking-generation --kv-cache-save-restore --session-sync-resume --gpu-cpu-parity --vulkan-fusion-parity --ssd-streaming-parity --mtp-verifier
+
+.PHONY: test-muse-llama-parity test-muse-vulkan-parity
+test-muse-llama-parity: q36_llama_test
+	@test -r "$(MUSE_MODEL)"
+	Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_THREADS=16 ./q36_llama_test --llama-parity-seq --model "$(MUSE_MODEL)" --case short,muse_
+
+test-muse-vulkan-parity: q36_test
+	@test -r "$(MUSE_MODEL)"
+	Q36_TEST_VK_CACHE_TYPE_K=$${Q36_TEST_VK_CACHE_TYPE_K:-f16} Q36_TEST_VK_CACHE_TYPE_V=$${Q36_TEST_VK_CACHE_TYPE_V:-f16} \
+	Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_THREADS=16 ./q36_test --vulkan-cpu-parity --model "$(MUSE_MODEL)" --case short,muse_
 
 .PHONY: test-inkling-llama-parity test-inkling-vulkan-parity test-inkling-kv-parity
 test-inkling-llama-parity: q36_llama_test
@@ -1311,7 +1378,7 @@ test-long: q36_test
 		-o $@ tests/test-vectors/llama_qwen_logprobs_capture.c \
 		$(LLAMA_LIBS) $(LDLIBS) $(LLAMA_LDLIBS)
 
-q36_llama_test.o: $(LLAMA_CPP_DIR)/include/llama.h tests/q36_test.c q36_server.c q36.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
+q36_llama_test.o: $(LLAMA_CPP_DIR)/include/llama.h tests/q36_test.c q36_server.c q36.h q36_image.h q36_mtp.h rax.h q36_gpu.h q36_tool_text.h q36_tool_json.h
 	$(CC) $(CPU_CFLAGS) $(LLAMA_INCLUDE) -DQ36_WITH_LLAMA -Wno-unused-function -c -o $@ tests/q36_test.c
 
 q36_llama_test: q36_llama_test.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS)
@@ -1334,7 +1401,7 @@ q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o 
 
 clean:
 	rm -f speed-bench/session_concurrency_bench
-	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_muse_dflash tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 q36_prompt_prefix.o: q36_prompt_prefix.c q36_prompt_prefix.h q36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_prompt_prefix.c
@@ -1372,7 +1439,7 @@ tests/test_distributed_model: tests/test_distributed_model.c q36_distributed.h q
 tests/test_distributed_mtp: tests/test_distributed_mtp.c q36_distributed.h q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
-MODEL_INCLUDES := q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
+MODEL_INCLUDES := q36_dot_avx2.inc q36_muse_model.inc q36_muse.inc q36_muse_gpu.inc q36_muse_dflash.inc q36_muse_chat.inc q36_muse_vision.inc q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
                   q36_qwen4.inc q36_qwen4_model.inc q36_qwen4_gpu.inc q36_qwen4_batch.inc q36_ssd_route.inc
 
 q36_cpu.o q36_gpu_core.o q36_gpu_core_metal.o q36_gpu_core_metal_test.o q36_sampling_test_core.o: $(MODEL_INCLUDES)
@@ -1384,7 +1451,7 @@ tests/test_qwen4: tests/test_qwen4.c q36.c $(MODEL_INCLUDES) q36_distributed.o q
 test-qwen4: tests/test_qwen4
 	./tests/test_qwen4
 
-tests/qwen4_kernels: tests/qwen4_kernels.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o
+tests/qwen4_kernels tests/test_muse_dflash: tests/%: tests/%.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o
 	$(CC) $(filter-out -ffast-math,$(GPU_CFLAGS)) -I. -o $@ $< q36_distributed.o q36_image.o q36_vulkan.o q36_ssd.o q36_prompt_prefix.o $(GPU_LDLIBS)
 
 vulkan/qwen4_ops.spv: vulkan/reference_math.glsl vulkan/expf.glsl

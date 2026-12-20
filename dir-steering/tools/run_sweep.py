@@ -33,6 +33,8 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=160)
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--attn-scale", type=float, default=0.0)
+    ap.add_argument("--inject")
+    ap.add_argument("--dir-steering-fade", type=int)
     ap.add_argument("--nothink", action="store_true")
     args = ap.parse_args()
 
@@ -61,6 +63,10 @@ def main() -> None:
                 "--dir-steering-attn", str(args.attn_scale),
                 "-p", prompt,
             ]
+            if args.inject:
+                cmd.extend(["--inject", args.inject])
+            if args.dir_steering_fade is not None:
+                cmd.extend(["--dir-steering-fade", str(args.dir_steering_fade)])
             if args.nothink:
                 cmd.append("--nothink")
             subprocess.run(cmd, check=True)

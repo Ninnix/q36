@@ -45,6 +45,10 @@ int main(int argc, char **argv) {
         if (rc < 0) check(1);
         if (rc > 0) continue;
         if (!strcmp(argv[i], "--model") && i+1 < argc) opt.model_path = argv[++i];
+        else if (!strcmp(argv[i], "--dir-steering-file") && i+1 < argc) {
+            opt.directional_steering_file = argv[++i];
+            opt.directional_steering_ffn = 2;
+        }
         else if (!strcmp(argv[i], "--prefill-chunk") && i+1 < argc)
             opt.prefill_chunk = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefill-tokens") && i+1 < argc)

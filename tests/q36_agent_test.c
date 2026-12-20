@@ -7,6 +7,27 @@ static void test_tool_arg(agent_tool_call *call, const char *name, const char *v
     agent_tool_call_add_arg(call, name, value, strlen(value));
 }
 
+static void test_muse_history(void) {
+    const char *text="<|begin_of_text|><|start|>system<|message|>rules<|eot|>"
+        "<|start|>user<|message|>Find the code<|eot|>"
+        "<|start|>assistant to=self<|message|>private<|eom|>"
+        "<|start|>assistant to=read<|message|><atem:function_calls>"
+        "<atem:invoke name=\"read\"></atem:invoke></atem:function_calls><|eot|>"
+        "<|start|>tool read<|message|>Ticket 52<|eot|>"
+        "<|start|>assistant to=user<|message|>52<|eot|>"
+        "<|start|>assistant to=self<|message|>interrupted";
+    char *title=agent_session_title_from_text(text,strlen(text),0);
+    AGENT_TEST_ASSERT(!strcmp(title,"Find the code"));
+    free(title);
+    size_t len;
+    char *history=agent_muse_history(text,&len);
+    AGENT_TEST_ASSERT(len==strlen(history) && strstr(history,"<|im_start|>user\nFind the code"));
+    AGENT_TEST_ASSERT(strstr(history,"<function=read>") && strstr(history,"Ticket 52"));
+    AGENT_TEST_ASSERT(strstr(history,"assistant\n52") && !strstr(history,"private") &&
+                      !strstr(history,"interrupted") && !strstr(history,"rules"));
+    free(history);
+}
+
 static void test_inkling_tool_loop(void) {
     agent_tool_step recent[6] = {0}, read = {0}, search = {0};
     agent_tool_call call = {.name = "read"};
@@ -1061,12 +1082,12 @@ static void test_inkling_tool_preview(void) {
     agent_qwen_tool_parser parser = {0};
     agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser};
     const char reasoning[] = "The sample contains <tool_call> and </think> as text.";
-    agent_stream_inkling_text(&stream, "<think>", strlen("<think>"), false);
+    agent_stream_native_text(&stream, "<think>", strlen("<think>"), false);
     for (size_t i = 0; i < sizeof(reasoning) - 1; i++)
-        agent_stream_inkling_text(&stream, reasoning + i, 1, true);
+        agent_stream_native_text(&stream, reasoning + i, 1, true);
     AGENT_TEST_ASSERT(stream.in_think && !stream.qwen_tool_in_think);
     AGENT_TEST_ASSERT(parser.state == AGENT_QWEN_TOOL_SEARCH && parser.calls.len == 0);
-    agent_stream_inkling_text(&stream, "</think>", strlen("</think>"), false);
+    agent_stream_native_text(&stream, "</think>", strlen("</think>"), false);
     AGENT_TEST_ASSERT(!stream.in_think);
     char *thought = agent_tail_capture_take(&capture, NULL);
     AGENT_TEST_ASSERT(strstr(thought, reasoning));
@@ -1179,6 +1200,7 @@ int main(int argc, char **argv) {
     test_compaction_boundaries();
     test_tool_preamble();
     test_inkling_tool_preview();
+    test_muse_history();
     test_inkling_tool_loop();
     test_mtp_boundaries();
     test_observation_error_is_not_context_exhaustion();

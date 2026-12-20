@@ -125,12 +125,23 @@ static void check_token_alignment(void) {
 int main(void) {
     check_token_alignment();
     check_top1();
+    const char *content[] = {"null", "[]", "[ \n ]", "[{\"bytes\":[66],\"logprob\":-2}]"};
+    for (size_t i = 0; i < sizeof(content) / sizeof(content[0]); i++) {
+        char json[256];
+        snprintf(json, sizeof(json), "{\"choices\":[{\"logprobs\":{\"content\":%s,\"reasoning\":["
+                 "{\"bytes\":[65],\"logprob\":-1}]}}]}", content[i]);
+        api_ref selected;
+        assert(api_ref_parse(json, &selected));
+        assert(selected.n_pos == 1 && selected.pos[0].logprob == (i == 3 ? -2 : -1));
+        api_ref_free(&selected);
+    }
     const char *invalid[] = {
         "{}",
         "{\"choices\":[]}",
         ("{\"choices\":[{\"logprobs\":null,\"message\":{\"content\":\"[text]\","
          "\"reasoning_details\":[{\"text\":\"reasoning\"}]}}]}"),
         "{\"choices\":[{\"logprobs\":{\"content\":[]}}]}",
+        "{\"choices\":[{\"logprobs\":{\"content\":[],\"reasoning\":[]}}]}",
         "{\"choices\":[{\"logprobs\":{\"content\":[{}]}}]}",
         "{\"choices\":[{\"logprobs\":{\"content\":[{\"bytes\":[65],\"logprob\":null}]}}]}",
         "{\"choices\":[{\"message\":{\"logprobs\":{\"content\":[{\"logprob\":-1}]}}}]}",

@@ -34,6 +34,7 @@
 #define DIST_FREE 6u
 #define DIST_COMMIT 7u
 #define DIST_DRAFT 8u
+#define DIST_BANK 9u
 #define DIST_RESET 1u
 #define DIST_LOGITS 2u
 #define DIST_ROWS 4u
@@ -42,6 +43,7 @@
 #define DIST_VISION 32u
 #define DIST_HELLO_VISION 4u
 #define DIST_HELLO_LOOKUP 8u
+#define DIST_HELLO_STEERING 16u
 #define DIST_VISION_BYTES 16u
 
 struct q36_dist_engine {
@@ -56,6 +58,7 @@ struct q36_dist_engine {
 struct q36_dist_session {
     q36_dist_engine *engine;
     uint32_t id, generation, ctx;
+    float scales[2];
     q36_vision_span *images;
     size_t image_count;
     int32_t rope_delta;
@@ -185,6 +188,19 @@ static uint32_t dist_get(const uint8_t *p) {
     return ntohl(value);
 }
 
+static void dist_put_float(uint8_t *p, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, 4);
+    dist_put(p, bits);
+}
+
+static float dist_get_float(const uint8_t *p) {
+    uint32_t bits = dist_get(p);
+    float value;
+    memcpy(&value, &bits, 4);
+    return value;
+}
+
 static int dist_send(int fd, uint32_t type, void *data, uint32_t bytes,
                      q36_session *owner) {
     uint32_t h[3] = {htonl(DIST_MAGIC), htonl(type), htonl(bytes)};
@@ -227,6 +243,37 @@ static void dist_disconnect(q36_dist_engine *d) {
     d->fd = -1;
 }
 
+/* Banks belong to the route. Only the two session scales travel with
+ * each batch, so changing a fade doesn't add a round trip. */
+static int dist_bank(q36_dist_engine *d, int fd, q36_session *owner,
+                     char *err, size_t errlen) {
+    uint64_t count = (uint64_t)d->info.n_layers * d->info.n_embd;
+    if (!count || count > DIST_MAX_FRAME / 4)
+        return dist_error(err, errlen, "invalid steering dimensions");
+    uint32_t size = count * 4;
+    uint8_t *data;
+    if (d->opt.role == Q36_DISTRIBUTED_COORDINATOR) {
+        data = malloc(size);
+        if (!data) return dist_error(err, errlen, "steering allocation failed");
+        for (uint32_t j = 0; j < count; j++) dist_put_float(data + 4*j, d->info.directions[j]);
+        int rc = dist_send(fd, DIST_BANK, data, size, owner);
+        free(data);
+        return rc ? dist_error(err, errlen, "pipeline steering send failed") : 0;
+    }
+    uint32_t type, bytes;
+    int rc = dist_recv(fd, &type, &data, &bytes, NULL, err, errlen);
+    if (rc) return rc;
+    if (type != DIST_BANK || bytes != size) {
+        free(data);
+        return dist_error(err, errlen, "invalid pipeline steering bank");
+    }
+    float *dirs = (float *)(void *)data;
+    for (uint32_t j = 0; j < count; j++) dirs[j] = dist_get_float(data + 4*j);
+    if (!q36_engine_set_steering_bank(d->engine, dirs))
+        return dist_error(err, errlen, "cannot install pipeline steering bank");
+    return 0;
+}
+
 static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
                       char *err, size_t errlen) {
     q36_dist_model_info *i = &d->info;
@@ -238,6 +285,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     uint8_t hello[sizeof(words)];
     if (coordinator && i->vision) words[10] |= DIST_HELLO_VISION;
     if (coordinator && i->lookup) words[10] |= DIST_HELLO_LOOKUP;
+    if (coordinator && i->steering) words[10] |= DIST_HELLO_STEERING;
     for (size_t k = 0; k < sizeof(words)/sizeof(*words); k++) dist_put(hello + 4*k, words[k]);
     if (coordinator && dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
         dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
@@ -269,6 +317,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         /* Workers advertise the extension only to coordinators that request it. */
         if (i->vision) words[10] |= peer[10] & DIST_HELLO_VISION;
         if (i->lookup) words[10] |= peer[10] & DIST_HELLO_LOOKUP;
+        if (i->steering) words[10] |= peer[10] & DIST_HELLO_STEERING;
         dist_put(hello + 4*10, words[10]);
         if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), NULL)) {
             dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
@@ -279,7 +328,8 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (peer[0] != DIST_VERSION || peer[1] != i->n_layers || peer[2] != i->n_embd ||
         peer[3] != i->n_vocab || peer[8] != words[8] || peer[9] != words[9] ||
         !peer[6] || peer[6] > Q36_CONTEXT_ALLOC_MAX || !peer[7] || peer[7] > 8192 ||
-        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP) || peer[11] > 1u || peer[12] != words[12]) {
+        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP | DIST_HELLO_STEERING) ||
+        peer[11] > 1u || peer[12] != words[12]) {
         dist_error(err, errlen, "pipeline model, protocol, context or batch mismatch");
         goto done;
     }
@@ -292,6 +342,10 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         dist_error(err, errlen, "pipeline requires --mtp-worker on both stages");
         goto done;
     }
+    if ((peer[10] ^ words[10]) & DIST_HELLO_STEERING) {
+        dist_error(err, errlen, "pipeline steering requires an updated Qwen4 worker");
+        goto done;
+    }
     if ((coordinator && peer[11]) || ((i->mtp || peer[11]) && (!i->speculation || !(peer[10] & 1u)))) {
         dist_error(err, errlen, "pipeline MTP requires resident Vulkan on both stages and MTP enabled on the coordinator");
         goto done;
@@ -300,8 +354,9 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         .n_vocab=peer[3], .layer_start=peer[4], .layer_end=peer[5],
         .context_size=peer[6], .prefill_cap=peer[7], .speculation=(peer[10]&1u)!=0,
         .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12],
+        .steering=(peer[10]&DIST_HELLO_STEERING)!=0,
         .vision=(peer[10]&DIST_HELLO_VISION)!=0, .lookup=(peer[10]&DIST_HELLO_LOOKUP)!=0};
-    rc = 0;
+    rc = d->peer.steering ? dist_bank(d, fd, owner, err, errlen) : 0;
 done:
     free(data);
     return rc;
@@ -349,10 +404,8 @@ static int dist_result_rows(q36_dist_session *s, q36_session *owner, uint32_t po
         if (allocated) hidden = malloc((size_t)values * sizeof(float));
         if (!hidden) rc = dist_error(err, errlen, "pipeline output allocation failed");
         else {
-            for (uint64_t j = 0; j < values; j++) {
-                uint32_t bits = dist_get(data + 8u + 4u*j);
-                memcpy(hidden + j, &bits, 4);
-            }
+            for (uint64_t j = 0; j < values; j++)
+                hidden[j] = dist_get_float(data + 8u + 4u*j);
             if (logits) rc = q36_session_project_logits(owner,
                 hidden + (uint64_t)(rows - 1u) * width, logits, err, errlen);
         }
@@ -373,6 +426,10 @@ static int dist_session_ready(q36_dist_session *s, q36_session *owner,
     if (dist_route(d, owner, err, errlen)) return 1;
     if (s->image_count && !d->peer.vision)
         return dist_error(err, errlen, "pipeline vision requires an updated Vulkan worker");
+    if (d->peer.steering) {
+        s->scales[0] = q36_session_directional_steering_attn(owner);
+        s->scales[1] = q36_session_directional_steering_ffn(owner);
+    }
     if (s->generation == d->generation) return 0;
     if (s->ctx > d->peer.context_size)
         return dist_error(err, errlen, "worker --ctx is smaller than the coordinator session");
@@ -523,6 +580,10 @@ typedef struct {
     pthread_cond_t ready;
 } dist_prefill;
 
+static uint32_t dist_work_header(bool vision, bool steering) {
+    return 16u + (vision ? DIST_VISION_BYTES : 0u) + (steering ? 8u : 0u);
+}
+
 static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
         const int *tokens, uint32_t count, uint32_t pos0, uint32_t progress_total,
         float *logits, dist_verify *verify, dist_prefill *prepared,
@@ -540,7 +601,7 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
     if (!verify && d->info.short_prefill && !d->opt.prefill_chunk &&
         !pos0 && count<=128 && cap>64)
         cap=64;
-    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t header = dist_work_header(vision != NULL, d->peer.steering);
     uint32_t frame_cap = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (cap > frame_cap) cap = frame_cap;
     if (block && cap<count) return dist_error(err,errlen,"Qwen4 verification must fit one pipeline frame");
@@ -601,13 +662,16 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 dist_put(data + 24, vision->grid_height);
                 dist_put(data + 28, (uint32_t)vision->rope_delta);
             }
+            if (d->peer.steering) {
+                dist_put_float(data + header - 8, s->scales[0]);
+                dist_put_float(data + header - 4, s->scales[1]);
+            }
             dist_put(data + 12, flags);
             for (uint32_t j = 0; j < n; j++) dist_put(data + header + 4u*j, (uint32_t)tokens[i+j]);
             uint64_t values = (uint64_t)n * dist_hidden_width(&d->info);
             for (uint64_t j = 0; j < values; j++) {
-                uint32_t bits;
-                memcpy(&bits, hidden + (uint64_t)(i - local_start) * dist_hidden_width(&d->info) + j, 4);
-                dist_put(data + header + 4u*n + 4u*j, bits);
+                dist_put_float(data + header + 4u*n + 4u*j,
+                               hidden[(uint64_t)(i - local_start) * dist_hidden_width(&d->info) + j]);
             }
             uint32_t bytes = header + n * (1u + dist_hidden_width(&d->info)) * 4u;
             if (catchup && head != tail) {
@@ -699,7 +763,7 @@ static int dist_prefill_span(q36_dist_session *s, q36_session *owner,
     q36_dist_engine *d = s->engine;
     uint32_t wire = d->peer.prefill_cap;
     if (d->opt.prefill_chunk && wire > d->opt.prefill_chunk) wire = d->opt.prefill_chunk;
-    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t header = dist_work_header(vision != NULL, d->peer.steering);
     uint32_t frame = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (wire > frame) wire = frame;
     uint64_t bytes = (uint64_t)cap * dist_hidden_width(&d->info) * sizeof(float);
@@ -795,7 +859,7 @@ static int dist_eval_span(q36_dist_session *s, q36_session *owner,
     q36_dist_engine *d = s->engine;
     uint32_t cap = d->info.prefill_cap, wire = d->peer.prefill_cap;
     if (d->opt.prefill_chunk && wire > d->opt.prefill_chunk) wire = d->opt.prefill_chunk;
-    uint32_t header = 16u + (vision ? DIST_VISION_BYTES : 0u);
+    uint32_t header = dist_work_header(vision != NULL, d->peer.steering);
     uint32_t frame = (DIST_MAX_FRAME - header) / ((1u + dist_hidden_width(&d->info)) * 4u);
     if (wire > frame) wire = frame;
     if (!verify && count > cap && cap > wire)
@@ -968,11 +1032,8 @@ static int dist_worker_result(int fd, uint32_t id, uint32_t pos,
     if (!data) return 1;
     dist_put(data, id);
     dist_put(data + 4, pos);
-    if (hidden) for (uint32_t j = 0; j < n_embd; j++) {
-        uint32_t bits;
-        memcpy(&bits, hidden + j, 4);
-        dist_put(data + 8u + 4u*j, bits);
-    }
+    if (hidden) for (uint32_t j = 0; j < n_embd; j++)
+        dist_put_float(data + 8u + 4u*j, hidden[j]);
     int rc = dist_send(fd, DIST_RESULT, data, bytes, NULL);
     free(data);
     return rc;
@@ -1034,7 +1095,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
         } else if (type == DIST_WORK && bytes >= 16 && s) {
             uint32_t pos = dist_get(data + 4), n = dist_get(data + 8), flags = dist_get(data + 12);
             bool has_vision = (flags & DIST_VISION) != 0;
-            uint32_t header = 16u + (has_vision ? DIST_VISION_BYTES : 0u);
+            uint32_t header = dist_work_header(has_vision, d->peer.steering);
             q36_dist_vision vision = {0};
             if (has_vision && bytes >= header) {
                 vision.image_start = dist_get(data + 16);
@@ -1065,6 +1126,9 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                     !(flags & DIST_ROWS) || (flags & DIST_RESET) || (!(flags & DIST_BEGIN) && !s->spec))) ||
                 (block && (flags & DIST_SPEC) && !(flags & DIST_BEGIN)) ||
                 (s->spec && !(flags & DIST_SPEC))) rc = dist_error(err, errlen, "invalid pipeline work shape");
+            else if (d->peer.steering && q36_session_set_directional_steering(s->session,
+                    dist_get_float(data + header - 8), dist_get_float(data + header - 4)))
+                rc = dist_error(err, errlen, "invalid pipeline steering scales");
             else {
                 int *tokens = malloc((size_t)n * sizeof(int));
                 uint8_t *payload = data + header + 4u*n;
@@ -1076,12 +1140,8 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 else {
                     for (uint32_t j = 0; j < n; j++) tokens[j] = (int)dist_get(data + header + 4u*j);
                     /* The frame owns the aligned activation rows through slice evaluation. */
-                    for (uint64_t j = 0; j < (uint64_t)n * dist_hidden_width(&d->info); j++) {
-                        uint32_t bits = dist_get(payload + 4u*j);
-                        float value;
-                        memcpy(&value, &bits, sizeof(value));
-                        memcpy(hidden + j, &value, sizeof(value));
-                    }
+                    for (uint64_t j = 0; j < (uint64_t)n * dist_hidden_width(&d->info); j++)
+                        hidden[j] = dist_get_float(payload + 4u*j);
                     if (flags & DIST_RESET) rc = q36_session_layer_slice_reset(s->session, err, errlen);
                     if (!rc && (flags & DIST_BEGIN)) {
                         rc = q36_session_pipeline_spec_begin(s->session, err, errlen);
@@ -1138,8 +1198,9 @@ int q36_dist_run(q36_engine *engine) {
             }
             return 1;
         }
-        fprintf(stderr, "q36: pipeline worker connected\n");
+        fprintf(stderr, "q36: pipeline worker connected%s\n", d->peer.steering ? " with steering" : "");
         dist_worker_loop(d, fd, err, sizeof(err));
+        if (d->peer.steering) q36_engine_set_steering_bank(d->engine, NULL);
         close(fd);
         fprintf(stderr, "q36: pipeline disconnected: %s; waiting to reconnect\n", err);
     }
@@ -1167,6 +1228,7 @@ void q36_dist_usage(FILE *fp) {
         "  --dist-prefill-chunk N   Maximum tokens per pipeline chunk.\n"
         "  --dist-prefill-window N  Chunks in flight, 1..64 (default 2).\n"
         "  --mtp-worker             Run the Qwen4 predictor on the worker (set on both stages).\n"
+        "  For Qwen4 steering, load --dir-steering-file on the coordinator only.\n"
         "  --debug            Report pipeline timing.\n");
 }
 

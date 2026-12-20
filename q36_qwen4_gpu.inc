@@ -1080,17 +1080,60 @@ static bool q36_q4_gpu_logits(q36_q4_gpu *g,q36_session *s) {
     return s->logits_host_valid;
 }
 
+static bool q36_q4_gpu_dump(q36_session *s, q36_q4_gpu *g, uint32_t il,
+                            uint32_t kind, uint32_t buffer) {
+    if (!q36_dump_wants(s,kind,il)) return true;
+    uint32_t bytes=(buffer==Q4_R ? 4 : 1)*Q36_N_EMBD*sizeof(float);
+    float row[4*2560];
+    for (uint32_t t=0;t<s->dump_count;t++) {
+        q36_gpu_tensor *x=g->row[s->dump_first+t][buffer];
+        if (!q36_gpu_tensor_read(x,0,row,bytes)) return false;
+        uint32_t pos=s->dump_pos+t;
+        if (!(buffer==Q4_R ? q36_q4_dump_residual(s,kind,il,pos,row) :
+                            q36_dump_write(s,kind,il,pos,row))) return false;
+    }
+    return true;
+}
+
+static bool q36_q4_gpu_steer(q36_session *s, q36_q4_gpu *g, uint32_t il, bool ffn) {
+    uint32_t buffer=ffn ? Q4_R : Q4_BLOCK;
+    float scale=q36_q4_steering_scale(s,il,ffn);
+    if (scale && !q36_gpu_steer_strided(g->batch ? g->base[buffer] : g->v[buffer],
+            s->engine->directional_steering_gpu,il,Q36_N_EMBD,ffn ? 4 : 1,
+            g->batch ? g->tokens : 1,q36_q4_gpu_stride(buffer)/sizeof(float),scale)) return false;
+    if (!s->dump_active) return true;
+    if (!ffn) return q36_q4_gpu_dump(s,g,il,Q36_DUMP_ATTN_OUT,Q4_BLOCK);
+    return q36_q4_gpu_dump(s,g,il,Q36_DUMP_FFN_OUT,Q4_R) &&
+           q36_q4_gpu_dump(s,g,il,Q36_DUMP_RESIDUAL_POST,Q4_R);
+}
+
+static bool q36_q4_gpu_layer_input(q36_session *s, q36_q4_gpu *g, uint32_t il) {
+    const q36_layer_weights *l=s->engine->weights.layer+il;
+    return q36_q4_gpu_dump(s,g,il,Q36_DUMP_RESIDUAL_PRE,Q4_R) &&
+        q36_q4_gpu_hc(g,&s->engine->model,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) &&
+        q36_q4_gpu_dump(s,g,il,Q36_DUMP_ATTN_NORM,Q4_X);
+}
+
+static bool q36_q4_gpu_ffn_input(q36_session *s, q36_q4_gpu *g, uint32_t il) {
+    const q36_layer_weights *l=s->engine->weights.layer+il;
+    return q36_q4_gpu_steer(s,g,il,false) &&
+        Q4_OP(4,Q36_N_EMBD,Q36_N_EMBD/64,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) &&
+        q36_q4_gpu_dump(s,g,il,Q36_DUMP_RESIDUAL_ATTN,Q4_R) &&
+        q36_q4_gpu_hc(g,&s->engine->model,l->hc_ffn_norm,l->hc_ffn_down,l->hc_ffn_up,l->hc_ffn_inject) &&
+        q36_q4_gpu_dump(s,g,il,Q36_DUMP_FFN_NORM,Q4_X);
+}
+
 static bool q36_q4_gpu_layer(q36_session *s, q36_q4_gpu *g, uint32_t il,
                             int token, uint32_t pos, bool gathered) {
     const uint32_t E=Q36_N_EMBD;
     const q36_model *m=&s->engine->model;
     const q36_layer_weights *l=s->engine->weights.layer+il;
     if ((il==1 && !q36_q4_gpu_ple(g,m,l,s->runtime,token,gathered)) ||
-        !q36_q4_gpu_hc(g,m,l->hc_attn_norm,l->hc_attn_down,l->hc_attn_up,l->hc_attn_inject) ||
+        !q36_q4_gpu_layer_input(s,g,il) ||
         !(q36_layer_is_full_attention(il) ? q36_q4_gpu_attention(g,m,l,il,pos,false) : q36_q4_gpu_linear(g,m,l,il)) ||
-        !Q4_OP(4,E,(4*E+255)/256,Q4_R,Q4_BLOCK,Q4_INJ,Q4_R,Q4_R,Q4_R) ||
-        !q36_q4_gpu_hc(g,m,l->hc_ffn_norm,l->hc_ffn_down,l->hc_ffn_up,l->hc_ffn_inject) ||
-        !q36_q4_gpu_moe(g,m,l,s,il,true)) {
+        !q36_q4_gpu_ffn_input(s,g,il) ||
+        !q36_q4_gpu_moe(g,m,l,s,il,true) ||
+        !q36_q4_gpu_steer(s,g,il,true)) {
         fprintf(stderr,"q36: Qwen4 Vulkan failed at layer %u\n",il);
         return false;
     }
@@ -1166,8 +1209,10 @@ static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bo
     for (uint32_t il=first;il<=last;il++)
         if (!q36_q4_gpu_layer(s,g,il,token,pos,gathered)) return false;
     if (s->engine->q4_mtp && !s->vision_state && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_history(s,&token,1,pos)) return false;
-    if (last + 1 == Q36_N_LAYER && (logits || (!output && q36_dist_enabled(&s->engine->distributed)))) {
-        if (!q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL)) return false;
+    if (last + 1 == Q36_N_LAYER && (logits || (!output && q36_dist_enabled(&s->engine->distributed)) ||
+                                    q36_dump_wants(s,Q36_DUMP_OUTPUT_NORM,last))) {
+        if (!q36_q4_gpu_hc(g,m,w->output_hc_norm,w->output_hc_down,w->output_hc_up,NULL) ||
+            !q36_q4_gpu_dump(s,g,last,Q36_DUMP_OUTPUT_NORM,Q4_X)) return false;
     }
     if (output && !q36_gpu_tensor_read(g->v[Q4_R],0,output,4u*E*sizeof(float))) return false;
     if (logits) return q36_q4_gpu_logits(g,s);

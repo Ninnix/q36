@@ -1,0 +1,111 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+
+/* Each wave processes 32 keys for the same four heads. Merge the tiles in
+ * key order so the softmax rescaling matches the single-wave path. */
+#ifndef Q36_MUSE_WAVES
+#define Q36_MUSE_WAVES 8
+#endif
+layout(local_size_x=64*Q36_MUSE_WAVES) in;
+#include "muse_kv.glsl"
+
+const uint WAVES=Q36_MUSE_WAVES;
+shared vec4 query[128];
+shared vec4 tops[WAVES], rs[WAVES], z[WAVES], pr[WAVES][32];
+shared vec4 px[WAVES][64], py[WAVES][64];
+
+void main() {
+    uint lid=gl_LocalInvocationID.x, j=gl_SubgroupInvocationID, wave=gl_SubgroupID;
+    uint h=4*gl_WorkGroupID.x, t=gl_WorkGroupID.y;
+    uint head=t*32+h, span=gl_WorkGroupID.z;
+    uint end=p.pos+t+1;
+    uint start=p.ring!=0 && end>2048 ? end-2048 : 0;
+    start+=span*p.span_size;
+    if (start>=end) return;
+    end=min(end,start+p.span_size);
+    uint slot=p.ring==0 ? start : start%p.ring;
+    if (lid<128) {
+        uint i=head*128+lid;
+        query[lid]=vec4(q[i],q[i+128],q[i+256],q[i+384]);
+    }
+    barrier();
+    vec4 top=vec4(-3.402823e38),sum=vec4(0);
+    vec4 ax=vec4(0),ay=vec4(0);
+    for (uint base=start;base<end;base+=WAVES*32) {
+        uint count=min(end-base,WAVES*32);
+        uint off=32*wave;
+        uint len=count>off ? min(count-off,32) : 0;
+        /* Repeat the last live key for the max reduction. Its padding
+         * receives zero weight in the value sum. */
+        uint a=row(slot+min(off+j/4,count-1),h);
+        uint b=row(slot+min(off+j/4+16,count-1),h);
+        vec4 x=vec4(0),y=vec4(0);
+        [[unroll]] for (uint d=0;d<128;d+=4) {
+            uint i=d+j%4;
+            x+=query[i]*key_at(a,i); y+=query[i]*key_at(b,i);
+        }
+        x+=subgroupShuffle(x,j^2);
+        y+=subgroupShuffle(y,j^2);
+        x+=subgroupShuffle(x,j^1);
+        y+=subgroupShuffle(y,j^1);
+        x*=inversesqrt(128.0);
+        y*=inversesqrt(128.0);
+        vec4 high=subgroupMax(max(x,y));
+        if (j==0) tops[wave]=high;
+        barrier();
+        /* Find the running maximum just before this wave's tile. */
+        vec4 before=top;
+        [[unroll]] for (uint i=0;i<WAVES;i++) {
+            if (wave==i) before=top;
+            top=max(top,tops[i]);
+        }
+        vec4 m=max(before,high);
+        if (j==0) rs[wave]=exp(before-m);
+        if (j%4==0) {
+            pr[wave][j/4]=exp(x-m);
+            pr[wave][j/4+16]=exp(y-m);
+        }
+        barrier();
+        /* Preserve the separate multiply and add of muse_gqa. */
+        precise vec4 sx=vec4(0),sy=vec4(0);
+        vec4 dz=vec4(0);
+        [[unroll]] for (uint i=0;i<32;i++) {
+            vec2 val=value_at(row(slot+min(off+i,count-1),h),j);
+            vec4 w=i<len ? pr[wave][i] : vec4(0);
+            sx+=val.x*w; sy+=val.y*w;
+            dz+=w;
+        }
+        px[wave][j]=sx; py[wave][j]=sy;
+        if (j==0) z[wave]=dz;
+        barrier();
+        if (wave==0) {
+            [[unroll]] for (uint i=0;i<WAVES;i++) {
+                ax=ax*rs[i]+px[i][j]; ay=ay*rs[i]+py[i][j];
+                sum=sum*rs[i]+z[i];
+            }
+        }
+        slot+=WAVES*32;
+        if (slot>=p.ring) slot-=p.ring;
+    }
+    if (wave!=0) return;
+    for (uint c=0;c<4;c++) {
+        vec2 acc=vec2(ax[c],ay[c]);
+        if (p.spans==1) {
+            uint o=(head+c)*128+2*j;
+            vec2 pair=(acc/sum[c])/(1.0+exp(-vec2(gate[o],gate[o+1])));
+            y[o]=pair.x;
+            y[o+1]=pair.y;
+        } else {
+            uint o=((head+c)*p.spans+span)*130;
+            y[o+2*j]=acc.x;
+            y[o+2*j+1]=acc.y;
+            if (j==0) {
+                y[o+128]=top[c];
+                y[o+129]=sum[c];
+            }
+        }
+    }
+}

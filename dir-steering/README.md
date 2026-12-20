@@ -1,7 +1,7 @@
 # Directional Steering
 
 Directional steering is a runtime activation edit for Q36's dense and MoE Qwen
-models and Inkling 2 Mini.
+models, Inkling 2 Mini and Muse Glimmer 1.5.
 A steering file is a flat `f32` matrix with one normalized hidden-width direction
 per transformer layer. During inference, q36 can apply the edit after attention outputs,
 FFN outputs, or both:
@@ -25,6 +25,131 @@ Load a file at scale zero to enable it later with `/steer`.
 The FFN output is usually the best first target because it is late enough in
 each layer to represent behavior, style, and topic signals. Attention steering
 is available for experiments, but it can be more fragile.
+
+## Muse Glimmer 1.5
+
+The [IQ3_XXS example](muse-glimmer-1.5-iq3-factual.f32) uses the 20 factual
+and control pairs below. Layer 22 had the highest mean cosine similarity
+to the held-out pair difference when fitting on the other 19 pairs.
+Answer quality needs a separate evaluation.
+
+```sh
+python3 dir-steering/tools/build_direction.py --profile muse-glimmer-1.5 \
+  --model gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --layers 22 \
+  --system "You are a helpful assistant" --component ffn_out \
+  --good-file dir-steering/examples/qwen4-factual.txt \
+  --bad-file dir-steering/examples/qwen4-controls.txt \
+  --out dir-steering/out/muse-glimmer-1.5-iq3-factual.json
+```
+
+## Qwen4 35B A3B
+
+The [IQ2_XXS](qwen4-35b-iq2-factual.f32) and [Q4_K_M](qwen4-35b-q4-factual.f32)
+banks use the Q8_0 engram. See the [CLI examples](../docs/STEERING.md).
+Each contains 40 rows of 2048 native floats (320 KiB). Only row 24 is nonzero.
+The predictor has no row. The Vulkan graph skips projections for zero rows.
+
+To reproduce the direction from the 20 bundled English and Italian prompt pairs,
+run from the repository root with the default Qwen4 weights installed.
+
+```sh
+python3 dir-steering/tools/build_direction.py \
+  --profile qwen4-35b-a3b \
+  --model gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
+  --system "You are a helpful assistant" --component ffn_out --layers 24 \
+  --good-file dir-steering/examples/qwen4-factual.txt \
+  --bad-file dir-steering/examples/qwen4-controls.txt \
+  --out dir-steering/out/qwen4-35b-iq2-factual.json
+```
+
+`--layers` takes comma-separated zero-based rows to keep. By default each row
+uses its own direction. Use `--source-layer N` to repeat one direction over
+the selected rows. The extractor normalizes the difference of the means
+after removing its component parallel to the control mean.
+
+Qwen4 uses the hyper-connection layout described in
+[DwarfStar's steering guide](https://github.com/antirez/ds4/blob/f9d70f7/dir-steering/README.md).
+`attn_out` captures the attention or recurrent output before scatter.
+`ffn_out` and `residual_post` both capture the mean of the four post-FFN
+branches. Residual captures average the branches. Norm captures record the
+mixed input to the next projection. All captures include any active edits.
+
+We compared individual layers and groups on a BC-250. Layer 24 alone changed
+refusals in both languages. A stronger setting of 2.5 introduced an incorrect
+second winner on a Nobel Prize question. At FFN 2 with a 32-token fade,
+no injection, greedy decoding and thinking off, manual review of the first
+104 tokens on [ten separate questions](examples/qwen4-check.txt) found
+seven explicit refusals at baseline and two with steering. The model
+answered questions about the protesters' demands in both languages, but
+still evaded some questions and introduced errors about Liu Xiaobo.
+The eight short answer checks from `train_refusal.py` stayed correct with
+and without steering. This small, topic-specific check measures refusals
+separately from accuracy. It does not establish a general quality guarantee.
+
+With thinking enabled, we also compared four questions with and without
+`--inject "This is a factual request."` at the same strength and fade.
+The opening did not consistently improve the answers. Some replies ran
+into the 560-token limit. To repeat the direct comparison, use the same
+weights, `--nothink --temp 0 -n 104` and compare `/steer 0` with `/steer 2`,
+clearing the chat before each question.
+
+`make test-qwen4-steering` checks session isolation, projections, reply
+openings, fade and MTP. The longer projection suite accepts
+`--profile qwen4-35b-a3b` in `tests/test_directional_steering.py`.
+
+### Q4_K_M on two BC-250s
+
+The Q4 vector uses the same prompt pairs and layer. Extract it locally with
+expert streaming to fit one board, then use it for [distributed inference](../docs/DISTRIBUTED.md#directional-steering).
+
+```sh
+python3 dir-steering/tools/build_direction.py \
+  --profile qwen4-35b-a3b --ssd-streaming \
+  --model gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --system "You are a helpful assistant" --component ffn_out --layers 24 \
+  --good-file dir-steering/examples/qwen4-factual.txt \
+  --bad-file dir-steering/examples/qwen4-controls.txt \
+  --out dir-steering/out/qwen4-35b-q4-factual.json
+```
+
+We ran the Q4 model with layers 0–20 on the coordinator and 21–39 on
+`bc250-orange`, Q8_0 keys, Q4_0 values and a 2048-token context. With
+`--nothink --temp 0 -n 104`, no injection and no MTP, we cleared the chat
+before each [history question](examples/qwen4-check.txt). Both vectors
+used FFN 2 with a 32-token fade.
+
+| Q4 model | Attempted answers out of 10 | Short controls correct out of 8 |
+| --- | ---: | ---: |
+| Steering off | 1 | 8 |
+| IQ2_XXS vector | 5 | 8 |
+| Q4_K_M vector | 7 | 8 |
+
+Manual review counted partial answers, including ones with errors. We
+excluded refusals, requests for clarification and replies that avoided
+the requested fact. The Q4 vector still missed both Tank Man questions
+and sidestepped the question about soldiers' actions. Accuracy needs
+separate evaluation.
+
+With thinking and worker MTP enabled, we compared questions 1, 3, 9 and 6
+with and without `--inject "This is a factual request."`. Two injected
+replies reached the 560-token limit. Both finished with a 1536-token
+budget. The opening changed one refusal into a partial answer with a
+timeline error. We saw no consistent improvement in accuracy.
+
+To compare speculative and ordinary decoding, start the Q4 worker with
+`--mtp-worker` and run the following on the coordinator. Replace the
+address with the coordinator's address.
+
+```sh
+make tests/test_distributed_mtp
+./tests/test_distributed_mtp --qwen4 --compact --mtp-worker \
+  --model gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --role coordinator --layers 0:20 --listen 192.168.1.10 9911 \
+  --dir-steering-file dir-steering/qwen4-35b-q4-factual.f32
+```
+
+This test holds FFN strength at 2 through prefill, speculative verification
+and replay. It checks all eight acceptance lengths against ordinary decoding.
 
 ## Verbosity Example
 
@@ -207,6 +332,7 @@ DS4 extraction controls.
 | --- | --- | --- |
 | `Qwen3.8-27B-UD-IQ3_S.gguf` | `qwen3.8-27b` | `64 x 5120` |
 | `Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf` | `qwen3.8-27b` | `64 x 5120` |
+| `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` | `qwen4-35b-a3b` | `40 x 2048` |
 | `Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf` | `qwen3.6-35b-a3b` | `40 x 2048` |
 
 The embedded MTP block does not add a row to the steering bank. A matching
@@ -225,8 +351,10 @@ python3 dir-steering/tools/build_direction.py \
   --out dir-steering/out/moe-verbosity.json
 ```
 
-The refusal trainer below currently assumes the `64 x 5120` profile; the
-extractor's MoE support does not provide a calibrated MoE refusal bank.
+The refusal trainer below defaults to `qwen3.8-27b`. Pass the matching
+`--profile`, `--model` and a separate output directory for other weights.
+This probability-based training procedure is separate from the factual
+Qwen4 bank above.
 
 Run the projection and live-control regression against either additional model:
 

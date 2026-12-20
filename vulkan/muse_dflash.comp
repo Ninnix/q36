@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=64) in;
+layout(binding=0) writeonly buffer Output { float a[]; };
+layout(binding=1) readonly buffer Input { float b[]; };
+layout(binding=1) readonly buffer Vectors { vec4 x4[]; };
+layout(binding=2) readonly buffer Halves { uint16_t halfs[]; };
+layout(binding=2) readonly buffer Weight { float c[]; };
+layout(binding=3) readonly buffer Extra { float d[]; };
+layout(push_constant) uniform Params { uint op,n,k,pos,cap,window,nt,type; } p;
+const uint DRAFT_HEADS=32;
+const float DRAFT_THETA=500000.0, DRAFT_EPS=1e-5;
+#include "draft_attention.glsl"
+
+// A wave shares inputs across four output rows and weights across
+// one, two or four tokens. Both formats place a half before 16 bytes.
+layout(constant_id=0) const uint N=4;
+void project(uint lane,uint row,uint token) {
+    vec4 acc[N];
+    [[unroll]] for (uint t=0;t<N;t++) acc[t]=vec4(0);
+    for (uint j=lane*8;j<p.k;j+=512) {
+        [[unroll]] for (uint l=0;l<4;l++) {
+            uint off=((row*4+l)*(p.k/128)+j/128)*18;
+            float scale=unpackHalf2x16(floatBitsToUint(c[off/4]))[(off/2)&1];
+            uint at=off+2+j%128/8;
+            uint bits=~(floatBitsToUint(c[at/4])>>((at%4)*8));
+            uvec4 lo=(uvec4(bits)<<uvec4(31,30,29,28))&0x80000000u;
+            uvec4 hi=(uvec4(bits)<<uvec4(27,26,25,24))&0x80000000u;
+            [[unroll]] for (uint t=0;t<N;t++) {
+                uint x=min(token+t,p.nt-1)*p.k+j;
+                vec4 r=uintBitsToFloat(floatBitsToUint(vec4(b[x],b[x+1],b[x+2],b[x+3]))^lo);
+                r+=uintBitsToFloat(floatBitsToUint(vec4(b[x+4],b[x+5],b[x+6],b[x+7]))^hi);
+                acc[t][l]+=scale*dot(r,vec4(1));
+            }
+        }
+    }
+    [[unroll]] for (uint t=0;t<N;t++) [[unroll]] for (uint l=0;l<4;l++) {
+        float result=subgroupAdd(acc[t][l]);
+        if (lane==0 && token+t<p.nt) a[(token+t)*p.n+row*4+l]=result;
+    }
+}
+
+void projectQ2(uint lane,uint row,uint token) {
+    vec4 acc[N];
+    [[unroll]] for (uint t=0;t<N;t++) acc[t]=vec4(0);
+    for (uint j=lane*4;j<p.k;j+=256) {
+        [[unroll]] for (uint l=0;l<4;l++) {
+            uint off=((row*4+l)*(p.k/64)+j/64)*9;
+            float scale=unpackHalf2x16(uint(halfs[off])).x;
+            uint bits=uint(halfs[off+1+(j%64)/8])>>((j&4)*2);
+            // At 2^23 each mantissa step is exactly one. Subtract the
+            // bias and the zero code together to recover -1, 0, 1, 2.
+            uvec4 codes=(uvec4(bits)>>uvec4(0,2,4,6))&3u;
+            vec4 weights=scale*(uintBitsToFloat(codes|0x4b000000u)-8388609.0);
+            [[unroll]] for (uint t=0;t<N;t++) {
+                uint x=min(token+t,p.nt-1)*p.k+j;
+                acc[t][l]+=dot(weights,x4[x/4]);
+            }
+        }
+    }
+    [[unroll]] for (uint t=0;t<N;t++) [[unroll]] for (uint l=0;l<4;l++) {
+        float result=subgroupAdd(acc[t][l]);
+        if (lane==0 && token+t<p.nt) a[(token+t)*p.n+row*4+l]=result;
+    }
+}
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, group=gl_WorkGroupID.x;
+    uint head=gl_WorkGroupID.y, t=gl_WorkGroupID.z, i=group*64+lane;
+    if (p.op==0) {
+        a[(t*5+p.pos)*6656+i]=b[t*6656+i];
+    } else if (p.op==1 || p.op==2) {
+        rotateHead(lane,group,t);
+    } else if (p.op==3) {
+        attentionTile(lane,group,head,t);
+    } else if (p.op==4) {
+        finishAttention(lane,head,t);
+    } else if (p.op==5) {
+        // Dynamic coefficients are shared by 16 channels. The left edge
+        // belongs to the noise block, independent of committed history.
+        uint ix=t*6656+i, w=p.pos*13312+i, z=t*1664+p.pos*832+i/16;
+        float v=b[ix]*(c[w]+d[z]);
+        if (t>0) v+=b[ix-6656]*(c[w+6656]+d[z+416]);
+        a[ix]=v;
+    } else if (p.op==6) {
+        if (p.type==42) projectQ2(lane,group,t*4);
+        else project(lane,group,t*4);
+    } else if (p.op==7) {
+        float sum=0;
+        for (uint j=lane;j<6656;j+=64) sum+=b[t*6656+j]*c[group*6656+j];
+        sum=subgroupAdd(sum);
+        if (lane==0) a[t*256+group]=sum;
+    }
+}

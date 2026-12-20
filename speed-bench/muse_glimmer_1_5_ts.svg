@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
+<title>BC-250 · Muse Glimmer 1.5 30B · UD-IQ3_XXS</title>
+<desc>Measured on 2026-12-19 on a single BC-250 with Vulkan, 16 CPU threads and 256-token prefill chunks. Each point adds 2,048 tokens from the repeated story prompt and generates 128 greedy non-EOS tokens. The plain run supplies prefill on the left axis and decode on the right. Dashed green shows DFlash2 MTP decode on the right. The draft uses the complete vocabulary and adapts between two and four rows. Hover over a point for the rates and available system memory after decode.</desc>
+<style>
+text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.title { font-size: 26px; font-weight: 700; fill: #1f2933; }
+.axis-label { font-size: 14px; font-weight: 600; fill: #334155; }
+.tick { font-size: 12px; fill: #64748b; }
+.legend { font-size: 13px; font-weight: 600; fill: #1f2933; }
+</style>
+<rect width="960" height="540" fill="#ffffff"/>
+<text class="title" x="480.0" y="34" text-anchor="middle">BC-250 · Muse Glimmer 1.5 30B · UD-IQ3_XXS</text>
+<text class="tick" x="480" y="54" text-anchor="middle">Q8_0 keys · Q4_0 values · DFlash2 Q2 (596.8 MB) · 128 greedy tokens per point</text>
+<line x1="82" y1="468.00" x2="878" y2="468.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="472.00" text-anchor="end">0</text>
+<text class="tick" x="890" y="472.00" text-anchor="start">0</text>
+<line x1="82" y1="387.60" x2="878" y2="387.60" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="391.60" text-anchor="end">40</text>
+<text class="tick" x="890" y="391.60" text-anchor="start">10</text>
+<line x1="82" y1="307.20" x2="878" y2="307.20" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="311.20" text-anchor="end">80</text>
+<text class="tick" x="890" y="311.20" text-anchor="start">20</text>
+<line x1="82" y1="226.80" x2="878" y2="226.80" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="230.80" text-anchor="end">120</text>
+<text class="tick" x="890" y="230.80" text-anchor="start">30</text>
+<line x1="82" y1="146.40" x2="878" y2="146.40" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="150.40" text-anchor="end">160</text>
+<text class="tick" x="890" y="150.40" text-anchor="start">40</text>
+<line x1="82" y1="66.00" x2="878" y2="66.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="70" y="70.00" text-anchor="end">200</text>
+<text class="tick" x="890" y="70.00" text-anchor="start">50</text>
+<line x1="82.00" y1="66" x2="82.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="82.00" y="492" text-anchor="middle">0</text>
+<line x1="181.50" y1="66" x2="181.50" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="181.50" y="492" text-anchor="middle">8,192</text>
+<line x1="281.00" y1="66" x2="281.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="281.00" y="492" text-anchor="middle">16,384</text>
+<line x1="380.50" y1="66" x2="380.50" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="380.50" y="492" text-anchor="middle">24,576</text>
+<line x1="480.00" y1="66" x2="480.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="480.00" y="492" text-anchor="middle">32,768</text>
+<line x1="579.50" y1="66" x2="579.50" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="579.50" y="492" text-anchor="middle">40,960</text>
+<line x1="679.00" y1="66" x2="679.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="679.00" y="492" text-anchor="middle">49,152</text>
+<line x1="778.50" y1="66" x2="778.50" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="778.50" y="492" text-anchor="middle">57,344</text>
+<line x1="878.00" y1="66" x2="878.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="878.00" y="492" text-anchor="middle">65,536</text>
+.axis-label { font-size: 14px; font-weight: 600; fill: #334155; }
+<line x1="82" y1="66" x2="82" y2="468" stroke="#334155" stroke-width="1.4"/>
+<line x1="878" y1="66" x2="878" y2="468" stroke="#334155" stroke-width="1.4"/>
+<line x1="82" y1="468" x2="878" y2="468" stroke="#334155" stroke-width="1.4"/>
+<text class="axis-label" x="480.0" y="520" text-anchor="middle">Context (tokens)</text>
+<text class="axis-label" x="22" y="267.0" text-anchor="middle" transform="rotate(-90 22 267.0)">prefill t/s</text>
+<text class="axis-label" x="938" y="267.0" text-anchor="middle" transform="rotate(90 938 267.0)">decode t/s</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,100.59 131.75,123.91 156.62,131.97 181.50,139.63 206.38,146.94 231.25,153.90 256.12,160.49 281.00,167.02 305.88,173.11 330.75,179.06 355.62,184.53 380.50,190.28 405.38,195.16 430.25,200.77 455.12,204.91 480.00,210.38 504.88,214.46 529.75,219.46 554.62,223.04 579.50,227.89 604.38,231.22 629.25,235.76 654.12,238.96 679.00,243.08 703.88,246.14 728.75,250.08 753.62,252.93 778.50,256.63 803.38,259.28 828.25,262.82 853.12,265.29 878.00,268.57"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,283.24 131.75,287.18 156.62,288.23 181.50,288.39 206.38,289.03 231.25,290.48 256.12,290.80 281.00,292.73 305.88,294.98 330.75,294.74 355.62,297.79 380.50,297.39 405.38,297.71 430.25,297.95 455.12,298.28 480.00,298.44 504.88,298.20 529.75,299.08 554.62,298.76 579.50,300.45 604.38,306.15 629.25,305.03 654.12,306.15 679.00,303.98 703.88,303.74 728.75,304.95 753.62,305.03 778.50,306.96 803.38,307.28 828.25,306.15 853.12,312.51 878.00,314.52"/>
+<polyline fill="none" stroke="#16a34a" stroke-width="3" stroke-dasharray="8 5" stroke-linecap="round" stroke-linejoin="round" points="106.88,134.50 131.75,131.20 156.62,180.81 181.50,157.90 206.38,193.03 231.25,178.96 256.12,192.55 281.00,204.69 305.88,204.05 330.75,160.31 355.62,194.00 380.50,192.87 405.38,194.48 430.25,209.35 455.12,200.67 480.00,208.95 504.88,169.31 529.75,167.71 554.62,156.13 579.50,182.42 604.38,168.03 629.25,170.36 654.12,186.52 679.00,191.58 703.88,180.17 728.75,190.86 753.62,193.11 778.50,201.80 803.38,195.20 828.25,198.02 853.12,185.80 878.00,202.60"/>
+<g fill="transparent">
+<rect x="94.4375" y="66" width="24.875" height="402"><title>2,048 tokens · Prefill 182.79 t/s · Decode 22.98 t/s · DFlash2 41.48 t/s (1.81×) · Available with DFlash2 1584 MiB</title></rect>
+<rect x="119.3125" y="66" width="24.875" height="402"><title>4,096 tokens · Prefill 171.19 t/s · Decode 22.49 t/s · DFlash2 41.89 t/s (1.86×) · Available with DFlash2 1585 MiB</title></rect>
+<rect x="144.1875" y="66" width="24.875" height="402"><title>6,144 tokens · Prefill 167.18 t/s · Decode 22.36 t/s · DFlash2 35.72 t/s (1.60×) · Available with DFlash2 1549 MiB</title></rect>
+<rect x="169.0625" y="66" width="24.875" height="402"><title>8,192 tokens · Prefill 163.37 t/s · Decode 22.34 t/s · DFlash2 38.57 t/s (1.73×) · Available with DFlash2 1594 MiB</title></rect>
+<rect x="193.9375" y="66" width="24.875" height="402"><title>10,240 tokens · Prefill 159.73 t/s · Decode 22.26 t/s · DFlash2 34.20 t/s (1.54×) · Available with DFlash2 1499 MiB</title></rect>
+<rect x="218.8125" y="66" width="24.875" height="402"><title>12,288 tokens · Prefill 156.27 t/s · Decode 22.08 t/s · DFlash2 35.95 t/s (1.63×) · Available with DFlash2 1561 MiB</title></rect>
+<rect x="243.6875" y="66" width="24.875" height="402"><title>14,336 tokens · Prefill 152.99 t/s · Decode 22.04 t/s · DFlash2 34.26 t/s (1.55×) · Available with DFlash2 1575 MiB</title></rect>
+<rect x="268.5625" y="66" width="24.875" height="402"><title>16,384 tokens · Prefill 149.74 t/s · Decode 21.80 t/s · DFlash2 32.75 t/s (1.50×) · Available with DFlash2 1554 MiB</title></rect>
+<rect x="293.4375" y="66" width="24.875" height="402"><title>18,432 tokens · Prefill 146.71 t/s · Decode 21.52 t/s · DFlash2 32.83 t/s (1.53×) · Available with DFlash2 1550 MiB</title></rect>
+<rect x="318.3125" y="66" width="24.875" height="402"><title>20,480 tokens · Prefill 143.75 t/s · Decode 21.55 t/s · DFlash2 38.27 t/s (1.78×) · Available with DFlash2 1541 MiB</title></rect>
+<rect x="343.1875" y="66" width="24.875" height="402"><title>22,528 tokens · Prefill 141.03 t/s · Decode 21.17 t/s · DFlash2 34.08 t/s (1.61×) · Available with DFlash2 1522 MiB</title></rect>
+<rect x="368.0625" y="66" width="24.875" height="402"><title>24,576 tokens · Prefill 138.17 t/s · Decode 21.22 t/s · DFlash2 34.22 t/s (1.61×) · Available with DFlash2 1512 MiB</title></rect>
+<rect x="392.9375" y="66" width="24.875" height="402"><title>26,624 tokens · Prefill 135.74 t/s · Decode 21.18 t/s · DFlash2 34.02 t/s (1.61×) · Available with DFlash2 1496 MiB</title></rect>
+<rect x="417.8125" y="66" width="24.875" height="402"><title>28,672 tokens · Prefill 132.95 t/s · Decode 21.15 t/s · DFlash2 32.17 t/s (1.52×) · Available with DFlash2 1423 MiB</title></rect>
+<rect x="442.6875" y="66" width="24.875" height="402"><title>30,720 tokens · Prefill 130.89 t/s · Decode 21.11 t/s · DFlash2 33.25 t/s (1.58×) · Available with DFlash2 1418 MiB</title></rect>
+<rect x="467.5625" y="66" width="24.875" height="402"><title>32,768 tokens · Prefill 128.17 t/s · Decode 21.09 t/s · DFlash2 32.22 t/s (1.53×) · Available with DFlash2 1414 MiB</title></rect>
+<rect x="492.4375" y="66" width="24.875" height="402"><title>34,816 tokens · Prefill 126.14 t/s · Decode 21.12 t/s · DFlash2 37.15 t/s (1.76×) · Available with DFlash2 1397 MiB</title></rect>
+<rect x="517.3125" y="66" width="24.875" height="402"><title>36,864 tokens · Prefill 123.65 t/s · Decode 21.01 t/s · DFlash2 37.35 t/s (1.78×) · Available with DFlash2 1422 MiB</title></rect>
+<rect x="542.1875" y="66" width="24.875" height="402"><title>38,912 tokens · Prefill 121.87 t/s · Decode 21.05 t/s · DFlash2 38.79 t/s (1.84×) · Available with DFlash2 1414 MiB</title></rect>
+<rect x="567.0625" y="66" width="24.875" height="402"><title>40,960 tokens · Prefill 119.46 t/s · Decode 20.84 t/s · DFlash2 35.52 t/s (1.70×) · Available with DFlash2 1399 MiB</title></rect>
+<rect x="591.9375" y="66" width="24.875" height="402"><title>43,008 tokens · Prefill 117.80 t/s · Decode 20.13 t/s · DFlash2 37.31 t/s (1.85×) · Available with DFlash2 1467 MiB</title></rect>
+<rect x="616.8125" y="66" width="24.875" height="402"><title>45,056 tokens · Prefill 115.54 t/s · Decode 20.27 t/s · DFlash2 37.02 t/s (1.83×) · Available with DFlash2 1460 MiB</title></rect>
+<rect x="641.6875" y="66" width="24.875" height="402"><title>47,104 tokens · Prefill 113.95 t/s · Decode 20.13 t/s · DFlash2 35.01 t/s (1.74×) · Available with DFlash2 1445 MiB</title></rect>
+<rect x="666.5625" y="66" width="24.875" height="402"><title>49,152 tokens · Prefill 111.90 t/s · Decode 20.40 t/s · DFlash2 34.38 t/s (1.69×) · Available with DFlash2 1440 MiB</title></rect>
+<rect x="691.4375" y="66" width="24.875" height="402"><title>51,200 tokens · Prefill 110.38 t/s · Decode 20.43 t/s · DFlash2 35.80 t/s (1.75×) · Available with DFlash2 1364 MiB</title></rect>
+<rect x="716.3125" y="66" width="24.875" height="402"><title>53,248 tokens · Prefill 108.42 t/s · Decode 20.28 t/s · DFlash2 34.47 t/s (1.70×) · Available with DFlash2 1433 MiB</title></rect>
+<rect x="741.1875" y="66" width="24.875" height="402"><title>55,296 tokens · Prefill 107.00 t/s · Decode 20.27 t/s · DFlash2 34.19 t/s (1.69×) · Available with DFlash2 1417 MiB</title></rect>
+<rect x="766.0625" y="66" width="24.875" height="402"><title>57,344 tokens · Prefill 105.16 t/s · Decode 20.03 t/s · DFlash2 33.11 t/s (1.65×) · Available with DFlash2 1404 MiB</title></rect>
+<rect x="790.9375" y="66" width="24.875" height="402"><title>59,392 tokens · Prefill 103.84 t/s · Decode 19.99 t/s · DFlash2 33.93 t/s (1.70×) · Available with DFlash2 1416 MiB</title></rect>
+<rect x="815.8125" y="66" width="24.875" height="402"><title>61,440 tokens · Prefill 102.08 t/s · Decode 20.13 t/s · DFlash2 33.58 t/s (1.67×) · Available with DFlash2 1411 MiB</title></rect>
+<rect x="840.6875" y="66" width="24.875" height="402"><title>63,488 tokens · Prefill 100.85 t/s · Decode 19.34 t/s · DFlash2 35.10 t/s (1.81×) · Available with DFlash2 1411 MiB</title></rect>
+<rect x="865.5625" y="66" width="12.4375" height="402"><title>65,536 tokens · Prefill 99.22 t/s · Decode 19.09 t/s · DFlash2 33.01 t/s (1.73×) · Available with DFlash2 1407 MiB</title></rect>
+</g>
+<g transform="translate(0 304)" pointer-events="none">
+<rect x="694" y="66" width="176" height="88" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+<rect x="708" y="78" width="12" height="12" fill="#2563eb"/>
+<text class="legend" x="730" y="89">prefill</text>
+<rect x="708" y="104" width="12" height="12" fill="#dc2626"/>
+<text class="legend" x="730" y="115">decode</text>
+<rect x="708" y="130" width="12" height="12" fill="#16a34a"/>
+<text class="legend" x="730" y="141">DFlash2 MTP decode</text>
+</g>
+</svg>

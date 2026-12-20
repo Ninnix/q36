@@ -109,7 +109,7 @@ typedef enum {
 
 typedef enum {
     AGENT_THINK_TOGGLE,
-    AGENT_THINK_QWEN38,
+    AGENT_THINK_FOUR_LEVELS,
     AGENT_THINK_QWEN4,
     AGENT_THINK_INKLING,
 } agent_think_profile;
@@ -326,7 +326,7 @@ typedef enum {
 } agent_qwen_tool_state;
 
 typedef struct {
-    inkling_tool_stream native;
+    native_tool_stream native;
     agent_qwen_tool_state state;
     char search_tail[64];
     size_t search_len;
@@ -956,7 +956,7 @@ static q36_think_mode agent_next_think_mode(q36_think_mode mode, agent_think_pro
         return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
     switch (mode) {
     case Q36_THINK_NONE: return profile == AGENT_THINK_INKLING ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
-    case Q36_THINK_XHIGH: return profile == AGENT_THINK_QWEN38 ? Q36_THINK_LOW : Q36_THINK_NONE;
+    case Q36_THINK_XHIGH: return profile == AGENT_THINK_FOUR_LEVELS ? Q36_THINK_LOW : Q36_THINK_NONE;
     case Q36_THINK_LOW: return profile == AGENT_THINK_QWEN4 ? Q36_THINK_HIGH : Q36_THINK_MEDIUM;
     case Q36_THINK_MEDIUM: return Q36_THINK_HIGH;
     case Q36_THINK_HIGH: return Q36_THINK_XHIGH;
@@ -1509,6 +1509,24 @@ static char *agent_build_system_prompt_reminder(bool edit_upto, bool vision) {
 static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
                                        const char *extra, bool *thinking,
                                        bool edit_upto) {
+    if (q36_engine_is_muse(engine)) {
+        char *tools=agent_build_tools_prompt(edit_upto,q36_engine_has_vision(engine));
+        char *schemas=strstr(tools,"<tools>");
+        buf list=native_tool_list(schemas ? schemas+strlen("<tools>") : NULL,true), sys={0};
+        if (schemas) *schemas=0;
+        buf_puts(&sys,"You are a coding agent in a local workspace. Use the declared tools for file and system work.\n\n");
+        const char *instructions=strstr(tools,"Read defaults to a bounded chunk:");
+        if (instructions) buf_puts(&sys,instructions);
+        char *plain=agent_chat_control_text(extra,thinking);
+        if (*plain) buf_printf(&sys,"%s\n\n",plain);
+        if (list.len) muse_tool_prompt(&sys,list.ptr);
+        q36_chat_append_message(engine,tokens,"system",sys.ptr);
+        buf_free(&list);
+        buf_free(&sys);
+        free(plain);
+        free(tools);
+        return;
+    }
     if (q36_engine_is_inkling(engine)) {
         char *tools = agent_build_tools_prompt(edit_upto, q36_engine_has_vision(engine));
         char *schemas = strstr(tools, "<tools>");
@@ -1543,7 +1561,10 @@ static void agent_worker_note_system_prompt_seen(agent_worker *w) {
  * prompt would require prefilling the entire saved conversation again. */
 static void agent_worker_refresh_tools(agent_worker *w) {
     bool vision = q36_engine_has_vision(w->engine);
-    if (q36_engine_is_inkling(w->engine)) {
+    if (q36_engine_is_muse(w->engine)) {
+        agent_append_system_prompt(w->engine,&w->transcript,w->cfg->gen.system,
+                                   &w->thinking_enabled,w->cfg->edit_upto);
+    } else if (q36_engine_is_inkling(w->engine)) {
         char *tools = agent_build_tools_prompt(w->cfg->edit_upto, vision);
         inkling_append_tools(w->engine, &w->transcript,
                              strstr(tools, "<tools>") + strlen("<tools>"));
@@ -1594,7 +1615,7 @@ static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
         return;
     }
 
-    if (q36_engine_is_inkling(w->engine)) {
+    if (q36_engine_is_inkling(w->engine) || q36_engine_is_muse(w->engine)) {
         agent_append_system_prompt(w->engine, &w->transcript, w->cfg->gen.system,
                                    &w->thinking_enabled, w->cfg->edit_upto);
         agent_worker_note_system_prompt_seen(w);
@@ -1854,7 +1875,7 @@ static const char *agent_tool_arg_value(const agent_tool_call *call, const char 
 
 static void agent_qwen_tool_parser_free(agent_qwen_tool_parser *p) {
     if (!p) return;
-    inkling_tool_reset(&p->native);
+    native_tool_reset(&p->native);
     free(p->raw);
     agent_tool_call_free(&p->current);
     free(p->param_name);
@@ -4028,7 +4049,7 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
     }
 }
 
-static void agent_stream_inkling_text(agent_stream_renderer *sr, const char *text,
+static void agent_stream_native_text(agent_stream_renderer *sr, const char *text,
                                       size_t len, bool reasoning) {
     if (!reasoning) {
         agent_stream_text(sr, text, len, false);
@@ -4524,10 +4545,12 @@ static void agent_kv_identity_sha(const q36_kvstore_entry *hdr,
  * a user message or an earlier invocation does not declare the tool. */
 static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, size_t len) {
     bool inkling = q36_engine_is_inkling(engine);
-    const char *role = inkling ? "<|message_system|>tool_declare<|content_xml|>" :
+    bool muse = q36_engine_is_muse(engine);
+    const char *role = muse ? "<|start|>system<|message|>" :
+                       inkling ? "<|message_system|>tool_declare<|content_xml|>" :
                                 "<|im_start|>system\n";
-    const char *close = inkling ? "<|end_message|>" : "<|im_end|>";
-    const char *name = inkling ? "\"name\":\"view_image\"" : "\"name\": \"view_image\"";
+    const char *close = muse ? "<|eot|>" : inkling ? "<|end_message|>" : "<|im_end|>";
+    const char *name = inkling || muse ? "\"name\":\"view_image\"" : "\"name\": \"view_image\"";
     bool vision = false;
     const char *p = text, *limit = text + len;
     while ((p = agent_memmem(p, (size_t)(limit - p), role, strlen(role)))) {
@@ -4535,7 +4558,11 @@ static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, 
         const char *end = agent_memmem(p, (size_t)(limit - p), close, strlen(close));
         if (!end) break;
         const char *schemas = p, *schemas_end = end;
-        if (!inkling) {
+        if (muse) {
+            const char *tag="// Function schemas\n";
+            schemas=agent_memmem(p,(size_t)(end-p),tag,strlen(tag));
+            schemas_end=schemas ? end : NULL;
+        } else if (!inkling) {
             if ((size_t)(end - p) == sizeof(agent_vision_unavailable) - 1 &&
                 !memcmp(p, agent_vision_unavailable, sizeof(agent_vision_unavailable) - 1))
                 vision = false;
@@ -4777,6 +4804,7 @@ static void agent_worker_build_system_tokens(agent_worker *w, q36_tokens *out, b
         q36_chat_append_max_effort_prefix(w->engine, out);
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system, &thinking,
                                w->cfg->edit_upto);
+    q36_muse_prepare_system(w->engine,out,mode,"google_search");
     q36_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
 }
 
@@ -5267,6 +5295,15 @@ static char *agent_session_title_from_prompt(const char *prompt,
  * that render to the terminal pass an explicit display budget. */
 static char *agent_session_title_from_text(const char *text, size_t text_len,
                                            size_t max_bytes) {
+    const char *muse="<|start|>user<|message|>";
+    if (text && !strncmp(text,"<|begin_of_text|>",17)) {
+        const char *p=strstr(text,muse);
+        if (!p) return xstrdup("(no user prompt)");
+        p+=strlen(muse);
+        const char *end=strstr(p,"<|eot|>");
+        return agent_session_title_from_span(p,end ? end : text+text_len,
+                                             max_bytes,"(empty user prompt)");
+    }
     const char *native = text ? strstr(text, "<|message_user|><|content_text|>") : NULL;
     if (native && !strncmp(text, "<|message_", 10)) {
         native += strlen("<|message_user|><|content_text|>");
@@ -5762,7 +5799,7 @@ static void agent_history_render_text(agent_worker *w, const char *text,
 /* Replay native frames through the same terminal renderer as live output. */
 static char *agent_inkling_history(agent_worker *w, size_t *len) {
     buf history = {0};
-    inkling_tool_stream stream = {0};
+    native_tool_stream stream = {0};
     bool assistant = false, user = false, content = false;
     for (int i = 0; i < w->transcript.len; i++) {
         int token = w->transcript.v[i];
@@ -5791,8 +5828,42 @@ static char *agent_inkling_history(agent_worker *w, size_t *len) {
             free(piece);
         }
     }
-    inkling_tool_reset(&stream);
+    native_tool_reset(&stream);
     *len = history.len;
+    return buf_take(&history);
+}
+
+/* Keep private recipients out of /history, including interrupted turns. */
+static char *agent_muse_history(const char *text,size_t *len) {
+    buf history={0};
+    const char *p=text;
+    while ((p=strstr(p,"<|start|>"))) {
+        p+=strlen("<|start|>");
+        const char *body=strstr(p,"<|message|>");
+        if (!body) break;
+        char *role=xstrndup(p,body-p);
+        body+=strlen("<|message|>");
+        const char *end=strstr(body,"<|eo");
+        if (!end) end=body+strlen(body);
+        if (!strcmp(role,"user") || !strncmp(role,"tool ",5)) {
+            buf_puts(&history,"<|im_start|>user\n");
+            if (*role=='t') buf_puts(&history,"Tool result\n");
+            buf_append(&history,body,end-body);
+            buf_puts(&history,"<|im_end|>\n");
+        } else if (!strncmp(role,"assistant to=",13) && strcmp(role+13,"self")) {
+            char *content=xstrndup(body,end-body);
+            const char *recipient=role+13;
+            bool visible=!strcmp(recipient,"user") || !strcmp(recipient,"commentary");
+            char *call=visible ? NULL : muse_call_xml(recipient,content);
+            if (visible || call)
+                buf_printf(&history,"<|im_start|>assistant\n%s<|im_end|>\n",call ? call : content);
+            free(call);
+            free(content);
+        }
+        free(role);
+        p=end;
+    }
+    *len=history.len;
     return buf_take(&history);
 }
 
@@ -5809,6 +5880,11 @@ static bool agent_worker_show_history(agent_worker *w, int user_turns,
     if (!text) {
         snprintf(err, err_len, "failed to render session text");
         return false;
+    }
+    if (q36_engine_is_muse(w->engine)) {
+        char *history=agent_muse_history(text,&text_len);
+        free(text);
+        text=history;
     }
     agent_history_render_text(w, text, text_len, user_turns);
     free(text);
@@ -7543,7 +7619,7 @@ static void test_agent_thinking_budget_modes(void) {
     AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_MINIMAL, AGENT_THINK_INKLING) == Q36_THINK_LOW);
     AGENT_TEST_ASSERT(agent_next_think_mode(Q36_THINK_XHIGH, AGENT_THINK_INKLING) == Q36_THINK_NONE);
 
-    agent_worker w = {.cfg = &cfg, .status.think_profile = AGENT_THINK_QWEN38};
+    agent_worker w = {.cfg = &cfg, .status.think_profile = AGENT_THINK_FOUR_LEVELS};
     const q36_think_mode dense[] = {Q36_THINK_LOW, Q36_THINK_MEDIUM, Q36_THINK_HIGH,
                                     Q36_THINK_XHIGH, Q36_THINK_LOW};
     for (size_t i = 0; i < sizeof(dense)/sizeof(*dense); i++) {
@@ -9249,7 +9325,18 @@ static bool agent_tool_observation_build(agent_worker *w,
     }
     q36_tokens_copy(tokens, &w->transcript);
     bool ok = true;
-    if (q36_engine_is_inkling(w->engine)) {
+    if (q36_engine_is_muse(w->engine)) {
+        muse_result_begin(w->engine,tokens,obs->name);
+        for (size_t i=0;i<=obs->image_count;i++) {
+            if (parts[i]) q36_tokenize_text(w->engine,parts[i],tokens);
+            if (i<obs->image_count && !q36_prompt_append_vision(w->engine,tokens,
+                    spans+i,images+i,err,err_len)) {
+                ok=false;
+                break;
+            }
+        }
+        muse_result_end(w->engine,tokens);
+    } else if (q36_engine_is_inkling(w->engine)) {
         for (size_t i = 0; i <= obs->image_count; i++) {
             if (!obs->image_count || (parts[i] && parts[i][0]))
                 inkling_append_result(w->engine, tokens, obs->name, parts[i]);
@@ -9386,8 +9473,8 @@ static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len) {
     if (budget > AGENT_COMPACT_TAIL_CAP_TOKENS) budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
     if (budget < 1) budget = 1;
     q36_tokens user = {0};
-    q36_tokenize_rendered_chat(w->engine, q36_engine_is_inkling(w->engine) ?
-                             "<|message_user|>" : "<|im_start|>user\n", &user);
+    q36_tokenize_rendered_chat(w->engine, q36_engine_is_muse(w->engine) ? "<|start|>user<|message|>" :
+                             q36_engine_is_inkling(w->engine) ? "<|message_user|>" : "<|im_start|>user\n", &user);
     int start = agent_compact_tail_boundary(&w->transcript, bottom, sys_len, budget, &user);
     q36_tokens_free(&user);
     return start;
@@ -9487,6 +9574,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     q36_chat_append_message(w->engine, &summary_suffix, "user", prompt_text);
     free(prompt_text);
     bool inkling = q36_engine_is_inkling(w->engine);
+    bool muse = q36_engine_is_muse(w->engine);
     /* The native effort message precedes the conversation. Starting a text
      * frame here lets us summarize directly while reusing the live prefix. */
     if (inkling)
@@ -9512,8 +9600,10 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_tokens_append_range(&prompt, &w->transcript, 0, summary_bottom);
     /* A bounded prefix may end inside a user message, thinking, or code.
      * Close it only in the private summary prompt; the real tail is untouched. */
-    int im_start = agent_special_token_id(w->engine, inkling ? "<|message_model|>" : "<|im_start|>");
-    int im_end = agent_special_token_id(w->engine, inkling ? "<|end_message|>" : "<|im_end|>");
+    int im_start = agent_special_token_id(w->engine, muse ? "<|start|>" :
+                                          inkling ? "<|message_model|>" : "<|im_start|>");
+    int im_end = muse ? q36_token_eos(w->engine) :
+                 agent_special_token_id(w->engine, inkling ? "<|end_message|>" : "<|im_end|>");
     int think_start = agent_special_token_id(w->engine, inkling ? "<|content_thinking|>" : "<think>");
     int think_end = q36_token_think_end(w->engine);
     int user = inkling ? agent_special_token_id(w->engine, "<|message_user|>") : im_start;
@@ -9533,8 +9623,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         if (token == q36_token_eos(w->engine)) assistant = false;
     }
     if (message_open) {
-        if (!inkling && think_open) q36_tokenize_rendered_chat(w->engine, "</think>\n", &prompt);
-        q36_tokenize_rendered_chat(w->engine, inkling ? "<|end_message|>" : "<|im_end|>\n", &prompt);
+        if (!inkling && !muse && think_open) q36_tokenize_rendered_chat(w->engine, "</think>\n", &prompt);
+        q36_tokenize_rendered_chat(w->engine, muse ? "<|eot|>" :
+                                   inkling ? "<|end_message|>" : "<|im_end|>\n", &prompt);
     }
     if (inkling && assistant) q36_tokens_push(&prompt, q36_token_eos(w->engine));
     agent_tokens_append_range(&prompt, &summary_suffix, 0, summary_suffix.len);
@@ -9592,7 +9683,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * cannot accidentally continue from the private compaction exchange. */
     agent_buf summary = {0};
     char eval_err[160] = {0};
-    bool native_thinking = false;
+    q36_chat_stream chat = {0};
     int think_end_id = agent_special_token_id(w->engine, "</think>");
     double t0 = now_sec();
     for (int i = 0; i < summary_max; i++) {
@@ -9625,7 +9716,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         }
 
         size_t text_len = 0;
-        char *text = q36_chat_token_text(w->engine, token, false, &native_thinking, &text_len);
+        char *text = q36_chat_stream_text(w->engine, token, false, &chat, &text_len);
         agent_buf_append(&summary, text, text_len);
         agent_publish(w, text, text_len);
         free(text);
@@ -9931,9 +10022,15 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     size_t text_len = 0;
     char *text = q36_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
-    if (q36_engine_is_inkling(w->engine)) {
-        inkling_tool_stream *native = &stream->parser->native;
-        bool was_thinking = native->thinking;
+    if (q36_engine_is_muse(w->engine)) {
+        native_tool_stream *native=&stream->parser->native;
+        bool reasoning=native->chat.body && native->chat.thinking;
+        free(text);
+        text=muse_tool_piece(native,w->engine,token,stream->renderer->format_thinking,&text_len);
+        agent_stream_native_text(stream,text,text_len,reasoning && native->chat.thinking);
+    } else if (q36_engine_is_inkling(w->engine)) {
+        native_tool_stream *native = &stream->parser->native;
+        bool was_thinking = native->chat.thinking;
         free(text);
         text = inkling_tool_piece(native, w->engine, token,
                                   stream->renderer->format_thinking, &text_len);
@@ -9946,9 +10043,9 @@ static void worker_emit_generated_token(agent_worker *w, int token,
             if (native->in_body) agent_inkling_preview_feed(stream, &native->body);
             else agent_inkling_preview_finish(stream, text, text_len);
         } else {
-            bool reasoning = was_thinking && native->thinking &&
+            bool reasoning = was_thinking && native->chat.thinking &&
                 token != q36_token_think_start(w->engine);
-            agent_stream_inkling_text(stream, text, text_len, reasoning);
+            agent_stream_native_text(stream, text, text_len, reasoning);
         }
     } else {
         agent_stream_text(stream, text, text_len, false);
@@ -10243,7 +10340,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             .use_color = use_color,
             .last_output_newline = true,
         };
-        agent_qwen_tool_parser qwen_tool = {.state = AGENT_QWEN_TOOL_SEARCH, .native.thinking = in_think};
+        agent_qwen_tool_parser qwen_tool = {.state = AGENT_QWEN_TOOL_SEARCH, .native.chat.thinking = in_think};
         agent_stream_renderer stream = {
             .renderer = &renderer,
             .parser = &qwen_tool,
@@ -10278,7 +10375,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             int close_rank = 0;
             int close_rank_limit = 0;
-            bool in_think = inkling ? qwen_tool.native.thinking :
+            bool in_think = inkling ? qwen_tool.native.chat.thinking :
                 think_close_id >= 0 && q36_session_in_think(w->session);
             bool reasoning_loop = inkling && in_think &&
                 q36_session_inkling_reasoning_loop(w->session, generation_start);
@@ -10444,7 +10541,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         } else if (!got_tool && partial_native_tool) {
             malformed_tool = true;
             snprintf(qwen_tool.error, sizeof(qwen_tool.error),
-                     "incomplete Inkling tool call");
+                     "incomplete native tool call");
         } else if (!got_tool && !malformed_tool && !early_tool_error &&
                    !interrupted &&
                    (qwen_tool.state == AGENT_QWEN_TOOL_STRUCTURAL ||
@@ -10466,7 +10563,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
         agent_tool_step step = {0};
-        if (inkling && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
+        if ((inkling || q36_engine_is_muse(w->engine)) && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
             agent_tool_step_key(&step, &qwen_tool.calls.v[0]);
         bool tool_loop = agent_tool_loop(recent_tools, &step);
         bool stop_tool_loop = tool_loop && warned_tool_loop;
@@ -10485,9 +10582,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 "edit old selector failed before new was generated");
             agent_tool_observation_puts(&observation, "\n");
         } else if (malformed_tool) {
-            bool inkling = q36_engine_is_inkling(w->engine);
+            bool muse = q36_engine_is_muse(w->engine);
             agent_tool_observation_puts(
-                &observation, inkling ? "Tool error: invalid Inkling tool call: " :
+                &observation, muse ? "Tool error: invalid Muse tool call: " :
+                              inkling ? "Tool error: invalid Inkling tool call: " :
                                         "Tool error: invalid Qwen tool call: ");
             agent_tool_observation_puts(
                 &observation, qwen_tool.error[0] ? qwen_tool.error : "parse error");
@@ -10495,7 +10593,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             if (stream.qwen_tool_in_think)
                 agent_tool_observation_puts(&observation,
                     "Close thinking with </think> before retrying the tool call.\n");
-            if (!inkling) agent_tool_observation_puts(
+            if (!inkling && !muse) agent_tool_observation_puts(
                 &observation, agent_qwen_tool_syntax_reminder);
         } else {
             agent_tool_observation_free(&observation);
@@ -10504,7 +10602,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_buf observed_text = {0};
         for (size_t i = 0; i < observation.part_count; i++)
             agent_buf_puts(&observed_text, observation.parts[i].text ? observation.parts[i].text : "");
-        if (inkling && !tool_loop) {
+        if ((inkling || q36_engine_is_muse(w->engine)) && !tool_loop) {
             if (step.call[0] && !observation.image_count)
                 agent_tool_step_result(&step, observed_text.ptr ? observed_text.ptr : "");
             memmove(recent_tools, recent_tools + 1, 5 * sizeof(*recent_tools));
@@ -12184,7 +12282,7 @@ static void runtime_help(void) {
     puts("  /new         Start a fresh session from the system prompt.");
     puts("  /quit, /exit Exit.");
     puts("  Ctrl+C       Interrupt generation; clear edited text.");
-    puts("  Tab          Cycle thinking mode at an empty idle prompt; keep budget.");
+    puts("  Tab          Cycle the model's supported thinking levels at an empty idle prompt.");
     puts("  Enter        Queue text while the agent is busy.");
     puts("  Ctrl+X       Edit the first queued prompt.");
     puts("  ESC          Interrupt and send queued prompt immediately.");
@@ -12230,7 +12328,7 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     w->engine = engine;
     w->cfg = cfg;
     w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
-                              q36_engine_is_qwen38(engine) ? AGENT_THINK_QWEN38 :
+                              q36_engine_is_qwen38(engine) || q36_engine_is_muse(engine) ? AGENT_THINK_FOUR_LEVELS :
                               q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
     w->status.think_mode = effective_think_mode(cfg);
     w->status.thinking_budget = cfg->gen.thinking_budget;
@@ -13198,6 +13296,7 @@ int main(int argc, char **argv) {
     q36_engine *engine = NULL;
     cfg.engine.context_size = cfg.gen.ctx_size;
     if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
+    if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     agent_resolve_thinking_config(&cfg, q36_engine_is_qwen38(engine));
     if (cfg.chdir_path) {

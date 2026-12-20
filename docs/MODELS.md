@@ -2,8 +2,8 @@
 
 [README](../README.md#start-here) | [Distributed inference](DISTRIBUTED.md) | [SSD streaming](SSD_STREAMING.md)
 
-QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, and
-Inkling 2 Mini GGUFs. Use the download targets below for supported files.
+QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B,
+Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for supported files.
 `./download_model.sh --help` lists filenames and options.
 
 ## Downloads
@@ -15,6 +15,10 @@ Inkling 2 Mini GGUFs. Use the download targets below for supported files.
 | `q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Recommended for two-machine distributed inference |
 | `27b` | Qwen3.8-27B UD-IQ3_S | 11.21 GiB | Resident dense model |
 | `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
+| `muse-glimmer-1.5` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
+| `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
+| `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
+| `muse-dflash-bf16` | Muse Glimmer 1.5 DFlash2 BF16 | 5.18 GiB | [Source for the native Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
 | `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
 | `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
@@ -42,6 +46,47 @@ download explicitly, use `-m q36moe.gguf`.
 Qwen4, Qwen3.6 and both dense Qwen3.8 downloads include an MTP head. Enable it with
 `--mtp`; see [speculative decoding](SPECULATIVE_DECODING.md). Flash Next has
 no implemented MTP head.
+
+## Muse Glimmer 1.5 30B
+
+```sh
+./download_model.sh muse-glimmer-1.5
+model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+./q36 --vulkan -m "$model" --nothink --temp 0 -n 256 -p "What is the capital of Italy?"
+```
+
+Use `--cpu` for reference text generation. Muse always reasons. The CLI, agent
+and server default to `xhigh`. Low, medium, high and xhigh select native
+strengths 8, 32, 256 and 512. `--nothink`
+selects the lowest effort and hides private messages. Headers and reasoning
+still count toward the output limit.
+
+### Muse vision
+
+```sh
+./download_model.sh muse-vision
+vision=gguf/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+./q36 --vulkan -m "$model" --vision "$vision" --nothink -n 256
+```
+
+Try `/read tests/vision-fixtures/text.png What is the access code?` in the CLI.
+Vulkan streams the projector through a 16 MiB buffer. Allow about 230 MiB
+during encoding and up to 26 MiB and 1,026 context tokens per retained image.
+
+### Muse context
+
+Vulkan grows the cache on demand. Defaults depend on total planned context
+across sessions. Reserve space for both prompt and output.
+
+| Planned tokens | Keys / values | Single-session KV at upper limit |
+| --- | --- | ---: |
+| Up to 65,536 | F16 / F16 | 915 MiB |
+| 65,537–131,072 | Q8_0 / Q4_0 | 710 MiB |
+| 131,073–262,144 | Q4_0 / Q4_0 | 959 MiB |
+
+Use F16 for [parity](../tests/REGRESSIONS.md#muse-glimmer-15) and
+[continuation scoring](../gguf-tools/quality-testing/README.md#muse-glimmer-15).
+See [BC-250 context limits](PERFORMANCE.md#muse-glimmer-15-30b-ud-iq3_xxs) for DFlash2.
 
 ## Qwen3.6-35B-A3B
 

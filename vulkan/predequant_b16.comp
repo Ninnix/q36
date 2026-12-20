@@ -14,7 +14,11 @@ layout(set = 0, binding = 0) readonly buffer Q8K { uint q8[]; };
 layout(set = 0, binding = 1) writeonly buffer B16 { uint b16[]; };
 
 layout(push_constant) uniform Push {
+#ifdef Q36_TOKEN_PAIRS
+    uint blocks;
+#else
     uint total_blocks;
+#endif
 } pc;
 
 const uint Q8K_WORDS = 74u;
@@ -26,6 +30,34 @@ vec4 unpack_i8(uint v) {
                 float(bitfieldExtract(int(v), 24, 8)));
 }
 
+#ifdef Q36_TOKEN_PAIRS
+/* Transpose a 128-token x 32-channel tile once. Each output word holds
+ * one channel of two adjacent tokens, ready for the packed FMAs. */
+shared f16vec2 tile[128][17];
+void main(void) {
+    uint lid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    uint tok = lid / 2u;
+    uint half_tile = lid & 1u;
+    uint block = (t / 8u / pc.blocks * 128u + tok) * pc.blocks + t / 8u % pc.blocks;
+    uint src = block * Q8K_WORDS;
+    float d = uintBitsToFloat(q8[src]);
+    for (uint j = 0; j < 4; j++) {
+        uint word = half_tile * 4u + j;
+        vec4 v = d * unpack_i8(q8[src + 2u + (t % 8u) * 8u + word]);
+        tile[tok][word * 2u] = f16vec2(v.xy);
+        tile[tok][word * 2u + 1u] = f16vec2(v.zw);
+    }
+    barrier();
+    for (uint i = lid; i < 1024u; i += 256u) {
+        uint pair = i % 64u, k = i / 64u;
+        f16vec2 a = tile[2u * pair][k], b = tile[2u * pair + 1u][k];
+        uint dst = t * 2048u + k * 128u + pair;
+        b16[dst] = packFloat2x16(f16vec2(a.x, b.x));
+        b16[dst + 64u] = packFloat2x16(f16vec2(a.y, b.y));
+    }
+}
+#else
 void main(void) {
     uint idx = gl_GlobalInvocationID.x;
     uint blk = idx >> 6u;
@@ -37,3 +69,4 @@ void main(void) {
     b16[o] = packFloat2x16(f16vec2(v.xy));
     b16[o + 1u] = packFloat2x16(f16vec2(v.zw));
 }
+#endif

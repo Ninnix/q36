@@ -189,13 +189,20 @@ class Agent:
 agent = Agent('save')
 try:
     agent.ready()
-    if 'qwen4-35b' in args.model.resolve().name.lower():
-        for level in ('low 50k', 'high 50k', 'xhigh 50k', 'off'):
-            start = len(agent.raw)
-            os.write(agent.master, b'\t')
-            footer = f'think {level} (Tab)'.encode()
-            agent.wait(lambda: footer in agent.raw[start:], f'Tab to {level}', 5)
-    agent.turn('Remember the code SESSION_ORCHID_42. Reply with exactly READY.', 'text chat')
+    model = args.model.resolve().name.lower()
+    levels = ()
+    if 'qwen4-35b' in model:
+        levels = ('low 50k', 'high 50k', 'xhigh 50k', 'off')
+    elif 'muse-glimmer' in model:
+        levels = ('low 50k', 'medium 50k', 'high 50k', 'xhigh 50k', 'low 50k', 'medium 50k')
+    for level in levels:
+        start = len(agent.raw)
+        os.write(agent.master, b'\t')
+        footer = f'think {level} (Tab)'.encode()
+        agent.wait(lambda: footer in agent.raw[start:], f'Tab to {level}', 5)
+    part = agent.turn('Remember the code SESSION_ORCHID_42. Reply with exactly READY.', 'text chat')
+    if 'muse-glimmer' in model:
+        assert 'think=medium' in part and 'Reasoning strength: 32.' in decode_trace(part)
     sha = agent.save()
     agent.quiet_cpu('after text save')
     if args.web:
@@ -228,7 +235,9 @@ try:
     if args.vision:
         part = agent.turn('Use your image tool to inspect ' + str(ROOT / 'tests/vision-fixtures/text.png') +
                           '. Report the ticket code, seat, and gate.', 'image chat after enabling vision')
-        assert '<function=view_image>' in decode_trace(part, True)
+        invocation = ('<atem:invoke name="view_image">' if 'muse-glimmer' in args.model.name.lower()
+                      else '<function=view_image>')
+        assert invocation in decode_trace(part, True)
         assert all(word in decode_trace(part, True) for word in ('MINT', '731', '14A', 'C7'))
         start = agent.exit_prompt()
         os.write(agent.master, b'y\r')

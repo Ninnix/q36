@@ -15,7 +15,11 @@ const uint q36_iq3s_grid[512] = uint[512](
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef Q36_PACKED16
+layout(set = 0, binding = 0) readonly buffer Weights { uint16_t wb[]; };
+#else
 layout(set = 0, binding = 0) readonly buffer Weights { uint8_t wb[]; };
+#endif
 layout(set = 0, binding = 1) readonly buffer Q8K { uint q8[]; };
 layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
@@ -55,7 +59,8 @@ const uint ROWS = Q36_ROWS;
 const uint Q8K_WORDS = 74u;
 const uint TAB_IQ3S_GRID = 2592u;
 
-#ifdef Q36_I16
+#if defined(Q36_I16) || defined(Q36_PACKED16)
+#define Q36_DOT16
 shared uvec2 grid_lut[512];
 shared uvec2 sign_lut[16];
 #else
@@ -63,6 +68,20 @@ shared uint grid_lut[512];
 shared uint sign_lut[16];
 #endif
 
+#ifdef Q36_PACKED16
+/* The 110-byte blocks and all multi-byte fields are halfword aligned. */
+uint load_u8(uint off) {
+    return (uint(wb[off/2]) >> (8*(off&1))) & 255;
+}
+
+uint load_u16(uint off) {
+    return uint(wb[off/2]);
+}
+
+uint load_u32(uint off) {
+    return uint(wb[off/2]) | (uint(wb[off/2+1]) << 16);
+}
+#else
 uint load_u8(uint off) {
     return uint(wb[off]);
 }
@@ -78,7 +97,9 @@ uint load_u32(uint off) {
            (uint(wb[off + 2u]) << 16u) | (uint(wb[off + 3u]) << 24u);
 }
 
-#ifndef Q36_I16
+#endif
+
+#ifndef Q36_DOT16
 int signed_bytes(uint grid, uint signs) {
     /* Odd magnitudes negate by toggling every bit except the low bit. */
     return int(grid ^ sign_lut[signs & 15u]);
@@ -92,7 +113,7 @@ void main(void) {
     float acc[N_TOKENS][ROWS];
     UNROLL for (uint t = 0u; t < N_TOKENS; t++)
         UNROLL for (uint r = 0u; r < ROWS; r++) acc[t][r] = 0.0;
-#ifdef Q36_I16
+#ifdef Q36_DOT16
     UNROLL for (uint i = lid; i < 512u; i += 64u) {
         uint g = q36_iq3s_grid[i];
         grid_lut[i] = uvec2((g & 255u) | ((g & 65280u) << 8u),
@@ -137,7 +158,7 @@ void main(void) {
             uint signs4 = load_u32(base + 74u + 4u * itid);
             /* These 32 byte products sum exactly in f32; packed integer dots
              * preserve the decode result before applying float scales. */
-#ifdef Q36_I16
+#ifdef Q36_DOT16
             /* Each half accumulates 16 products: 16 * 15 * 128 = 30720,
              * within signed i16. Combine as i32 before the original FMA. */
             i16vec2 sum[N_TOKENS];
@@ -149,7 +170,7 @@ void main(void) {
             UNROLL for (uint l = 0u; l < 4u; l++) {
                 uint qs = l < 2u ? qs0 >> (16u * l) : qs1 >> (16u * (l - 2u));
                 uint signs = (signs4 >> (8u * l)) & 255u;
-#ifdef Q36_I16
+#ifdef Q36_DOT16
                 uvec2 grid0 = grid_lut[(qs & 255u) |
                                       ((qh << (8u - 2u * l)) & 256u)];
                 uvec2 grid1 = grid_lut[((qs >> 8u) & 255u) |
@@ -161,11 +182,20 @@ void main(void) {
                 i16vec2 w2 = unpackInt2x16(int(p1.x));
                 i16vec2 w3 = unpackInt2x16(int(p1.y));
                 UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
+#ifdef Q36_PACKED16
+                    /* A single token can expand its bytes in registers. */
+                    int x = qv[t][2*l], y = qv[t][2*l+1];
+                    sum[t] += w0 * i16vec2(bitfieldExtract(x,0,8), bitfieldExtract(x,8,8));
+                    sum[t] += w1 * i16vec2(bitfieldExtract(x,16,8), bitfieldExtract(x,24,8));
+                    sum[t] += w2 * i16vec2(bitfieldExtract(y,0,8), bitfieldExtract(y,8,8));
+                    sum[t] += w3 * i16vec2(bitfieldExtract(y,16,8), bitfieldExtract(y,24,8));
+#else
                     uint raw = (t * pc.blocks + b) * 128u + 16u * itid + 4u * l;
                     sum[t] += w0 * unpackInt2x16(int(raw_values[raw]));
                     sum[t] += w1 * unpackInt2x16(int(raw_values[raw + 1u]));
                     sum[t] += w2 * unpackInt2x16(int(raw_values[raw + 2u]));
                     sum[t] += w3 * unpackInt2x16(int(raw_values[raw + 3u]));
+#endif
                 }
 #else
                 uint grid0 = grid_lut[(qs & 255u) |
@@ -184,7 +214,7 @@ void main(void) {
             int ls = 2 * int((itid & 1u) == 0u ? sc & 15u : sc >> 4u) + 1;
             float wd = unpackHalf2x16(load_u16(base)).x;
             UNROLL for (uint t = 0u; t < N_TOKENS; t++)
-#ifdef Q36_I16
+#ifdef Q36_DOT16
                 acc[t][r] = fma(wd * yd[t] * float(ls),
                                 float(int(sum[t].x) + int(sum[t].y)), acc[t][r]);
 #else

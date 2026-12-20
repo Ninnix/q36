@@ -55,7 +55,13 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes,
     uint64_t row_offset, uint32_t type, uint32_t width, uint32_t rows,
     uint32_t row_bytes, uint32_t tokens, uint32_t out_stride, const q36_gpu_tensor *prepared_q8, uint32_t mode);
+int q36_gpu_muse_op(q36_gpu_tensor *out, q36_gpu_tensor *q,
+    q36_gpu_tensor *k, q36_gpu_tensor *v, q36_gpu_tensor *gate,
+    const uint32_t params[8], uint32_t gx, uint32_t gy, uint32_t gz);
 int q36_gpu_dspark_supported(void);
+int q36_gpu_dflash_op(q36_gpu_tensor *out, const q36_gpu_tensor *b,
+    const q36_gpu_tensor *c, const q36_gpu_tensor *d, const uint32_t params[8],
+    unsigned gx, unsigned gy, unsigned gz);
 int q36_gpu_plan_extra_weights(const uint64_t *sizes, unsigned count);
 int q36_gpu_dspark_op(unsigned op, q36_gpu_tensor *out, const q36_gpu_tensor *b,
     const q36_gpu_tensor *c, const q36_gpu_tensor *d, unsigned n, unsigned k,
@@ -86,6 +92,10 @@ uint32_t q36_gpu_submit_limit(uint32_t count);
 int q36_gpu_qwen4_kv_store(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
         const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,
         uint32_t kt, uint32_t vt, uint32_t n, uint32_t src_stride, bool aligned);
+bool q36_gpu_muse_aligned(void);
+int q36_gpu_muse_kv_store(q36_gpu_tensor *kc,q36_gpu_tensor *vc,
+        const q36_gpu_tensor *k,const q36_gpu_tensor *v,uint32_t pos,uint32_t n,
+        uint32_t cap,uint32_t width,uint32_t kt,uint32_t vt,bool aligned);
 int q36_gpu_qwen4_delta(q36_gpu_tensor *const tensors[6], uint32_t heads, uint32_t tokens);
 int q36_gpu_qwen4_delta_verify(q36_gpu_tensor *const tensors[6], q36_gpu_tensor *candidate);
 int q36_gpu_qwen4_hc_up(q36_gpu_tensor *out,q36_gpu_tensor *inject,
@@ -132,6 +142,10 @@ int q36_gpu_tensor_read(const q36_gpu_tensor *tensor, uint64_t offset, void *dat
 int q36_gpu_tensor_copy(q36_gpu_tensor *dst, uint64_t dst_offset,
                           const q36_gpu_tensor *src, uint64_t src_offset,
                           uint64_t bytes);
+int q36_gpu_muse_vision_mm(q36_gpu_tensor *out, const q36_gpu_tensor *x,
+                           const q36_gpu_tensor *weight, const uint32_t params[8]);
+int q36_gpu_muse_vision_attn(q36_gpu_tensor *out, const q36_gpu_tensor *qkv,
+                             unsigned w, unsigned h, bool windowed);
 int q36_gpu_vision_stream_init(uint64_t max_weight_bytes);
 void q36_gpu_vision_stream_release(void);
 int q36_gpu_vision_matmul_f16_disk(q36_gpu_tensor *out, int fd,
@@ -462,6 +476,14 @@ int q36_gpu_add_tensor(
         const q36_gpu_tensor *a,
         const q36_gpu_tensor *b,
         uint32_t                n);
+
+#ifndef Q36_METAL
+/* Vulkan token panels contain contiguous branches followed by scratch space.
+ * Stride is measured in floats. */
+int q36_gpu_steer_strided(q36_gpu_tensor *x, const q36_gpu_tensor *directions,
+                          uint32_t layer, uint32_t width, uint32_t branches,
+                          uint32_t tokens, uint32_t stride, float scale);
+#endif
 
 int q36_gpu_directional_steering_project_tensor(
         q36_gpu_tensor       *x,

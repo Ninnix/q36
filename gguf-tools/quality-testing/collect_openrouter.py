@@ -92,6 +92,8 @@ def main():
     ap.add_argument("--reasoning-effort",
                     choices=("xhigh", "high", "medium", "low", "minimal", "none", "omit"),
                     default="none")
+    ap.add_argument("--reasoning-continuation", action="store_true",
+                    help="collect the initial reasoning text for models with mandatory reasoning")
     ap.add_argument("--provider-order", default="parasail/fp8")
     ap.add_argument("--allow-provider-fallbacks", action="store_true")
     ap.add_argument("--require-parameters", action="store_true")
@@ -117,8 +119,11 @@ def main():
         print(f"openrouter {i + 1}/{total}: {case_id}", file=sys.stderr, flush=True)
         response = fetch(args, key, prompt)
         choice = response["choices"][0]
-        content = choice.get("message", {}).get("content", "")
-        logprob_items = (choice.get("logprobs") or {}).get("content", []) or []
+        field = "reasoning" if args.reasoning_continuation else "content"
+        content = choice.get("message", {}).get(field)
+        if not content:
+            raise RuntimeError(f"{case_id}: empty {field} continuation")
+        logprob_items = (choice.get("logprobs") or {}).get(field, []) or []
         if args.top_logprobs > 0 and not logprob_items:
             raise RuntimeError(f"{case_id}: response did not include logprobs")
 

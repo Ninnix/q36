@@ -1,0 +1,125 @@
+#version 460
+/* A stripe of four lanes computes one key dot. The 128 lanes then own
+ * one output channel each, streaming the same 32 probabilities from LDS. */
+layout(local_size_x=128) in;
+layout(binding=0) buffer Output { float y[]; };
+layout(binding=1) buffer Query { float q[]; };
+layout(binding=2) readonly buffer Key { uint k[]; };
+layout(binding=3) readonly buffer Value { uint v[]; };
+layout(binding=4) readonly buffer Gate { float gate[]; };
+layout(push_constant) uniform Params {
+    uint op, pos, ring, kt, vt, spans, span_size, n;
+} p;
+
+float half_at(uint word,uint i) {
+    return unpackHalf2x16(word)[i&1u];
+}
+
+/* Each head is four consecutive GGUF blocks. The two-byte scales put
+ * alternate blocks on opposite halves of a word. */
+float cache_at(bool key,uint row,uint j,uint fmt) {
+    if (fmt==0) {
+        uint off=row*64+j/2;
+        return half_at(key ? k[off] : v[off],j);
+    }
+    uint base=(row*4+j/32)*(fmt==1 ? 34 : 18);
+    float d=half_at(key ? k[base/4] : v[base/4],base/2);
+    uint off=base+2+(j&(fmt==1 ? 31 : 15));
+    uint word=key ? k[off/4] : v[off/4];
+    int shift=int(off%4)*8;
+    if (fmt==1) return d*float(bitfieldExtract(int(word),shift,8));
+    return d*float(int(bitfieldExtract(word,shift+int(j&16u)/4,4))-8);
+}
+
+shared float query[128], dots[128], prob[32];
+shared float top, denom, rescale;
+
+void main() {
+    uint j=gl_LocalInvocationID.x, h=gl_WorkGroupID.x, t=gl_WorkGroupID.y;
+    uint head=t*32+h, idx=head*128+j;
+    if (p.op==0) {
+        // Adjacent pairs rotate only on sliding layers. K follows Q.
+        if (j>=64) return;
+        uint a=t*128+2*j;
+        vec2 cs=vec2(uintBitsToFloat(k[a]),uintBitsToFloat(k[a+1]));
+        uint b=(h<32 ? head : t*2+h-32)*128+2*j;
+        vec2 x=h<32 ? vec2(y[b],y[b+1]) : vec2(q[b],q[b+1]);
+        vec2 r=x.x*cs+x.y*vec2(-cs.y,cs.x);
+        if (h<32) { y[b]=r.x; y[b+1]=r.y; }
+        else { q[b]=r.x; q[b+1]=r.y; }
+        return;
+    }
+    if (p.op==3) {
+        uint i=h*128+j;
+        if (i<p.n) y[i]=20.0*tanh(y[i]*(0.1961161345243454/20.0));
+        return;
+    }
+    uint end=p.pos+t+1;
+    uint start=p.ring!=0 && end>2048 ? end-2048 : 0;
+    uint count=(end-start+p.span_size-1)/p.span_size;
+    float acc=0, sum=0;
+    if (p.op==2) {
+        // Fold independent partials in prefix order, rescaling to a common maximum.
+        float m=-3.402823e38;
+        for (uint s=0;s<count;s++) {
+            uint b=(head*p.spans+s)*130;
+            float next=max(m,q[b+128]);
+            float a=exp(m-next), z=exp(q[b+128]-next);
+            acc=acc*a+q[b+j]*z;
+            sum=sum*a+q[b+129]*z;
+            m=next;
+        }
+    } else {
+        uint span=gl_WorkGroupID.z;
+        if (span>=count) return;
+        start+=span*p.span_size;
+        end=min(end,start+p.span_size);
+        query[j]=q[idx];
+        if (j==0) { top=-3.402823e38; denom=0; }
+        barrier();
+        for (uint base=start;base<end;base+=32) {
+            uint len=min(end-base,32);
+            uint key=base+j/4;
+            uint row=(p.ring!=0 ? key%p.ring : key)*2+h/16;
+            float dotq=0;
+            if (j/4<len) {
+                for (uint d=j%4;d<128;d+=4)
+                    dotq+=query[d]*cache_at(true,row,d,p.kt);
+            }
+            dots[j]=dotq;
+            barrier();
+            if (j<32) {
+                uint b=j*4;
+                prob[j]=((dots[b]+dots[b+2])+(dots[b+1]+dots[b+3]))*inversesqrt(128.0);
+            }
+            barrier();
+            if (j==0) {
+                float m=top;
+                for (uint i=0;i<len;i++) m=max(m,prob[i]);
+                rescale=exp(top-m);
+                denom*=rescale;
+                top=m;
+            }
+            barrier();
+            if (j<len) prob[j]=exp(prob[j]-top);
+            barrier();
+            float z=0, tile=0;
+            for (uint i=0;i<len;i++) {
+                uint r=(p.ring!=0 ? (base+i)%p.ring : base+i)*2+h/16;
+                tile+=prob[i]*cache_at(false,r,j,p.vt);
+                z+=prob[i];
+            }
+            acc=acc*rescale+tile;
+            if (j==0) denom+=z;
+            barrier();
+        }
+        if (p.spans>1) {
+            uint b=(head*p.spans+span)*130;
+            y[b+j]=acc;
+            if (j==0) { y[b+128]=top; y[b+129]=denom; }
+            return;
+        }
+        sum=denom;
+    }
+    y[idx]=(acc/sum)/(1.0+exp(-gate[idx]));
+}

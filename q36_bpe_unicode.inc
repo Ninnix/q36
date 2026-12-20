@@ -187,11 +187,11 @@ static void bpe_tokenize_unicode(const q36_vocab *v, const char *s, token_vec *o
             qwen_match_suffix(s,n,end,&end);
         } else if (c == 2) {
             end = next;
-            for (int j = 1; j < (v->inkling ? 3 : 1) && bpe_unicode_class(s,n,end) == 2; j++) end = next_utf8_char(s,n,end);
+            for (int j = 1; j < (v->inkling_tokenizer ? 3 : 1) && bpe_unicode_class(s,n,end) == 2; j++) end = next_utf8_char(s,n,end);
         } else if (!c || (s[start] == ' ' && next < n && !bpe_unicode_class(s,n,next))) {
             end = next;
             while (end < n && !bpe_unicode_class(s,n,end)) end = next_utf8_char(s,n,end);
-            while (end < n && (ascii_newline(s[end]) || (v->inkling && s[end] == '/'))) end++;
+            while (end < n && (ascii_newline(s[end]) || (v->inkling_tokenizer && s[end] == '/'))) end++;
         } else {
             uint64_t newline = 0, last = start;
             while (end < n && bpe_unicode_class(s,n,end) == 3) {

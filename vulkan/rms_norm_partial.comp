@@ -25,7 +25,10 @@ void main(void) {
     uint row = gl_WorkGroupID.y, base = row * pc.n;
     double ss = 0.0;
     /* Fixed widths remove serial loop overhead without changing any sum. */
-    if (pc.n == 5120u) {
+    if (pc.n == 6656u) {
+        [[unroll]] for (uint k = 0u; k < 26u; k++)
+            add_square(base, lid + 256u * k, ss);
+    } else if (pc.n == 5120u) {
         [[unroll]] for (uint k = 0u; k < 20u; k++)
             add_square(base, lid + 256u * k, ss);
     } else if (pc.n == 4096u) {

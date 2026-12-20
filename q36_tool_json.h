@@ -442,10 +442,9 @@ done:
 }
 
 /* Read the existing function definitions from either frontend. */
-static inline void inkling_append_tools(q36_engine *e, q36_tokens *tokens, const char *schemas) {
-    if (!schemas || !*schemas) return;
+static inline buf native_tool_list(const char *schemas,bool muse) {
     buf list = {0};
-    const char *p = schemas;
+    const char *p = schemas ? schemas : "";
     json_ws(&p);
     while (*p == '{') {
         char *raw = NULL;
@@ -464,18 +463,23 @@ static inline void inkling_append_tools(q36_engine *e, q36_tokens *tokens, const
         int desc = json_args_find_unused(&args, "description");
         int params = json_args_find_unused(&args, "parameters");
         if (name >= 0 && args.v[name].is_string) {
-            if (list.len) buf_putc(&list, ',');
+            if (list.len) buf_putc(&list, muse ? '\n' : ',');
             buf_puts(&list, "{\"description\":");
             json_escape(&list, desc >= 0 ? args.v[desc].value : "");
             buf_puts(&list, ",\"name\":");
             json_escape(&list, args.v[name].value);
             buf_puts(&list, ",\"parameters\":");
             buf_puts(&list, params >= 0 ? args.v[params].value : "{}");
-            buf_puts(&list, ",\"type\":\"function\"}");
+            buf_puts(&list, muse ? "}" : ",\"type\":\"function\"}");
         }
         json_args_free(&args);
         json_ws(&p);
     }
+    return list;
+}
+
+static inline void inkling_append_tools(q36_engine *e, q36_tokens *tokens, const char *schemas) {
+    buf list=native_tool_list(schemas,false);
     if (list.len) {
         q36_tokenize_rendered_chat(e, "<|message_system|>tool_declare<|content_xml|>[", tokens);
         q36_tokenize_text(e, list.ptr, tokens);
@@ -497,30 +501,32 @@ static inline void inkling_append_result(q36_engine *e, q36_tokens *tokens,
     q36_tokenize_rendered_chat(e, "<|end_message|>", tokens);
 }
 
-typedef struct inkling_tool_stream {
+typedef struct native_tool_stream {
     buf header, body;
-    bool in_header, in_body, thinking;
-} inkling_tool_stream;
+    bool in_header, in_body;
+    q36_chat_stream chat;
+    size_t literal;
+} native_tool_stream;
 
-static inline void inkling_tool_reset(inkling_tool_stream *s) {
+static inline void native_tool_reset(native_tool_stream *s) {
     buf_free(&s->header);
     buf_free(&s->body);
     s->in_header = s->in_body = false;
 }
 
-static inline char *inkling_tool_piece(inkling_tool_stream *s, q36_engine *e, int token,
+static inline char *inkling_tool_piece(native_tool_stream *s, q36_engine *e, int token,
                                        bool show_thinking, size_t *len) {
     char *raw = q36_token_text(e, token, len);
     char *call = NULL;
     if (!strcmp(raw, "<|message_model|>")) {
-        inkling_tool_reset(s);
-        s->in_header = !s->thinking;
+        native_tool_reset(s);
+        s->in_header = !s->chat.thinking;
     } else if (s->in_header && !strcmp(raw, "<|content_invoke_tool_json|>")) {
         s->in_header = false;
         s->in_body = true;
     } else if (!strcmp(raw, "<|end_message|>") && s->in_body) {
         call = inkling_call_xml(s->header.ptr, s->body.ptr);
-        inkling_tool_reset(s);
+        native_tool_reset(s);
         /* A malformed call goes through the existing tool-error path. */
         if (!call) call = xstrdup("<tool_call>\n</tool_call>");
     } else if (s->in_header && strncmp(raw, "<|", 2)) {
@@ -530,11 +536,158 @@ static inline char *inkling_tool_piece(inkling_tool_stream *s, q36_engine *e, in
     } else {
         s->in_header = false;
         free(raw);
-        return q36_chat_token_text(e, token, show_thinking, &s->thinking, len);
+        return q36_chat_token_text(e, token, show_thinking, &s->chat.thinking, len);
     }
     free(raw);
     if (!call) call = xstrdup("");
     *len = strlen(call);
     return call;
+}
+
+/* Muse emits one ATEM invocation per addressed message. Only a complete
+ * invocation matching the recipient can enter the shared tool parser. */
+static inline bool muse_tool_name(const char *s) {
+    return s && *s && !strpbrk(s,"<>\"'&= \t\r\n");
+}
+
+static inline bool muse_tag(const char **p,const char *tag) {
+    json_ws(p);
+    size_t n=strlen(tag);
+    if (strncmp(*p,tag,n)) return false;
+    *p+=n;
+    return true;
+}
+
+static inline char *muse_attr(const char **p,const char *tag) {
+    if (!muse_tag(p,tag)) return NULL;
+    const char *end=strstr(*p,"\">");
+    if (!end) return NULL;
+    size_t n=end-*p;
+    char *s=xmalloc(n+1);
+    memcpy(s,*p,n);
+    s[n]=0;
+    *p=end+2;
+    if (muse_tool_name(s)) return s;
+    free(s);
+    return NULL;
+}
+
+static inline char *muse_call_xml(const char *recipient,const char *p) {
+    if (!p || !recipient || !muse_tag(&p,"<atem:function_calls>")) return NULL;
+    char *fn=muse_attr(&p,"<atem:invoke name=\"");
+    buf out={0};
+    json_args args={0};
+    if (!fn || (strcmp(recipient,fn) && strcmp(recipient,"tool"))) goto done;
+    while (!muse_tag(&p,"</atem:invoke>")) {
+        char *key=muse_attr(&p,"<atem:parameter name=\"");
+        const char *end=strstr(p,"</atem:parameter>");
+        if (!key || !end || json_args_find_unused(&args,key)>=0) {
+            free(key);
+            goto done;
+        }
+        size_t n=end-p;
+        char *value=xmalloc(n+1);
+        memcpy(value,p,n);
+        value[n]=0;
+        json_args_push(&args,(json_arg){.key=key,.value=value});
+        p=end+strlen("</atem:parameter>");
+    }
+    if (!muse_tag(&p,"</atem:function_calls>")) goto done;
+    json_ws(&p);
+    if (*p) goto done;
+    buf_printf(&out,"<tool_call>\n<function=%s>\n",fn);
+    for (int i=0;i<args.len;i++) append_qwen_parameter(&out,&args.v[i]);
+    buf_puts(&out,"</function>\n</tool_call>");
+done:
+    json_args_free(&args);
+    free(fn);
+    return out.ptr;
+}
+
+/* A quoted example in an ordinary message must never turn into a call.
+ * The shared parser sees a byte stream, so the tag may span several tokens. */
+static inline char *muse_literal(native_tool_stream *s,char *piece,size_t *len) {
+    const char tag[]="<tool_call>";
+    buf out={0};
+    size_t from=0;
+    for (size_t i=0;i<*len;i++) {
+        if (piece[i]=='<') s->literal=0;
+        if (piece[i]!=tag[s->literal]) s->literal=0;
+        else if (++s->literal==sizeof(tag)-1) {
+            buf_append(&out,piece+from,i-from);
+            buf_puts(&out,"&gt;");
+            from=i+1;
+            s->literal=0;
+        }
+    }
+    if (!from) return piece;
+    buf_append(&out,piece+from,*len-from);
+    free(piece);
+    *len=out.len;
+    return out.ptr;
+}
+
+static inline char *muse_tool_piece(native_tool_stream *s,q36_engine *e,int token,
+                                    bool show,size_t *len) {
+    char *raw=q36_token_text(e,token,len);
+    if (!strcmp(raw,"<|start|>") || !strcmp(raw,"<|eom|>") || token==q36_token_eos(e)) {
+        native_tool_reset(s);
+    } else if (!s->chat.body) {
+        if (!strcmp(raw,"<|message|>")) {
+            const char *header=s->header.ptr ? s->header.ptr : "";
+            if (!strncmp(header,"assistant",9)) header+=9;
+            const char *name=!strncmp(header," to=",4) ? header+4 : "";
+            s->in_body=muse_tool_name(name) && strcmp(name,"self") &&
+                       strcmp(name,"user") && strcmp(name,"commentary");
+        } else buf_append(&s->header,raw,*len);
+    } else if (s->in_body) {
+        const char *end="</atem:function_calls>";
+        size_t start=s->body.len>strlen(end) ? s->body.len-strlen(end) : 0;
+        buf_append(&s->body,raw,*len);
+        free(raw);
+        char *call=NULL;
+        if (s->body.len && strstr(s->body.ptr+start,end)) {
+            call=muse_call_xml(strstr(s->header.ptr," to=")+4,s->body.ptr);
+            if (!call) call=xstrdup("<tool_call>\n</tool_call>");
+            native_tool_reset(s);
+        }
+        *len=call ? strlen(call) : 0;
+        return call ? call : xstrdup("");
+    }
+    free(raw);
+    char *piece=q36_chat_stream_text(e,token,show,&s->chat,len);
+    return muse_literal(s,piece,len);
+}
+
+static inline void muse_tool_prompt(buf *out,const char *schemas) {
+    buf_puts(out,
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped.\n"
+        "Here are the functions available in JSONSchema format:\n"
+        "// Tool metadata\n// Function schemas\n");
+    buf_puts(out,schemas);
+    buf_puts(out,"\n\nInvoke the function directly as the recipient, for example:\n"
+        "to=example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\nYou can only invoke one tool call in a single message.");
+}
+
+static inline void muse_result_begin(q36_engine *e,q36_tokens *t,const char *name) {
+    if (!muse_tool_name(name)) name="tool";
+    q36_tokenize_rendered_chat(e,"<|start|>tool ",t);
+    q36_tokenize_text(e,name,t);
+    q36_tokenize_rendered_chat(e,"<|message|><tool_output name=\"",t);
+    q36_tokenize_text(e,name,t);
+    q36_tokenize_text(e,"\">\n",t);
+}
+
+static inline void muse_result_end(q36_engine *e,q36_tokens *t) {
+    q36_tokenize_rendered_chat(e,"\n</tool_output><|eot|>",t);
 }
 #endif

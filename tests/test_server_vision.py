@@ -46,8 +46,9 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--slots', type=int, default=1)
     parser.add_argument('--ctx', type=int, default=16384)
+    parser.add_argument('--prefill-chunk', type=int)
     parser.add_argument('--resident', action='store_true')
-    parser.add_argument('--mtp', action='store_true', help='Use the embedded MTP head')
+    parser.add_argument('--mtp', nargs='?', const=True, help='Use embedded MTP or a separate draft file')
     parser.add_argument('--pi', type=Path)
     parser.add_argument('--pi-api', action='append', choices=[
         'openai-completions', 'openai-responses', 'anthropic-messages'])
@@ -68,8 +69,12 @@ def main():
         cmd += ['--batched-session', str(args.slots)]
     if not args.resident:
         cmd.append('--ssd-streaming')
+    if args.prefill_chunk:
+        cmd += ['--prefill-chunk', str(args.prefill_chunk)]
     if args.mtp:
         cmd.append('--mtp')
+        if args.mtp is not True:
+            cmd.append(args.mtp)
     (out / 'command.json').write_text(json.dumps(cmd))
     sequence = 0
 
@@ -113,6 +118,61 @@ def main():
                 except (OSError, urllib.error.URLError):
                     assert time.monotonic() < deadline, 'server startup timed out'
                     time.sleep(0.2)
+            if model == 'muse-glimmer-1.5':
+                fixtures = Path(__file__).with_name('vision-fixtures')
+                for name in ('spatial', 'text'):
+                    images[name] = base64.b64encode((fixtures / (name + '.png')).read_bytes()).decode()
+
+                maps = Path(f'/proc/{process.pid}/maps')
+                if maps.exists():
+                    assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped at startup'
+
+                def muse(parts):
+                    content = [{'type': 'text', 'text': p} if isinstance(p, str) else p for p in parts]
+                    return request('/v1/chat/completions', {
+                        'messages': [{'role': 'system', 'content': 'Be concise.'},
+                                     {'role': 'user', 'content': content}],
+                        'max_tokens': 192, 'temperature': 0, 'reasoning_effort': 'none'})
+
+                prompt = 'Name the colors and shapes at top left, top right and bottom.'
+                shapes = muse([image_part('spatial', 'chat'), prompt])
+                answer = visible(shapes).lower()
+                assert all(x in answer for x in ('blue', 'circle', 'red', 'triangle', 'green', 'square')), answer
+                ticket = muse([image_part('text', 'chat'), 'Read the access code.'])
+                assert 'MINT-731' in visible(ticket).upper(), ticket
+                assert cached(ticket) == 0, 'different image reused a conditioned prefix'
+                both = muse(['First: ', image_part('red', 'chat'), ' Second: ', image_part('blue', 'chat'),
+                             ' Name the colors in order.'])
+                answer = visible(both).lower()
+                assert 0 <= answer.find('red') < answer.find('blue'), answer
+                repeated = muse([image_part('text', 'chat'), 'What is the train number?'])
+                assert '482' in visible(repeated), repeated
+                assert 'vision embedding cache hit' in (out / 'server.log').read_text()
+
+                # Only a matching pending call can continue the live image context.
+                endpoint = '/v1/chat/completions'
+                tool = {'type': 'function', 'function': {
+                    'name': 'checkpoint', 'description': 'Get the second image.',
+                    'parameters': {'type': 'object', 'properties': {}}}}
+                prompt = ('Call checkpoint once with empty arguments to get the second image. '
+                          'After it finishes, name the colors of the two images in order.')
+                body = {'messages': [{'role': 'user', 'content': [
+                            image_part('red', 'chat'), {'type': 'text', 'text': prompt}]}],
+                        'tools': [tool], 'max_tokens': 192, 'temperature': 0, 'reasoning_effort': 'none'}
+                first = request(endpoint, body)
+                calls = first['choices'][0]['message'].get('tool_calls', [])
+                assert len(calls) == 1 and calls[0]['function']['name'] == 'checkpoint', first
+                body['messages'] = [{'role': 'tool', 'tool_call_id': calls[0]['id'], 'content': [
+                    image_part('blue', 'chat'), {'type': 'text', 'text': 'Now name both colors in order.'}]}]
+                continued = request(endpoint, body)
+                answer = visible(continued).lower()
+                assert cached(continued) > 0 and 0 <= answer.find('red') < answer.find('blue'), continued
+                body['messages'][0]['tool_call_id'] = 'unrecognized-call-id'
+                assert cached(request(endpoint, body)) == 0, 'unrecognized call reused image history'
+                if maps.exists():
+                    assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped after encode'
+                print('PASS Muse spatial, OCR, image identity, interleaved images, embedding reuse and tool results')
+                return
             qwen4 = model == 'qwen4-35b-a3b'
             question = 'Name the dominant color of the most recent image. Answer with one lowercase word.'
             for api, endpoint, key, limit in [('chat', '/v1/chat/completions', 'messages', 'max_tokens'),

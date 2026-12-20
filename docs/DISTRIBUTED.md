@@ -155,6 +155,30 @@ model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 For a single board, keep the model and engram locally and use `--cpu` or
 `--vulkan --ssd-streaming`.
 
+### Directional steering
+
+Use the Qwen4 worker command above on the second board. Both boards need
+the updated build. Load the [Q4_K_M vector](../dir-steering/qwen4-35b-q4-factual.f32)
+only on the coordinator.
+
+```sh
+./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role coordinator --layers 0:20 \
+  --listen 192.168.1.10 9911 --ctx 2048 --nothink --temp 0 \
+  --dir-steering-file dir-steering/qwen4-35b-q4-factual.f32 \
+  --dir-steering-ffn 2 --dir-steering-fade 32
+```
+
+The coordinator sends the 320 KiB bank once per connection. The worker
+keeps it in memory until disconnect. In this split only the worker projects
+layer 24. Each batch carries the session's current attention and FFN scales,
+including changes from `/steer` and the CLI fade. Without steering the wire
+format stays unchanged.
+
+For thinking mode, replace `--nothink` with
+`--think --inject "This is a factual request."` on the coordinator.
+See the [comparison and limitations](../dir-steering/README.md#qwen4-35b-a3b)
+before relying on the answers.
+
 ### Thinking in the agent and server
 
 Keep the worker command above. On the coordinator, replace `./q36` with
@@ -340,6 +364,8 @@ does not commit a partial checkpoint.
 
 Pipeline snapshots and disk checkpoints contain tokens, so restoring them
 requires prefill. Single-machine KV payloads cannot be loaded into a pipeline.
+Replay uses the session's current steering strengths. After a fade or a live
+`/steer` change, replaying the same tokens can produce different logits.
 
 ## Validation
 
@@ -360,7 +386,7 @@ Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 A route has one coordinator and one worker. CPU stages are available for
 reference use; distributed MTP requires resident Vulkan. Multi-machine Metal
-has not been validated. Directional steering, full-layer streaming, and
-whole-model diagnostic flags are unavailable in pipeline mode.
+has not been validated. Pipeline steering supports Qwen4-35B-A3B only.
+Full-layer streaming and whole-model diagnostic flags are unavailable in pipeline mode.
 
 For protocol details, see [q36_distributed.c](../q36_distributed.c).

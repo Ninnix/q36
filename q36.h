@@ -221,6 +221,7 @@ const char *q36_kv_cache_type_name(q36_kv_cache_type type);
 bool q36_parse_kv_cache_type(const char *s, q36_kv_cache_type *out);
 q36_kv_cache_type q36_default_kv_cache_type_k(q36_backend backend, bool ssd_streaming);
 q36_kv_cache_type q36_default_kv_cache_type_v(q36_backend backend, bool ssd_streaming);
+void q36_engine_apply_kv_defaults(q36_engine *e,q36_kv_cache_type *k,q36_kv_cache_type *v);
 bool q36_parse_think_option(const char *name, q36_think_mode *mode);
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode);
 bool q36_think_mode_enabled(q36_think_mode mode);
@@ -281,9 +282,19 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     char *err, size_t errlen);
 /* Returns the shift of existing turns if the leading effort message changed. */
 int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode);
+/* Install the Muse header before caching a system prompt with tool schemas. */
+int q36_muse_prepare_system(q36_engine *e, q36_tokens *tokens,
+                            q36_think_mode mode, const char *first_tool);
 
 char *q36_token_text(q36_engine *e, int token, size_t *len);
 char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len);
+/* Zero-initialize once per response. A recipient can span several tokens. */
+typedef struct {
+    bool thinking, body;
+    unsigned self_prefix;
+} q36_chat_stream;
+char *q36_chat_stream_text(q36_engine *e,int token,bool show_thinking,q36_chat_stream *s,size_t *len);
+bool q36_engine_is_muse(q36_engine *e);
 bool q36_engine_is_inkling(q36_engine *e);
 int q36_token_think_start(q36_engine *e);
 int q36_token_think_end(q36_engine *e);

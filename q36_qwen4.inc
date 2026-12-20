@@ -526,20 +526,49 @@ static void q36_q4_moe(const q36_model *m, const q36_layer_weights *l, const flo
     free(y); free(u); free(g); free(logits);
 }
 
-/* one trunk-layer step on the wide residual R */
-static void q36_q4_layer(const q36_model *m, const q36_weights *w, uint32_t il,
-                            q36_q4_state *st, int token, uint32_t pos, float *R) {
-    const q36_layer_weights *l = &w->layer[il];
+/* Attention writes one vector before the scatter. The fused MoE writes
+ * four residual branches. Project each independently, but capture their
+ * mean so a direction has the same width at either site. */
+static bool q36_q4_dump_residual(q36_session *s, uint32_t kind, uint32_t il,
+                                 uint32_t pos, const float *r) {
+    if (!q36_dump_wants(s,kind,il)) return true;
+    uint32_t E=Q36_N_EMBD;
+    float mean[2560];
+    for (uint32_t i=0;i<E;i++)
+        mean[i]=(r[i]+r[E+i]+r[2*E+i]+r[3*E+i])*0.25f;
+    return q36_dump_write(s,kind,il,pos,mean);
+}
+
+static float q36_q4_steering_scale(const q36_session *s, uint32_t il, bool ffn) {
+    if (!(s->engine->directional_steering_layers & (UINT64_C(1)<<il))) return 0;
+    return ffn ? s->directional_steering_ffn_scale : s->directional_steering_attn_scale;
+}
+
+static bool q36_q4_layer(q36_session *s, uint32_t il, int token, uint32_t pos, float *R) {
+    const q36_model *m=&s->engine->model;
+    const q36_layer_weights *l=&s->engine->weights.layer[il];
+    q36_q4_state *st=s->runtime;
     float mixed[2560], blk[2560], inj[4];
 
-    if ((il == 1)) q36_q4_ple(m, l, st, token, R);
+    if (il == 1) q36_q4_ple(m, l, st, token, R);
+    if (!q36_q4_dump_residual(s,Q36_DUMP_RESIDUAL_PRE,il,pos,R)) return false;
     q36_q4_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
-    if ((!q36_layer_is_full_attention(il))) q36_q4_linear(m, l, il, st, mixed, blk);
+    if (!q36_dump_activation_cpu(s,Q36_DUMP_ATTN_NORM,il,mixed)) return false;
+    if (!q36_layer_is_full_attention(il)) q36_q4_linear(m, l, il, st, mixed, blk);
     else q36_q4_attention(m, l, il, st, mixed, pos, blk);
+    q36_directional_steering_project_rows(blk,s->engine->directional_steering_dirs,il,1,
+                                         q36_q4_steering_scale(s,il,false));
+    if (!q36_dump_activation_cpu(s,Q36_DUMP_ATTN_OUT,il,blk)) return false;
     q36_q4_hc_combine(R, blk, inj);
+    if (!q36_q4_dump_residual(s,Q36_DUMP_RESIDUAL_ATTN,il,pos,R)) return false;
     q36_q4_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
+    if (!q36_dump_activation_cpu(s,Q36_DUMP_FFN_NORM,il,mixed)) return false;
     q36_q4_moe(m, l, mixed, blk);
     q36_q4_hc_combine(R, blk, inj);
+    q36_directional_steering_project_rows(R,s->engine->directional_steering_dirs,il,4,
+                                         q36_q4_steering_scale(s,il,true));
+    return q36_q4_dump_residual(s,Q36_DUMP_FFN_OUT,il,pos,R) &&
+           q36_q4_dump_residual(s,Q36_DUMP_RESIDUAL_POST,il,pos,R);
 }
 
 static void q36_q4_output(const q36_model *m, const q36_weights *w, const float *mixed, float *logits) {
@@ -547,42 +576,40 @@ static void q36_q4_output(const q36_model *m, const q36_weights *w, const float 
 }
 
 /* A pipeline cut forwards the wide residual; the final stage applies the output mixer. */
-static bool q36_q4_forward_slice_token(const q36_model *m, const q36_weights *w, q36_q4_state *st,
+static bool q36_q4_forward_slice_token(q36_session *s,
     int token, uint32_t pos, uint32_t first, uint32_t last, const float *input,
     float *logits, float *R_out, float *mixed_out) {
+    const q36_model *m=&s->engine->model;
+    const q36_weights *w=&s->engine->weights;
     const uint32_t E = Q36_N_EMBD, hc = 4u, hc_dim = E * hc;
+    bool ok = false;
     float *R = xmalloc(hc_dim * sizeof(float));
     float *mixed = xmalloc(E * sizeof(float));
     if (input) memcpy(R,input,hc_dim*sizeof(float));
     else {
         q36_q4_row(m, w->token_embd, (uint64_t)token, R);
-        for (uint32_t s = 1; s < hc; s++) memcpy(R + (uint64_t)s * E, R, E * sizeof(float));
+        for (uint32_t i = 1; i < hc; i++) memcpy(R + (uint64_t)i * E, R, E * sizeof(float));
     }
     for (uint32_t il = first; il <= last; il++) {
-        q36_q4_layer(m, w, il, st, token, pos, R);
+        if (!q36_q4_layer(s,il,token,pos,R)) goto done;
         if (!q36_all_finite(R, hc_dim)) {
             fprintf(stderr, "q36: non-finite qwen4exp residual at layer %u\n", il);
-            free(mixed); free(R);
-            return false;
+            goto done;
         }
     }
     if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
-    if (logits || mixed_out) {
+    if (logits || mixed_out || q36_dump_wants(s,Q36_DUMP_OUTPUT_NORM,last)) {
         q36_q4_hc_mix(m, R, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, mixed, NULL);
+        if (!q36_dump_activation_cpu(s,Q36_DUMP_OUTPUT_NORM,last,mixed)) goto done;
         if (mixed_out) memcpy(mixed_out,mixed,E*sizeof(float));
         if (logits) q36_q4_output(m, w, mixed, logits);
     }
+    ok = true;
+done:
     free(mixed);
     free(R);
-    return true;
+    return ok;
 }
-
-static bool q36_q4_forward_token(const q36_model *m, const q36_weights *w, q36_q4_state *st,
-    int token, uint32_t pos, float *logits) {
-    return q36_q4_forward_slice_token(m,w,st,token,pos,0,Q36_N_LAYER-1,NULL,
-                                     logits,NULL,NULL);
-}
-
 
 #include "q36_qwen4_gpu.inc"
 
@@ -624,8 +651,8 @@ static bool q36_q4_forward(q36_session *s, int token, uint32_t pos, bool logits)
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->backend == Q36_BACKEND_VULKAN) return q36_q4_gpu_forward(s,token,pos,logits);
 #endif
-    if (!q36_q4_forward_token(&s->engine->model, &s->engine->weights, s->runtime,
-                         token, pos, logits ? s->logits : NULL)) return false;
+    if (!q36_q4_forward_slice_token(s,token,pos,0,Q36_N_LAYER-1,NULL,
+                                    logits ? s->logits : NULL,NULL,NULL)) return false;
     if (logits) {
         s->logits_host_valid = q36_all_finite(s->logits, Q36_N_VOCAB);
         s->gpu_top2_valid = false;

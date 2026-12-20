@@ -217,3 +217,26 @@ The output model runs directly across all Q36 binaries using the `-m` option:
   --prompt-file tests/long_context_story_prompt.txt \
   --ctx-start 32 --ctx-max 64 --ctx-alloc 128 --gen-tokens 8
 ```
+
+## Muse Glimmer 1.5 DFlash2
+
+Use [the prebuilt head](../docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)
+for inference. To rebuild it from Unsloth BF16, use Python 3.11+ and NumPy.
+The bundled selection keeps 13,184 of 19,968 feed-forward channels per layer.
+
+```sh
+./download_model.sh muse-dflash-bf16
+src=gguf/dflash-Muse-Glimmer-1.5-30B-BF16.gguf
+python3 gguf-tools/muse_dflash.py "$src" gguf/muse-rebuilt.gguf
+```
+
+To recalibrate the selection with the full-width head, run
+
+```sh
+model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+make tests/test_muse_dflash
+full=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2.gguf
+python3 gguf-tools/muse_dflash.py --mode full "$src" "$full"
+./tests/test_muse_dflash "$model" "$full" --calibrate gguf/muse-energy.bin
+python3 gguf-tools/muse_dflash.py --stats gguf/muse-energy.bin "$src" gguf/muse-recalibrated.gguf
+```

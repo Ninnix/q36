@@ -105,3 +105,20 @@ image-session save returns to a usable chat. `--web` additionally permits
 browser startup and checks Google result links and a real page visit.
 
 The two image fixtures contain synthetic ticket text and colored geometric shapes.
+
+## Muse Glimmer 1.5
+
+Stop the server after the [client checks](../docs/CLIENTS.md#muse-glimmer-15).
+Both parity tests cover 14 steps across five prompts. The CPU comparison
+requires llama.cpp with `muse-glimmer` support.
+
+```sh
+make test-muse-llama-parity
+make test-muse-vulkan-parity
+model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+vision=gguf/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+python3 tests/test_server_vision.py --resident --ctx 4096 --prefill-chunk 128 \
+  --model "$model" --vision "$vision" --output /tmp/q36-muse-vision
+python3 tests/test_agent_sessions.py --resident --model "$model" --vision "$vision" \
+  --output /tmp/q36-muse-sessions
+```

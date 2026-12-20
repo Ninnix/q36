@@ -19,7 +19,8 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup;
+    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup, steering;
+    const float *directions;
     uint64_t fingerprint;
 } q36_dist_model_info;
 
@@ -90,6 +91,8 @@ int q36_session_pipeline_read_logits(q36_session *s, float *logits,
 int q36_session_verify_pipeline(q36_session *s, const int *tokens, uint32_t count,
         int eos, int excluded, char *err, size_t errlen);
 void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info);
+/* Takes ownership of n_layers * n_embd floats, including on failure. */
+bool q36_engine_set_steering_bank(q36_engine *e, float *dirs);
 q36_dist_engine *q36_engine_distributed(q36_engine *e);
 bool q36_session_distributed_cancelled(q36_session *s);
 void q36_session_distributed_progress(q36_session *s, int current, int total);

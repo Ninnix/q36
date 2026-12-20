@@ -47,6 +47,28 @@ gguf-tools/quality-testing/local/openrouter/responses/case_*.json
 through the Q36 chat template inside the local scorer, and the OpenRouter
 continuation is scored token by token with local logits.
 
+## Muse Glimmer 1.5
+
+Inworld returned no token logprobs on 2026-12-19. Collect the reasoning
+continuation and score it locally, excluding the native recipient header.
+
+```sh
+dir=gguf-tools/quality-testing
+out=$dir/local/muse
+python3 "$dir/collect_openrouter.py" --model meta/muse-glimmer-1.5 \
+  --provider-order inworld --reasoning-effort low --reasoning-continuation \
+  --top-logprobs 0 --max-tokens 28 --out "$out"
+make q36-quality-score
+"$dir/score_openrouter" gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  "$out/manifest.tsv" "$out/scores.tsv" 4096 --vulkan \
+  --assistant-prefix ' to=self<|message|>' -ctk f16 -ctv f16
+```
+
+Across 100 prompts and 2,462 tokens, local F16 KV log perplexity was
+**0.279482 nats/token** (perplexity 1.322444). The hosted prompt was eight
+tokens longer. These scores measure local likelihood of the continuations.
+Comparing logits requires aligned provider probabilities.
+
 ## Local Q36 Score
 
 Build the scorer:

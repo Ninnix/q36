@@ -25,6 +25,27 @@ To generate an SVG graph from a CSV file:
 python3 speed-bench/plot_speed.py speed-bench/bc250.csv --title "BC-250 Q2 t/s"
 ```
 
+## Muse Glimmer 1.5 on Vulkan
+
+On one BC-250 with Q8_0 keys and Q4_0 values, each engine processed
+the same final 512 prompt tokens and 64 continuation tokens after warmup.
+Rates are prefill / decode in tokens/s, excluding sampling.
+
+| Context | QuarkStar | [llama.cpp 66ec941](https://github.com/ggml-org/llama.cpp/commit/66ec941668edabe27c88a0dfcd1c2a4825d6ceea) |
+| ---: | ---: | ---: |
+| 512 | 206.42 / 23.28 | 151.41 / 18.38 |
+| 3,072 | 183.53 / 22.92 | 146.58 / 18.16 |
+| 16,384 | 157.25 / 21.76 | 137.79 / 17.37 |
+
+## Muse DFlash2
+
+The [64K graph](muse_glimmer_1_5_ts.svg) uses 16 threads, 256-token batches
+and the same KV formats. Each point adds 2,048 tokens of the repeated
+[story](../tests/long_context_story_prompt.txt) and generates 128 greedy tokens.
+On short story, prose, code and reasoning prompts, the [Q2 head](../docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)
+raised greedy decode from 23.82 to 31.72 tokens/s (1.33×) and sampled
+decode from 23.64 to 30.26 (1.28×). Each prompt generated 96 tokens.
+
 ## Concurrent sessions
 
 Build and run one concurrency/context cell per process:

@@ -37,6 +37,8 @@ int q36_image_preprocess_qwen3vl(q36_image_patches *out,
                                  const q36_image *image,
                                  uint32_t max_patches,
                                  char *error, size_t error_cap);
+int q36_image_preprocess_muse(q36_image_patches *out, const q36_image *image,
+                              char *error, size_t error_cap);
 int q36_image_preprocess_inkling(q36_image_patches *out,
                                  const q36_image *image,
                                  char *error, size_t error_cap);
