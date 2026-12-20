@@ -91,3 +91,5 @@ static inline const uint8_t *q36_ps5_lookup(const q36_ps5_span *spans, uint32_t 
 }
 
 bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes, uint32_t count);
+void q36_ps5_gpu_status(const char *phase);
+void q36_ps5_layer_end(unsigned layer, unsigned total);

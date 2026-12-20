@@ -479,6 +479,8 @@ static const void *q36_gpu_model_map;
 #ifdef Q36_PS5_DIRECT
 static q36_ps5_span *ps5_spans;
 static uint32_t ps5_count;
+static bool ps5_memory_budget;
+static unsigned ps5_completed_layers;
 #endif
 static uint64_t q36_gpu_model_size;
 static int q36_gpu_model_fd = -1;
@@ -2065,9 +2067,36 @@ typedef struct {
     VkDescriptorPool pool;
     bool pending;
     uint64_t seq;
+#ifdef Q36_PS5_DIRECT
+    unsigned layer, total;
+#endif
 } q36_vk_cb_slot;
 static q36_vk_cb_slot q36_vk_ring[Q36_VK_CB_RING];
 static uint32_t q36_vk_ring_cur;
+
+#ifdef Q36_PS5_DIRECT
+static void ps5_layer_complete(unsigned layer, unsigned total) {
+    if (layer <= ps5_completed_layers) return;
+    ps5_completed_layers = layer;
+    Q36_PS5_LOG("q36-ps5: prefill completed %u/%u layers\n", layer, total);
+}
+
+/* Keep the last layer in each batch. An eager submit may already have
+ * advanced to the next slot when the layer's last dispatch returns. */
+void q36_ps5_layer_end(unsigned layer, unsigned total) {
+    pthread_mutex_lock(&q36_vk_mu);
+    uint32_t idx = q36_vk_ring_cur;
+    if (!q36_vk_batch_recording) idx = (idx + Q36_VK_CB_RING - 1) % Q36_VK_CB_RING;
+    q36_vk_cb_slot *slot = &q36_vk_ring[idx];
+    if (q36_vk_batch_recording || slot->pending) {
+        slot->layer = layer;
+        slot->total = total;
+    } else {
+        ps5_layer_complete(layer, total);
+    }
+    pthread_mutex_unlock(&q36_vk_mu);
+}
+#endif
 
 static int q36_vk_slot_wait_unlocked(q36_vk_cb_slot *s) {
     VkResult rc = VK_SUCCESS;
@@ -2083,6 +2112,15 @@ static int q36_vk_slot_wait_unlocked(q36_vk_cb_slot *s) {
     if (s->pool) vkResetDescriptorPool(q36_vk.device, s->pool, 0);
     s->pending = false;
     if (rc == VK_SUCCESS && s->seq > q36_vk_completed_seq) q36_vk_completed_seq = s->seq;
+#ifdef Q36_PS5_DIRECT
+    if (rc != VK_SUCCESS) {
+        Q36_PS5_LOG("q36-ps5: fence %zu failed, VkResult=%d\n", (size_t)s->seq, rc);
+    } else {
+        if (s->seq <= 4) Q36_PS5_LOG("q36-ps5: fence %zu completed\n", (size_t)s->seq);
+        if (s->layer) ps5_layer_complete(s->layer, s->total);
+    }
+    s->layer = 0;
+#endif
     return rc == VK_SUCCESS;
 }
 
@@ -2111,10 +2149,21 @@ static int q36_vk_submit_current_unlocked(bool host_read) {
             .commandBufferCount = 1,
             .pCommandBuffers = &q36_vk.command_buffer,
         };
-        if (vkQueueSubmit(q36_vk.queue, 1, &si, s->fence) != VK_SUCCESS) return 0;
+#ifdef Q36_PS5_DIRECT
+        if (!q36_vk_submit_seq) q36_ps5_log("q36-ps5: submitting GPU self-test\n");
+#endif
+        VkResult rc = vkQueueSubmit(q36_vk.queue, 1, &si, s->fence);
+#ifdef Q36_PS5_DIRECT
+        if (rc != VK_SUCCESS)
+            Q36_PS5_LOG("q36-ps5: submission %zu failed, VkResult=%d\n", (size_t)q36_vk_submit_seq+1, rc);
+#endif
+        if (rc != VK_SUCCESS) return 0;
     }
     s->pending = true;
     s->seq = ++q36_vk_submit_seq;
+#ifdef Q36_PS5_DIRECT
+    if (s->seq <= 4) Q36_PS5_LOG("q36-ps5: submission %zu accepted\n", (size_t)s->seq);
+#endif
     q36_vk_batch_recording = false;
     q36_vk_batch_count = 0;
     return 1;
@@ -3336,6 +3385,31 @@ static bool q36_vk_has_extension(VkPhysicalDevice device, const char *name) {
     return found;
 }
 
+#ifdef Q36_PS5_DIRECT
+void q36_ps5_gpu_status(const char *phase) {
+    Q36_PS5_LOG("q36-ps5: %s, submissions accepted=%zu, completed through=%zu\n",
+                phase, (size_t)q36_vk_submit_seq, (size_t)q36_vk_completed_seq);
+    if (!ps5_memory_budget) {
+        Q36_PS5_LOG("q36-ps5: GPU memory total=%zu bytes, available unknown\n",
+                    (size_t)q36_vk_memory_total());
+        return;
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceMemoryProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+        .pNext = &budget,
+    };
+    vkGetPhysicalDeviceMemoryProperties2(q36_vk.physical, &props);
+    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++) {
+        size_t limit = budget.heapBudget[i], used = budget.heapUsage[i];
+        Q36_PS5_LOG("q36-ps5: GPU heap %u, available=%zu, budget=%zu, used=%zu bytes\n",
+                    i, limit > used ? limit-used : 0, limit, used);
+    }
+}
+#endif
+
 int q36_gpu_init(void) {
     pthread_mutex_lock(&q36_vk_mu);
     if (q36_vk.ready) {
@@ -3824,6 +3898,11 @@ int q36_gpu_init(void) {
     }
 #endif
     vkGetPhysicalDeviceMemoryProperties(q36_vk.physical, &q36_vk.mem_props);
+#ifdef Q36_PS5_DIRECT
+    ps5_memory_budget = q36_vk_has_extension(q36_vk.physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    Q36_PS5_LOG("q36-ps5: Vulkan device %s, queue family %u, subgroup %u\n",
+                q36_vk.props.deviceName, q36_vk.queue_family, q36_vk.subgroup_size);
+#endif
 
     uint64_t device_bytes = q36_vk_memory_total();
     if (device_bytes) {
@@ -4362,6 +4441,9 @@ void q36_gpu_cleanup(void) {
     q36_vk_prof_query_count = 0;
     q36_vk_submit_seq = 0;
     q36_vk_completed_seq = 0;
+#ifdef Q36_PS5_DIRECT
+    ps5_completed_layers = 0;
+#endif
     q36_vk_hazard_reset();
     q36_vk_b16_ring_destroy_unlocked();
     q36_vk_tensor_free_unlocked(q36_vk_vision_weight);
@@ -5032,6 +5114,7 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
     ps5_count = count;
     ok = true;
 done:
+    q36_ps5_gpu_status(ok ? "weights loaded" : "weight upload failed");
     if (!ok) q36_vk_weight_cache_free_unlocked();
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;

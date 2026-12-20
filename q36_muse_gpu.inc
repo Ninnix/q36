@@ -167,6 +167,10 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
         /* Carry the FFN output into the next attention norm so decode
          * can add, normalize and pack the residual in two dispatches. */
         if (i && !muse_gpu_residual(g,m,l->attn_norm,n)) return false;
+#ifdef Q36_PS5_DIRECT
+        /* The next attention norm finishes the preceding layer's residual. */
+        if (!pos && i) q36_ps5_layer_end(i, MUSE_LAYERS);
+#endif
         if (s->dump_active &&
             ((i && !q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_POST,i-1,g->x)) ||
              !q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_PRE,i,g->x) ||
@@ -194,6 +198,9 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
             !muse_gpu_branch(s,i,n,true)) return false;
     }
     if (!q36_gpu_add_tensor(g->x,g->x,g->norm,MUSE_D*n)) return false;
+#ifdef Q36_PS5_DIRECT
+    if (!pos) q36_ps5_layer_end(MUSE_LAYERS, MUSE_LAYERS);
+#endif
     if (s->dump_active) {
         unsigned last=MUSE_LAYERS-1;
         if (!q36_dump_activation_gpu(s,Q36_DUMP_RESIDUAL_POST,last,g->x)) return false;

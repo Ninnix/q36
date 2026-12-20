@@ -9555,6 +9555,9 @@ static bool q36_forward_tokens_vulkan_into(q36_session *s,
         if (!q36_dump_activation_gpu(s, Q36_DUMP_RESIDUAL_POST, il, rt->hidden)) return false;
         if (il + 1u == Q36_N_LAYER &&
             !q36_dump_activation_gpu(s, Q36_DUMP_OUTPUT_NORM, il, rt->norm)) return false;
+#ifdef Q36_PS5_DIRECT
+        if (!pos0) q36_ps5_layer_end(il+1, Q36_N_LAYER);
+#endif
     }
     if (logits_out) {
         bool ok;
@@ -12069,6 +12072,34 @@ static bool q36_gpu_prepare_model_weights(q36_engine *e) {
 }
 #endif
 
+#ifdef Q36_PS5_DIRECT
+/* Use one workgroup and exactly representable sums. Reading the output
+ * submits the recorded work and waits for its fence before comparing. */
+static bool q36_ps5_gpu_test(void) {
+    const float a[] = {1, -2, 0.5f, 16};
+    const float b[] = {2, -4, 0.25f, -8};
+    const float expected[] = {3, -6, 0.75f, 8};
+    float result[4];
+    q36_ps5_log("q36-ps5: GPU self-test starting\n");
+    q36_gpu_tensor *x = q36_gpu_tensor_alloc(sizeof(a));
+    q36_gpu_tensor *y = q36_gpu_tensor_alloc(sizeof(b));
+    q36_gpu_tensor *out = q36_gpu_tensor_alloc(sizeof(result));
+    const char *error = NULL;
+    if (!x || !y || !out) error = "allocation";
+    else if (!q36_gpu_tensor_write(x, 0, a, sizeof(a)) ||
+             !q36_gpu_tensor_write(y, 0, b, sizeof(b))) error = "input write";
+    else if (!q36_gpu_add_tensor(out, x, y, 4)) error = "dispatch";
+    else if (!q36_gpu_tensor_read(out, 0, result, sizeof(result))) error = "readback";
+    else if (memcmp(result, expected, sizeof(result))) error = "incorrect sum";
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(y);
+    q36_gpu_tensor_free(x);
+    if (error) Q36_PS5_LOG("q36-ps5: GPU self-test failed at %s\n", error);
+    else q36_ps5_log("q36-ps5: GPU self-test passed, 4/4 sums verified\n");
+    return !error;
+}
+#endif
+
 int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     q36_engine *e;
     if (!out || !opt || !opt->model_path || !opt->model_path[0]) return 1;
@@ -12092,7 +12123,20 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         return 1;
     }
 #endif
-    if (q36_backend_uses_graph(opt->backend) && !q36_gpu_init()) return 1;
+    if (q36_backend_uses_graph(opt->backend) && !q36_gpu_init()) {
+#ifdef Q36_PS5_DIRECT
+        q36_ps5_log("q36-ps5: Vulkan initialization failed\n");
+#endif
+        return 1;
+    }
+#ifdef Q36_PS5_DIRECT
+    if (opt->backend != Q36_BACKEND_VULKAN) return 1;
+    q36_ps5_gpu_status("startup");
+    if (!q36_ps5_gpu_test()) {
+        q36_gpu_cleanup();
+        return 1;
+    }
+#endif
 #endif
     e = xcalloc(1, sizeof(*e));
     e->distributed = opt->distributed;
@@ -12173,7 +12217,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     }
     e->variant = g_q36_shape.variant;
 #ifdef Q36_PS5_DIRECT
-    if (e->backend != Q36_BACKEND_VULKAN || opt->mtp_path || opt->vision_path ||
+    if (opt->mtp_path || opt->vision_path ||
         e->ssd_streaming || q36_dist_enabled(&e->distributed) ||
         (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_MUSE &&
          e->variant != Q36_VARIANT_35B_A3B)) {
@@ -12755,6 +12799,13 @@ int q36_engine_generate_argmax(q36_engine *e, const q36_tokens *prompt,
         if (token < 0) goto done;
         token = q36_session_eos_to_think_close(s, token);
         if (token == eos) break;
+#ifdef Q36_PS5_DIRECT
+        if (!generated) {
+            q36_ps5_gpu_status("first token");
+            Q36_PS5_LOG("q36-ps5: first token generated, id=%d, prefill=%llu ms\n",
+                        token, (unsigned long long)((t_prefill1 - t_prefill0) * 1000));
+        }
+#endif
         if (emit) emit(emit_ud, token);
         if (q36_session_eval(s, token, err, sizeof(err)) != 0) goto done;
         generated++;
@@ -12768,6 +12819,10 @@ int q36_engine_generate_argmax(q36_engine *e, const q36_tokens *prompt,
             t_decode1 > t_decode0 ? (double)generated / (t_decode1 - t_decode0) : 0.0);
     rc = 0;
 done:
+#ifdef Q36_PS5_DIRECT
+    q36_ps5_gpu_status("generation end");
+    Q36_PS5_LOG("q36-ps5: generation status=%d, tokens=%d\n", rc, generated);
+#endif
     q36_session_free(s);
     return rc;
 }

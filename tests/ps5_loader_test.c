@@ -2,7 +2,58 @@
 #include "../q36.c"
 #include <assert.h>
 
-void q36_ps5_log(const char *text) { (void)text; }
+static char last_log[256];
+void q36_ps5_log(const char *text) {
+    snprintf(last_log, sizeof(last_log), "%s", text);
+}
+
+/* Exercise failures before a GGUF is opened, including a dispatch that
+ * reports success but never writes its output. */
+struct q36_gpu_tensor { float v[4]; };
+enum { PASS, ALLOC, WRITE, DISPATCH, READBACK, STALE };
+static int fault, live;
+
+q36_gpu_tensor *q36_gpu_tensor_alloc(uint64_t bytes) {
+    assert(bytes == sizeof(q36_gpu_tensor));
+    if (fault == ALLOC && live == 2) return NULL;
+    live++;
+    return calloc(1, bytes);
+}
+
+void q36_gpu_tensor_free(q36_gpu_tensor *t) {
+    if (t) live--;
+    free(t);
+}
+
+int q36_gpu_tensor_write(q36_gpu_tensor *t, uint64_t offset, const void *src, uint64_t bytes) {
+    assert(!offset && bytes == sizeof(t->v));
+    memcpy(t->v, src, bytes);
+    return fault != WRITE;
+}
+
+int q36_gpu_add_tensor(q36_gpu_tensor *out, const q36_gpu_tensor *a,
+                       const q36_gpu_tensor *b, uint32_t n) {
+    assert(n == 4);
+    if (fault == DISPATCH) return 0;
+    if (fault != STALE)
+        for (uint32_t i = 0; i < n; i++) out->v[i] = a->v[i] + b->v[i];
+    return 1;
+}
+
+int q36_gpu_tensor_read(const q36_gpu_tensor *t, uint64_t offset, void *dst, uint64_t bytes) {
+    assert(!offset && bytes == sizeof(t->v));
+    memcpy(dst, t->v, bytes);
+    return fault != READBACK;
+}
+
+static void check_gpu_test(void) {
+    const char *expect[] = {"4/4 sums verified", "allocation", "input write",
+                            "dispatch", "readback", "incorrect sum"};
+    for (fault = PASS; fault <= STALE; fault++) {
+        assert(q36_ps5_gpu_test() == (fault == PASS));
+        assert(!live && strstr(last_log, expect[fault]));
+    }
+}
 
 static void check_model(void) {
     /* Cross a metadata refill boundary and place the rows beyond 4 GiB
@@ -76,8 +127,9 @@ static void check_spans(void) {
 }
 
 int main(void) {
+    check_gpu_test();
     check_model();
     check_spans();
-    puts("PS5 direct GGUF tests passed");
+    puts("PS5 GPU self-test and direct GGUF tests passed");
     return 0;
 }

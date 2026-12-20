@@ -37,6 +37,24 @@ Q36_THREADS=2 ./q36 --vulkan -m /data/q36/model.gguf \
   --ctx 2048 -t 2 --temp 0 -n 64 -p "Explain what a radix tree is."
 ```
 
+## GPU self-test
+
+Before opening the GGUF, QuarkStar runs one workgroup of the embedded
+`add.spv` shader. It reads back four sums and checks every result. A failure
+stops startup before weight loading. You can try this with just the title
+folder. Leave both `model.gguf` and `model.txt` absent and look for these
+lines in `smoke.log`.
+
+```text
+q36-ps5: submitting GPU self-test
+q36-ps5: submission 1 accepted
+q36-ps5: fence 1 completed
+q36-ps5: GPU self-test passed, 4/4 sums verified
+```
+
+With no model, the subsequent `cannot open model` and exit status 1 are
+expected. With a model present, the same launch continues into inference.
+
 ## Model loading
 
 The PS5 loader keeps GGUF v3 metadata, vocabulary and tensor descriptors in a
@@ -52,12 +70,28 @@ Glimmer text variants. The weights, context, driver and working buffers must
 fit in available memory. Qwen4, vision, draft models, distributed inference
 and SSD expert streaming are outside this title's current scope.
 
-For the reported Qwen file, expect 866 tensor descriptors and a final upload
-line of `850/850 tensors, 9676118016 bytes resident`. Pipeline preparation
-follows. A completed inference run should produce text, generation statistics,
+## Reading the log
+
+- Each GPU heap reports its estimated available bytes, budget and usage at
+  startup, after upload, at the first token and at generation end. Available
+  memory is the driver's budget minus usage, floored at zero. If the driver
+  lacks memory budget reporting, the log gives total capacity and marks
+  available memory unknown.
+- The first four submissions log queue acceptance and fence completion
+  separately. Later summaries give the accepted count and the latest
+  completed submission. A failed submission or fence includes its `VkResult`.
+- The reported Qwen file has 866 tensor descriptors. Expect
+  `850/850 tensors, 9676118016 bytes resident` after upload.
+- During the first prompt batch, the log reports completed layers as GPU
+  fences signal. A batch can finish several layers at once. Expect
+  `64/64 layers` for Qwen3.8 27B and `52/52 layers` for Glimmer 1.5.
+- `first token generated` records the first non-EOS token ID and prompt
+  processing time. The final generation line gives the status and token count.
+
+A completed inference run should produce text, generation statistics,
 `q36-ps5: one-prompt returned 0` and `q36-ps5: finished status=0`.
 If the log says `launcher log only`, the title could not redirect stdio.
-The descriptor log still records loading progress and exit status.
+The GPU, loading and generation markers still go directly to the log.
 
 For console reports, include `smoke.log`, `build-info.txt`,
 `radv-PROVENANCE.txt`, the model name and SHA-256, console model, firmware,
@@ -114,7 +148,7 @@ cp build/runtime-shim/ps5-native-tool build/host/
 Keep the terminal environment and return to the q36 checkout to run these commands.
 
 ```sh
-make test-ps5                       # launcher, direct GGUF loader, ICD dispatch and shaders
+make test-ps5                       # launcher, GPU self-test, GGUF, ICD dispatch and shaders
 BUILD_JOBS=2 make ps5               # compile, link and sign the native title
 ```
 
