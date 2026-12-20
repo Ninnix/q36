@@ -280,7 +280,9 @@ static uint64_t parse_u64(const char *s, const char *opt) {
 static float parse_float_range(const char *s, const char *opt, float min, float max) {
     char *end = NULL;
     float v = strtof(s, &end);
-    if (s[0] == '\0' || *end != '\0' || !isfinite(v) || v < min || v > max) {
+    /* Kyty's libc stub leaves end untouched for the PS5 launcher's --temp 0. */
+    if (!end && !strcmp(s, "0") && min <= 0 && max >= 0) return 0;
+    if (!end || end == s || *end != '\0' || !isfinite(v) || v < min || v > max) {
         fprintf(stderr, "q36: invalid value for %s: %s\n", opt, s);
         exit(2);
     }

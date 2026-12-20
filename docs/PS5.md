@@ -62,7 +62,7 @@ cp build/runtime-shim/ps5-native-tool build/host/
 Keep the terminal environment and return to the q36 checkout to run these commands.
 
 ```sh
-make test-ps5                       # host tests of ICD dispatch, cleanup and shader lookup
+make test-ps5                       # launcher, ICD dispatch, cleanup and shader lookup
 BUILD_JOBS=2 make ps5               # compile, link and sign the native title
 ```
 
@@ -95,17 +95,23 @@ mkdir -p build/ps5/empty
 
 ## What Kyty can test
 
+The launcher writes directly to the log descriptor and reads the first line
+of `model.txt` with `read`. When `fdopen` works, the CLI shares that descriptor
+through one unbuffered stream. If it fails, `smoke.log` still records the
+arguments, the file mapping attempt and any return status.
+
 On 2026-12-20 the signed title passed both static inspections and the host
-test matched all 306 embedded modules byte for byte. On a BC-250,
+test matched all 326 embedded modules byte for byte. On a BC-250,
 [KytyPS5-Native](https://github.com/MastaG/KytyPS5-Native) nightly
-`3524ab1` loaded the title, entered `main` and wrote the shader count to
-`/download0/q36/smoke.log`. The next line was `q36-ps5: freopen failed`.
-The guest could use `open` and `write` but could not redirect the CLI's
-standard streams. The emulator stayed open until the timeout.
+`3524ab1` entered the CLI, completed Vulkan initialization and opened
+`Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf`. The last line of the guest log was
+`q36-ps5: file-backed mmap, 13124419872 bytes`. This is the size requested.
+Kyty [only implements anonymous mappings](https://github.com/MastaG/KytyPS5-Native/blob/3524ab1fff8c39c66cc689dfdcaf9097a16cea31/src/libs/libKernel.cpp#L2285-L2299)
+and stopped there before reading the model tensors or generating tokens.
 
 To repeat the startup check on Linux, set `KYTY` to an absolute path to a
-standalone `kyty_emulator`. Run from this checkout with an isolated home
-and working directory. No model or emulator installation is needed.
+standalone `kyty_emulator`. To test the mapping step, set `MODEL` to an
+absolute GGUF path. Without it the title tries the console's default path.
 
 ```sh
 title="$PWD/build/ps5/title/PPSA99576"
@@ -114,8 +120,16 @@ work=$(mktemp -d)
     cd "$work" || exit 1
     export HOME="$work" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
     export XDG_DATA_HOME="$work/share" XDG_STATE_HOME="$work/state"
-    KYTY_NATIVE_GPU=0 timeout -k 3s 15s "$KYTY" --game "$title" --no-splash
-    cat _DownloadData/PPSA99576/q36/smoke.log
+    data=_DownloadData/PPSA99576/q36
+    mkdir -p "$data"
+    if [ -n "${MODEL:-}" ]; then
+        ln -s "$MODEL" "$data/model.gguf"
+        echo /download0/q36/model.gguf > "$data/model.txt"
+    fi
+    status=0
+    KYTY_NATIVE_GPU=0 timeout -k 3s 15s "$KYTY" --game "$title" --no-splash || status=$?
+    cat "$data/smoke.log"
+    exit "$status"
 )
 ```
 
@@ -160,7 +174,9 @@ Q36_THREADS=2 ./q36 --vulkan \
 ```
 
 Save `smoke.log` before relaunching. Each run replaces it. Look for the
-embedded shader count, CLI arguments and Vulkan device in that order.
+embedded shader count, CLI arguments, Vulkan device and file mapping size
+in that order. If the log says `launcher log only`, CLI output and the Vulkan
+device name may be missing.
 After a normal run, the log includes the generated text,
 q36's generation statistics, `q36-ps5: one-prompt returned 0`, and
 `q36-ps5: finished status=0`. A nonzero status or missing completion line is

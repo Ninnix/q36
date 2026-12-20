@@ -71,7 +71,8 @@ chmod +x "$out/clang/clang"
 source "$vk/tools/radv-link.sh"
 PS5_CLANG="$out/clang/clang" radv_link_recipe "$vk" "$sdk" "$archive"
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" "${radv_link_flags[@]}" \
-    --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL --wrap=exit \
+    --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL \
+    --wrap=exit --wrap=getprogname --wrap=strdup --wrap=mbtowc \
     -e _start -o "$out/llvm-pie.elf" "$out/app_crt.o" "$out/app_cpp_runtime.o" \
     "$out/main.o" "$out/dispatch.o" "$out"/engine-*.o "$out/libq36_compat.a" \
     "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" \
