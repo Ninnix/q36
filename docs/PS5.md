@@ -94,6 +94,10 @@ outside the title's embedded MTP path. Use the generation line after
 warmup and compare the same token count. The first run can include
 compilation of pipelines that the warmup prompt did not exercise.
 
+Glimmer spends some tokens on hidden reasoning even at minimum effort.
+If `output.txt` is empty despite successful generation, try `think=0` and
+allow more tokens and context for the answer.
+
 ## Browser chat and HTTP
 
 Use a trusted private network. HTTP carries the key and messages in clear
@@ -236,8 +240,9 @@ reports both margins. A matching top-two trace covers only those scores.
 Run the following on a compatible Linux GPU to compare `tune=0` and
 `tune=1` with the direct loader. The script checks exact top-two scores
 across a longer prompt, then times separate runs with readback disabled
-and checks the replies byte for byte. It loads one model at a time.
-Omit the second argument for models without embedded MTP.
+and checks for nonempty, byte-identical replies. It loads one model at
+a time. Omit the second argument for models without embedded MTP. Use
+longer generations for sustained throughput measurements.
 
 ```sh
 bash tests/ps5_tune.sh gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf 3

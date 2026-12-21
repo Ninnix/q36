@@ -12,22 +12,24 @@ work=$(mktemp -d)
 echo "PS5 tuning logs in $work"
 
 # Cross the 32-token prefill threshold and the 128-token state boundary.
-printf 'Use the following notes to describe the operation of a database. ' > "$work/prompt.txt"
+printf 'Read these notes and answer the question that follows. ' > "$work/prompt.txt"
 for i in {1..9}; do
     printf 'A database stores keys in a radix tree and logs changes to disk before committing the transaction. '
 done >> "$work/prompt.txt"
-printf 'Explain that process in technical detail and give a simple example.' >> "$work/prompt.txt"
+printf 'Which data structure stores the keys? Reply with its name only.' >> "$work/prompt.txt"
 
 run() {
     local dir="$work/$1-$2"
     mkdir "$dir"
     ln -s "$model" "$dir/model.gguf"
     cp "$work/prompt.txt" "$dir/prompt.txt"
-    printf 'tune=%d\nwarmup=1\ntokens=32\nvalidate=%d\nmtp=%d\n' "$2" "$3" "$4" > "$dir/config.txt"
+    printf 'tune=%d\nwarmup=1\nthink=0\ntokens=256\nvalidate=%d\nmtp=%d\n' "$2" "$3" "$4" > "$dir/config.txt"
     build/ps5/reference/direct "$dir"
     grep -qx "q36-ps5: RDNA2 compute kernels=$2" "$dir/smoke.log" ||
         { echo "Requested kernel path unavailable in $dir" >&2; exit 1; }
     grep -q 'generation status=0, tokens=[1-9]' "$dir/smoke.log"
+    grep -q '[^[:space:]]' "$dir/output.txt" ||
+        { echo "No visible answer in $dir/output.txt" >&2; exit 1; }
     if [[ $3 == 0 ]]; then
         printf '%s tune=%d ' "$1" "$2"
         grep '^q36: prefill:' "$dir/smoke.log" | tail -1
