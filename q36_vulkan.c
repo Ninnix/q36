@@ -4,6 +4,7 @@
 #include "q36_ssd.h"
 #ifdef Q36_PS5_DIRECT
 #include "ps5/loader.h"
+#include "ps5/service.h"
 #endif
 
 #include <errno.h>
@@ -481,6 +482,11 @@ static q36_ps5_span *ps5_spans;
 static uint32_t ps5_count;
 static bool ps5_memory_budget;
 static unsigned ps5_completed_layers;
+static bool ps5_tune, ps5_wave64;
+static char ps5_cache_path[256];
+static VkPipelineCache ps5_cache;
+static unsigned ps5_pipelines, ps5_saved;
+static uint64_t ps5_pipeline_ns;
 #endif
 static uint64_t q36_gpu_model_size;
 static int q36_gpu_model_fd = -1;
@@ -1708,7 +1714,8 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
                            (k->tokens%64>=12 && k->tokens%64<=14 &&
                             (strstr(k->path,"quant_matmul_tile") || strstr(k->path,"qwen4_k_tile_"))))) ||
          (strstr(k->path, "dense_") && strstr(k->path, "_mmq.spv")) ||
-         strstr(k->path, "delta_net_cols.spv") ||
+         /* Both state formats index 128 rows as four 32-lane columns. */
+         k == &q36_vk.delta_net_cols || k == &q36_vk.delta_net_cols_f16 ||
          strstr(k->path, "matmul_q8_0_mm_f16_wide.spv") ||
          strstr(k->path, "matmul_q8_0_mm_f16_wide128.spv") ||
          strstr(k->path, "moe_gate_up_gemm_bm128.spv") ||
@@ -1740,7 +1747,16 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         .stage = stage,
         .layout = k->layout,
     };
-    rc = vkCreateComputePipelines(q36_vk.device, VK_NULL_HANDLE, 1, &cpci, NULL, &k->pipeline);
+    VkPipelineCache cache = VK_NULL_HANDLE;
+#ifdef Q36_PS5_DIRECT
+    cache = ps5_cache;
+    uint64_t started = q36_vk_now_ns();
+#endif
+    rc = vkCreateComputePipelines(q36_vk.device, cache, 1, &cpci, NULL, &k->pipeline);
+#ifdef Q36_PS5_DIRECT
+    ps5_pipeline_ns += q36_vk_now_ns() - started;
+    ps5_pipelines++;
+#endif
     if (rc != VK_SUCCESS) {
         fprintf(stderr, "q36: vkCreateComputePipelines failed for %s (%d)\n", k->path, rc);
         q36_vk_kernel_destroy(k);
@@ -3386,7 +3402,84 @@ static bool q36_vk_has_extension(VkPhysicalDevice device, const char *name) {
 }
 
 #ifdef Q36_PS5_DIRECT
+void q36_ps5_gpu_config(const char *directory, bool tune) {
+    ps5_tune = tune;
+    ps5_cache_path[0] = 0;
+    if (directory) snprintf(ps5_cache_path, sizeof(ps5_cache_path), "%s/pipelines.bin", directory);
+}
+
+/* A cache can outlive a driver update or an interrupted write. Validate
+ * the whole blob and the Vulkan identity before handing it to RADV. */
+enum { PS5_CACHE_LIMIT = 32u<<20 };
+
+static uint32_t ps5_checksum(const uint8_t *p, size_t n) {
+    uint32_t hash = 2166136261u;
+    while (n--) hash = (hash ^ *p++) * 16777619u;
+    return hash;
+}
+
+static void ps5_open_pipelines(void) {
+    ps5_pipelines = ps5_saved = 0;
+    ps5_pipeline_ns = 0;
+    if (!ps5_cache_path[0]) return;
+    VkPipelineCacheCreateInfo info = {.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    int fd = open(ps5_cache_path, O_RDONLY);
+    uint8_t *data = NULL;
+    if (fd >= 0) {
+        uint32_t meta[3];
+        VkPipelineCacheHeaderVersionOne h;
+        if (q36_ps5_read(fd, 0, meta, sizeof(meta)) && meta[0] == q36_vk.props.driverVersion &&
+            meta[1] >= sizeof(h) && meta[1] <= PS5_CACHE_LIMIT && (data = malloc(meta[1])) &&
+            q36_ps5_read(fd, sizeof(meta), data, meta[1]) && ps5_checksum(data, meta[1]) == meta[2]) {
+            memcpy(&h, data, sizeof(h));
+            if (h.headerSize == sizeof(h) && h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                h.vendorID == q36_vk.props.vendorID && h.deviceID == q36_vk.props.deviceID &&
+                !memcmp(h.pipelineCacheUUID, q36_vk.props.pipelineCacheUUID, VK_UUID_SIZE)) {
+                info.initialDataSize = meta[1];
+                info.pInitialData = data;
+            }
+        }
+        close(fd);
+    }
+    VkResult rc = vkCreatePipelineCache(q36_vk.device, &info, NULL, &ps5_cache);
+    if (rc != VK_SUCCESS && info.initialDataSize) {
+        info.initialDataSize = 0;
+        info.pInitialData = NULL;
+        rc = vkCreatePipelineCache(q36_vk.device, &info, NULL, &ps5_cache);
+    }
+    free(data);
+    if (rc != VK_SUCCESS) ps5_cache = VK_NULL_HANDLE;
+    Q36_PS5_LOG("q36-ps5: pipeline cache result=%d input=%zu bytes\n", rc, info.initialDataSize);
+}
+
+/* Called between requests on the only inference thread. */
+void q36_ps5_save_pipelines(void) {
+    if (!ps5_cache || ps5_pipelines == ps5_saved) return;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(q36_vk.device, ps5_cache, &n, NULL) != VK_SUCCESS ||
+        n <= sizeof(VkPipelineCacheHeaderVersionOne) || n > PS5_CACHE_LIMIT) return;
+    uint8_t *data = malloc(n);
+    if (!data) return;
+    if (vkGetPipelineCacheData(q36_vk.device, ps5_cache, &n, data) == VK_SUCCESS) {
+        char tmp[272];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", ps5_cache_path);
+        uint32_t meta[] = {q36_vk.props.driverVersion, (uint32_t)n, ps5_checksum(data, n)};
+        int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        bool ok = fd >= 0 && ps5_write(fd, meta, sizeof(meta)) && ps5_write(fd, data, n);
+        if (fd >= 0 && close(fd)) ok = false;
+        if (ok && !rename(tmp, ps5_cache_path)) {
+            ps5_saved = ps5_pipelines;
+            Q36_PS5_LOG("q36-ps5: pipeline cache saved %zu bytes\n", n);
+        } else {
+            unlink(tmp);
+            q36_ps5_log("q36-ps5: pipeline cache write failed\n");
+        }
+    }
+    free(data);
+}
+
 void q36_ps5_gpu_status(const char *phase) {
+    Q36_PS5_LOG("q36-ps5: pipelines=%u creation=%zu ms\n", ps5_pipelines, (size_t)(ps5_pipeline_ns/1000000));
     Q36_PS5_LOG("q36-ps5: %s, submissions accepted=%zu, completed through=%zu\n",
                 phase, (size_t)q36_vk_submit_seq, (size_t)q36_vk_completed_seq);
     if (!ps5_memory_budget) {
@@ -3402,11 +3495,21 @@ void q36_ps5_gpu_status(const char *phase) {
         .pNext = &budget,
     };
     vkGetPhysicalDeviceMemoryProperties2(q36_vk.physical, &props);
+    /* RADV can split one UMA pool into synthetic GTT and visible VRAM
+     * heaps. All driver allocations may be charged to just the latter. */
+    size_t capacity = 0, allocated = 0, free_bytes = 0;
     for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++) {
         size_t limit = budget.heapBudget[i], used = budget.heapUsage[i];
-        Q36_PS5_LOG("q36-ps5: GPU heap %u, available=%zu, budget=%zu, used=%zu bytes\n",
-                    i, limit > used ? limit-used : 0, limit, used);
+        capacity += props.memoryProperties.memoryHeaps[i].size;
+        allocated += used;
+        if (limit > used) free_bytes += limit-used;
+        Q36_PS5_LOG("q36-ps5: GPU heap %u, budget=%zu, used=%zu bytes\n", i, limit, used);
     }
+    if (allocated > capacity)
+        q36_ps5_log("q36-ps5: invalid UMA usage, available unknown, check RADV revision\n");
+    else
+        Q36_PS5_LOG("q36-ps5: UMA available=%zu, used=%zu, total=%zu bytes\n",
+                    free_bytes, allocated, capacity);
 }
 #endif
 
@@ -3832,7 +3935,7 @@ int q36_gpu_init(void) {
         }
         if (compute != UINT32_MAX) {
             const char *ace_env = getenv("Q36_VK_ACE");
-            bool bc250 = candidate_props.vendorID == 0x1002u &&
+            bool bc250 = q36_vk_env_default_on("Q36_VK_BC250") && candidate_props.vendorID == 0x1002u &&
                          candidate_props.deviceID == 0x13feu;
             bool use_ace = bc250 && ace != UINT32_MAX &&
                            (!ace_env || !ace_env[0] || ace_env[0] != '0');
@@ -3879,7 +3982,8 @@ int q36_gpu_init(void) {
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0;
     q36_vk.subgroup_shuffle =
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
-    q36_vk.bc250 = q36_vk.props.vendorID == 0x1002u && q36_vk.props.deviceID == 0x13feu;
+    q36_vk.bc250 = q36_vk_env_default_on("Q36_VK_BC250") &&
+                   q36_vk.props.vendorID == 0x1002u && q36_vk.props.deviceID == 0x13feu;
     if (q36_vk_env_default_on("Q36_VK_PUSH_DESCRIPTORS") &&
         q36_vk_has_extension(q36_vk.physical,VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
         VkPhysicalDevicePushDescriptorPropertiesKHR push = {
@@ -3976,6 +4080,16 @@ int q36_gpu_init(void) {
         q36_vk.dense_extra_decode.path = "vulkan/dense_extra_decode_float.spv";
         q36_vk.dense_iq2_s_decode.path = "vulkan/dense_iq2_s_decode_float.spv";
     }
+#ifdef Q36_PS5_DIRECT
+    ps5_wave64 = ps5_tune && q36_vk.props.vendorID == 0x1002 &&
+                 q36_vk.subgroup_size == 64 && q36_vk_have_subgroups(false);
+    if (ps5_wave64 && q36_vk.have_int_dot && q36_vk.have_f16) {
+        for (unsigned i = 0; i < 7; i++)
+            q36_vk.dense_iq3_xxs_decode_batch[i].path = "vulkan/dense_iq3_xxs_verify_signs.spv";
+    }
+    Q36_PS5_LOG("q36-ps5: IQ3 wave64=%d packed signs=%d\n", ps5_wave64,
+                ps5_wave64 && q36_vk.have_int_dot && q36_vk.have_f16);
+#endif
     if (q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_f16) {
         for (unsigned i = 0; i < 7; i++) {
             q36_vk.dense_iq2_xxs_verify[i].path = "vulkan/dense_iq2_xxs_packed_verify.spv";
@@ -4367,6 +4481,9 @@ int q36_gpu_init(void) {
             q36_vk.inkling_situ_i16.path=situ;
         }
     }
+#ifdef Q36_PS5_DIRECT
+    ps5_open_pipelines();
+#endif
     q36_vk.ready = true;
     q36_vk_stream_profile_init();
     if (getenv("Q36_VK_PROF") || getenv("Q36_VK_PROF_KERNEL") || getenv("Q36_VK_PROF_OP")) atexit(q36_vk_prof_report);
@@ -4443,6 +4560,8 @@ void q36_gpu_cleanup(void) {
     q36_vk_completed_seq = 0;
 #ifdef Q36_PS5_DIRECT
     ps5_completed_layers = 0;
+    if (ps5_cache) vkDestroyPipelineCache(q36_vk.device, ps5_cache, NULL);
+    ps5_cache = VK_NULL_HANDLE;
 #endif
     q36_vk_hazard_reset();
     q36_vk_b16_ring_destroy_unlocked();
@@ -5084,6 +5203,7 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
     uint64_t total = 0;
     if (ps5_spans || !(ps5_spans = calloc(count, sizeof(*ps5_spans)))) goto done;
     Q36_PS5_LOG("q36-ps5: loading %u tensors into Vulkan\n", count);
+    uint64_t start = q36_vk_now_ns();
     for (uint32_t i = 0; i < count; i++) {
         uint64_t offset = offsets[i], bytes = sizes[i];
         q36_ps5_span *span = q36_ps5_insert(ps5_spans, i, q36_gpu_model_size, offset, bytes);
@@ -5112,6 +5232,9 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
             Q36_PS5_LOG("q36-ps5: %u/%u tensors, %zu bytes resident\n", i+1, count, (size_t)total);
     }
     ps5_count = count;
+    uint64_t ns = q36_vk_now_ns() - start;
+    Q36_PS5_LOG("q36-ps5: upload %zu ms, %zu MiB/s\n", (size_t)(ns/1000000),
+                (size_t)(ns ? (total>>20)*1000000000ull/ns : 0));
     ok = true;
 done:
     q36_ps5_gpu_status(ok ? "weights loaded" : "weight upload failed");
@@ -11356,7 +11479,11 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                 bool rows1 = weight_type == Q36_VK_TENSOR_IQ3_S &&
                              out_dim == 48u;
                 /* Eight outputs amortize the grid and wider Q8 input loads. */
-                bool rows8 = q36_vk.bc250 && weight_type == Q36_VK_TENSOR_IQ3_S &&
+                bool wide = q36_vk.bc250;
+#ifdef Q36_PS5_DIRECT
+                wide |= ps5_wave64;
+#endif
+                bool rows8 = wide && weight_type == Q36_VK_TENSOR_IQ3_S &&
                              out_dim == 5120u && in_dim >= 5120u;
                 bool packed = q36_vk.have_int16 && weight_type == Q36_VK_TENSOR_IQ3_S &&
                               out_dim % 4u == 0u &&

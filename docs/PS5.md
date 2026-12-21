@@ -1,11 +1,11 @@
 # QuarkStar on PS5
 
 **QuarkStar** (`PPSA99576`) is an experimental, standalone homebrew title.
-It runs one fixed prompt, writes `smoke.log` and exits. The package includes
+It runs one prompt or serves a shared conversation over HTTP. The package includes
 the engine, RADV, embedded SPIR-V, the title runtime and the icon. It requires
 a homebrew-enabled console and a compatible GGUF. You do not need to install
-PS5LM, llama.cpp or a separate Vulkan runtime. Generation on PS5 hardware
-remains **unverified**.
+PS5LM, llama.cpp or a separate Vulkan runtime. MikeM64 verified the earlier
+single-prompt build on a PS5 Pro. The new features need console testing.
 
 ## Install and run
 
@@ -14,8 +14,9 @@ remains **unverified**.
 2. Copy the GGUF to `/data/q36/model.gguf`. To reuse a file elsewhere, put
    its absolute console path on the first line of `/data/q36/model.txt`.
    This file takes precedence. Remove it to use the default again.
-3. Launch **QuarkStar** from the home screen and retrieve
-   `/data/q36/smoke.log` before the next launch overwrites it.
+3. Launch **QuarkStar** from the home screen. Read the generated text in
+   `/data/q36/output.txt` and diagnostics in `/data/q36/smoke.log`.
+   Save the files before the next run.
    There is no progress display on the TV.
 
 Use `./download_model.sh 27b-gsq` on a PC to get the Qwen3.8 27B model from
@@ -36,6 +37,74 @@ The default launch is equivalent to this invocation with MTP disabled.
 Q36_THREADS=2 ./q36 --vulkan -m /data/q36/model.gguf \
   --ctx 2048 -t 2 --temp 0 -n 64 -p "Explain what a radix tree is."
 ```
+
+## Custom prompts
+
+Put a UTF-8 prompt in `prompt.txt` beside `model.txt`. The whole file is
+the prompt, including newlines, up to 16 KiB. Omit it for the original
+radix tree question. For longer direct replies, create `config.txt` there.
+
+```ini
+ctx=4096
+tokens=512
+think=0
+warmup=1
+```
+
+The file accepts one setting per line, up to 2 KiB. Lines starting with
+`#` are ignored. Unknown or repeated settings stop startup.
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `ctx` | 2048 | 128 to 32768 tokens, subject to available memory |
+| `tokens` | 64 | 1 to 8192, below `ctx`. Stops at EOS or remaining context |
+| `think` | 1 | Set to 0 to request a direct answer |
+| `mtp` | 0 | Experimental embedded Qwen3 draft block, 2 to 8. Start with 3 |
+| `warmup` | 0 | Set to 1 to prefill and decode a small prompt before the first request, then clear the session |
+| `cache` | 1 | Save and reuse Vulkan pipelines in `pipelines.bin` when supported |
+| `tune` | 0 | Set to 1 to try eight-row IQ3_S decode and packed IQ3_XXS verification on compatible AMD wave64 devices |
+| `validate` | 0 | Set to 1 to capture top-two scores in `logits.txt` for one prompt with MTP off |
+| `port` | 0 | HTTP disabled. A port from 1024 to 65535 enables chat and requires a key |
+| `key` | unset | 16 to 96 printable ASCII characters without spaces |
+| `loopback` | 0 | Set to 1 for connections from the same device only |
+
+Use the same model, prompt and settings when comparing runs. MTP increases
+memory use and first-launch pipeline creation time. Start with the defaults,
+then change one setting at a time. Delete `pipelines.bin` with the title
+closed to measure cold startup. Cache files are checked against the driver,
+device and pipeline UUID before reuse.
+
+## Browser chat and HTTP
+
+Use a trusted private network. HTTP carries the key and messages in clear
+text. Keep the port off the public internet. On a PC, generate a fresh
+`config.txt` and copy it to `/data/q36/`.
+
+```sh
+key=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+printf 'port=8080\nkey=%s\ntokens=512\nthink=0\nwarmup=1\n' "$key" > config.txt
+```
+
+Launch QuarkStar and wait for `HTTP ready` in the log. Open
+`http://<console-ip>:8080/` on a PC or phone and enter the key. Everyone
+with the key shares **one conversation**. Requests run one at a time.
+**New chat** clears history while keeping the model loaded. On context
+exhaustion, shorten the prompt or start a new chat. HTTP mode ignores
+`prompt.txt` and sends replies directly to the client.
+
+The API uses a plain UTF-8 body, a content length and bearer authentication.
+Each request closes its connection. Use the same key as the browser.
+
+```sh
+url=http://192.168.1.50:8080  # replace with the console address
+curl -H "Authorization: Bearer $key" --data-binary 'What is a radix tree?' "$url/chat"
+curl -H "Authorization: Bearer $key" --data-binary 'Give me an example.' "$url/chat"
+curl -H "Authorization: Bearer $key" -X POST "$url/reset"
+curl -H "Authorization: Bearer $key" -X POST "$url/shutdown"
+```
+
+Remove `port` or set it to 0 to restore single-prompt mode on the next launch.
+Keep `config.txt`, cache files, private prompts and replies out of bug reports.
 
 ## GPU self-test
 
@@ -67,28 +136,31 @@ rows on demand. Disabled draft tensors stay on disk.
 
 The title accepts the engine's resident Qwen3 27B, Qwen3 35B-A3B and Muse
 Glimmer text variants. The weights, context, driver and working buffers must
-fit in available memory. Qwen4, vision, draft models, distributed inference
+fit in available memory. Qwen4, vision, external draft models, distributed inference
 and SSD expert streaming are outside this title's current scope.
 
 ## Reading the log
 
-- Each GPU heap reports its estimated available bytes, budget and usage at
-  startup, after upload, at the first token and at generation end. Available
-  memory is the driver's budget minus usage, floored at zero. If the driver
+- The log reports raw heap budgets and usage at startup, after upload,
+  at the first token and at generation end. The UMA summary adds the
+  positive budget balances across the shared pool. If the driver
   lacks memory budget reporting, the log gives total capacity and marks
   available memory unknown.
 - The first four submissions log queue acceptance and fence completion
   separately. Later summaries give the accepted count and the latest
   completed submission. A failed submission or fence includes its `VkResult`.
 - The reported Qwen file has 866 tensor descriptors. Expect
-  `850/850 tensors, 9676118016 bytes resident` after upload.
+  `850/850 tensors, 9676118016 bytes resident` after upload or
+  `865/865 tensors, 10024587264 bytes resident` with embedded MTP.
 - During the first prompt batch, the log reports completed layers as GPU
   fences signal. A batch can finish several layers at once. Expect
   `64/64 layers` for Qwen3.8 27B and `52/52 layers` for Glimmer 1.5.
-- `first token generated` records the first non-EOS token ID and prompt
-  processing time. The final generation line gives the status and token count.
+- `first token generated` records the token ID, prompt processing time,
+  request time and elapsed time since the launcher opened the log.
+  Compare the generation lines separately from warmup. Pipeline timing is
+  cumulative. Each decode group can commit several tokens with MTP.
 
-A completed inference run should produce text, generation statistics,
+A completed single-prompt run should produce `output.txt`, generation statistics,
 `q36-ps5: one-prompt returned 0` and `q36-ps5: finished status=0`.
 If the log says `launcher log only`, the title could not redirect stdio.
 The GPU, loading and generation markers still go directly to the log.
@@ -108,9 +180,46 @@ status 1 before calling the CLI. The launcher had tried to change directories
 and only printed `errno` after more system calls. That message cannot identify
 a mount failure. No shader read, Vulkan initialization or model load occurred.
 
-The title now includes the icon and embeds its SPIR-V in `eboot.bin`. It
-checks the module headers before redirecting stdout and stderr. The next
-console test can reuse the reported GGUF, whose SHA-256 matches `27b-gsq`.
+The title now includes the icon and embeds its SPIR-V in `eboot.bin`.
+[MikeM64's follow-up](https://github.com/Ninnix/q36/issues/14#issuecomment-7899687174)
+confirmed three successful 64-token runs on `0e96e14` with Qwen3.8 27B.
+They decoded at 24.32, 30.65 and 30.73 tokens/s with MTP off. The
+[upstream RADV fix](https://github.com/mihawk-99/PS5_Mesa/commit/75238ae4db3249803df3deeba47340f6de27962e)
+below corrects the doubled memory usage in those logs.
+
+## Compare token scores
+
+Run the console with `validate=1` and save `logits.txt`. Each row contains
+the zero-based step, top token ID and logit, and runner-up ID and logit.
+Readback affects timing. Compare to the same GGUF and prompt on a Linux
+Vulkan machine after building the title shaders. Use a fresh directory
+for each loader. The reference build disables PCI-specific kernel selection.
+
+```sh
+bash tests/ps5_reference.sh
+work=$(mktemp -d)
+for mode in mapped direct; do
+    mkdir "$work/$mode"
+    realpath gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf > "$work/$mode/model.txt"
+    echo validate=1 > "$work/$mode/config.txt"
+    build/ps5/reference/"$mode" "$work/$mode" || exit 1
+done
+python3 ps5/check_logits.py "$work/mapped/logits.txt" "$work/direct/logits.txt"
+python3 ps5/check_logits.py "$work/direct/logits.txt" /path/to/console/logits.txt
+```
+
+The comparison requires identical IDs and exact scores by default.
+`--atol` sets an absolute logit tolerance. Once the first choices differ,
+later steps have different input histories. The tool stops there and
+reports both margins. A matching top-two trace covers only those scores.
+
+After building the reference executables, run the chat regression on
+the same Qwen3.8 GGUF. It starts a temporary loopback server with MTP,
+checks authentication and history, resets twice and tests a longer prompt.
+
+```sh
+python3 tests/ps5_chat.py gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf
+```
 
 ## Toolchain
 
@@ -136,6 +245,7 @@ git -C PS5_PayloadSDK checkout b83202be73e930050e00de0f1b4d9ec46c0391bf
 git clone https://github.com/mihawk-99/PS5_Mesa.git
 git -C PS5_Mesa checkout 1ba9874f478657ccf6da72ce55f0260164cc0bd0
 git -C PS5_Mesa am /tmp/PS5LM/patches/mesa/*.patch
+git -C PS5_Mesa cherry-pick 75238ae4db3249803df3deeba47340f6de27962e
 export PS5_VULKAN_ROOT=/tmp/quarkstar-ps5/.deps/src/PS5_Vulkan
 cd "$PS5_VULKAN_ROOT"
 bash tools/setup-native-dependencies.sh

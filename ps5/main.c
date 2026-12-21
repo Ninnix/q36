@@ -1,4 +1,5 @@
 #include "shaders.h"
+#include "service.h"
 #include "loader.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -6,28 +7,39 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef Q36_REVISION
 #define Q36_REVISION "unknown"
 #endif
 
-int q36_cli_main(int argc, char **argv);
 int sceSystemServiceLoadExec(const char *, const char *const *);
 int sceSystemServiceHideSplashScreen(void);
 
 /* The launcher can still report progress when the runtime has no stdio. */
 static int log_fd = -1;
 
-void q36_ps5_log(const char *text) {
-    size_t left = strlen(text);
-    while (left && log_fd >= 0) {
-        ssize_t n = write(log_fd, text, left);
+uint64_t ps5_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
+}
+
+bool ps5_write(int fd, const void *buf, size_t size) {
+    const char *p = buf;
+    while (size) {
+        ssize_t n = write(fd, p, size);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        text += n;
-        left -= n;
+        if (n <= 0) return false;
+        p += n;
+        size -= n;
     }
+    return true;
+}
+
+void q36_ps5_log(const char *text) {
+    if (log_fd >= 0) ps5_write(log_fd, text, strlen(text));
 }
 
 static _Noreturn void close_title(void) {
@@ -106,8 +118,76 @@ done:
     return valid;
 }
 
+/* Missing files preserve defaults. Never interpret a truncated config or key. */
+static bool read_text(const char *directory, const char *name, char *buf, size_t cap) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return errno == ENOENT;
+    size_t len = 0;
+    while (len < cap) {
+        ssize_t n = read(fd, buf+len, cap-len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close(fd);
+            if (n < 0 || !len) return false;
+            buf[len] = 0;
+            return !memchr(buf, 0, len);
+        }
+        len += n;
+    }
+    close(fd);
+    return false;
+}
+
+static bool parse_config(ps5_config *c, char *text) {
+    struct { const char *name; int *dst; int min, max; } opts[] = {
+        {"ctx", &c->ctx, 128, 32768}, {"tokens", &c->tokens, 1, 8192},
+        {"think", &c->think, 0, 1}, {"mtp", &c->mtp, 0, 8},
+        {"warmup", &c->warmup, 0, 1}, {"cache", &c->cache, 0, 1},
+        {"tune", &c->tune, 0, 1}, {"validate", &c->validate, 0, 1},
+        {"port", &c->port, 0, 65535},
+        {"loopback", &c->loopback, 0, 1}
+    };
+    unsigned seen = 0;
+    while (*text) {
+        char *line = text;
+        while (*text && *text != '\r' && *text != '\n') text++;
+        if (*text) *text++ = 0;
+        if (!*line || *line == '#') continue;
+        char *v = strchr(line, '=');
+        if (!v || !v[1]) return false;
+        *v++ = 0;
+        if (!strcmp(line, "key")) {
+            size_t len = strlen(v);
+            if (c->key[0] || len < 16 || len >= sizeof(c->key)) return false;
+            for (size_t j = 0; j < len; j++)
+                if (v[j] < 33 || v[j] > 126) return false;
+            memcpy(c->key, v, len+1);
+            continue;
+        }
+        size_t i = 0;
+        while (i < sizeof(opts)/sizeof(*opts) && strcmp(line, opts[i].name)) i++;
+        if (i == sizeof(opts)/sizeof(*opts) || (seen & (1u<<i))) return false;
+        seen |= 1u<<i;
+        int n = 0;
+        for (; *v; v++) {
+            if (*v < '0' || *v > '9') return false;
+            n = n*10 + (*v-'0');
+            if (n > opts[i].max) return false;
+        }
+        if (n < opts[i].min) return false;
+        *opts[i].dst = n;
+    }
+    return c->tokens < c->ctx && c->mtp != 1 &&
+           (!c->port || (c->port >= 1024 && c->key[0])) &&
+           (!c->validate || (!c->mtp && !c->port));
+}
+
 static int run_smoke(int fd, const char *log_path, const char *directory) {
     log_fd = fd;
+    ps5_config cfg = {.directory=directory, .ctx=2048, .tokens=64, .think=1,
+                      .cache=1, .start_ms=ps5_now_ms()};
 
     size_t shaders = q36_ps5_check_shaders();
     char line[1152];
@@ -119,8 +199,8 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
         return 1;
     }
 
-    /* Share the offset with the launcher. A failed freopen would close the
-     * original stream and leave the CLI writing to an invalid FILE. */
+    /* Share the log offset with the engine without closing an existing
+     * stream when redirection fails. Replies use a separate descriptor. */
     FILE *stream = fdopen(fd, "w");
     if (stream && setvbuf(stream, NULL, _IONBF, 0) == 0) {
         stdout = stderr = stream;
@@ -131,30 +211,33 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
     setenv("radv_enable_unified_heap_on_apu", "true", 1);
     setenv("Q36_THREADS", "2", 1);
 
-    char model[1024];
-    snprintf(model, sizeof(model), "%s/model.gguf", directory);
-    char path[256];
+    char path[256], config[2049] = "";
+    snprintf(cfg.model, sizeof(cfg.model), "%s/model.gguf", directory);
     snprintf(path, sizeof(path), "%s/model.txt", directory);
-    if (!read_model_path(path, model, sizeof(model))) {
+    if (!read_model_path(path, cfg.model, sizeof(cfg.model))) {
         q36_ps5_log("q36-ps5: invalid or unreadable model.txt\n");
         return 1;
     }
-    if (model[0] != '/') {
+    if (cfg.model[0] != '/') {
         q36_ps5_log("q36-ps5: model path must be absolute\n");
         return 1;
     }
-    char *argv[] = {
-        "q36", "--vulkan", "-m", model, "--ctx", "2048", "-t", "2",
-        "--temp", "0", "-n", "64", "-p", "Explain what a radix tree is.", NULL
-    };
-    for (size_t i = 0; argv[i]; i++) {
-        snprintf(line, sizeof(line), "q36-ps5: arg %s\n", argv[i]);
-        q36_ps5_log(line);
+    if (!read_text(directory, "config.txt", config, sizeof(config)) || !parse_config(&cfg, config)) {
+        q36_ps5_log("q36-ps5: invalid config.txt, check options and HTTP key\n");
+        return 1;
     }
-    q36_ps5_log("q36-ps5: starting CLI\n");
-    int rc = q36_cli_main((int)(sizeof(argv) / sizeof(argv[0])) - 1, argv);
-    snprintf(line, sizeof(line), "\nq36-ps5: one-prompt returned %d\n", rc);
+    static char prompt[PS5_PROMPT_MAX+1];
+    strcpy(prompt, "Explain what a radix tree is.");
+    if (!cfg.port && !read_text(directory, "prompt.txt", prompt, sizeof(prompt))) {
+        q36_ps5_log("q36-ps5: invalid or unreadable prompt.txt\n");
+        return 1;
+    }
+    snprintf(line, sizeof(line), "q36-ps5: model %s\n", cfg.model);
     q36_ps5_log(line);
+    Q36_PS5_LOG("q36-ps5: ctx=%d tokens=%d think=%d mtp=%d warmup=%d cache=%d tune=%d validate=%d port=%d\n",
+                cfg.ctx, cfg.tokens, cfg.think, cfg.mtp, cfg.warmup, cfg.cache, cfg.tune, cfg.validate, cfg.port);
+    int rc = ps5_run(&cfg, prompt);
+    Q36_PS5_LOG("q36-ps5: %s returned %d\n", cfg.port ? "server" : "one-prompt", rc);
     return rc;
 }
 

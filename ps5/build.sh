@@ -38,6 +38,15 @@ fi
 for file in "$archive" "$tool" "$vk/runtime/libc.prx"; do
     [[ -f $file ]] || { echo "ps5: missing $file; see docs/PS5.md" >&2; exit 2; }
 done
+# Check only the sources that built this archive. A separate SDK checkout
+# may already contain the fix while its installed RADV still counts twice.
+src="$vk/.deps/work/radv-src"
+if [[ -f $src/.revision ]] &&
+   grep -Fxq "revision: $(<"$src/.revision")" "$vk/.deps/native/radv-release/PROVENANCE.txt" &&
+   grep -q 'heap_info->allocated_vram = driver;' "$src/src/amd/vulkan/radv_physical_device.c"; then
+    echo 'ps5: rebuild RADV with PS5_Mesa 75238ae4 (UMA accounting), see docs/PS5.md' >&2
+    exit 2
+fi
 cxx() { PS5_CLANG="${PS5_CLANG_CXX:-clang++}" sh "$vk/tooling/prospero-clang18" -std=c++20 -O2 "$@"; }
 cxx -fno-exceptions -fno-rtti -c "$vk/tooling/native/app_crt.cpp" -o "$out/app_crt.o"
 cxx -fno-exceptions -fno-rtti -c "$vk/tooling/native/app_cpp_runtime.cpp" -o "$out/app_cpp_runtime.o"
@@ -75,7 +84,8 @@ PS5_CLANG="$out/clang/clang" radv_link_recipe "$vk" "$sdk" "$archive"
     --wrap=exit --wrap=getprogname --wrap=strdup --wrap=mbtowc --wrap=__isfinitef --wrap=memchr \
     --wrap=bsearch --wrap=qsort \
     -e _start -o "$out/llvm-pie.elf" "$out/app_crt.o" "$out/app_cpp_runtime.o" \
-    "$out/main.o" "$out/dispatch.o" "$out"/engine-*.o "$out/libq36_compat.a" \
+    "$out/main.o" "$out/dispatch.o" "$out/inference.o" "$out/http.o" \
+    "$out"/engine-{q36,q36_vulkan,q36_image,q36_ssd,q36_distributed,shaders}.o "$out/libq36_compat.a" \
     "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" \
     "${radv_link_inputs[@]}" --as-needed "$sdk"/target/lib/*.so
 "$tool" link --in "$out/llvm-pie.elf" --out "$out/eboot.elf" \

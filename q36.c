@@ -12217,7 +12217,11 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     }
     e->variant = g_q36_shape.variant;
 #ifdef Q36_PS5_DIRECT
-    if (opt->mtp_path || opt->vision_path ||
+    if (opt->mtp_path && (strcmp(opt->mtp_path, opt->model_path) ||
+        (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_35B_A3B))) {
+        q36_die("the PS5 title requires embedded Qwen3 MTP weights");
+    }
+    if (opt->vision_path ||
         e->ssd_streaming || q36_dist_enabled(&e->distributed) ||
         (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_MUSE &&
          e->variant != Q36_VARIANT_35B_A3B)) {

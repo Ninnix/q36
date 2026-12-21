@@ -332,7 +332,7 @@ tables, dense-model charts, Metal results, measurement conditions, and commands.
 
 - [BC-250](docs/BC250.md): Linux, RADV, UMA memory, governor, and build setup.
 - [Vulkan](docs/VULKAN.md): requirements, native builds, and device validation.
-- [QuarkStar on PS5](docs/PS5.md) loads GGUF weights directly into Vulkan buffers and runs one test prompt.
+- [QuarkStar on PS5](docs/PS5.md) loads GGUF weights directly into Vulkan buffers for one prompt or persistent browser chat.
 - [Metal](docs/METAL.md): Apple Silicon setup, memory, and compatibility.
 - [Models and vision](docs/MODELS.md): downloads, quantization, and encoders.
 - [Native agent](docs/AGENT.md): sessions, thinking, context, and tools.

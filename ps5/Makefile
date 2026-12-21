@@ -5,20 +5,22 @@ VPATH := $(ROOT)
 PS5_FLAGS := -O2 -march=znver2 -std=c11 -D_GNU_SOURCE -fno-finite-math-only \
     -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unreachable-code-generic-assoc \
     -I$(ROOT) -I. -I$(HEADERS)
-PS5_SOURCES := q36 q36_cli q36_vulkan q36_image q36_ssd q36_prompt_prefix q36_distributed linenoise
+PS5_SOURCES := q36 q36_vulkan q36_image q36_ssd q36_distributed
 PS5_OBJECTS := $(addprefix engine-,$(addsuffix .o,$(PS5_SOURCES)))
 
 .PHONY: objects
-objects: $(PS5_OBJECTS) engine-shaders.o main.o dispatch.o
+objects: $(PS5_OBJECTS) engine-shaders.o main.o inference.o http.o dispatch.o
 
 engine-%.o: $(ROOT)/%.c
 	$(CC) $(PS5_FLAGS) -c $< -o $@
 
 engine-q36.o engine-q36_vulkan.o: PS5_FLAGS += -DQ36_PS5_DIRECT
 engine-q36.o engine-q36_vulkan.o main.o: $(ROOT)/ps5/loader.h
+engine-q36_vulkan.o main.o: $(ROOT)/ps5/service.h
+inference.o: $(ROOT)/q36.h
 
-engine-q36_cli.o: $(ROOT)/q36_cli.c
-	$(CC) $(PS5_FLAGS) -Dmain=q36_cli_main -c $< -o $@
+inference.o http.o: %.o: $(ROOT)/ps5/%.c $(ROOT)/ps5/service.h $(ROOT)/ps5/loader.h
+	$(CC) $(PS5_FLAGS) -c $< -o $@
 
 shaders.inc: $(VULKAN_SHADERS) $(ROOT)/ps5/gen_shaders.py
 	python3 $(ROOT)/ps5/gen_shaders.py $@ $(VULKAN_SHADERS)
