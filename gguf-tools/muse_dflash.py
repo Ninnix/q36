@@ -151,7 +151,7 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--mode', choices=['q1', 'mixed', 'q2', 'q2-600', 'full'], default='q2-600',
                         help='default: q2-600 with the bundled BC-250 calibration')
-    parser.add_argument('--stats', type=Path, help='SwiGLU energy from tests/test_muse_dflash --calibrate')
+    parser.add_argument('--stats', type=Path, help='SwiGLU energy from tests/test_mtp --calibrate')
     parser.add_argument('--both', action='store_true', help='fit both scale signs for every Q2 block')
     args = parser.parse_args()
     if args.stats and args.mode not in ('q2', 'q2-600'):

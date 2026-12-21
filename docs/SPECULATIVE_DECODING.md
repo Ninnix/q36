@@ -63,6 +63,26 @@ The IQ2_XXS/Q2_K MoE target also verifies rows together, retaining ordinary
 decode routing, shared-expert and recurrent arithmetic. Other MoE tensor
 mixes and SSD streaming retain scalar verification.
 
+## Testing speculative decoding
+
+`make tests/test_mtp` builds the Vulkan comparison for Qwen MTP, Inkling
+DSpark and Muse DFlash. Pass the target, draft file, draft width and
+generation length. For an embedded head, pass the target path twice.
+
+```sh
+make tests/test_mtp
+model=gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf
+./tests/test_mtp "$model" "$model" 4 16
+./tests/test_mtp gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  gguf/Inkling-2-Mini-DSpark-333M.gguf 4 16
+```
+
+The greedy test compares tokens and the full next-token distribution
+at each committed block boundary against serial decoding. `--sample`
+checks prefill parity and block accounting on shorter cases. DFlash
+also checks retries after its sliding window wraps. Only the full-width
+Muse head supports the separate `--calibrate FILE` mode.
+
 ## Inkling 2 Mini on the BC-250
 
 Download `inkling-2-mini` and `inkling-2-mini-dspark` with
@@ -93,7 +113,7 @@ small=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf
 At margin zero the verifier adapts the block size up to four tokens.
 Use `--temp 0` for exact greedy decoding. Sampling can change the output.
 To check tokens and logits against plain decoding, run
-`make tests/test_muse_dflash` then `./tests/test_muse_dflash "$model" "$small" 4 96`.
+`make tests/test_mtp` then `./tests/test_mtp "$model" "$small" 4 96`.
 See [calibration](../gguf-tools/README.md#muse-glimmer-15-dflash2) and
 [BC-250 results](../speed-bench/README.md#muse-dflash2).
 

@@ -75,6 +75,11 @@ parameter is forwarded as a `tool_calls[].function.arguments` delta while
 generation continues. The Anthropic endpoint streams thinking and text live, then emits
 structured `tool_use` blocks when the generated tool block is complete.
 
+For `stream: true`, the server sends headers after validation, before
+processing the prompt. During long waits it sends SSE comments about every
+10 seconds. These keep the connection active without adding output tokens.
+An absolute client deadline still needs to cover the full request.
+
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
 default.
@@ -100,6 +105,19 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 Without extra options the server keeps one mutable backend/KV checkpoint and
 uses one graph worker. Stateless clients that resend a longer version of the
 same prompt can reuse that prefix instead of pre-filling from token zero.
+
+Compaction changes the history and can require one full prefill. Keep tool
+call IDs, earlier messages and tool definitions stable on following turns.
+The log entry `ctx=45600..45630:30` means 45,600 tokens were reused and
+only 30 were processed. A start of zero means the server found no reusable
+prefix. Use `--trace FILE` to see the first mismatch. Traces include the
+prompt and tool contents.
+
+On Vulkan, Muse can also reuse the start of a text prompt after a short
+edit or retry. The trace calls this `memory-rewind`. Once the sliding
+attention cache wraps, the available rewind is bounded by the prefill
+chunk size. Qwen's recurrent layers need a matching checkpoint to resume
+an earlier position.
 
 ## Multiple sessions
 
@@ -227,15 +245,18 @@ bytes the model sampled, not a freshly formatted approximation. This map
 can also be saved inside KV cache files, so exact replay survives server
 restarts for cached histories.
 
-**Canonicalization is only the backup path**. If the exact sampled block is
-missing, or exact replay is disabled with
-`--disable-exact-tool-replay`, the server renders deterministic native Qwen
-tags from the JSON tool object, following schema property order. After a
-tool-call turn, it compares the live sampled token stream with the prompt
-that the next client request will render. If needed, it rewrites the live
-checkpoint, or falls back to an older disk KV snapshot and replays only the
-suffix. This keeps the model continuation aligned with the stateless API
-transcript.
+Chat Completions uses alphanumeric tool IDs so clients that strip
+punctuation can return them unchanged. Muse and Inkling can generate
+internal tokens that the client never sees. With thinking preservation
+enabled, the server can replay these native tool turns from memory when
+the call ID, name and arguments match.
+
+If the exact sampled block is missing or `--disable-exact-tool-replay` is
+set, the server renders native Qwen tags from JSON in schema property order.
+It can append missing delimiters to a live text checkpoint before finishing
+the response. If changing the checkpoint requires a full rebuild, the server
+waits for the next request and uses its actual history to select a live or
+disk prefix. This avoids an extra prefill before the client gets the result.
 
 During generation, the server also treats native Qwen syntax differently from
 payload. When the model is emitting stable protocol structure — tool,

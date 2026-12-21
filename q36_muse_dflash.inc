@@ -117,8 +117,9 @@ static void df_free(muse_draft *d) {
 static muse_draft *df_create(const q36_engine *e,unsigned batch,unsigned width) {
     muse_draft *d=xcalloc(1,sizeof(*d));
     if (!q36_embed_token(e,201818,d->mask)) goto fail;
+    /* Keep the same rewind range as the target, plus unverified proposals. */
     for (unsigned i=0;i<DF_L;i++)
-        if (!(d->kv[i]=q36_gpu_tensor_alloc_uninitialized(4*DF_RING*DF_K))) goto fail;
+        if (!(d->kv[i]=q36_gpu_tensor_alloc_uninitialized(4*(DF_RING+batch-1)*DF_K))) goto fail;
     d->taps=q36_gpu_tensor_alloc_uninitialized(4*batch*DF_L*MUSE_D);
     d->scores=q36_gpu_tensor_alloc_uninitialized(4*width*DF_SCORE);
     d->dynamic=q36_gpu_tensor_alloc_uninitialized(4*width*DF_CONV);
@@ -148,7 +149,7 @@ static bool df_norm(const q36_model *m,const q36_tensor *w,q36_gpu_tensor *out,
 static bool df_store(const q36_model *m,muse_gpu *g,const q36_tensor **l,
                      q36_gpu_tensor *x,unsigned layer,unsigned pos,unsigned n) {
     q36_gpu_tensor *norm=df_weight(m,l[DF_KN]);
-    uint32_t p[]={2,8,0,pos,DF_RING,0,n,0};
+    uint32_t p[]={2,8,0,pos,g->ring+DF_MAX,0,n,0};
     return norm && df_mm(m,l[DF_KW],g->gate,x,n) && df_mm(m,l[DF_V],g->up,x,n) &&
         q36_gpu_dflash_op(g->draft->kv[layer],g->gate,norm,g->up,p,8,1,n);
 }
@@ -232,7 +233,7 @@ static bool df_propose(q36_session *s,int *ids,unsigned n,int excluded,float *ma
         const q36_tensor **l=w->layer[i];
         q36_gpu_tensor *qn=df_weight(m,l[DF_QN]);
         uint32_t rotate[]={1,32,0,pos,0,0,n,0};
-        uint32_t attn[]={3,0,tiles,pos,DF_RING,MUSE_WINDOW,n,0};
+        uint32_t attn[]={3,0,tiles,pos,g->ring+DF_MAX,MUSE_WINDOW,n,0};
         uint32_t combine[]={4,0,tiles,pos,0,0,n,0};
         if (!qn || !df_norm(m,l[DF_AN],g->norm,g->x,n) ||
             !df_mm(m,l[DF_AC],d->dynamic,g->norm,n) || !df_conv(m,g,l[DF_AB],0,n) ||

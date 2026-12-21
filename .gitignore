@@ -50,7 +50,7 @@ TODO.md
 /tests/test_distributed_mtp
 /tests/test_qwen4
 /tests/qwen4_kernels
-/tests/test_muse_dflash
+/tests/test_mtp
 
 /tests/test_ssd_prefetch
 /speed-bench/muse_*.csv

@@ -42,6 +42,10 @@ resident slot has one and active slots are never evicted. When an unrelated
 request reuses an idle slot, its old checkpoint can only be resumed without
 re-processing if it was written to the disk KV cache.
 
+For Muse, a short shared template can remain in memory after a session
+switch. The server checks for a longer disk prefix before reusing that
+partial match. Full live-prefix hits skip the disk lookup.
+
 Enable it with:
 
 ```sh
@@ -227,6 +231,14 @@ subdirectory of `--kv-disk-dir`. Version 6 files with incomplete KV pages
 load through token replay. A checkpoint made during prefill can omit logits
 and still resume an extended prompt. At 30,720 tokens with Q8 K and Q4 V,
 a checkpoint is about 460 MiB.
+
+Muse Glimmer 1.5 on a single Vulkan device without DFlash uses version 8
+server checkpoints in a separate `muse-vulkan-k*-v*` directory. They store
+token IDs, available logits, full attention rows, sliding rings and the
+furthest position written. Restore checks the weights, steering, KV types,
+row layout and ring size. Keep `--prefill-chunk` unchanged across restarts.
+Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
+For those configurations, disk cached-token counts include replayed tokens.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

@@ -234,9 +234,9 @@ To recalibrate the selection with the full-width head, run
 
 ```sh
 model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
-make tests/test_muse_dflash
+make tests/test_mtp
 full=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2.gguf
 python3 gguf-tools/muse_dflash.py --mode full "$src" "$full"
-./tests/test_muse_dflash "$model" "$full" --calibrate gguf/muse-energy.bin
+./tests/test_mtp "$model" "$full" --calibrate gguf/muse-energy.bin
 python3 gguf-tools/muse_dflash.py --stats gguf/muse-energy.bin "$src" gguf/muse-recalibrated.gguf
 ```

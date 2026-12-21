@@ -4,7 +4,7 @@ typedef struct {
     q36_gpu_tensor *x, *norm, *tmp, *q, *key, *value, *gate, *up, *mid;
     q36_gpu_tensor *rope, *packed, *partials, *logits;
     struct muse_draft *draft;
-    unsigned kb, vb, cap, ring, batch;
+    unsigned kb, vb, cap, ring, batch, written;
 } muse_gpu;
 
 #include "q36_muse_dflash.inc"
@@ -149,6 +149,9 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
     muse_gpu *g=s->runtime;
     const q36_model *m=&e->model;
     if (!n || n>g->batch || pos+n>g->cap) return false;
+    /* A rejected draft or a shorter retry can leave the ring further
+     * advanced than the committed token count. Only a fresh prompt resets it. */
+    if (!pos || pos+n>g->written) g->written=pos+n;
     float *embedding=q36_gpu_tensor_contents(g->x), *rope=q36_gpu_tensor_contents(g->rope);
     if (!embedding || !rope) return false;
     for (unsigned j=0;j<n;j++) {

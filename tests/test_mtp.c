@@ -1,5 +1,4 @@
-/* Compare the complete target distribution after every commit, including
- * partial blocks and rejections on both sides of the sliding window. */
+/* Compare MTP, DSpark and DFlash commits with serial target decoding. */
 #include "../q36_gpu.h"
 #define Q36_DFLASH_CALIBRATE
 static bool df_measure(q36_gpu_tensor *mid,unsigned n,unsigned layer);
@@ -27,12 +26,37 @@ static void check(bool ok,const char *what) {
     }
 }
 
+/* Retry a prompt at the oldest position whose attention window is intact.
+ * A second, shorter retry must still respect the furthest write. */
+static void check_retry(q36_session *s) {
+    muse_gpu *g=s->runtime;
+    q36_tokens t={0};
+    q36_tokens_copy(&t,q36_session_tokens(s));
+    int start=t.len;
+    q36_tokens_push(&t,q36_session_argmax(s));
+    check(!q36_session_sync(s,&t,error,sizeof(error)),"retry reference");
+    size_t bytes=MUSE_VOCAB*sizeof(float);
+    float *ref=xmalloc(bytes);
+    memcpy(ref,s->logits,bytes);
+    for (unsigned i=1;i<g->batch;i++) q36_tokens_push(&t,t.v[i]);
+    check(!q36_session_sync(s,&t,error,sizeof(error)),"retry extension");
+    t.len=start+1;
+    check(q36_session_reusable_prefix(s,&t)==start,"retry boundary");
+    check(!q36_session_sync(s,&t,error,sizeof(error)),"retry");
+    check(!memcmp(ref,s->logits,bytes),"retry logits");
+    t.len=start;
+    check(!q36_session_reusable_prefix(s,&t),"overwritten retry window");
+    free(ref);
+    q36_tokens_free(&t);
+}
+
 static void run(q36_engine *e,const q36_tokens *prompt,const char *name,int steps,
                 int width,int *ids,float *ref) {
     q36_session *s=NULL;
-    e->mtp_draft_tokens=width;
+    bool muse=q36_engine_is_muse(e);
+    if (muse) e->mtp_draft_tokens=width;
     check(!q36_session_create(&s,e,8192),"session");
-    check((((muse_gpu *)s->runtime)->draft!=NULL)==(width>1),"draft allocation");
+    if (muse) check((((muse_gpu *)s->runtime)->draft!=NULL)==(width>1),"draft allocation");
     int eos=q36_token_eos(e),calls=0;
     uint64_t rng=42;
     uint64_t proposed=q36_mtp_stat_drafted,got=q36_mtp_stat_accepted;
@@ -40,14 +64,15 @@ static void run(q36_engine *e,const q36_tokens *prompt,const char *name,int step
     check(!q36_session_sync(s,prompt,error,sizeof(error)),"prefill");
     double pp=q36_now_sec()-start;
     for (int i=0;;) {
-        size_t bytes=MUSE_VOCAB*sizeof(float);
-        float *row=ref+(sampled ? 0 : (size_t)i*MUSE_VOCAB);
-        check(s->logits_host_valid,"target logits");
+        size_t bytes=Q36_N_VOCAB*sizeof(float);
+        float *row=ref+(sampled ? 0 : (size_t)i*Q36_N_VOCAB);
+        const float *logits=q36_session_logits(s,NULL);
+        check(logits!=NULL,"target logits");
         /* Sampling consumes random draws only at block boundaries. After
          * prefill the two runs can legitimately have different histories. */
         if (!sampled || !i) {
-            if (width==1) memcpy(row,s->logits,bytes);
-            else if (memcmp(row,s->logits,bytes)) {
+            if (width==1) memcpy(row,logits,bytes);
+            else if (memcmp(row,logits,bytes)) {
                 fprintf(stderr,"%s width %d step %d changed target logits\n",name ? name : "warmup",width,i);
                 exit(1);
             }
@@ -56,9 +81,9 @@ static void run(q36_engine *e,const q36_tokens *prompt,const char *name,int step
         start=q36_now_sec();
         int token=sampled ? q36_session_sample_excluding(s,eos,0.7f,64,0.95f,0,&rng) :
                             q36_session_argmax_excluding(s,eos);
-        int out[DF_MAX]={token};
+        int out[Q36_MTP_MAX_DRAFT]={token};
         int n=width==1 ? 1-q36_session_eval(s,token,error,sizeof(error)) :
-            q36_session_eval_speculative_argmax_excluding(s,token,steps-i,eos,out,DF_MAX,error,sizeof(error));
+            q36_session_eval_speculative_argmax_excluding(s,token,steps-i,eos,out,Q36_MTP_MAX_DRAFT,error,sizeof(error));
         decode+=q36_now_sec()-start;
         check(n>0 && n<=width && i+n<=steps && q36_session_pos(s)==prompt->len+i+n,"commit");
         calls++;
@@ -72,6 +97,7 @@ static void run(q36_engine *e,const q36_tokens *prompt,const char *name,int step
     if (width>1) check(got+calls==(unsigned)steps && proposed>=got,"acceptance");
     if (name) printf("%s,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%.3f,%.3f\n",
                      name,prompt->len,width,steps,calls,proposed,got,prompt->len/pp,steps/decode);
+    if (muse && prompt->len==4096) check_retry(s);
     q36_session_free(s);
 }
 
@@ -125,9 +151,9 @@ int main(int argc,char **argv) {
     sampled=argc==6 && !strcmp(argv[5],"--sample");
     if (sampled) argc--;
     bool collect=!sampled && argc==5 && !strcmp(argv[3],"--calibrate");
-    if (!collect && (argc<4 || argc>5 || atoi(argv[3])<2 || atoi(argv[3])>4 ||
+    if (!collect && (argc<4 || argc>5 || atoi(argv[3])<2 || atoi(argv[3])>Q36_MTP_MAX_DRAFT ||
         (argc==5 && (atoi(argv[4])<9 || atoi(argv[4])>256)))) {
-        fprintf(stderr,"usage: %s TARGET HEAD WIDTH [TOKENS [--sample]] | TARGET HEAD --calibrate FILE\n",argv[0]);
+        fprintf(stderr,"usage: %s TARGET HEAD_OR_TARGET WIDTH [TOKENS [--sample]] | TARGET HEAD --calibrate FILE\n",argv[0]);
         return 2;
     }
     int width=collect ? 4 : atoi(argv[3]),steps=!collect && argc==5 ? atoi(argv[4]) : 32;
@@ -143,8 +169,10 @@ int main(int argc,char **argv) {
         opt.directional_steering_ffn=1;
     }
     q36_engine *e=NULL;
-    check(!q36_engine_open(&e,&opt) && e->dflash,"open");
+    check(!q36_engine_open(&e,&opt) && q36_engine_has_mtp(e),"open MTP");
+    check(q36_engine_mtp_draft_tokens(e)==width,"unsupported draft width");
     if (collect) {
+        check(e->dflash!=NULL,"calibration requires a Muse DFlash head");
         calibrate(e,argv[4]);
         q36_engine_close(e);
         return 0;
@@ -153,7 +181,7 @@ int main(int argc,char **argv) {
     FILE *f=fopen("tests/long_context_story_prompt.txt","rb");
     check(f && fread(story,1,sizeof(story),f)>0 && feof(f),"story");
     fclose(f);
-    float *ref=xmalloc(sizeof(float)*MUSE_VOCAB*(sampled ? 1 : steps+1));
+    float *ref=xmalloc(sizeof(float)*Q36_N_VOCAB*(sampled ? 1 : steps+1));
     int ids[256];
     puts("prompt,ctx,width,gen,calls,proposed,accepted,prefill,decode");
     int cases=sampled ? 4 : (int)(sizeof(prompts)/sizeof(*prompts));

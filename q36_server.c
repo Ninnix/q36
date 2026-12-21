@@ -46,6 +46,7 @@ static bool g_enable_cors = false;
 
 #define Q36_SERVER_IO_TIMEOUT_SEC 10
 #define Q36_SERVER_SEND_STALL_TIMEOUT_MS 2000
+#define Q36_SERVER_PING_SEC 10
 
 #define Q36_TOOL_CALLS_START "<tool_call>"
 #define Q36_TOOL_CALLS_END "</tool_call>"
@@ -394,7 +395,9 @@ typedef enum {
 static void random_tool_id(char *dst, size_t dstlen, api_style api) {
     static uint64_t fallback_ctr;
     unsigned char bytes[16];
-    const char *prefix = api == API_ANTHROPIC ? "toolu_" : "call_";
+    /* OpenClaw removes punctuation from Chat Completions IDs on replay. */
+    const char *prefix = api == API_OPENAI ? "call" :
+                         api == API_ANTHROPIC ? "toolu_" : "call_";
     size_t pos = snprintf(dst, dstlen, "%s", prefix);
     if (pos >= dstlen) return;
 
@@ -2566,8 +2569,19 @@ static char *inkling_repeated_tool(const chat_msgs *msgs) {
     return call;
 }
 
+static bool inkling_tool_frame(const char *text) {
+    return text && !strncmp(text, "<|message_model|>", strlen("<|message_model|>"));
+}
+
 static void append_inkling_assistant(buf *out, const char *content, const char *reasoning,
-                                     const tool_calls *calls) {
+                                     const tool_calls *calls, bool preserve_thinking) {
+    if (preserve_thinking && !text_has_trimmed_content(content) &&
+        !text_has_trimmed_content(reasoning) && inkling_tool_frame(calls->raw_tool_text)) {
+        buf_puts(out, calls->raw_tool_text);
+        buf_puts(out, "<|content_model_end_sampling|>");
+        return;
+    }
+    if (!preserve_thinking) reasoning = NULL;
     if (reasoning && *reasoning)
         buf_printf(out, "<|message_model|><|content_thinking|>%s<|end_message|>", reasoning);
     if ((content && *content) || (!calls->len && (!reasoning || !*reasoning)))
@@ -2844,7 +2858,7 @@ static char *render_request_chat(q36_engine *e, request *r,
         const chat_msg *m = &msgs->v[i];
         if (!strcmp(m->role, "assistant")) {
             buf frame = {0};
-            append_inkling_assistant(&frame, m->content, r->preserve_thinking ? m->reasoning : NULL, &m->calls);
+            append_inkling_assistant(&frame, m->content, m->reasoning, &m->calls, r->preserve_thinking);
             q36_tokenize_rendered_chat(e, frame.ptr, &tokens);
             buf_free(&frame);
         } else if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) {
@@ -4412,6 +4426,21 @@ static bool sse_headers(int fd) {
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
     buf_free(&h);
+    return ok;
+}
+
+static bool sse_error(int fd, const request *r, const char *msg) {
+    buf b = {0};
+    if (r->api == API_ANTHROPIC)
+        buf_puts(&b, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":");
+    else if (r->api == API_RESPONSES)
+        buf_puts(&b, "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":");
+    else
+        buf_puts(&b, "data: {\"error\":{\"type\":\"server_error\",\"message\":");
+    json_escape(&b, msg);
+    buf_puts(&b, r->api == API_RESPONSES ? "}\n\n" : "}}\n\n");
+    bool ok = send_all(fd, b.ptr, b.len);
+    buf_free(&b);
     return ok;
 }
 
@@ -6093,7 +6122,7 @@ typedef struct {
 
 struct tool_memory_entry {
     char *id;
-    char *muse_key;
+    char *native_key;
     tool_memory_block *block;
     size_t bytes;
     uint64_t stamp;
@@ -6287,6 +6316,7 @@ struct server_slot {
     api_style pending_api;
     char *pending_tools;
     int continued_last_store_tokens;
+    bool partial_prefill;
     job *assigned;
     bool busy;
     bool prefill_waiting;
@@ -6329,11 +6359,41 @@ static bool slot_pending_matches(const server_slot *slot, const request *r) {
 struct job {
     int fd;
     request req;
+    bool responding;
+    bool disconnected;
+    double next_ping;
     bool done;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
 };
+
+/* The client thread can ping even during a single slow GPU submission.
+ * Serialize with the worker's cancellation checks until it takes the socket. */
+static bool job_cancelled_locked(job *j) {
+    if (g_stop_requested || j->disconnected) return true;
+    struct pollfd p = {.fd = j->fd};
+    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        j->disconnected = true;
+        return true;
+    }
+    if (!j->req.stream) return false;
+    double now = now_sec();
+    if (now < j->next_ping) return false;
+    static const char ping[] = ": keep-alive\n\n";
+    bool ok = j->next_ping ? send_all(j->fd, ping, sizeof(ping)-1) : sse_headers(j->fd);
+    j->next_ping = now + Q36_SERVER_PING_SEC;
+    j->disconnected = !ok;
+    return !ok;
+}
+
+static bool job_cancelled(void *ud) {
+    job *j = ud;
+    pthread_mutex_lock(&j->mu);
+    bool cancelled = job_cancelled_locked(j);
+    pthread_mutex_unlock(&j->mu);
+    return cancelled;
+}
 
 /* =========================================================================
  * Tool Call Text Memory.
@@ -6455,7 +6515,7 @@ static void tool_memory_remove_entry_locked(tool_memory *m, tool_memory_entry *e
     else m->bytes = 0;
     if (m->entries > 0) m->entries--;
     free(e->id);
-    free(e->muse_key);
+    free(e->native_key);
     tool_memory_release_block_locked(m, e->block);
     free(e);
 }
@@ -6477,13 +6537,13 @@ static tool_memory_entry *tool_memory_find_entry_locked(tool_memory *m,
 
 static void tool_memory_put_locked(tool_memory *m, const char *id,
                                    const char *qwen_tool, tool_memory_source source,
-                                   const char *muse_key) {
+                                   const char *native_key) {
     if (!id || !id[0] || !qwen_tool || !qwen_tool[0]) return;
     tool_memory_init_locked(m);
 
     size_t qwen_tool_len = strlen(qwen_tool);
     tool_memory_entry *old = tool_memory_find_entry_locked(m, id);
-    if (old && !muse_key && !old->muse_key && old->block && old->block->len == qwen_tool_len &&
+    if (old && !native_key && !old->native_key && old->block && old->block->len == qwen_tool_len &&
         !memcmp(old->block->qwen_tool, qwen_tool, qwen_tool_len))
     {
         if (source == TOOL_MEMORY_RAM) old->source = TOOL_MEMORY_RAM;
@@ -6499,9 +6559,9 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
     e->id = xstrdup(id);
     e->block = b;
     e->bytes = strlen(id) + 1 + sizeof(*e);
-    if (muse_key) {
-        e->muse_key = xstrdup(muse_key);
-        e->bytes += strlen(muse_key) + 1;
+    if (native_key) {
+        e->native_key = xstrdup(native_key);
+        e->bytes += strlen(native_key) + 1;
     }
     e->stamp = ++m->clock;
     e->source = source;
@@ -6512,7 +6572,7 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
     if (!raxInsert(m->by_id, (unsigned char *)e->id, strlen(e->id), e, NULL)) {
         tool_block_unlink_entry(b, e);
         free(e->id);
-        free(e->muse_key);
+        free(e->native_key);
         free(e);
         tool_memory_release_block_locked(m, b);
         die("out of memory");
@@ -6538,16 +6598,16 @@ static bool tool_memory_has_id(server *s, const char *id) {
     return found;
 }
 
-static int muse_arg_order(const void *a, const void *b) {
+static int native_arg_order(const void *a, const void *b) {
     return strcmp(((const json_arg *)a)->key, ((const json_arg *)b)->key);
 }
 
-/* A Muse replay replaces the whole assistant turn. Clients may edit a call
+/* A native replay replaces the whole assistant turn. Clients may edit a call
  * in place, or just reserialize its arguments in a different order. */
-static char *muse_call_key(const tool_call *tc) {
+static char *native_call_key(const tool_call *tc) {
     json_args args = {0};
     if (!muse_tool_name(tc->name) || !json_args_parse(tc->arguments, &args)) return NULL;
-    if (args.len > 1) qsort(args.v, args.len, sizeof(*args.v), muse_arg_order);
+    if (args.len > 1) qsort(args.v, args.len, sizeof(*args.v), native_arg_order);
     buf key = {0};
     json_escape(&key, tc->name);
     buf_putc(&key, '{');
@@ -6564,9 +6624,9 @@ static void tool_memory_remember(server *s, const tool_calls *calls) {
     if (!s || s->disable_exact_tool_replay ||
         !calls || !calls->raw_tool_text || !calls->raw_tool_text[0]) return;
     char *key = NULL;
-    if (!strncmp(calls->raw_tool_text, " to=", 4)) {
+    if (!strncmp(calls->raw_tool_text, " to=", 4) || inkling_tool_frame(calls->raw_tool_text)) {
         if (calls->len != 1) return;
-        key = muse_call_key(calls->v);
+        key = native_call_key(calls->v);
         if (!key) return;
     }
     pthread_mutex_lock(&s->tool_mu);
@@ -6637,9 +6697,9 @@ static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
                 missing++;
                 continue;
             }
-            if (entry->muse_key) {
-                char *key = calls->len == 1 ? muse_call_key(calls->v) : NULL;
-                bool same = key && !strcmp(key, entry->muse_key);
+            if (entry->native_key) {
+                char *key = calls->len == 1 ? native_call_key(calls->v) : NULL;
+                bool same = key && !strcmp(key, entry->native_key);
                 free(key);
                 if (!same) {
                     exact = false;
@@ -7594,7 +7654,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                        const q36_tokens *tokens,
                                        int store_len, const char *reason) {
     kv_disk_cache *kc = &s->kv;
-    if (!kc->enabled || q36_session_has_vision_state(slot->session)) return false;
+    if (!kc->enabled || slot->partial_prefill || q36_session_has_vision_state(slot->session)) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
     const int original_len = tokens->len;
 
@@ -7770,7 +7830,7 @@ static int kv_cache_find_text_prefix(kv_disk_cache *kc, const char *prompt_text,
 }
 
 static int kv_cache_try_load_text(server *s, server_slot *slot,
-                                  const char *prompt_text,
+                                  const char *prompt_text, int live_prefix,
                                   q36_tokens *effective_prompt,
                                   char **loaded_path_out) {
     if (loaded_path_out) *loaded_path_out = NULL;
@@ -7782,7 +7842,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     const size_t prompt_bytes = strlen(prompt_text);
     int idx = kv_cache_find_text_prefix(kc, prompt_text, quant_bits,
                                         q36_session_ctx(slot->session));
-    if (idx < 0) return 0;
+    if (idx < 0 || kc->entry[idx].tokens <= (unsigned)live_prefix) return 0;
 
     kv_entry e = kc->entry[idx];
     char *path = xstrdup(e.path);
@@ -7914,25 +7974,17 @@ static void server_kv_store_current(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->inference_mu);
 }
 
-static int server_kv_try_load_text(server *s, server_slot *slot,
-                                   const char *prompt_text,
-                                   q36_tokens *effective_prompt,
-                                   char **loaded_path_out) {
+static int server_kv_try_load(server *s, server_slot *slot,
+                              const request *req, int live_prefix,
+                              q36_tokens *effective_prompt,
+                              char **loaded_path_out) {
     pthread_mutex_lock(&s->inference_mu);
     pthread_mutex_lock(&s->kv_mu);
-    int loaded = kv_cache_try_load_text(s, slot, prompt_text,
+    int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, live_prefix,
                                         effective_prompt, loaded_path_out);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     return loaded;
-}
-
-static int server_kv_try_load(server *s, server_slot *slot,
-                              const request *req,
-                              q36_tokens *effective_prompt,
-                              char **loaded_path_out) {
-    return server_kv_try_load_text(s, slot,
-            req ? req->prompt_text : NULL, effective_prompt, loaded_path_out);
 }
 
 /* =========================================================================
@@ -8467,10 +8519,8 @@ static int server_session_sync(server *s, server_slot *slot,
     }
 
     pthread_mutex_lock(&s->inference_mu);
-    int live = q36_session_pos(slot->session);
-    int common = q36_session_common_prefix(slot->session, prompt);
+    int done = q36_session_reusable_prefix(slot->session, prompt);
     pthread_mutex_unlock(&s->inference_mu);
-    int done = common == live && prompt->len >= live ? live : 0;
     bool called = false;
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int target = done + server_prefill_quantum(s);
@@ -8742,16 +8792,10 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
     return buf_take(&suffix);
 }
 
-/* In thinking mode without tools, old assistant reasoning is intentionally not
- * rendered back into later prompts.  The sampled live graph still contains the
- * reasoning bytes, so the next request would miss the session cache even though
- * the conversation prefix is logically the same.  Rewrite the finished turn to
- * the exact toolless history form that render_chat_prompt_text() will produce:
- *
- *   prompt-without-final-<think> + visible-content + <|im_end|>\n
- *
- * This is the same policy the prompt renderer already applies.  The only goal
- * here is to make the live checkpoint match that policy before the next turn. */
+/* Only extend text checkpoints here. Rebuilding before sending the final
+ * event can cost a full prefill, and the next request may render a different
+ * history. Let normal cache selection handle that request when it arrives.
+ * Vision still needs the embeddings while this request owns them. */
 static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
                                              const job *j, const char *ctx,
                                              uint64_t trace_id, const char *content) {
@@ -8810,41 +8854,9 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
                     "thinking checkpoint canonicalized: common=%d live=%d canonical=%d",
                     common, live_len, canonical.len);
     } else if (rr == Q36_SESSION_REWRITE_REBUILD_NEEDED) {
-        server_log(Q36_LOG_KVCACHE,
-                   "q36-server: thinking checkpoint canonicalization needs rebuild ctx=%s common=%d live=%d canonical=%d reason=\"%s\"",
-                   ctx, common, live_len, canonical.len, err);
-        char *path = NULL;
-        q36_tokens effective = {0};
-        int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
-                                            &effective, &path);
-        if (loaded == 0) q36_session_invalidate(slot->session);
-
-        char sync_err[160] = {0};
-        const q36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
-        if (server_session_sync(s, slot, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
-            if (loaded > 0) {
-                server_log(Q36_LOG_KVCACHE,
-                           "q36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=disk cached=%d",
-                           ctx, common, live_len, canonical.len, loaded);
-                trace_event(s, trace_id,
-                            "thinking checkpoint canonicalized via disk: common=%d live=%d canonical=%d cached=%d file=%s",
-                            common, live_len, canonical.len, loaded, path ? path : "");
-            } else {
-                server_log(Q36_LOG_KVCACHE,
-                           "q36-server: thinking checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=rebuild",
-                           ctx, common, live_len, canonical.len);
-                trace_event(s, trace_id,
-                            "thinking checkpoint canonicalized via rebuild: common=%d live=%d canonical=%d reason=%s",
-                            common, live_len, canonical.len, err);
-            }
-        } else {
-            server_log(Q36_LOG_KVCACHE,
-                       "q36-server: thinking checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
-                       ctx, common, live_len, canonical.len, sync_err);
-            trace_event(s, trace_id, "thinking checkpoint canonicalization failed after rebuild request: %s", sync_err);
-        }
-        q36_tokens_free(&effective);
-        free(path);
+        trace_event(s, trace_id,
+                    "thinking checkpoint rebuild deferred: common=%d live=%d canonical=%d",
+                    common, live_len, canonical.len);
     } else {
         server_log(Q36_LOG_KVCACHE,
                    "q36-server: thinking checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
@@ -8859,12 +8871,8 @@ done:
     buf_free(&rendered);
 }
 
-/* After a successful tool-call finish, make the live checkpoint match what the
- * next request will render.  Usually that is just the exact tool block remembered by
- * tool id.  If a client sends a tool call without an id we know, the fallback
- * renderer still builds valid Qwen tool-call text from JSON, and this function
- * either rewrites the short suffix in place or reloads an older disk checkpoint
- * before replay. */
+/* Append any missing tool-turn delimiters when the sampled tokens are
+ * already a prefix of the replayed transcript. */
 static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                                          const job *j, const char *ctx,
                                          uint64_t trace_id, const char *content,
@@ -8877,7 +8885,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     char *suffix_text;
     if (q36_engine_is_inkling(s->engine)) {
         buf frame = {0};
-        append_inkling_assistant(&frame, content, j->req.preserve_thinking ? reasoning : NULL, calls);
+        append_inkling_assistant(&frame, content, reasoning, calls, j->req.preserve_thinking);
         suffix_text = buf_take(&frame);
     } else {
         suffix_text = build_tool_checkpoint_suffix(&j->req, content, reasoning, calls);
@@ -8949,45 +8957,9 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                     "tool checkpoint canonicalized: common=%d live=%d canonical=%d",
                     common, live_len, canonical.len);
     } else if (rr == Q36_SESSION_REWRITE_REBUILD_NEEDED) {
-        /* The generated QWEN_TOOL suffix and the canonical prompt share a prefix,
-         * but the generated tail is too large to overwrite safely inside the
-         * live raw-window ring.  Prefer an older disk checkpoint over replaying
-         * a very long conversation from token zero. */
-        server_log(Q36_LOG_KVCACHE,
-                   "q36-server: tool checkpoint canonicalization needs rebuild ctx=%s common=%d live=%d canonical=%d reason=\"%s\"",
-                   ctx, common, live_len, canonical.len, err);
-        char *path = NULL;
-        q36_tokens effective = {0};
-        int loaded = server_kv_try_load_text(s, slot, rendered.ptr ? rendered.ptr : "",
-                                            &effective, &path);
-        if (loaded == 0) q36_session_invalidate(slot->session);
-
-        char sync_err[160] = {0};
-        const q36_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
-        if (server_session_sync(s, slot, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
-            if (loaded > 0) {
-                server_log(Q36_LOG_KVCACHE,
-                           "q36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=disk cached=%d",
-                           ctx, common, live_len, canonical.len, loaded);
-                trace_event(s, trace_id,
-                            "tool checkpoint canonicalized via disk: common=%d live=%d canonical=%d cached=%d file=%s",
-                            common, live_len, canonical.len, loaded, path ? path : "");
-            } else {
-                server_log(Q36_LOG_KVCACHE,
-                           "q36-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d via=rebuild",
-                           ctx, common, live_len, canonical.len);
-                trace_event(s, trace_id,
-                            "tool checkpoint canonicalized via rebuild: common=%d live=%d canonical=%d reason=%s",
-                            common, live_len, canonical.len, err);
-            }
-        } else {
-            server_log(Q36_LOG_KVCACHE,
-                       "q36-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
-                       ctx, common, live_len, canonical.len, sync_err);
-            trace_event(s, trace_id, "tool checkpoint canonicalization failed after rebuild request: %s", sync_err);
-        }
-        q36_tokens_free(&effective);
-        free(path);
+        trace_event(s, trace_id,
+                    "tool checkpoint rebuild deferred: common=%d live=%d canonical=%d",
+                    common, live_len, canonical.len);
     } else {
         server_log(Q36_LOG_KVCACHE,
                    "q36-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
@@ -9084,13 +9056,13 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
  * token-prefix hit, then a rendered-text prefix hit for the live checkpoint,
- * then the disk text-prefix index, then a cold prefill.  On text-prefix hits we
+ * then a safe rewind before consulting the disk index. On text-prefix hits we
  * build a fresh effective prompt from the checkpoint's exact token history plus
  * a newly tokenized string suffix; the canonical full-prompt tokens are not
  * sliced because BPE may merge across the byte boundary.  Cold prompt caching is
  * handled before generation: if the stable checkpoint is shorter than the full
  * prompt, we prefill to that boundary, store it, and immediately continue to the
- * real prompt.  The live graph therefore always moves forward. */
+ * real prompt. */
 static void generate_job(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -9101,11 +9073,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                                            q36_session_ctx(slot->session));
         return;
     }
+    if (job_cancelled(j)) return;
     const bool multimodal = j->req.image_count != 0;
     const bool muse = q36_engine_is_muse(s->engine);
     const bool muse_image = multimodal && muse;
-    if ((multimodal || q36_session_has_vision_state(slot->session)) &&
-        !q36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
+    /* A cancelled chunk has KV but may lack final logits or complete image
+     * identities. Only a strict text extension can safely resume it. */
+    bool vision = multimodal || q36_session_has_vision_state(slot->session);
+    bool discard = slot->partial_prefill &&
+        (vision || j->req.prompt.len <= q36_session_pos(slot->session) ||
+         q36_session_common_prefix(slot->session, &j->req.prompt) != q36_session_pos(slot->session));
+    slot->partial_prefill = false;
+    if (discard || (vision && !q36_session_vision_prefix_matches(
+                          slot->session, j->req.images, j->req.image_count))) {
         pthread_mutex_lock(&s->inference_mu);
         q36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
@@ -9136,22 +9116,29 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
-    if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 && old_pos >= s->kv.opt.min_tokens) {
+    /* A short shared template can coexist with a much longer disk hit. */
+    int rewind = !cached && !multimodal && common > 0 ?
+        q36_session_reusable_prefix(slot->session, &j->req.prompt) : 0;
+    if (!multimodal && s->kv.enabled && cached == 0 &&
+        rewind < s->kv.opt.min_tokens && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the resident slot. Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
         server_kv_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
-        disk_cached = server_kv_try_load(s, slot, &j->req, &effective_prompt,
+        disk_cached = server_kv_try_load(s, slot, &j->req, rewind, &effective_prompt,
                                         &disk_cache_path);
         if (disk_cached > 0) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
+        } else if (rewind && q36_session_pos(slot->session) == old_pos) {
+            cached = rewind;
+            cache_source = "memory-rewind";
         }
     }
+    if (slot->continued_last_store_tokens > cached) slot->continued_last_store_tokens = cached;
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
     const double t0 = now_sec();
@@ -9181,7 +9168,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!multimodal && cached == 0 &&
+    if (!multimodal && cached < s->kv.opt.min_tokens &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -9190,35 +9177,41 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         cold_store_len = kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
 
+    int rc = 0;
     if (s->kv.enabled &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
         q36_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
-            q36_tokens_free(&prefix);
-            q36_tokens_free(&effective_prompt);
-            q36_session_set_progress(slot->session, NULL, NULL);
-            trace_event(s, trace_id, "prefill failed: %s", err);
-            http_error(j->fd, 500, err);
-            return;
-        }
-        if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
+        rc = server_session_sync(s, slot, &prefix, err, sizeof(err));
+        if (!rc && server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
         }
         q36_tokens_free(&prefix);
     }
 
-    if (server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count, err, sizeof(err)) != 0) {
+    if (!rc) rc = server_session_sync_multimodal(s, slot, prompt_for_sync,
+                                                  j->req.images, j->req.image_count, err, sizeof(err));
+    q36_session_set_progress(slot->session, NULL, NULL);
+    pthread_mutex_lock(&j->mu);
+    j->responding = true;
+    pthread_mutex_unlock(&j->mu);
+    if (rc || job_cancelled(j)) {
         q36_tokens_free(&effective_prompt);
-        q36_session_set_progress(slot->session, NULL, NULL);
+        if (j->disconnected || g_stop_requested) {
+            slot->partial_prefill = rc != 0;
+            trace_event(s, trace_id, "prefill interrupted");
+            server_log(Q36_LOG_PREFILL, "q36-server: %s ctx=%s prefill interrupted at %d",
+                       j->req.kind == REQ_CHAT ? "chat" : "completion",
+                       ctx_span, q36_session_pos(slot->session));
+            return;
+        }
         trace_event(s, trace_id, "prefill failed: %s", err);
-        http_error(j->fd, 500, err);
+        if (j->req.stream) sse_error(j->fd, &j->req, err);
+        else http_error(j->fd, 500, err);
         return;
     }
-    q36_session_set_progress(slot->session, NULL, NULL);
     server_log(Q36_LOG_PREFILL,
                "q36-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -9244,11 +9237,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     openai_stream openai_live = {0};
     const bool openai_live_chat = request_uses_openai_live_stream(&j->req);
     if (j->req.stream) {
-        if (!sse_headers(j->fd)) {
-            server_log(Q36_LOG_GENERATION, "q36-server: %s ctx=%s sse headers failed", j->req.kind == REQ_CHAT ? "chat" : "completion", ctx_span);
-            q36_tokens_free(&effective_prompt);
-            return;
-        }
         if (j->req.api == API_ANTHROPIC &&
             !anthropic_sse_start_live(j->fd, &j->req, id,
                                       prompt_tokens, &anthropic_live)) {
@@ -9308,6 +9296,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            q36_session_pos(slot->session) < q36_session_ctx(slot->session)) {
+        if (job_cancelled(j)) {
+            finish = "error";
+            snprintf(err, sizeof(err), "client disconnected");
+            break;
+        }
         qwen_tool_decode_state qwen_tool_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             qwen_tool_tracker.decode : QWEN_TOOL_DECODE_OUTSIDE;
         const bool in_tool_call = qwen_tool_decode_state_is_tool(qwen_tool_state);
@@ -9681,9 +9674,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
              * preserving recurrent and vision state without a full rebuild. */
             parsed_calls.replay_empty_think = !s->disable_exact_tool_replay &&
                 !q36_think_mode_enabled(j->req.think_mode);
-            /* The XML seen by the parser is synthetic. Replay the native
-             * recipient sequence for the next turn with the same call ID. */
-            if (muse && !s->disable_exact_tool_replay && j->req.preserve_thinking) {
+            /* The parser sees synthetic XML. Inkling can also generate a
+             * hidden thinking frame even when reasoning output is off. */
+            bool hidden_inkling = inkling && !show_thinking && parsed_calls.len == 1 &&
+                                  !text_has_trimmed_content(parsed_content);
+            if ((muse || hidden_inkling) && !s->disable_exact_tool_replay && j->req.preserve_thinking) {
                 free(parsed_calls.raw_tool_text);
                 parsed_calls.raw_tool_text=render_tokens_text(s->engine,&generated_tokens,NULL);
             }
@@ -9915,16 +9910,22 @@ static job *dequeue(server *s) {
     return j;
 }
 
+static void run_job(server *s, server_slot *slot, job *j) {
+    q36_session_set_cancel(slot->session, job_cancelled, j);
+    generate_job(s, slot, j);
+    q36_session_set_cancel(slot->session, NULL, NULL);
+    pthread_mutex_lock(&j->mu);
+    j->done = true;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+}
+
 static void *worker_main(void *arg) {
     server *s = arg;
     for (;;) {
         job *j = dequeue(s);
         if (!j) break;
-        generate_job(s, &s->slots[0], j);
-        pthread_mutex_lock(&j->mu);
-        j->done = true;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
+        run_job(s, &s->slots[0], j);
     }
     return NULL;
 }
@@ -9944,11 +9945,7 @@ static void *slot_worker_main(void *arg) {
         slot->assigned = NULL;
         pthread_mutex_unlock(&s->mu);
 
-        generate_job(s, slot, j);
-        pthread_mutex_lock(&j->mu);
-        j->done = true;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
+        run_job(s, slot, j);
 
         pthread_mutex_lock(&s->mu);
         slot->busy = false;
@@ -10212,6 +10209,15 @@ static void *client_main(void *arg) {
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
         goto done;
+    }
+    /* A tool-only vision continuation needs the slot's context check before
+     * committing a 200 response. Other requests have passed validation. */
+    while (j.req.stream && !j.req.continuation_count && !j.responding &&
+           !j.done && !job_cancelled_locked(&j)) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += Q36_SERVER_PING_SEC;
+        pthread_cond_timedwait(&j.cv, &j.mu, &until);
     }
     while (!j.done) pthread_cond_wait(&j.cv, &j.mu);
     pthread_mutex_unlock(&j.mu);
@@ -10792,14 +10798,20 @@ int main(int argc, char **argv) {
         uint64_t key = q36_session_directional_steering_key(s.session);
         snprintf(name, sizeof(name), "steering-%016llx", (unsigned long long)key);
         const char *subdir = NULL;
-        char inkling_dir[64];
-        if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
+        char layout_dir[64];
+        if (q36_session_enable_muse_disk_cache(s.session)) {
+            for (int i = 1; i < slot_count; i++)
+                q36_session_enable_muse_disk_cache(s.slots[i].session);
+            snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
+            subdir = layout_dir;
+        } else if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_inkling_disk_cache(s.slots[i].session);
             /* Keep token-only files out of the fast restore lookup. */
-            snprintf(inkling_dir, sizeof(inkling_dir), "inkling-vulkan-k%u-v%u",
+            snprintf(layout_dir, sizeof(layout_dir), "inkling-vulkan-k%u-v%u",
                      (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
-            subdir = inkling_dir;
+            subdir = layout_dir;
         } else if (q36_engine_model_id(engine) == 4) {
             subdir = "qwen38-gsq-rco";
         }
@@ -11088,6 +11100,52 @@ static char *read_socket_text(int fd) {
         }
     }
     return buf_take(&b);
+}
+
+static void test_prefill_stream(void) {
+    api_style apis[] = {API_OPENAI, API_RESPONSES, API_ANTHROPIC};
+    for (size_t i = 0; i < sizeof(apis)/sizeof(*apis); i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+            TEST_ASSERT(false);
+            return;
+        }
+        job j = {.fd = sv[0], .req = {.api = apis[i]}, .mu = PTHREAD_MUTEX_INITIALIZER};
+        TEST_ASSERT(!job_cancelled(&j));
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(!out[0]);
+        free(out);
+
+        j.req.stream = true;
+        TEST_ASSERT(!job_cancelled(&j));
+        TEST_ASSERT(!job_cancelled(&j));
+        out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") == out);
+        TEST_ASSERT(strstr(out, "Content-Type: text/event-stream"));
+        const char *end = strstr(out, "\r\n\r\n");
+        TEST_ASSERT(end && !end[4]);
+        free(out);
+
+        j.next_ping = now_sec() - 1;
+        TEST_ASSERT(!job_cancelled(&j));
+        TEST_ASSERT(sse_error(j.fd, &j.req, "prefill \"failed\""));
+        out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, ": keep-alive\n\n") == out);
+        TEST_ASSERT(!strstr(out, "HTTP/"));
+        TEST_ASSERT((strstr(out, "event: error\n") != NULL) == (apis[i] != API_OPENAI));
+        const char *json = strstr(out, "data: ");
+        TEST_ASSERT(json != NULL);
+        if (json) {
+            json += 6;
+            TEST_ASSERT(json_skip_value(&json));
+            TEST_ASSERT(!strcmp(json, "\n\n"));
+        }
+        free(out);
+        close(sv[1]);
+        TEST_ASSERT(job_cancelled(&j));
+        pthread_mutex_destroy(&j.mu);
+        close(sv[0]);
+    }
 }
 
 static void test_context_length_error_uses_protocol_standard_shape(void) {
@@ -11413,7 +11471,7 @@ static void test_openai_tool_stream_sends_partial_arguments(void) {
     TEST_ASSERT(calls.len == 1);
     apply_openai_stream_tool_ids(&calls, &st);
     TEST_ASSERT(calls.v[0].id != NULL);
-    TEST_ASSERT(!strncmp(calls.v[0].id, "call_", 5));
+    TEST_ASSERT(!strncmp(calls.v[0].id, "call", 4));
     TEST_ASSERT(openai_sse_finish_live(sv[0], NULL, &r, "chatcmpl_partial_tool", &st,
                                        raw_complete, strlen(raw_complete), &calls,
                                        "tool_calls", 10, 4));
@@ -11426,7 +11484,7 @@ static void test_openai_tool_stream_sends_partial_arguments(void) {
     const char *key = strstr(out, "\\\"command\\\":\\\"");
     const char *arguments = strstr(out, "\"arguments\":\"echo partial done\"");
     int tool_id_count = 0;
-    for (const char *p = out; (p = strstr(p, "\"id\":\"call_")) != NULL; p++) tool_id_count++;
+    for (const char *p = out; (p = strstr(p, "\"id\":\"call")) != NULL; p++) tool_id_count++;
     TEST_ASSERT(text != NULL);
     TEST_ASSERT(tool != NULL);
     TEST_ASSERT(key != NULL);
@@ -11655,7 +11713,7 @@ static void test_openai_tool_stream_handles_multiple_calls(void) {
     char *out = read_socket_text(sv[1]);
 
     int tool_id_count = 0;
-    for (const char *p = out; (p = strstr(p, "\"id\":\"call_")) != NULL; p++) tool_id_count++;
+    for (const char *p = out; (p = strstr(p, "\"id\":\"call")) != NULL; p++) tool_id_count++;
     TEST_ASSERT(tool_id_count == 2);
     TEST_ASSERT(strstr(out, "\"name\":\"read\"") != NULL);
     TEST_ASSERT(strstr(out, "\"name\":\"bash\"") != NULL);
@@ -12477,7 +12535,9 @@ static void test_tool_memory_replays_sampled_qwen_tool(void) {
     pthread_mutex_init(&s.tool_mu, NULL);
     assign_tool_call_ids(&s, &sampled, API_OPENAI);
     TEST_ASSERT(sampled.v[0].id != NULL);
-    TEST_ASSERT(!strncmp(sampled.v[0].id, "call_", 5));
+    TEST_ASSERT(!strncmp(sampled.v[0].id, "call", 4));
+    TEST_ASSERT(strlen(sampled.v[0].id) == 36);
+    TEST_ASSERT(strspn(sampled.v[0].id + 4, "0123456789abcdef") == 32);
     tool_memory_remember(&s, &sampled);
 
     chat_msgs msgs = {0};
@@ -12695,15 +12755,11 @@ static void test_tool_memory_max_ids_prunes_oldest(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
-static void test_muse_tool_replay(void) {
+static void check_native_tool_replay(char *raw) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
     tool_call call = {.id="call_1", .name="read", .arguments="{\"path\":\"old.txt\",\"limit\":1}"};
-    tool_calls sampled = {.v=&call, .len=1, .raw_tool_text=
-        " to=read<|message|><atem:function_calls><atem:invoke name=\"read\">"
-        "<atem:parameter name=\"path\">old.txt</atem:parameter>"
-        "<atem:parameter name=\"limit\">1</atem:parameter>"
-        "</atem:invoke></atem:function_calls>"};
+    tool_calls sampled = {.v=&call, .len=1, .raw_tool_text=raw};
     tool_memory_remember(&s, &sampled);
     struct { char *name, *args; bool replay; } cases[] = {
         {"read", "{\"path\":\"new.txt\",\"limit\":1}", false},
@@ -12719,12 +12775,33 @@ static void test_muse_tool_replay(void) {
         tool_memory_attach_to_messages(&s, &msgs, &stats);
         TEST_ASSERT(stats.mem == cases[i].replay && stats.canonical == !cases[i].replay);
         TEST_ASSERT((msg.calls.raw_tool_text != NULL) == cases[i].replay);
+        if (inkling_tool_frame(raw)) {
+            buf frame = {0};
+            append_inkling_assistant(&frame, "", NULL, &msg.calls, true);
+            TEST_ASSERT((strstr(frame.ptr, raw) != NULL) == cases[i].replay);
+            buf_free(&frame);
+            append_inkling_assistant(&frame, "", NULL, &msg.calls, false);
+            TEST_ASSERT(!strstr(frame.ptr, "<|content_thinking|>"));
+            buf_free(&frame);
+        }
         free(msg.calls.raw_tool_text);
     }
     tool_memory_remove_entry_locked(&s.tool_mem, s.tool_mem.tail);
     TEST_ASSERT(s.tool_mem.bytes == 0);
     tool_memory_free(&s.tool_mem);
     pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_native_tool_replay(void) {
+    check_native_tool_replay(
+        " to=read<|message|><atem:function_calls><atem:invoke name=\"read\">"
+        "<atem:parameter name=\"path\">old.txt</atem:parameter>"
+        "<atem:parameter name=\"limit\">1</atem:parameter>"
+        "</atem:invoke></atem:function_calls>");
+    check_native_tool_replay(
+        "<|message_model|><|content_thinking|>plan<|end_message|>"
+        "<|message_model|>read<|content_invoke_tool_json|>"
+        "{\"name\":\"read\",\"args\":{\"path\":\"old.txt\",\"limit\":1}}<|end_message|>");
 }
 
 static void test_muse_tool_calls(void) {
@@ -14564,6 +14641,7 @@ static void test_server_image_embedding_cache(void) {
 }
 
 static void q36_server_unit_tests_run(void) {
+    test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
     test_anthropic_inline_image_content();
@@ -14642,7 +14720,7 @@ static void q36_server_unit_tests_run(void) {
     test_chat_template_kwargs_parse();
     test_qwen_tool_call_rendering();
     test_muse_tool_calls();
-    test_muse_tool_replay();
+    test_native_tool_replay();
     test_tool_separator_whitespace_is_not_content();
     test_qwen_tool_prompt_preserves_tool_supplied_text();
     test_stop_list_parses_all_sequences();

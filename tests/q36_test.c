@@ -7470,10 +7470,10 @@ typedef struct {
     FILE *file;
     uint64_t bytes;
     int rows;
-} test_inkling_frontier;
+} test_vk_frontier;
 
-static void test_save_inkling_frontier(void *ud, const char *event, int current, int total) {
-    test_inkling_frontier *p = ud;
+static void test_save_vk_frontier(void *ud, const char *event, int current, int total) {
+    test_vk_frontier *p = ud;
     if (strcmp(event, "prefill_chunk") || p->bytes || current < 1056 || current == total) return;
     p->bytes = q36_session_payload_bytes(p->session);
     p->rows = current;
@@ -7481,14 +7481,16 @@ static void test_save_inkling_frontier(void *ud, const char *event, int current,
     TEST_ASSERT(ftello(p->file) == (off_t)p->bytes);
 }
 
-static void test_inkling_vk_cache_roundtrip(q36_session *s, q36_engine *e, q36_tokens *prompt) {
+static void test_vk_cache_roundtrip(q36_session *s, q36_engine *e, q36_tokens *prompt) {
     FILE *frontier = tmpfile(), *full = tmpfile();
     TEST_ASSERT(frontier && full);
     float *expected = NULL;
     if (!frontier || !full) goto done;
-    while (prompt->len < 1600) q36_tokenize_text(e, " a short cache test", prompt);
-    test_inkling_frontier saved = {.session = s, .file = frontier};
-    q36_session_set_progress(s, test_save_inkling_frontier, &saved);
+    /* Cross the Muse sliding window before restoring the earlier frontier. */
+    int target = q36_engine_is_muse(e) ? 3000 : 1600;
+    while (prompt->len < target) q36_tokenize_text(e, " a short cache test", prompt);
+    test_vk_frontier saved = {.session = s, .file = frontier};
+    q36_session_set_progress(s, test_save_vk_frontier, &saved);
     TEST_ASSERT(q36_session_sync(s, prompt, NULL, 0) == 0);
     q36_session_set_progress(s, NULL, NULL);
     TEST_ASSERT(saved.rows > 0);
@@ -7512,7 +7514,12 @@ static void test_inkling_vk_cache_roundtrip(q36_session *s, q36_engine *e, q36_t
     TEST_ASSERT(q36_session_load_payload(s, frontier, saved.bytes, NULL, 0) == 0);
     TEST_ASSERT(probe.calls == 0 && q36_session_pos(s) == saved.rows);
     TEST_ASSERT(q36_session_sync(s, prompt, NULL, 0) == 0);
-    TEST_ASSERT(probe.first_current == prompt->len && probe.calls == 1);
+    if (q36_engine_is_muse(e)) {
+        TEST_ASSERT(probe.first_current > saved.rows && probe.first_current <= saved.rows + 512);
+        TEST_ASSERT(probe.last_current == prompt->len);
+    } else {
+        TEST_ASSERT(probe.first_current == prompt->len && probe.calls == 1);
+    }
     logits = q36_session_logits(s, NULL);
     TEST_ASSERT(logits && !memcmp(logits, expected, logits_bytes));
 
@@ -7620,8 +7627,8 @@ static void test_kv_cache_save_restore(void) {
         fclose(oversized);
     }
 
-    if (q36_session_enable_inkling_disk_cache(session))
-        test_inkling_vk_cache_roundtrip(session, engine, &prompt);
+    if (q36_session_enable_inkling_disk_cache(session) || q36_session_enable_muse_disk_cache(session))
+        test_vk_cache_roundtrip(session, engine, &prompt);
     q36_session_snapshot_free(&snap);
     q36_session_free(session);
     q36_tokens_free(&prompt);

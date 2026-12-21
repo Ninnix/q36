@@ -344,6 +344,8 @@ q36_session_rewrite_result q36_session_rewrite_from_common(
         q36_session *s, const q36_tokens *prompt, int common,
         char *err, size_t errlen);
 int q36_session_common_prefix(q36_session *s, const q36_tokens *prompt);
+/* Token prefix that text sync can actually reuse, including safe rewinds. */
+int q36_session_reusable_prefix(q36_session *s, const q36_tokens *prompt);
 int q36_session_argmax(q36_session *s);
 int q36_session_argmax_excluding(q36_session *s, int excluded_id);
 int q36_session_sample(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
@@ -420,6 +422,7 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
                                        uint64_t *row_bytes, uint32_t *type, uint32_t *n);
 
 bool q36_session_enable_inkling_disk_cache(q36_session *s);
+bool q36_session_enable_muse_disk_cache(q36_session *s);
 uint64_t q36_session_payload_bytes(q36_session *s);
 int q36_session_stage_payload(q36_session *s, q36_session_payload_file *out,
                               char *err, size_t errlen);

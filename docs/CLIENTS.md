@@ -32,11 +32,87 @@ hide reasoning, which still counts toward the output limit.
   --ctx 65536 -ctk q8_0 -ctv q4_0 --prefill-chunk 256
 ```
 
-Check tool replay from another terminal. Omit any unavailable clients.
+## Server client tests
+
+Start an idle server with the model you want to test. Use a private test
+directory because traces and checkpoints contain prompt and tool text.
+For example, with Muse and Hermes use a 65536-token context.
 
 ```sh
-python3 tests/test_muse_clients.py --pi "$(command -v pi)" \
-  --opencode "$(command -v opencode)" --hermes "$(command -v hermes)"
+check_dir=$(mktemp -d)
+./q36-server --vulkan -m gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+  --ctx 65536 --prefill-chunk 256 --kv-disk-dir "$check_dir/kv" \
+  --kv-cache-boundary-align-tokens 128 --kv-cache-min-tokens 128 \
+  --trace "$check_dir/server.trace"
+```
+
+In another terminal, set `check_dir` to the same directory. Omit flags
+for unavailable clients. The suite reads the model ID and context length
+from `/v1/models` and creates a fresh home and ticket for each client.
+`--pi-all` adds Responses and Anthropic Messages to Chat Completions.
+
+```sh
+python3 tests/test_server_clients.py --trace "$check_dir/server.trace" \
+  --compact --save "$check_dir/requests" --pi "$(command -v pi)" --pi-all \
+  --opencode "$(command -v opencode)" --hermes "$(command -v hermes)" \
+  --openclaw "$(command -v openclaw)"
+```
+
+`--compact` asks the server to summarize a test history and starts each
+client with that summary. It exercises the server after history replacement.
+Each client's automatic compaction threshold stays outside the test.
+With `--trace`, the test checks that the tool follow-up reuses the initial
+prompt. `--save` records the synthetic Chat Completions tool-result requests.
+
+Stop the server cleanly, restart it with the same options and run the
+following command. It checks for a disk prefix and the correct ticket on
+each saved request. See [KV caches](KV_CACHE.md) for model-specific formats.
+
+```sh
+python3 tests/test_server_clients.py --trace "$check_dir/server.trace" \
+  --restore "$check_dir/requests"
+```
+
+## OpenClaw
+
+Tested with OpenClaw 2026.12.17 in local agent mode. Merge the provider
+below into `~/.openclaw/openclaw.json`. Set `contextWindow` to the server's
+`--ctx` and use the ID returned by `/v1/models` in both places.
+
+```json
+{
+  "agents": {"defaults": {
+    "model": {"primary": "quarkstar/muse-glimmer-1.5"},
+    "thinkingDefault": "off"
+  }},
+  "models": {"providers": {"quarkstar": {
+    "baseUrl": "http://127.0.0.1:8000/v1",
+    "apiKey": "local",
+    "api": "openai-completions",
+    "models": [{
+      "id": "muse-glimmer-1.5", "name": "Muse Glimmer 1.5",
+      "reasoning": true, "input": ["text"],
+      "contextWindow": 65536, "maxTokens": 1024,
+      "compat": {
+        "thinkingFormat": "qwen-chat-template",
+        "supportsStore": false, "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true, "supportsUsageInStreaming": true,
+        "supportsStrictMode": false, "maxTokensField": "max_tokens"
+      }
+    }]
+  }}}
+}
+```
+
+`qwen-chat-template` makes `--thinking off` send
+`chat_template_kwargs.enable_thinking=false`. Without it the generic
+provider can omit the setting and leave the server default active.
+
+The [client suite](#server-client-tests) limits OpenClaw to workspace
+file reads and checks both the ticket and reported cache use.
+
+```sh
+python3 tests/test_server_clients.py --openclaw "$(command -v openclaw)"
 ```
 
 ## OpenCode
