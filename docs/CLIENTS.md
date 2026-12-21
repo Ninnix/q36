@@ -73,6 +73,19 @@ python3 tests/test_server_clients.py --trace "$check_dir/server.trace" \
   --restore "$check_dir/requests"
 ```
 
+To test [native Pi compaction on Muse](#pi-compaction-on-muse), run the
+following against an idle server. The test uses a temporary home with
+extensions disabled and `keepRecentTokens` set to 128. It checks prefix
+reuse after a long reply, runs `/compact`, verifies that the summary
+replaces the archive, then checks tool replay. The argument sets the
+number of archive words. Use `42838` for roughly 44K input tokens with
+`--ctx 65536`. Allow time for both the initial prefill and the summary.
+
+```sh
+python3 tests/test_server_clients.py --trace "$check_dir/server.trace" \
+  --pi "$(command -v pi)" --pi-compact 2600
+```
+
 ## OpenClaw
 
 Tested with OpenClaw 2026.12.17 in local agent mode. Merge the provider
@@ -155,6 +168,14 @@ opencode run --standalone --model 'q36/qwen4-35b-a3b#low' --thinking 'What is 4+
 opencode run --standalone --model 'q36/qwen4-35b-a3b#none' 'What is 4+9?'
 ```
 
+In OpenCode 2.0.29, manual compaction kept the system prompt and tools
+but replaced the last user turn with the summary instructions. Muse can
+reuse the matching prefix if the edit fits its
+[saved attention window](SERVER.md#session-scheduling). A large last
+message may fall outside that window. The first request after compaction
+can also reuse a [disk checkpoint](KV_CACHE.md) of the unchanged system
+prompt and tools.
+
 ## Pi
 
 Add a provider to `~/.pi/agent/models.json`. This example sends
@@ -224,6 +245,17 @@ To make this the default Pi model, set these keys in `~/.pi/agent/settings.json`
 }
 ```
 
+### Pi compaction on Muse
+
+Pi 0.74.0 sends a separate summary request with different system
+instructions, no tools and the conversation flattened into one message.
+This changes the first tokens, so a checkpoint of the original conversation
+cannot skip the summary prefill. The first turn after `/compact` also
+needs to process the new summary and retained messages. Subsequent
+tool calls can reuse this shorter history. Lowering
+`compaction.keepRecentTokens` in `~/.pi/agent/settings.json` reduces that
+prefill at the cost of retaining fewer messages verbatim.
+
 ## Hermes Agent
 
 Hermes Agent 1.0.4 requires at least 64000 context tokens for this provider.
@@ -250,6 +282,21 @@ limit cuts off reasoning, Hermes can retry with effort `none`.
 ```sh
 hermes chat --oneshot --reasoning low -q 'What is 4+9?'
 hermes chat --oneshot --reasoning none -q 'What is 4+9?'
+```
+
+Hermes sends `/compress` as a separate model request. In build
+`5be2d99` the summarizer changed the system instructions and omitted the
+tools, so it needed a fresh prefill. Enable [disk caching](KV_CACHE.md)
+to recover matching prefixes when Hermes returns to the main conversation.
+
+The chat reasoning level does not automatically apply to compression.
+To reduce time spent generating the summary on Muse, merge this setting
+into `~/.hermes/config.yaml`.
+
+```yaml
+auxiliary:
+  compression:
+    reasoning_effort: none
 ```
 
 ## Inkling 2 Mini on one board

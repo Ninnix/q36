@@ -304,6 +304,7 @@ See [testing](docs/TESTING.md) for regression and release checks.
 
 ```sh
 ./q36 --perplexity-file q36.c -n 1000 --ctx 2048
+./q36 --perplexity-file corpus.txt --perplexity-all --ctx 544
 ```
 
 The scorer uses the first 32 tokens of the file as context. It then scores
@@ -311,10 +312,16 @@ each following token against the model's next-token probabilities and feeds
 that token back in as context for the next step. It reads the text without
 chat formatting and warns when `-n` or `--ctx` shortens the scored range.
 
+With `--perplexity-all`, scoring continues to the end of the file unless
+you give a total target limit with `-n`. Each new window starts with the
+preceding 32 tokens as context. At `--ctx 544` this gives 512 predictions
+per full window. Each token after the initial prefix is scored once.
+
 `avg_nll` is log perplexity in nats per token, also called cross-entropy
 loss. `ppl` is `exp(avg_nll)`. Lower values indicate better prediction on
-the scored text. Compare runs with the same file, tokenizer, and number of
-scored tokens.
+the scored text. Keep the file, tokenizer, window size and target count
+fixed. See [inference quality checks](gguf-tools/quality-testing/README.md#raw-text-regression)
+for pinned code samples and a baseline comparison.
 
 ## Speed
 

@@ -5,6 +5,8 @@ typedef struct {
     q36_gpu_tensor *rope, *packed, *partials, *logits;
     struct muse_draft *draft;
     unsigned kb, vb, cap, ring, batch, written;
+    unsigned prompt, saved_written;
+    unsigned char *saved;
 } muse_gpu;
 
 #include "q36_muse_dflash.inc"
@@ -27,6 +29,7 @@ static void muse_gpu_free(muse_gpu *g) {
     q36_gpu_tensor_free(g->packed);
     q36_gpu_tensor_free(g->partials);
     df_free(g->draft);
+    free(g->saved);
     q36_gpu_tensor_free(g->logits);
     free(g);
 }
@@ -91,6 +94,38 @@ static bool muse_gpu_reserve(q36_session *s,unsigned need,unsigned live) {
     return true;
 }
 
+static unsigned muse_ring_start(const muse_gpu *g,unsigned written) {
+    /* A query needs the preceding MUSE_WINDOW-1 keys in every sliding layer. */
+    return written<=g->ring ? 0 : written-g->batch;
+}
+
+static bool muse_ring_copy(q36_gpu_tensor *t,unsigned char **p,unsigned bytes,bool restore) {
+    bool ok=restore ? q36_gpu_tensor_write(t,0,*p,bytes) : q36_gpu_tensor_read(t,0,*p,bytes);
+    *p+=bytes;
+    return ok;
+}
+
+/* Full-attention rows survive decode. Only the sliding layers can lose
+ * the end of the prompt when a client omits the model's private turns.
+ * Copy their physical rows once, just before decode would overwrite them. */
+static bool muse_prompt_rings(muse_gpu *g,bool restore) {
+    unsigned rows=g->prompt<g->ring ? g->prompt : g->ring;
+    unsigned draft_rows=g->prompt<g->ring+DF_MAX ? g->prompt : g->ring+DF_MAX;
+    if (!g->saved) {
+        g->saved=malloc(muse_prompt_bytes(g->ring,g->kb+g->vb,g->draft!=NULL));
+        if (!g->saved) return false;
+    }
+    unsigned char *p=g->saved;
+    for (unsigned i=0;i<MUSE_LAYERS;i++) {
+        if (!muse_sliding(i)) continue;
+        if (!muse_ring_copy(g->k[i],&p,rows*g->kb,restore) ||
+            !muse_ring_copy(g->v[i],&p,rows*g->vb,restore)) return false;
+    }
+    if (g->draft) for (unsigned i=0;i<DF_L;i++)
+        if (!muse_ring_copy(g->draft->kv[i],&p,4*draft_rows*DF_K,restore)) return false;
+    return true;
+}
+
 static bool muse_gpu_attention(muse_gpu *g,const q36_engine *e,unsigned i,unsigned pos,unsigned n) {
     unsigned ring=muse_sliding(i) ? g->ring : 0;
     unsigned kt=e->cache_type_k, vt=e->cache_type_v;
@@ -149,6 +184,12 @@ static bool muse_gpu_forward_input(q36_session *s,const int *ids,const float *im
     muse_gpu *g=s->runtime;
     const q36_model *m=&e->model;
     if (!n || n>g->batch || pos+n>g->cap) return false;
+    /* OpenCode can replace the last user turn during compaction. Preserve
+     * the entire rewind range available before the first decode write. */
+    if (g->prompt && !g->saved_written && pos+n>g->ring) {
+        if (muse_prompt_rings(g,false)) g->saved_written=g->written;
+        else g->prompt=0;
+    }
     /* A rejected draft or a shorter retry can leave the ring further
      * advanced than the committed token count. Only a fresh prompt resets it. */
     if (!pos || pos+n>g->written) g->written=pos+n;

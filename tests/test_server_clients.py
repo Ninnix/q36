@@ -4,9 +4,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import secrets
 import subprocess
 import tempfile
+from threading import Timer
 import time
 import urllib.request
 
@@ -66,8 +68,13 @@ def configure(name, home, work, url, model, ctx, prompt):
                                     supportsStrictMode=False, thinkingFormat="openai",
                                     maxTokensField="max_tokens")
         (settings / "models.json").write_text(json.dumps({"providers": {provider: config}}))
-        return ["--no-session", "--provider", provider, "--model", model,
-                "--thinking", "off", "-p", "--tools", "read", prompt]
+        cmd = ["--no-session", "--provider", provider, "--model", model,
+               "--thinking", "off", "--tools", "read"]
+        if prompt is None:
+            (settings / "settings.json").write_text(json.dumps({"compaction": {
+                "enabled": False, "keepRecentTokens": 128, "reserveTokens": 1024}}))
+            return cmd + ["--mode", "rpc", "--no-extensions", "--no-skills"]
+        return cmd + ["-p", prompt]
     if name == "opencode":
         config = {
             "name": "QuarkStar", "package": "@ai-sdk/openai-compatible",
@@ -123,6 +130,73 @@ gateway:
             "--max-turns", "4", "-Q", "-q", prompt]
 
 
+def pi_compact(cmd, work, env, size, prompt, trace):
+    # Drive a single Pi session through a long response, native /compact and a tool call.
+    def rpc(action, **params):
+        proc.stdin.write(json.dumps(dict(type=action, **params)) + "\n")
+        proc.stdin.flush()
+        for line in proc.stdout:
+            event = json.loads(line)
+            if event["type"] == "response":
+                assert event["success"], event
+                if action == "compact":
+                    return event["data"]["summary"]
+            if event["type"] == "agent_end" and action == "prompt":
+                message = event["messages"][-1]
+                assert message["stopReason"] == "stop", message.get("errorMessage")
+                return str(message["content"])
+        raise AssertionError(f"Pi exited during {action}")
+
+    previous = 0
+
+    def turn(message):
+        nonlocal previous
+        start = trace.stat().st_size
+        rpc("prompt", message=message)
+        (meta, body), = trace_requests(trace, start)
+        cached = int(meta["cached_tokens"])
+        total = int(meta["effective_prompt_tokens"])
+        assert body.get("tools") and cached >= previous - 1, f"Pi lost prefix ({cached}/{previous})"
+        print(f"Pi prompt cached {cached}/{total} via {meta['cache_source']}", flush=True)
+        previous = total
+
+    words = "log sun water wind cold hot rain snow light day".split()
+    archive = " ".join(random.Random(21).choices(words, k=size))
+    notes = "Wind observations were completed without errors. "
+    with subprocess.Popen(cmd, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as proc:
+        timeout = Timer(1200, proc.kill)
+        timeout.start()
+        try:
+            turn("Project Sailboat is a small Python weather tool. "
+                 f"The following archive is closed and obsolete.\n<archive>\n {archive}\n</archive>\n"
+                 "Acknowledge this archive by saying only OK.")
+            turn("The project is Sailboat. Read the meeting notes below silently.\n"
+                 + notes * 76 + "\nReply with a numbered list of 24 English weather terms, "
+                 "each with a one-line definition. Do not use any tools.")
+            turn("Now confirm the project name with one word. Do not use tools.\n"
+                 + notes * 46 + "\nReply with the project name only.")
+            # Pi rewrites the system prompt and conversation for its summarizer.
+            # Only ordinary turns and the tool follow-up share a required prefix.
+            start = trace.stat().st_size
+            summary = rpc("compact", customInstructions="Summarize in under 100 words. Preserve the project name.")
+            summaries = list(trace_requests(trace, start))
+            assert summaries and summary, "Pi did not generate a summary"
+            for meta, _ in summaries:
+                print(f"Pi summary cached {meta['cached_tokens']}/{meta['effective_prompt_tokens']} "
+                      f"via {meta['cache_source']}", flush=True)
+            start = trace.stat().st_size
+            answer = rpc("prompt", message=prompt)
+            _, body = next(trace_requests(trace, start))
+            history = json.dumps(body["messages"])
+            assert json.dumps(summary)[1:-1] in history, "Pi lost its summary"
+            assert f"<archive>\\n {archive}" not in history, "Pi kept the archive"
+            return answer
+        finally:
+            timeout.cancel()
+            proc.terminate()
+
+
 def check(name, binary, url, model, ctx, prompt, args):
     start = args.trace.stat().st_size if args.trace else 0
     with tempfile.TemporaryDirectory(prefix="q36-client-") as tmp:
@@ -141,6 +215,13 @@ def check(name, binary, url, model, ctx, prompt, args):
                    HERMES_HOME=str(home / ".hermes"), HERMES_DISABLE_UPDATE_CHECK="1",
                    HERMES_NO_TELEMETRY="1", OPENCLAW_DISABLE_BONJOUR="1",
                    OPENCLAW_SKIP_CHANNELS="1", OPENCLAW_SKIP_CRON="1")
+        if name == "pi" and args.pi_compact:
+            cmd = [binary.absolute(), *configure(name, home, work, url, model, ctx, None)]
+            answer = pi_compact(cmd, work, env, args.pi_compact, prompt, args.trace)
+            assert code in answer, "Pi lost the ticket after compaction"
+            check_trace(args, name, start, code)
+            print("PASS Pi compaction and tool replay", flush=True)
+            return
         cmd = [binary.absolute(), *configure(name, home, work, url, model, ctx, prompt)]
         try:
             result = subprocess.run(cmd, env=env, cwd=work, stdin=subprocess.DEVNULL,
@@ -233,6 +314,8 @@ def main():
     for client in ("pi", "opencode", "hermes", "openclaw"):
         parser.add_argument("--" + client, type=Path)
     parser.add_argument("--pi-all", action="store_true", help="also test Responses and Messages")
+    parser.add_argument("--pi-compact", type=int, metavar="WORDS",
+                        help="run Pi's native compact command on Muse after a synthetic archive")
     parser.add_argument("--compact", action="store_true", help="start clients with a model-generated summary")
     parser.add_argument("--trace", type=Path, help="server --trace file for cache assertions")
     mode = parser.add_mutually_exclusive_group()
@@ -241,10 +324,14 @@ def main():
     args = parser.parse_args()
     if (args.save or args.restore) and not args.trace:
         parser.error("--save and --restore require --trace")
+    if args.pi_compact is not None and (not args.pi or not args.trace or args.restore or args.pi_compact < 1):
+        parser.error("--pi-compact requires a positive word count, --pi and --trace without --restore")
     url = f"http://127.0.0.1:{args.port}/v1"
     with urllib.request.urlopen(url + "/models", timeout=10) as response:
         info = json.load(response)["data"][0]
     model, ctx = info["id"], info["context_length"]
+    if args.pi_compact and model != "muse-glimmer-1.5":
+        parser.error("--pi-compact requires muse-glimmer-1.5")
     if args.restore:
         return restore(args, url, model)
     if args.save:

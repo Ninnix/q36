@@ -1641,6 +1641,12 @@ static unsigned muse_batch(unsigned requested,unsigned ctx) {
     return requested<ctx ? requested : ctx;
 }
 
+static size_t muse_prompt_bytes(unsigned ring,unsigned row,bool draft) {
+    size_t bytes=(size_t)(MUSE_LAYERS*3/4)*ring*row;
+    if (draft) bytes+=(size_t)DF_L*(ring+DF_MAX)*4*DF_K;
+    return bytes;
+}
+
 /* Subdivide long attention for occupancy while bounding partial sums to
  * 2048 query/span pairs. Small contexts only need one pass. */
 static unsigned muse_partial_bytes(unsigned n,unsigned ctx) {
@@ -1708,6 +1714,7 @@ q36_context_memory q36_context_memory_estimate_configured(
                 m.scratch_bytes+=4ull*(n*DF_L*MUSE_D+MUSE_D+(width-1)*MUSE_VOCAB+
                                       width*(DF_SCORE+DF_CONV+DF_RANK));
             }
+            if ((unsigned)ctx_size>window) m.raw_bytes+=muse_prompt_bytes(window,row,width>1);
         }
         m.raw_bytes+=(MUSE_LAYERS/4)*(ctx_size+3ull*window)*row;
         m.total_bytes=m.raw_bytes+m.scratch_bytes;
@@ -13018,6 +13025,9 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
     }
 #endif
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    muse_gpu *muse=s->engine->variant==Q36_VARIANT_MUSE &&
+        s->engine->backend==Q36_BACKEND_VULKAN ? s->runtime : NULL;
+    if (muse) muse->prompt=muse->saved_written=0;
     q36_q4_gpu *ple=s->engine->variant==Q36_VARIANT_QWEN4_35B &&
         s->engine->backend==Q36_BACKEND_VULKAN && !s->engine->ssd_streaming ?
         ((q36_q4_state *)s->runtime)->gpu : NULL;
@@ -13138,6 +13148,7 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     q36_q4_gpu_ple_discard(ple);
+    if (muse && !s->vision_state) muse->prompt=i;
 #endif
     return 0;
 }
@@ -13179,9 +13190,9 @@ int q36_session_reusable_prefix(q36_session *s, const q36_tokens *prompt) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->backend == Q36_BACKEND_VULKAN) {
         const muse_gpu *g = s->runtime;
-        if (g->written > g->ring && g->written - g->ring + MUSE_WINDOW - 1 > (unsigned)keep)
-            return 0;
-        return keep;
+        if ((unsigned)keep>=muse_ring_start(g,g->written)) return keep;
+        if (!g->saved_written || (unsigned)keep<muse_ring_start(g,g->saved_written)) return 0;
+        return (unsigned)keep<g->prompt ? keep : (int)g->prompt;
     }
 #endif
     return s->checkpoint.len <= MUSE_WINDOW ? keep : 0;
@@ -13214,6 +13225,19 @@ int q36_session_sync(q36_session *s, const q36_tokens *prompt, char *err, size_t
     if (!s->vision_state && s->engine->variant==Q36_VARIANT_MUSE && !s->dist) {
         int keep=q36_session_reusable_prefix(s,prompt);
         if (keep>0 && keep<prompt->len) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+            if (s->engine->backend==Q36_BACKEND_VULKAN) {
+                muse_gpu *g=s->runtime;
+                if ((unsigned)keep<muse_ring_start(g,g->written)) {
+                    if (!muse_prompt_rings(g,true)) {
+                        q36_session_invalidate(s);
+                        if (err && errlen) snprintf(err,errlen,"failed to restore Muse prompt window");
+                        return 1;
+                    }
+                    g->written=g->saved_written;
+                }
+            }
+#endif
             s->checkpoint.len=keep;
             s->logits_host_valid=false;
             return q36_session_prefill_range(s,prompt,keep,err,errlen);
@@ -14491,7 +14515,15 @@ static void q36_session_reset_runtime(q36_session *s) {
     s->slice_spec_n = 0;
     s->logits_host_valid = false;
     s->gpu_top2_valid = false;
-    if (s->engine->variant==Q36_VARIANT_MUSE) return;
+    if (s->engine->variant==Q36_VARIANT_MUSE) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) {
+            muse_gpu *g=s->runtime;
+            g->prompt=g->saved_written=0;
+        }
+#endif
+        return;
+    }
     if (s->engine->ink) {
         s->ink_batches.len=0;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
@@ -14646,6 +14678,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
                 bytes+=q36_gpu_tensor_bytes(g->k[i])+q36_gpu_tensor_bytes(g->v[i]);
             if (g->draft) for (int i=0;i<DF_L;i++)
                 bytes+=q36_gpu_tensor_bytes(g->draft->kv[i]);
+            if (g->saved) bytes+=muse_prompt_bytes(g->ring,g->kb+g->vb,g->draft!=NULL);
             return bytes;
         }
 #endif

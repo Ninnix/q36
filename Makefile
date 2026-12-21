@@ -1384,6 +1384,7 @@ q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o 
 	$(CC) $(METAL_LDFLAGS) -o $@ q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 
 clean:
+	rm -f tests/test_perplexity
 	rm -f speed-bench/session_concurrency_bench
 	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_mtp tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
@@ -1396,7 +1397,10 @@ tests/test_prompt_prefix: tests/test_prompt_prefix.c q36_prompt_prefix.o
 tests/test_quality_api: tests/test_quality_api.c gguf-tools/quality-testing/score_openrouter.c q36.h
 	$(CC) $(CPU_CFLAGS) -ffunction-sections -fdata-sections -I. $(if $(filter Darwin,$(shell uname -s)),-Wl$(comma)-dead_strip,-Wl$(comma)--gc-sections) -o $@ $< $(LDLIBS)
 
-test-quality: tests/test_prompt_prefix tests/test_quality_api
+tests/test_perplexity: tests/test_perplexity.c q36_cli.c q36.h q36_distributed.h q36_prompt_prefix.h linenoise.h q36_sampling_test_core.o q36_ssd_cpu.o q36_prompt_prefix.o q36_image.o q36_distributed.o linenoise_cpu.o
+	$(CC) $(CPU_CFLAGS) -o $@ $< $(filter %.o,$^) $(LDLIBS)
+
+test-quality: tests/test_prompt_prefix tests/test_quality_api tests/test_perplexity
 	./tests/test_prompt_prefix
 	./tests/test_quality_api
 	python3 -m unittest discover -s gguf-tools/quality-testing/tests

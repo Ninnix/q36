@@ -110,13 +110,22 @@ Compaction changes the history and can require one full prefill. Keep tool
 call IDs, earlier messages and tool definitions stable on following turns.
 The log entry `ctx=45600..45630:30` means 45,600 tokens were reused and
 only 30 were processed. A start of zero means the server found no reusable
-prefix. Use `--trace FILE` to see the first mismatch. Traces include the
-prompt and tool contents.
+prefix. The prompt start line includes the previous slot length (`live`),
+the length of its matching token prefix (`common`) and the selected cache
+source (`cache`). A small `common` suggests a change near the start, such
+as different system instructions or tools. A large `common` with
+`cache=none` means the matching tokens had no usable model state.
+Use `--trace FILE` to see the first mismatch. Traces include the prompt
+and tool contents.
 
-On Vulkan, Muse can also reuse the start of a text prompt after a short
-edit or retry. The trace calls this `memory-rewind`. Once the sliding
-attention cache wraps, the available rewind is bounded by the prefill
-chunk size. Qwen's recurrent layers need a matching checkpoint to resume
+On Vulkan, Muse saves the sliding attention window before decoding
+overwrites it. This lets a client omit private reasoning or replace the
+last few prompt tokens even after a long reply (`memory-rewind`).
+Once the window wraps, Q36 can usually rewind up to one prefill chunk
+before the end of the latest text prompt. Earlier edits can require a
+disk checkpoint or a fresh prefill. The saved window costs about 34 MiB
+per live slot at `--ctx 65536` with the default Q8_0/Q4_0 cache and no
+DFlash. Qwen's recurrent layers need a matching checkpoint to resume
 an earlier position.
 
 ## Multiple sessions

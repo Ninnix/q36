@@ -85,6 +85,13 @@ The cache stores checkpoints at four moments:
 - `evict`: before an unrelated request replaces the live in-memory session.
 - `shutdown`: when the server exits cleanly.
 
+When a new checkpoint fits the disk budget, the server makes room by
+evicting unused checkpoints first, oldest first. This lets a short prompt
+after compaction survive alongside its reply when there is room for both.
+Among previously reused checkpoints, the server considers token count,
+file size and cache hits. A checkpoint larger than the budget cannot be
+retained.
+
 Cold saves intentionally trim a small token suffix and align down to a
 prefill chunk boundary. This avoids common BPE boundary retokenization
 misses when a future request appends text to the same prompt. The defaults

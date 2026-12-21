@@ -7393,37 +7393,38 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
     id_set_free(&wanted);
 }
 
-static double kv_entry_eviction_score(const kv_entry *e, const q36_tokens *live) {
-    if (!e || e->file_size == 0) return 0.0;
-    (void)live;
-    /*
-     * Hits count successful disk reuses, but a fresh snapshot is still useful:
-     * it may be the only copy of the session that is about to be evicted from
-     * RAM.  Continued checkpoints are deliberately aligned restart frontiers,
-     * so do not demote them just because they are a prefix of the live session.
-     * Use hits+1 for eviction value so a just-written checkpoint does not get
-     * deleted immediately just because its persisted hit counter is still 0.
-     */
+static double kv_entry_eviction_score(const kv_entry *e) {
+    /* Rank unused snapshots by age. Ranking them by tokens per byte
+     * would evict a compacted prompt as soon as its reply is saved. */
+    if (!e->hits || !e->file_size) return 0.0;
     return ((double)e->hits + 1.0) * (double)e->tokens / (double)e->file_size;
 }
 
-static void kv_cache_evict(kv_disk_cache *kc, const q36_tokens *live) {
+static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
     if (!kc->enabled || kc->budget_bytes == 0) return;
     kv_cache_refresh(kc);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
     while (total > kc->budget_bytes && kc->len > 0) {
-        int victim = 0;
-        double victim_score = kv_entry_eviction_score(&kc->entry[0], live);
-        for (int i = 1; i < kc->len; i++) {
-            double score = kv_entry_eviction_score(&kc->entry[i], live);
-            if (score < victim_score ||
-                (score == victim_score && kc->entry[i].last_used < kc->entry[victim].last_used))
+        int victim = -1;
+        double victim_score = 0;
+        for (int i = 0; i < kc->len; i++) {
+            const kv_entry *e = &kc->entry[i];
+            if (e->file_size > kc->budget_bytes) {
+                victim = i;
+                break;
+            }
+            /* Give the new checkpoint a chance even if every other entry has hits. */
+            if (saved_sha && !strcmp(e->sha, saved_sha)) continue;
+            double score = kv_entry_eviction_score(e);
+            if (victim < 0 || score < victim_score ||
+                (score == victim_score && e->last_used < kc->entry[victim].last_used))
             {
                 victim = i;
                 victim_score = score;
             }
         }
+        if (victim < 0) break;
         kv_entry e = kc->entry[victim];
         if (unlink(e.path) == 0) {
             server_log(Q36_LOG_KVCACHE,
@@ -7767,7 +7768,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                    reason,
                    (double)(KV_CACHE_FIXED_HEADER + 4ull + text_len + payload_bytes + tool_map_bytes) / (1024.0 * 1024.0),
                    save_ms);
-        kv_cache_evict(kc, live_tokens);
+        kv_cache_evict(kc, sha);
     }
     free(tmp);
     free(text);
@@ -9160,11 +9161,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
     server_log(Q36_LOG_PREFILL,
-               "q36-server: %s ctx=%s%s%s prompt start",
+               "q36-server: %s ctx=%s%s%s prompt start cache=%s live=%d common=%d",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
                ctx_span,
                req_flags[0] ? " " : "",
-               req_flags);
+               req_flags, cache_source, old_pos, common);
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
@@ -13608,6 +13609,34 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
 
     TEST_ASSERT(access(old_path, F_OK) != 0);
     TEST_ASSERT(access(new_path, F_OK) == 0);
+
+    /* A full cache must admit a shorter session, even when the previous
+     * session fits more tokens in the same number of bytes. */
+    test_kv_stub_file(dir, old_sha, KV_REASON_CONTINUED, 8192, 1, 200, 2048);
+    test_kv_stub_file(dir, new_sha, KV_REASON_SHUTDOWN, 512, 0, 300, 2048);
+    kv_cache_evict(&kc, new_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+
+    test_kv_stub_file(dir, old_sha, KV_REASON_CONTINUED, 8192, 0, 400, 4096);
+    kv_cache_evict(&kc, old_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+
+    /* A reply saved at shutdown must not immediately displace the shorter
+     * cold prompt needed to replay a tool request after restart. */
+    const char *reply_sha = "3333333333333333333333333333333333333333";
+    test_kv_stub_file(dir, old_sha, KV_REASON_CONTINUED, 8192, 0, 100, 2048);
+    test_kv_stub_file(dir, new_sha, KV_REASON_COLD, 512, 0, 200, 2048);
+    test_kv_stub_file(dir, reply_sha, KV_REASON_SHUTDOWN, 544, 0, 300, 2048);
+    kc.budget_bytes *= 2;
+    kv_cache_evict(&kc, reply_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+    TEST_ASSERT(kc.len == 2);
+    char *reply_path = kv_path_for_sha(&kc, reply_sha);
+    unlink(reply_path);
+    free(reply_path);
 
     kv_cache_close(&kc);
     unlink(old_path);

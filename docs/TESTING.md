@@ -91,6 +91,12 @@ Hosted official-model comparisons use OpenRouter and the native Q36 scorer;
 see [quality scoring](../gguf-tools/quality-testing/README.md). The API key and
 private response captures stay outside version control.
 
+For kernel, KV cache and quantization changes, compare
+[raw-text log perplexity](../gguf-tools/quality-testing/README.md#raw-text-regression)
+alongside throughput. The local check uses fixed code samples and the normal
+prefill and single-token decode paths. `make test-quality` exercises the scorer
+and comparison logic without a model or network access.
+
 ## Investigating output
 
 When a generation looks wrong, three small tools are usually enough to get

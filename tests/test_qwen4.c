@@ -173,6 +173,22 @@ static void test_softmax(void) {
     check(x[0] == 0 && x[1] == 1,"softmax remains finite across a large logit gap");
 }
 
+static void test_token_logprob(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape.n_vocab = 3;
+    float logits[] = {1000, -1000, 1000};
+    q36_session s = {.checkpoint_valid=true, .checkpoint.len=1,
+                     .logits=logits, .logits_host_valid=true};
+    double lp;
+    check(q36_session_token_logprob(&s,1,&lp) && fabs(lp + 2000 + log(2)) < 1e-12,
+          "log probability stays finite when the target probability underflows");
+    check(q36_session_token_logprob(&s,0,&lp) && fabs(lp + log(2)) < 1e-12,
+          "log probability includes the last vocabulary entry");
+    logits[2] = NAN;
+    check(!q36_session_token_logprob(&s,0,&lp),"non-finite alternative invalidates the score");
+    g_q36_shape = saved;
+}
+
 static void test_delta_state(void) {
     q36_shape saved = g_q36_shape;
     g_q36_shape.n_ssm_state = 128;
@@ -384,7 +400,8 @@ static void test_layer_slices(const char *path) {
 
 int main(int argc, char **argv) {
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
-    test_vector_exp(); test_f32_dot(); test_softmax(); test_delta_state(); test_dense_mixed_ffn();
+    test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
+    test_delta_state(); test_dense_mixed_ffn();
     test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
     if (argc == 2) test_layer_slices(argv[1]);
