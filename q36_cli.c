@@ -61,7 +61,6 @@ typedef struct {
 
 typedef struct {
     q36_engine_options engine;
-    bool auto_kv;
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
@@ -1874,7 +1873,6 @@ static cli_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
-    c.auto_kv=!cache_type_k_set && !cache_type_v_set;
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -1937,7 +1935,6 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 1;
     }
-    if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.engine.cache_type_k,&cfg.engine.cache_type_v);
     if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     cli_apply_model_sampling_defaults(engine, &cfg.gen);

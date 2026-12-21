@@ -54,7 +54,6 @@ typedef struct {
     uint32_t ssd_streaming_preload_experts;
     q36_kv_cache_type cache_type_k;
     q36_kv_cache_type cache_type_v;
-    bool auto_kv;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -417,7 +416,6 @@ static bench_config parse_options(int argc, char **argv) {
     }
     if (c.mtp_path && c.mtp_draft_tokens <= 1)
         fprintf(stderr, "q36-bench: --mtp with --mtp-draft <= 1 benchmarks the plain decode path\n");
-    c.auto_kv=!cache_type_k_set && !cache_type_v_set;
     if (!cache_type_k_set)
         c.cache_type_k = q36_default_kv_cache_type_k(c.backend, c.ssd_streaming);
     if (!cache_type_v_set)
@@ -586,7 +584,6 @@ int main(int argc, char **argv) {
     };
     q36_engine *engine = NULL;
     if (q36_engine_open(&engine, &opt) != 0) return 1;
-    if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.cache_type_k,&cfg.cache_type_v);
     log_context_memory(&cfg, engine);
     int top_k;
     float default_temp, top_p, min_p;

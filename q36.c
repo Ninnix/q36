@@ -1635,16 +1635,6 @@ static uint32_t ink_kv_row_bytes(q36_kv_cache_type k, q36_kv_cache_type v) {
     return q36_kv_cache_row_bytes(k,1024) + q36_kv_cache_row_bytes(v,1024);
 }
 
-/* Called before the first session, only when neither cache type was
- * specified. Reserve roughly 1 GiB for KV on a single BC-250. */
-void q36_engine_apply_kv_defaults(q36_engine *e,q36_kv_cache_type *k,q36_kv_cache_type *v) {
-    if (!q36_engine_is_muse(e) || e->backend!=Q36_BACKEND_VULKAN || e->live_sessions) return;
-    uint64_t tokens=(uint64_t)e->context_size*e->planned_sessions;
-    *k=e->cache_type_k=tokens<=65536 ? Q36_KV_CACHE_F16 :
-                       tokens<=131072 ? Q36_KV_CACHE_Q8_0 : Q36_KV_CACHE_Q4_0;
-    *v=e->cache_type_v=tokens<=65536 ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q4_0;
-}
-
 static unsigned muse_batch(unsigned requested,unsigned ctx) {
     if (!requested) requested=ctx<=32768 ? 512 : 128;
     if (requested>512) requested=512;

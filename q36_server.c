@@ -10276,7 +10276,6 @@ static void set_client_socket_nonblocking(int fd) {
 
 typedef struct {
     q36_engine_options engine;
-    bool auto_kv;
     const char *host;
     int port;
     int ctx_size;
@@ -10703,7 +10702,6 @@ static server_config parse_options(int argc, char **argv) {
                    "q36-server: --ctx must not exceed %d", Q36_CONTEXT_MAX);
         exit(2);
     }
-    c.auto_kv=!cache_type_k_set && !cache_type_v_set;
     if (!cache_type_k_set)
         c.engine.cache_type_k = q36_default_kv_cache_type_k(c.engine.backend, c.engine.ssd_streaming);
     if (!cache_type_v_set)
@@ -10740,7 +10738,6 @@ int main(int argc, char **argv) {
     cfg.engine.session_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
 
-    if (cfg.auto_kv) q36_engine_apply_kv_defaults(engine,&cfg.engine.cache_type_k,&cfg.engine.cache_type_v);
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     log_context_memory(cfg.engine.backend, cfg.ctx_size,
                        cfg.engine.prefill_chunk, slot_count,

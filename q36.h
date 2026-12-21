@@ -221,7 +221,6 @@ const char *q36_kv_cache_type_name(q36_kv_cache_type type);
 bool q36_parse_kv_cache_type(const char *s, q36_kv_cache_type *out);
 q36_kv_cache_type q36_default_kv_cache_type_k(q36_backend backend, bool ssd_streaming);
 q36_kv_cache_type q36_default_kv_cache_type_v(q36_backend backend, bool ssd_streaming);
-void q36_engine_apply_kv_defaults(q36_engine *e,q36_kv_cache_type *k,q36_kv_cache_type *v);
 bool q36_parse_think_option(const char *name, q36_think_mode *mode);
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode);
 bool q36_think_mode_enabled(q36_think_mode mode);

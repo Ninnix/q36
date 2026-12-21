@@ -75,16 +75,16 @@ during encoding and up to 26 MiB and 1,026 context tokens per retained image.
 
 ### Muse context
 
-Vulkan grows the cache on demand. Defaults depend on total planned context
-across sessions. Reserve space for both prompt and output.
+Vulkan grows the cache on demand and defaults to Q8_0 keys and Q4_0 values
+at every context length. Reserve space for both prompt and output.
 
-| Planned tokens | Keys / values | Single-session KV at upper limit |
-| --- | --- | ---: |
-| Up to 65,536 | F16 / F16 | 915 MiB |
-| 65,537–131,072 | Q8_0 / Q4_0 | 710 MiB |
-| 131,073–262,144 | Q4_0 / Q4_0 | 959 MiB |
+| Context tokens | Single-session KV at default settings |
+| ---: | ---: |
+| 65,536 | 372 MiB |
+| 131,072 | 710 MiB |
+| 262,144 | 1,386 MiB |
 
-Use F16 for [parity](../tests/REGRESSIONS.md#muse-glimmer-15) and
+Use `-ctk f16 -ctv f16` for [parity](../tests/REGRESSIONS.md#muse-glimmer-15) and
 [continuation scoring](../gguf-tools/quality-testing/README.md#muse-glimmer-15).
 See [BC-250 context limits](PERFORMANCE.md#muse-glimmer-15-30b-ud-iq3_xxs) for DFlash2.
 
