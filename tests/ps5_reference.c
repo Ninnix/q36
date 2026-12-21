@@ -1,5 +1,5 @@
-/* Exercise the title's request path with Linux Vulkan. Keep the hardware's
- * capabilities, but bypass PCI-specific kernel selection for comparisons. */
+/* Use the generic queue by default. The mapped reference can also run
+ * the original BC-250 kernels for a same-device score comparison. */
 #define main title_main
 #include "../ps5/main.c"
 #undef main
@@ -18,7 +18,11 @@ void q36_ps5_save_pipelines(void) {}
 #endif
 
 int main(int argc, char **argv) {
+#ifdef Q36_PS5_DIRECT
     setenv("Q36_VK_BC250", "0", 1);
+#else
+    setenv("Q36_VK_BC250", "0", 0);
+#endif
     char path[256];
     if (argc != 2 || argv[1][0] != '/' || strlen(argv[1]) >= 128) return 2;
     int fd = open_log(argv[1], path, sizeof(path));

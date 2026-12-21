@@ -110,6 +110,48 @@ static void check_model(void) {
     assert(!unlink(path));
 }
 
+static void check_engram(void) {
+    char path[] = "/tmp/q36-engram.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "wb");
+    assert(f);
+    const char name[] = "per_layer_token_embd.weight";
+    const uint32_t magic[] = {Q36_GGUF_MAGIC, 3}, dims = 2, type = Q36_TENSOR_Q8_0;
+    const uint64_t counts[] = {1, 0, sizeof(name)-1}, shape[] = {128, 2};
+    const uint64_t offset = UINT64_C(1)<<34;
+    uint8_t row[136] = {0};
+    row[1] = 0x3c; /* First Q8_0 block has scale 1. */
+    row[2] = 7;
+#define PUT(x) assert(fwrite(&(x), sizeof(x), 1, f) == 1)
+    PUT(magic);
+    PUT(counts);
+    fputs(name, f);
+    PUT(dims);
+    PUT(shape);
+    PUT(type);
+    PUT(offset);
+    assert(!fseeko(f, align_up(ftello(f),32)+offset+sizeof(row), SEEK_SET));
+    PUT(row);
+#undef PUT
+    assert(!fclose(f));
+
+    q36_model m = {.fd=-1, .ngram_fd=-1};
+    g_q36_q4_ple.n_rows = 3;
+    assert(!q36_q4_ngram_candidate(&m,path) && m.ngram_fd < 0);
+    g_q36_q4_ple.n_rows = 2;
+    assert(q36_q4_ngram_candidate(&m,path));
+    assert(!unlink(path));
+    float out[128];
+    uint32_t index = 1;
+    assert(q36_q4_ngram_read(&m,&index,1,out) && out[0] == 7 && out[127] == 0);
+    index = 2;
+    assert(!q36_q4_ngram_read(&m,&index,1,out));
+    fd = m.ngram_fd;
+    model_close(&m);
+    assert(fcntl(fd,F_GETFD) == -1 && errno == EBADF);
+}
+
 static void check_spans(void) {
     uint8_t a[8], b[4];
     q36_ps5_span spans[3];
@@ -129,6 +171,7 @@ static void check_spans(void) {
 int main(void) {
     check_gpu_test();
     check_model();
+    check_engram();
     check_spans();
     puts("PS5 GPU self-test and direct GGUF tests passed");
     return 0;

@@ -136,6 +136,10 @@ static void q36_q4_projection_pair(q36_tensor *views, q36_tensor **a, q36_tensor
  * the adjacent output or trunk weights are read. Only protect whole pages
  * containing exclusively draft tensors. GGUF directory order is arbitrary. */
 static void q36_q4_skip_mtp(const q36_model *m) {
+#ifdef Q36_PS5_DIRECT
+    /* Only the metadata is in memory. The upload plan omits draft tensors. */
+    if (m->header) return;
+#endif
     uint64_t page = sysconf(_SC_PAGESIZE), lo = m->size, hi = 0;
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const q36_tensor *t = m->tensors+i;
@@ -292,7 +296,15 @@ static void q36_q4_bind(q36_weights *w, q36_model *m, q36_q4_mtp_weights *mtp) {
 
 /* N-gram rows are small random reads across a multi-GB table. Let Linux
  * discard newly fetched pages without evicting ones another reader uses. */
-static void q36_q4_ngram_fd(q36_model *m, int fd, const char *path) {
+static void q36_q4_ngram_fd(q36_model *m, q36_model *source, const char *path) {
+#ifdef Q36_PS5_DIRECT
+    /* Transfer the open sidecar descriptor before freeing its metadata.
+     * An embedded table shares the main model's descriptor. */
+    m->ngram_fd = source->fd;
+    if (source != m) source->fd = -1;
+    Q36_PS5_LOG("q36-ps5: disk-only n-grams %s (%s)\n",path,tensor_type_name(m->ngram.type));
+#else
+    int fd = source->fd;
     m->ngram_fd = fcntl(fd,F_DUPFD_CLOEXEC,3);
     if (m->ngram_fd < 0) q36_die_errno("cannot open n-grams",path);
 #ifdef POSIX_FADV_RANDOM
@@ -305,6 +317,7 @@ static void q36_q4_ngram_fd(q36_model *m, int fd, const char *path) {
     char byte;
     struct iovec probe = {&byte,1};
     m->ngram_dontcache = preadv2(m->ngram_fd,&probe,1,0,RWF_DONTCACHE) == 1;
+#endif
 #endif
 }
 
@@ -324,7 +337,7 @@ static bool q36_q4_ngram_candidate(q36_model *m, const char *path) {
         if (m->ngram_fd >= 0) q36_die("ambiguous n-gram shards; use matching split filenames");
         m->ngram = *t;
         m->ngram.name = (q36_str){0};
-        q36_q4_ngram_fd(m,other.fd,path);
+        q36_q4_ngram_fd(m,&other,path);
         m->ngram_path = q36_strdup(path);
         fprintf(stderr, "q36: disk-only n-grams: %s (%s)\n", path, tensor_type_name(t->type));
     }
@@ -344,22 +357,30 @@ static void q36_q4_open_ngrams(q36_model *m, const char *path) {
     if (t) {
         if (!q36_q4_ngram_valid(t)) q36_die("incompatible embedded n-gram tensor");
         m->ngram = *t;
-        q36_q4_ngram_fd(m,m->fd,path);
+        q36_q4_ngram_fd(m,m,path);
         return;
     }
+#ifndef Q36_PS5_DIRECT
     char resolved[PATH_MAX];
     if (realpath(path,resolved)) path = resolved;
+#endif
     if (qwen4) {
         char sidecar[PATH_MAX];
         const char *slash = strrchr(path,'/');
         int len = snprintf(sidecar,sizeof(sidecar),"%.*sQwen4-35B-A3B-engram-Q8_0.gguf_file",
                            slash ? (int)(slash - path + 1) : 0,path);
+#ifdef Q36_PS5_DIRECT
+        if (len < 0 || (size_t)len >= sizeof(sidecar) || !q36_q4_ngram_candidate(m,sidecar))
+            q36_die("Qwen4 requires a compatible Q8_0 engram beside the model");
+#else
         if (len >= 0 && (size_t)len < sizeof(sidecar) && access(sidecar,F_OK) == 0) {
             if (q36_q4_ngram_candidate(m,sidecar)) return;
             fprintf(stderr,"q36: incompatible Qwen4 engram: %s\n",sidecar);
             exit(1);
         }
+#endif
     }
+#ifndef Q36_PS5_DIRECT
     const char *split = strstr(path, "-00001-of-00002.gguf");
     if (!split || split[20]) {
         if (qwen4) q36_die("Qwen4 requires an engram GGUF. Set Q36_QWEN4_ENGRAM to its path");
@@ -396,4 +417,5 @@ static void q36_q4_open_ngrams(q36_model *m, const char *path) {
     closedir(d);
     free(dir);
     if (m->ngram_fd < 0) q36_die("no matching Flash Next n-gram shard found");
+#endif
 }

@@ -90,7 +90,12 @@ static inline const uint8_t *q36_ps5_lookup(const q36_ps5_span *spans, uint32_t 
     return s->data + delta;
 }
 
-bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes, uint32_t count);
+typedef struct {
+    uint32_t type, width;
+} q36_ps5_pack;
+
+bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes,
+                            const q36_ps5_pack *pack, uint32_t count);
 void q36_ps5_gpu_status(const char *phase);
 void q36_ps5_gpu_config(const char *cache_directory, bool tune);
 void q36_ps5_save_pipelines(void);

@@ -269,6 +269,9 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
             !(crop ? q36_q4_gpu_moe(g,m,l,s,il,true) : q36_q4_gpu_moe_batch(g,m,l,s,il)) ||
             !q36_q4_gpu_steer(s,g,il,true)) goto failed_layer;
         g->batch=false;
+#ifdef Q36_PS5_DIRECT
+        if (!pos) q36_ps5_layer_end(il+1,Q36_N_LAYER);
+#endif
     }
     q36_q4_gpu_row(g,n-1);
     /* The predictor only sees committed target residuals. */

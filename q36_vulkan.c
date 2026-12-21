@@ -1706,7 +1706,7 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         .requiredSubgroupSize = ink_wave64 ? 64u : 32u,
     };
     if (q36_vk.subgroup_size_control &&
-        (ink_wave64 || (q36_vk.bc250 && (k==&q36_vk.qwen4_hc_up || k==&q36_vk.qwen4_hc_precise_up ||
+        (ink_wave64 || (q36_vk.rdna2_kernels && (k==&q36_vk.qwen4_hc_up || k==&q36_vk.qwen4_hc_precise_up ||
                            strstr(k->path,"qwen4_hc_q8_up") || k==&q36_vk.qwen4_kv_span[0] || k==&q36_vk.qwen4_kv_span[1] ||
                            (k->tokens%64!=12 && strstr(k->path,"qwen4_k_pair")) ||
                            (k->tokens>16 && strstr(k->path,"qwen4_router_proj")) || strstr(k->path,"quant_matvec") || strstr(k->path,"tensor_ops") ||
@@ -4304,7 +4304,7 @@ int q36_gpu_init(void) {
         k->tokens=n+1;
     }
     q36_vk_verify_kernels(q36_vk.inkling_q8_verify,"vulkan/q8_matmul_verify.spv",3,16);
-    q36_vk.ink_tiled=ink_fma && q36_vk.bc250;
+    q36_vk.ink_tiled=ink_fma && q36_vk.rdna2_kernels;
     if (q36_vk.ink_tiled) {
         for (unsigned packed=0;packed<3;packed++) for (unsigned i=0;i<4;i++) {
             q36_vk_kernel *k=&q36_vk.qwen4_router_proj[packed][i];
@@ -5201,11 +5201,49 @@ static bool q36_vk_cache_filled_weight_unlocked(q36_gpu_tensor *tensor, const vo
 }
 
 #ifdef Q36_PS5_DIRECT
-bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes, uint32_t count) {
+/* Qwen4 panels are independent groups of eight rows. Read whole groups
+ * into one bounded buffer and pack straight into the final Vulkan arena. */
+#define Q36_PS5_TILE_BYTES (2u<<20)
+static bool q36_ps5_read_panels(int fd, uint64_t offset, uint64_t bytes, q36_ps5_pack p,
+                                uint8_t *scratch, uint8_t *dst, q36_gpu_tensor *tensor) {
+    bool projection = p.type == 0 || p.type == 30;
+    uint32_t block = projection ? 64 : p.type == 8 ? 32 : 256;
+    uint32_t blocks = p.width / block;
+    uint64_t tile = 8ull * blocks * (p.type == 30 ? 128 : q36_vk_ink_block_bytes(p.type));
+    if (!tile || tile > Q36_PS5_TILE_BYTES || bytes % tile || p.width % block) return false;
+    if (projection && p.width != 2048) return false;
+    for (uint64_t done = 0; done < bytes;) {
+        uint64_t n = bytes-done;
+        if (n > Q36_PS5_TILE_BYTES) n = Q36_PS5_TILE_BYTES / tile * tile;
+        if (!q36_ps5_read(fd, offset+done, scratch, n)) return false;
+        bool compact = p.type == 0;
+        if (compact) {
+            /* The router fits in one tile buffer. Never round a true F32 matrix. */
+            if (n != bytes) return false;
+            if (!q36_vk_inkling_f32_is_bf16(scratch,n)) {
+                memcpy(dst,scratch,n);
+                return true;
+            }
+            tensor->bytes = bytes/2;
+        }
+        q36_vk_ink_pack work = {(uint32_t *)(dst+done), scratch, blocks, p.type, compact};
+        q36_gpu_parallel_for_rows(n/tile, 8, projection ? q36_vk_pack_projection_rows :
+                                                         q36_vk_ink_pack_rows, &work);
+        done += n;
+    }
+    tensor->interleaved_rows = p.type != 8;
+    tensor->qwen4_q8_packed = p.type == 8;
+    return true;
+}
+
+bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *sizes,
+                            const q36_ps5_pack *pack, uint32_t count) {
     if (fd < 0 || !count || !offsets || !sizes) return false;
     pthread_mutex_lock(&q36_vk_mu);
     bool ok = false;
     uint64_t total = 0;
+    uint8_t *scratch = pack ? malloc(Q36_PS5_TILE_BYTES) : NULL;
+    if (pack && !scratch) goto done;
     if (ps5_spans || !(ps5_spans = calloc(count, sizeof(*ps5_spans)))) goto done;
     Q36_PS5_LOG("q36-ps5: loading %u tensors into Vulkan\n", count);
     uint64_t start = q36_vk_now_ns();
@@ -5226,8 +5264,10 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
             goto done;
         }
         uint8_t *data = root->data + base;
-        if (!q36_ps5_read(fd, offset, data, bytes) ||
-            !q36_vk_cache_filled_weight_unlocked(tensor, data, bytes)) {
+        bool filled = pack && pack[i].width ?
+            q36_ps5_read_panels(fd, offset, bytes, pack[i], scratch, data, tensor) :
+            q36_ps5_read(fd, offset, data, bytes);
+        if (!filled || !q36_vk_cache_filled_weight_unlocked(tensor, data, bytes)) {
             q36_vk_tensor_free_unlocked(tensor);
             goto done;
         }
@@ -5242,6 +5282,7 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
                 (size_t)(ns ? (total>>20)*1000000000ull/ns : 0));
     ok = true;
 done:
+    free(scratch);
     q36_ps5_gpu_status(ok ? "weights loaded" : "weight upload failed");
     if (!ok) q36_vk_weight_cache_free_unlocked();
     pthread_mutex_unlock(&q36_vk_mu);
@@ -7694,7 +7735,7 @@ int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6], const uint32_t param
         }
         else if (grouped) kernel=&q36_vk.qwen4_35b_ops[33];
     }
-    if (params[0]==23 && params[1]==256 && !(qwen4 && q36_vk.ink_tiled) && kernel!=&q36_vk.qwen4_ops[0] && q36_vk.bc250 && q36_vk.subgroup_arithmetic &&
+    if (params[0]==23 && params[1]==256 && !(qwen4 && q36_vk.ink_tiled) && kernel!=&q36_vk.qwen4_ops[0] && q36_vk.rdna2_kernels && q36_vk.subgroup_arithmetic &&
         (q36_vk.subgroup_size==32 || q36_vk.subgroup_size==64) &&
         q36_vk_env_default_on("Q36_VK_FLASH_ROUTER_SUBGROUP")) kernel=&q36_vk.qwen4_router;
     if (kernel==&q36_vk.qwen4_small[0] || kernel==&q36_vk.qwen4_small[1] || kernel==&q36_vk.qwen4_small[2])
@@ -7718,7 +7759,7 @@ int q36_gpu_qwen4_op(q36_gpu_tensor *const tensors[6], const uint32_t params[8],
 }
 
 int q36_gpu_qwen4_native(void) {
-    return q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_storage8 && q36_vk.have_storage16 &&
+    return q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_storage8 && q36_vk.have_storage16 &&
         q36_vk.subgroup_shuffle && q36_vk.subgroup_clustered;
 }
 
@@ -7829,15 +7870,15 @@ static int q36_vk_flash_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     bool interleaved=qwen4 && resident && resident->interleaved_rows;
     if (interleaved && row_align<8) row_align=8;
     bool native_head = type == Q36_VK_TENSOR_Q6_K && rows >= 65536 && width % 256 == 0 &&
-        q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_storage16 &&
+        q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_storage16 &&
         row_bytes <= bank_bytes/row_align && q36_vk_env_default_on("Q36_VK_FLASH_NATIVE_HEAD");
     bool native_iq = (type == 16 || type == 17 || (type == 18 && rows%4 == 0) ||
         type == 22 || (type == 23 && rows%2 == 0)) &&
-        width%256 == 0 && q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_storage8 &&
+        width%256 == 0 && q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_storage8 &&
         q36_vk.have_storage16 && row_bytes <= bank_bytes/row_align &&
         q36_vk_env_default_on("Q36_VK_FLASH_IQ_DECODE");
     bool native_k = native_head || (type >= 10 && type <= 14 && width%256 == 0 &&
-        q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_storage16 &&
+        q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_storage16 &&
         row_bytes <= bank_bytes/row_align && (interleaved || q36_vk_env_default_on("Q36_VK_FLASH_K_DECODE")));
     bool packed_k = native_k || native_iq;
     bool q2 = type == 42 && width % 64 == 0 && width <= 1024 && q36_vk.have_int_dot &&
@@ -7967,7 +8008,7 @@ static int q36_vk_flash_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
             ok=direct ? q36_vk_run_unlocked("qwen4_q8_direct",&q36_vk.qwen4_q8_direct[resident->qwen4_q8_packed][0],b,p,16,(count+7)/8,1,1) :
                 q36_vk_run_unlocked("qwen4_q8",kernel,b,p,16,count,1,1);
         } else if (q8_dot) {
-            bool tiled=q36_vk.bc250 && width==640 && count%16==0 && q36_vk_env_default_on("Q36_VK_FLASH_Q8_TILED");
+            bool tiled=q36_vk.rdna2_kernels && width==640 && count%16==0 && q36_vk_env_default_on("Q36_VK_FLASH_Q8_TILED");
             ok = q36_vk_run_unlocked(type == 20 ? "stream_iq4_nl" : "stream_q8_0",
                 tiled ? &q36_vk.stream_q8_tile[type == 8 ? 1 : 0] : &q36_vk.stream_q8_dot[type == 8 ? 1 : 0],
                 bindings,push,20,tiled ? count/16 : (count+1)/2,1,1);
@@ -8032,7 +8073,7 @@ static int q36_vk_flash_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
             const char *setting=getenv("Q36_VK_FLASH_BF16_ROWS");
             if (bf16 && !wide && rows>=128 && setting) tile=atoi(setting)==4 ? 4 : 2;
             q36_vk_kernel *kernel=bf16 ? (tile==2 ? &q36_vk.stream_bf16 : &q36_vk.flash_bf16_rows) : &q36_vk.stream_matvec[type];
-            bool pair=q36_vk.bc250 && wide && push[3]==80 && count%2==0 && count>=128 &&
+            bool pair=q36_vk.rdna2_kernels && wide && push[3]==80 && count%2==0 && count>=128 &&
                 q36_vk_env_default_on("Q36_VK_FLASH_BF16_PAIR");
             if (pair) { kernel=&q36_vk.flash_bf16_pair; tile=2; }
             ok=bindings[3] && q36_vk_run_unlocked(bf16 ? "stream_bf16" : "stream_matvec",
@@ -8113,7 +8154,7 @@ int q36_gpu_cached_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     uint64_t row_offset, uint32_t type, uint32_t width, uint32_t rows, uint32_t row_bytes,
     const q36_gpu_tensor *prepared_q8) {
     q36_gpu_tensor *weights = q36_vk_cached_range(map,size,offset,bytes);
-    if (weights && width==2048 && q36_vk.bc250 && q36_vk.subgroup_shuffle &&
+    if (weights && width==2048 && q36_vk.rdna2_kernels && q36_vk.subgroup_shuffle &&
         (type==0 || (type==30 && weights->interleaved_rows)))
         return q36_vk_qwen4_projection(out,x,weights,bytes,row_offset,rows,1,rows*4,false,type==30);
     return weights && q36_vk_flash_matvec(out,x,-1,0,type,width,rows,row_bytes,weights,row_offset,prepared_q8,false,false);
@@ -8333,7 +8374,7 @@ int q36_gpu_inkling_matvec(q36_gpu_tensor *out, const q36_gpu_tensor *x,
         (rows<=128 || (type==Q36_VK_TENSOR_BF16 && width==2304 && rows==384)) ? 2 : 8;
     /* The IQ4_XS layout needs the same K-quant reduction in prefill and decode
      * to keep subsequent activation quantizers on the same side of ties. */
-    if (!exact_k && !mode && tokens==1 && type>=12 && type<=14 && rows%4==0 && q36_vk.bc250 &&
+    if (!exact_k && !mode && tokens==1 && type>=12 && type<=14 && rows%4==0 && q36_vk.rdna2_kernels &&
         q36_vk.have_int_dot && q36_vk.have_f16) {
         struct { uint32_t width,rows,tokens,blocks,stride,type; float scale; } k={width,rows,1,width/256,stride,type,1};
         q36_vk_kernel *kernel=type==12 ? &q36_vk.dense_q4k_decode : type==13 ?
@@ -8481,7 +8522,7 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     }
     if (type == 0) {
         q36_gpu_tensor *cached=q36_vk_cached_range(map,size,offset,bytes);
-        if (cached && width==2048 && q36_vk.bc250 && q36_vk.subgroup_shuffle)
+        if (cached && width==2048 && q36_vk.rdna2_kernels && q36_vk.subgroup_shuffle)
             return q36_vk_qwen4_projection(out,x,cached,bytes,row_offset,rows,tokens,out_stride,qwen4,false);
         if (tokens==1) return q36_gpu_cached_matvec(out,x,map,size,offset,bytes,row_offset,type,width,rows,row_bytes,NULL);
         uint64_t len=(uint64_t)rows*row_bytes;
@@ -8499,7 +8540,7 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     bool k_tile=k_shape>=0 && rows%8==0;
     bool q8_tile=qwen4 && q36_vk_qwen4_q8_shape(type,width)>=0;
     uint32_t tile=q8_tile && tokens%8==0 ? tokens : 8;
-    if (type>=10 && type<=14 && q36_vk.bc250 && q36_vk.have_int_dot && width%256==0 && rows%4==0) {
+    if (type>=10 && type<=14 && q36_vk.rdna2_kernels && q36_vk.have_int_dot && width%256==0 && rows%4==0) {
         const char *batch=getenv("Q36_VK_FLASH_K_BATCH");
         tile=batch ? (uint32_t)atoi(batch) : packed_prefill ? 32 : 16;
         if (tile<2 || tile>32) tile=8;
@@ -8549,7 +8590,7 @@ int q36_gpu_cached_matmul(q36_gpu_tensor *out, const q36_gpu_tensor *x,
     }
     q36_gpu_tensor *cached = q36_vk_cached_range(map,size,offset,bytes);
     if (!cached || !q36_gpu_tensor_range_ok(cached,row_offset,(uint64_t)rows*row_bytes)) return 0;
-    bool native = q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_storage16;
+    bool native = q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_storage16;
     bool kquant = native && width%256 == 0 && type >= 10 && type <= 14 && rows%4 == 0;
     bool iq = native && q36_vk.have_storage8 && width%256 == 0 && rows%4 == 0 &&
               (type == 16 || type == 22 || type == 23);

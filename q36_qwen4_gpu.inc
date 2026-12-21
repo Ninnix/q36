@@ -1206,8 +1206,12 @@ static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bo
             if (!q36_q4_gpu_embed_image(g,image,1)) return false;
         } else if (!q36_q4_gpu_embed(g,m,w->token_embd,&token,1)) return false;
     }
-    for (uint32_t il=first;il<=last;il++)
+    for (uint32_t il=first;il<=last;il++) {
         if (!q36_q4_gpu_layer(s,g,il,token,pos,gathered)) return false;
+#ifdef Q36_PS5_DIRECT
+        if (!pos) q36_ps5_layer_end(il+1,Q36_N_LAYER);
+#endif
+    }
     if (s->engine->q4_mtp && !s->vision_state && last+1==Q36_N_LAYER && !q36_q4_gpu_mtp_history(s,&token,1,pos)) return false;
     if (last + 1 == Q36_N_LAYER && (logits || (!output && q36_dist_enabled(&s->engine->distributed)) ||
                                     q36_dump_wants(s,Q36_DUMP_OUTPUT_NORM,last))) {

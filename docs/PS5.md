@@ -59,7 +59,7 @@ The file accepts one setting per line, up to 2 KiB. Lines starting with
 | `ctx` | 2048 | 128 to 32768 tokens, subject to available memory |
 | `tokens` | 64 | 1 to 8192, below `ctx`. Stops at EOS or remaining context |
 | `think` | 1 | Set to 0 to request a direct answer |
-| `mtp` | 0 | Experimental embedded Qwen3 draft block, 2 to 8. Start with 3 |
+| `mtp` | 0 | Embedded Qwen draft block, 2 to 8. Start with 2 for Qwen4 or 3 for Qwen3 |
 | `warmup` | 0 | Set to 1 to prefill and decode a small prompt before the first request, then clear the session |
 | `cache` | 1 | Save and reuse Vulkan pipelines in `pipelines.bin` when supported |
 | `tune` | 0 | Set to 1 for optimized prefill, decode and MTP verification on compatible AMD GPUs |
@@ -74,6 +74,38 @@ then change one setting at a time. Delete `pipelines.bin` with the title
 closed to measure cold startup. Cache files are checked against the driver,
 device and pipeline UUID before reuse.
 
+## Qwen4 35B-A3B Q2
+
+Use `./download_model.sh qwen4-35b` on a PC. For the UD-IQ2_XXS model,
+copy both files to the same directory on the console.
+
+| Source | Console path |
+|---|---|
+| `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` | `/data/q36/model.gguf` |
+| `Qwen4-35B-A3B-engram-Q8_0.gguf_file` | `/data/q36/Qwen4-35B-A3B-engram-Q8_0.gguf_file` |
+
+If you use `model.txt`, put the engram beside the GGUF it names. Keep
+the engram filename intact. Only the rows needed by the prompt and
+generated tokens are read from this 20.27 GiB table. No second copy
+of the transformer or external draft model is needed.
+
+Start with this `config.txt` for the accelerated path.
+
+```ini
+ctx=1024
+tokens=64
+think=0
+warmup=1
+tune=1
+mtp=2
+```
+
+Look for `Qwen4 packed panels=1`, `910/910 tensors` and `40/40 layers`
+in the log. The packed path needs the capabilities below plus
+`VK_KHR_shader_fma`. Use `mtp=0` for plain decode or score validation
+(880 tensors). Keep `tune=1` when comparing to the BC-250 fast path.
+Generic Qwen4 kernels use different arithmetic and can change token scores.
+
 ## GPU tuning
 
 Start with `warmup=1` and `tune=1`. Look for `RDNA2 compute kernels=1`
@@ -83,7 +115,7 @@ clustered operations, FP16, 8/16-bit storage and arithmetic, and integer
 dot products. Queue selection and memory allocation stay on the PS5 path.
 
 The title shares packed matrix kernels with the BC-250 build. For long
-Qwen prompts a wave processes four state columns together, preserving
+Qwen3 prompts a wave processes four state columns together, preserving
 the original PS5 summation order and half-precision stores every 128
 tokens. The BC-250 prefill default rounds the recurrent state differently.
 Compare scores with the same driver, GGUF, prompt and context.
@@ -158,10 +190,13 @@ buffer with `pread`. The loader needs neither a file-backed mapping nor a
 second copy of the weights in RAM. The CPU reads individual token embedding
 rows on demand. Disabled draft tensors stay on disk.
 
-The title accepts the engine's resident Qwen3 27B, Qwen3 35B-A3B and Muse
-Glimmer text variants. The weights, context, driver and working buffers must
-fit in available memory. Qwen4, vision, external draft models, distributed inference
-and SSD expert streaming are outside this title's current scope.
+Qwen4 packs eight-row groups into their final Vulkan buffers with a
+reusable 2 MiB staging buffer. Unpacked tensors still load directly.
+The title accepts resident Qwen4 35B-A3B Q2, Qwen3 27B, Qwen3 35B-A3B
+and Muse Glimmer text variants. The weights, context, driver and working
+buffers must fit in available memory. Vision, external draft models,
+distributed inference and SSD expert streaming are outside this title's
+current scope.
 
 ## Reading the log
 
@@ -247,6 +282,15 @@ longer generations for sustained throughput measurements.
 ```sh
 bash tests/ps5_tune.sh gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf 3
 bash tests/ps5_tune.sh gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+```
+
+For Qwen4 on a BC-250, use the mapped BC-250 implementation as the
+reference for the tuned direct loader. The harness checks which
+kernels actually ran, compares top-two traces and checks both plain
+and MTP replies.
+
+```sh
+bash tests/ps5_tune.sh --bc250 gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf 2
 ```
 
 After building the reference executables, run the chat regression on

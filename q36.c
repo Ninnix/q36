@@ -4436,7 +4436,7 @@ static void model_close(q36_model *m) {
     if (m->map) munmap((void *)m->map, (size_t)m->size);
 #endif
     if (m->fd >= 0) close(m->fd);
-    if (m->ngram_fd > 0) close(m->ngram_fd);
+    if (m->ngram_fd > 0 && m->ngram_fd != m->fd) close(m->ngram_fd);
     memset(m, 0, sizeof(*m));
     m->fd = -1;
 }
@@ -4513,7 +4513,8 @@ static void model_open(q36_model *m, const char *path, bool graph_mapping) {
     if (st.st_size < 32) q36_die("model file is too small to be GGUF");
     if ((uintmax_t)st.st_size > SIZE_MAX) q36_die("model file is too large to map");
 #ifdef Q36_PS5_DIRECT
-    if (!graph_mapping) q36_die("the PS5 loader requires Vulkan");
+    /* Both the main file and a disk-only engram need only the GGUF prefix. */
+    (void)graph_mapping;
     size_t cap = (size_t)st.st_size;
     if (cap > Q36_PS5_HEADER_LIMIT) cap = Q36_PS5_HEADER_LIMIT;
     m->header = xmalloc(sizeof(*m->header) + cap);
@@ -6447,12 +6448,22 @@ static bool q36_vulkan_set_model_spans(const q36_engine *e) {
         free(offsets);
         return false;
     }
+#ifdef Q36_PS5_DIRECT
+    q36_ps5_pack *pack = NULL;
+    if (e->variant == Q36_VARIANT_QWEN4_35B) {
+        if (q36_gpu_inkling_tiled(0)) pack = xcalloc(e->model.n_tensors, sizeof(*pack));
+        Q36_PS5_LOG("q36-ps5: Qwen4 packed panels=%d\n", pack != NULL);
+    }
+#endif
     for (uint64_t i = 0; i < e->model.n_tensors; i++) {
         const q36_tensor *t = &e->model.tensors[i];
         if (q36_vulkan_prewarm_skip_tensor(e, t)) continue;
         offsets[count] = t->abs_offset;
         sizes[count] = t->bytes;
-#ifndef Q36_METAL
+#ifdef Q36_PS5_DIRECT
+        if (pack && q36_vulkan_pack_weight(e,t))
+            pack[count] = (q36_ps5_pack){t->type, t->dim[0]};
+#elif !defined(Q36_METAL)
         if (t->type == Q36_TENSOR_F32 && q36_vulkan_pack_weight(e,t))
             sizes[count] = q36_gpu_inkling_f32_weight_bytes(e->model.map + t->abs_offset, t->bytes);
 #endif
@@ -6462,7 +6473,8 @@ static bool q36_vulkan_set_model_spans(const q36_engine *e) {
     ok = q36_gpu_set_model_map_spans(e->model.map, e->model.size,
                                       offsets, sizes, count, max_bytes) != 0;
 #ifdef Q36_PS5_DIRECT
-    if (ok) ok = q36_ps5_upload_weights(e->model.fd, offsets, sizes, count);
+    if (ok) ok = q36_ps5_upload_weights(e->model.fd, offsets, sizes, pack, count);
+    free(pack);
 #endif
     free(sizes);
     free(offsets);
@@ -12217,15 +12229,15 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     }
     e->variant = g_q36_shape.variant;
 #ifdef Q36_PS5_DIRECT
-    if (opt->mtp_path && (strcmp(opt->mtp_path, opt->model_path) ||
-        (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_35B_A3B))) {
-        q36_die("the PS5 title requires embedded Qwen3 MTP weights");
+    bool qwen = e->variant == Q36_VARIANT_27B || e->variant == Q36_VARIANT_35B_A3B ||
+                e->variant == Q36_VARIANT_QWEN4_35B;
+    if (opt->mtp_path && (!qwen || strcmp(opt->mtp_path, opt->model_path))) {
+        q36_die("the PS5 title requires embedded Qwen MTP weights");
     }
     if (opt->vision_path ||
         e->ssd_streaming || q36_dist_enabled(&e->distributed) ||
-        (e->variant != Q36_VARIANT_27B && e->variant != Q36_VARIANT_MUSE &&
-         e->variant != Q36_VARIANT_35B_A3B)) {
-        q36_die("the PS5 title requires a resident Qwen3 or Muse text model");
+        (!qwen && e->variant != Q36_VARIANT_MUSE)) {
+        q36_die("the PS5 title requires a resident Qwen or Muse text model");
     }
 #endif
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
@@ -12399,8 +12411,11 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         e->cpu_prefill_cap = 1;
         vocab_load(&e->vocab, &e->model);
         q36_q4_bind(&e->weights, &e->model, e->q4_mtp);
-        if (e->layer_start == 0) q36_q4_open_ngrams(&e->model, opt->model_path);
         e->routed_quant_bits = q36_quant_bits_from_type(e->weights.layer[0].ffn_gate_exps->type);
+#ifdef Q36_PS5_DIRECT
+        if (e->routed_quant_bits != 2) q36_die("PS5 Qwen4 requires a Q2 model");
+#endif
+        if (e->layer_start == 0) q36_q4_open_ngrams(&e->model, opt->model_path);
         e->expert_weights_scale = 1.0f;
         g_q36_q4_threads = e->n_threads;
         g_q36_q4_streaming = e->ssd_streaming;

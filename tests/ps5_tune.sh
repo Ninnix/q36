@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Compare the title's two dispatch paths on one Vulkan device and driver.
 set -euo pipefail
+reference=direct
+if [[ ${1:-} == --bc250 ]]; then
+    reference=mapped
+    shift
+fi
 if [[ $# != 1 && ( $# != 2 || ! $2 =~ ^[2-8]$ ) ]]; then
-    echo "usage: $0 model.gguf [mtp-depth]" >&2
+    echo "usage: $0 [--bc250] model.gguf [mtp-depth]" >&2
     exit 2
 fi
 model=$(realpath -e "$1")
@@ -21,17 +26,23 @@ printf 'Which data structure stores the keys? Reply with its name only.' >> "$wo
 run() {
     local dir="$work/$1-$2"
     mkdir "$dir"
-    ln -s "$model" "$dir/model.gguf"
+    printf '%s\n' "$model" > "$dir/model.txt"
     cp "$work/prompt.txt" "$dir/prompt.txt"
     printf 'tune=%d\nwarmup=1\nthink=0\ntokens=256\nvalidate=%d\nmtp=%d\n' "$2" "$3" "$4" > "$dir/config.txt"
-    build/ps5/reference/direct "$dir"
-    grep -qx "q36-ps5: RDNA2 compute kernels=$2" "$dir/smoke.log" ||
+    local path="q36-ps5: RDNA2 compute kernels=$2"
+    if [[ $2 == 0 && $reference == mapped ]]; then
+        Q36_VK_BC250=1 build/ps5/reference/mapped "$dir"
+        path="BC-250 fast path"
+    else
+        build/ps5/reference/direct "$dir"
+    fi
+    grep -qF "$path" "$dir/smoke.log" ||
         { echo "Requested kernel path unavailable in $dir" >&2; exit 1; }
     grep -q 'generation status=0, tokens=[1-9]' "$dir/smoke.log"
     grep -q '[^[:space:]]' "$dir/output.txt" ||
         { echo "No visible answer in $dir/output.txt" >&2; exit 1; }
     if [[ $3 == 0 ]]; then
-        printf '%s tune=%d ' "$1" "$2"
+        printf '%s %s ' "$1" "$path"
         grep '^q36: prefill:' "$dir/smoke.log" | tail -1
     fi
 }
