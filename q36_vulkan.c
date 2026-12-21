@@ -185,6 +185,7 @@ typedef struct {
     bool subgroup_clustered;
     bool subgroup_shuffle;
     bool bc250;
+    bool rdna2_kernels;
     bool ace_queue;
     uint32_t subgroup_size;
     char shader_root[PATH_MAX];
@@ -482,7 +483,7 @@ static q36_ps5_span *ps5_spans;
 static uint32_t ps5_count;
 static bool ps5_memory_budget;
 static unsigned ps5_completed_layers;
-static bool ps5_tune, ps5_wave64;
+static bool ps5_tune;
 static char ps5_cache_path[256];
 static VkPipelineCache ps5_cache;
 static unsigned ps5_pipelines, ps5_saved;
@@ -1336,6 +1337,8 @@ static bool q36_vk_use_delta_fast_prefill(void) {
 
 static bool q36_vk_use_delta_col_prefill(void) {
     const char *env = getenv("Q36_VK_DELTA_COL_PREFILL");
+    /* PS5 tuning keeps the column reduction and its half-state store
+     * boundaries. The BC-250 decode kernel rounds at different points. */
     bool enabled = env && env[0] ? env[0] != '0' : !q36_vk.bc250;
     return q36_vk_have_subgroups(false) && q36_vk.subgroup_size_control &&
            enabled;
@@ -4080,17 +4083,25 @@ int q36_gpu_init(void) {
         q36_vk.dense_extra_decode.path = "vulkan/dense_extra_decode_float.spv";
         q36_vk.dense_iq2_s_decode.path = "vulkan/dense_iq2_s_decode_float.spv";
     }
+    q36_vk.subgroup_size_control = subgroup_size_query.subgroupSizeControl &&
+        subgroup_size_query.computeFullSubgroups &&
+        subgroup_size_props.minSubgroupSize <= 32u &&
+        subgroup_size_props.maxSubgroupSize >= 32u;
+    q36_vk.rdna2_kernels = q36_vk.bc250;
 #ifdef Q36_PS5_DIRECT
-    ps5_wave64 = ps5_tune && q36_vk.props.vendorID == 0x1002 &&
-                 q36_vk.subgroup_size == 64 && q36_vk_have_subgroups(false);
-    if (ps5_wave64 && q36_vk.have_int_dot && q36_vk.have_f16) {
-        for (unsigned i = 0; i < 7; i++)
-            q36_vk.dense_iq3_xxs_decode_batch[i].path = "vulkan/dense_iq3_xxs_verify_signs.spv";
-    }
-    Q36_PS5_LOG("q36-ps5: IQ3 wave64=%d packed signs=%d\n", ps5_wave64,
-                ps5_wave64 && q36_vk.have_int_dot && q36_vk.have_f16);
+    /* The panel shaders require selectable wave32 on a wave64 device.
+     * Device selection and queue policy remain platform-specific. */
+    if (ps5_tune && q36_vk.props.vendorID == 0x1002 && q36_vk.subgroup_size == 64 &&
+        q36_vk_have_subgroups(true) && q36_vk.subgroup_shuffle && q36_vk.subgroup_size_control &&
+        (subgroup_size_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+        q36_vk.have_storage8 && q36_vk.have_f16 && q36_vk.have_int_dot &&
+        q36_vk.have_int16 && f16_query.shaderInt8)
+        q36_vk.rdna2_kernels = true;
+    if (q36_vk.rdna2_kernels && !q36_vk.bc250)
+        q36_vk.delta_net_cols_f16.path = "vulkan/delta_net_cols4_f16.spv";
+    Q36_PS5_LOG("q36-ps5: RDNA2 compute kernels=%d\n", q36_vk.rdna2_kernels);
 #endif
-    if (q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_f16) {
+    if (q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_f16) {
         for (unsigned i = 0; i < 7; i++) {
             q36_vk.dense_iq2_xxs_verify[i].path = "vulkan/dense_iq2_xxs_packed_verify.spv";
             q36_vk.dense_iq2_xs_verify[i].path = "vulkan/dense_iq2_xs_packed_verify.spv";
@@ -4104,11 +4115,11 @@ int q36_gpu_init(void) {
         q36_vk.dense_kquant_decode_r2.path = "vulkan/dense_q6k_decode_dot.spv";
         q36_vk.mtp_head_q5k.path = "vulkan/mtp_head_q5k_dot.spv";
     }
-    if (q36_vk.bc250 && q36_vk.subgroup_size == 64u) {
+    if (q36_vk.rdna2_kernels && q36_vk.subgroup_size == 64u) {
         for (unsigned i = 1; i < 7; i++)
             q36_vk.matmul_q8_0_verify[i].path = "vulkan/matmul_q8_0_verify_wave64.spv";
     }
-    if (q36_vk.bc250) {
+    if (q36_vk.rdna2_kernels) {
         /* Three/four-token panels amortize native i16 multiply-adds here;
          * emulated byte dots still win for two tokens. Keep bounded kernels
          * lazy for smaller projections and partial output groups. */
@@ -4120,8 +4131,6 @@ int q36_gpu_init(void) {
                 q36_vk.dense_iq3_s_decode_batch[i].bindings = 5;
             }
         }
-    }
-    if (q36_vk.bc250) {
         q36_vk.moe_gate_up_gemm.path = "vulkan/moe_gate_up_gemm_bm128.spv";
         q36_vk.moe_down_gemm.path = "vulkan/moe_down_gemm_bm128.spv";
         q36_vk.dense_iq3_s_mmq.path = "vulkan/dense_iq3_s_pair_mmq.spv";
@@ -4132,17 +4141,13 @@ int q36_gpu_init(void) {
         q36_vk.dense_iq3_xxs_bm96_mmq.path = "vulkan/dense_iq3_xxs_bm96_pair_mmq.spv";
         q36_vk.dense_iq4_xs_bm96_mmq.path = "vulkan/dense_iq4_xs_bm96_k2_mmq.spv";
     }
-    if (q36_vk.bc250 && feat2.features.shaderInt16) {
+    if (q36_vk.rdna2_kernels && feat2.features.shaderInt16) {
         for (unsigned i = 0; i < 4; i++) {
             q36_vk.dense_iq4_xs_verify_i16[i] = q36_vk.dense_iq4_xs_decode_batch[i + 1];
             q36_vk.dense_iq4_xs_verify_i16[i].path = "vulkan/dense_iq4_xs_verify_i16.spv";
             q36_vk.dense_iq4_xs_verify_i16[i].bindings = 4;
         }
     }
-    q36_vk.subgroup_size_control = subgroup_size_query.subgroupSizeControl &&
-        subgroup_size_query.computeFullSubgroups &&
-        subgroup_size_props.minSubgroupSize <= 32u &&
-        subgroup_size_props.maxSubgroupSize >= 32u;
     VkPhysicalDeviceFeatures enabled = {
         .shaderFloat64 = VK_TRUE, .shaderInt64 = VK_TRUE,
         .shaderInt16 = feat2.features.shaderInt16,
@@ -5859,7 +5864,7 @@ int q36_gpu_matmul_f32_scaled_tensor(q36_gpu_tensor *out,
      * during decode. The vec4 f32 kernel is the normal path;
      * Q36_VK_F32_FAST=0 retains the fp64 accumulation for exact routing. */
     if (q36_vk_matmul_dense(q36_vk_use_f32_fast() && (in_dim & 3u) == 0u
-                                ? (!q36_gpu_dense_model && q36_vk.bc250 && q36_vk.subgroup_size == 64u && n_tok >= 32u && out_dim >= 64u ?
+                                ? (!q36_gpu_dense_model && q36_vk.rdna2_kernels && q36_vk.subgroup_size == 64u && n_tok >= 32u && out_dim >= 64u ?
                                    &q36_vk.matmul_f32_batch : &q36_vk.matmul_f32_fast) : &q36_vk.matmul_f32,
                             out, model_map, model_size, weight_offset,
                             elems * sizeof(float), in_dim, out_dim, x, n_tok, scale)) {
@@ -6047,13 +6052,13 @@ void q36_gpu_set_micro_batch(bool enabled) {
     pthread_mutex_lock(&q36_vk_mu);
     if (q36_vk.mtp_prepared) { pthread_mutex_unlock(&q36_vk_mu); return; }
     q36_vk_kernel_init(&q36_vk.matmul_q8_0_f32b_nx);
-    if (q36_vk.bc250 && q36_vk_env_default_on("Q36_VK_Q8_VERIFY"))
+    if (q36_vk.rdna2_kernels && q36_vk_env_default_on("Q36_VK_Q8_VERIFY"))
         for (unsigned i = 0; i < 7; i++)
             q36_vk_kernel_init(&q36_vk.matmul_q8_0_verify[i]);
     q36_vk_kernel_init(&q36_vk.mtp_head_mask);
     if (!q36_gpu_dense_model) {
         q36_vk_kernel_init(&q36_vk.mtp_head_q8);
-        if (q36_vk.bc250 && q36_vk_env_default_on("Q36_VK_SHARED_FFN_VERIFY"))
+        if (q36_vk.rdna2_kernels && q36_vk_env_default_on("Q36_VK_SHARED_FFN_VERIFY"))
             for (unsigned i = 0; i < 7; i++) {
                 q36_vk_kernel_init(&q36_vk.shared_gate_up_verify[i]);
                 q36_vk_kernel_init(&q36_vk.shared_down_verify[i]);
@@ -6076,7 +6081,7 @@ void q36_gpu_set_micro_batch(bool enabled) {
     for (unsigned i = 0; i < 5; i++)
         for (unsigned j = 0; j < 7; j++)
             q36_vk_kernel_init(&q36_vk.dense_kquant_verify[i][j]);
-    if (q36_vk.bc250 && q36_vk.dense_iq3_s_decode_batch[1].bindings == 5u)
+    if (q36_vk.rdna2_kernels && q36_vk.dense_iq3_s_decode_batch[1].bindings == 5u)
         q36_vk_kernel_init(&q36_vk.preexpand_i16);
     if (q36_vk.dense_iq4_xs_verify_i16[0].path)
         for (unsigned i = 0; i < 4; i++)
@@ -6086,7 +6091,7 @@ void q36_gpu_set_micro_batch(bool enabled) {
         q36_vk_kernel_init(&q36_vk.delta_net_verify_from);
         q36_vk_kernel_init(&q36_vk.delta_net_replay_from);
     }
-    if (q36_vk_use_delta_decode() && q36_vk.bc250 && q36_vk.have_f16) {
+    if (q36_vk_use_delta_decode() && q36_vk.rdna2_kernels && q36_vk.have_f16) {
         q36_vk_kernel_init(&q36_vk.delta_net_verify_from_f16);
         q36_vk_kernel_init(&q36_vk.delta_net_replay_from_f16);
     }
@@ -6146,7 +6151,7 @@ static int q36_vk_matmul_q8_0_mm(q36_gpu_tensor *out,
         const char *op = q36_vk.prof_ops ? q36_vk_q8_0_op_name(out_dim, blocks, n_tok) : "dense_q8_0";
         int f16 = n_tok >= 32u && out_dim >= 64u && q36_vk_use_q8_mm_f16();
         int out32 = f16 && out_dim == 32u && q36_vk_use_q8_mm_f16_out32();
-        int wide = f16 && !q36_gpu_dense_model && q36_vk.bc250 && q36_vk.subgroup_size_control &&
+        int wide = f16 && !q36_gpu_dense_model && q36_vk.rdna2_kernels && q36_vk.subgroup_size_control &&
                    n_tok >= 128u && out_dim >= 512u;
         uint32_t wide_rows = out_dim < 1024u ? 128u : 192u;
         /* Narrow tiles win until the wide kernel has enough token groups. */
@@ -6310,7 +6315,7 @@ static int q36_vk_matmul_q8_0_f32b_nx(q36_gpu_tensor *out,
             uint32_t tiles = (uint32_t)out_dim / 4u;
             gx = tiles > 16384u ? 16384u : tiles;
             gy = (tiles + 16383u) / 16384u;
-        } else if (q36_vk.bc250 && q36_vk.subgroup_size == 64u &&
+        } else if (q36_vk.rdna2_kernels && q36_vk.subgroup_size == 64u &&
             blocks >= 32u && out_dim >= 1024u && out_dim % 4u == 0u &&
             q36_vk_env_default_on("Q36_VK_Q8_VERIFY")) {
             uint32_t rows = n_tok == 2u ? 2u : 4u;
@@ -6490,7 +6495,7 @@ int q36_gpu_shared_ffn_rows_tensor(q36_gpu_tensor *out,
                                       float down_scale, uint32_t n_tok) {
     uint64_t in_blocks, mid_blocks, gate_bytes, down_bytes;
     if (n_tok == 0u || n_tok > 8u) return 0;
-    if (n_tok > 1u && (!q36_vk.bc250 || q36_vk.subgroup_size != 64u ||
+    if (n_tok > 1u && (!q36_vk.rdna2_kernels || q36_vk.subgroup_size != 64u ||
                       !q36_vk_env_default_on("Q36_VK_SHARED_FFN_VERIFY"))) return 0;
     if (!q36_vk_use_q8_0_f32b() || !q36_vk_use_q8_0_gpu() ||
         !out || !mid || !x || !scalar || in_dim == 0 || mid_dim == 0 || out_dim == 0 ||
@@ -6772,7 +6777,7 @@ static q36_gpu_tensor *q36_vk_predequant_b16_unlocked(const q36_gpu_tensor *q8,
 }
 
 static bool q36_vk_muse_matrix(uint64_t in_dim, uint64_t out_dim) {
-    return q36_vk.bc250 && (in_dim == 6656u || out_dim == 6656u);
+    return q36_vk.rdna2_kernels && (in_dim == 6656u || out_dim == 6656u);
 }
 
 /* Transpose full panels once for all output rows. The narrow KV projections
@@ -6838,7 +6843,7 @@ static int q36_vk_prefill_quant(q36_gpu_tensor *out,
             uint32_t, uint64_t, uint64_t, const q36_gpu_tensor *, uint64_t, float)) {
     uint32_t tile = type == Q36_VK_TENSOR_Q5_K ? 16u : 8u;
     bool supported = type == Q36_VK_TENSOR_Q5_K || type == Q36_VK_TENSOR_Q6_K || type == Q36_VK_TENSOR_IQ4_NL;
-    if (!supported || n_tok < tile || out_dim % 4u || !q36_vk.bc250 || !q36_vk.have_int_dot)
+    if (!supported || n_tok < tile || out_dim % 4u || !q36_vk.rdna2_kernels || !q36_vk.have_int_dot)
         return q36_vk_prefill_quant_slices(out,map,size,offset,type,in_dim,out_dim,q8,n_tok,scale,matmul);
     /* Full tiles omit hot bounds checks; the tail keeps bounded verification. */
     uint32_t full = (uint32_t)n_tok / tile * tile, blocks = (uint32_t)in_dim / 256u;
@@ -6947,7 +6952,7 @@ int q36_gpu_matmul_k_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                            out_dim % 4u == 0u;
             bool q5_full = weight_type == Q36_VK_TENSOR_Q5_K &&
                            out_dim % 4u == 0u;
-            bool dot_decode = q36_vk.bc250 && q36_vk.have_int_dot && q36_vk.have_f16;
+            bool dot_decode = q36_vk.rdna2_kernels && q36_vk.have_int_dot && q36_vk.have_f16;
             q36_vk_kernel *kernel = q4_full ? &q36_vk.dense_q4k_decode :
                                    q5_full ? &q36_vk.dense_q5k_decode :
                                    weight_type == Q36_VK_TENSOR_Q2_K ? &q36_vk.dense_q2k_decode :
@@ -7127,7 +7132,7 @@ static void q36_vk_rms_norm_rows(void *opaque, uint64_t row0, uint64_t row1) {
 }
 
 static bool q36_vk_use_split_norm_unlocked(uint32_t n, uint32_t rows) {
-    if (!q36_vk.bc250 || q36_vk.subgroup_size != 64u ||
+    if (!q36_vk.rdna2_kernels || q36_vk.subgroup_size != 64u ||
         n < (q36_gpu_dense_model ? 4096u : 2048u) || rows > 8u ||
         !q36_vk_env_default_on("Q36_VK_SPLIT_NORM")) return false;
     if (!q36_vk.norm_part)
@@ -9695,7 +9700,7 @@ int q36_gpu_delta_net_decode_from_tensor(q36_gpu_tensor *state,
 
     bool reg_supported = q36_vk_micro_batch && n_tok <= 8u &&
         state_dim == 128u && q36_vk_use_delta_decode() &&
-        (state_f16 ? q36_vk.bc250 : q36_vk_use_delta_reg());
+        (state_f16 ? q36_vk.rdna2_kernels : q36_vk_use_delta_reg());
     bool verify_reg = reg_supported && n_tok > 1u;
     if (initial && !reg_supported) {
         if (!q36_gpu_tensor_copy(state, 0, initial, 0, q36_gpu_tensor_bytes(state))) return 0;
@@ -10139,10 +10144,10 @@ int q36_gpu_attn_decode_tensor(q36_gpu_tensor *out,
                            head_dim == 256u &&
                            (n_head / n_head_kv == 6u || n_head / n_head_kv == 8u) &&
                            k_cache_type == 1u && v_cache_type == 2u;
-                bool qt1_q4 = q36_vk.bc250 && q36_vk_use_attn_qtile2() &&
+                bool qt1_q4 = q36_vk.rdna2_kernels && q36_vk_use_attn_qtile2() &&
                               head_dim == 256u && n_head / n_head_kv == 6u &&
                               k_cache_type == 2u && v_cache_type == 2u;
-                bool qt1 = qt1_q4 || (qt2 && q36_vk.bc250 && (n_head / n_head_kv == 6u ||
+                bool qt1 = qt1_q4 || (qt2 && q36_vk.rdna2_kernels && (n_head / n_head_kv == 6u ||
                     (n_tok >= 256u && q36_vk_env_default_on("Q36_VK_ATTN_QTILE1_GQA8"))));
                 q36_vk_kernel *kernel = qt1_q4 ? &q36_vk.attn_prefill_qtile1_gqa6_q4 :
                     qt1 ? (n_head / n_head_kv == 8u ? &q36_vk.attn_prefill_qtile1_gqa8 :
@@ -10216,10 +10221,10 @@ int q36_gpu_attn_decode_tensor(q36_gpu_tensor *out,
             if (ok) {
                 const q36_gpu_tensor *sbind[5] = { q, k_cache, v_cache, sinks_t, part };
                 /* Short decode keeps enough independent head/span groups. */
-                bool gqa6 = q36_vk.bc250 && n_spans >= 4u &&
+                bool gqa6 = q36_vk.rdna2_kernels && n_spans >= 4u &&
                             head_dim == 256u && n_head / n_head_kv == 6u &&
                             (k_cache_type == 1u || k_cache_type == 2u) && v_cache_type == 2u;
-                bool gqa8 = q36_vk.bc250 && n_spans >= 4u &&
+                bool gqa8 = q36_vk.rdna2_kernels && n_spans >= 4u &&
                             (n_spans >= 8u || n_tok > 1u) &&
                             head_dim == 256u && n_head / n_head_kv == 8u &&
                             (k_cache_type == 1u || k_cache_type == 2u) && v_cache_type == 2u &&
@@ -11207,7 +11212,7 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
 
 
     /* These specialized verifiers own four complete output rows. */
-    bool verify_tail = ((q36_vk.bc250 && weight_type == Q36_VK_TENSOR_IQ2_XXS) ||
+    bool verify_tail = ((q36_vk.rdna2_kernels && weight_type == Q36_VK_TENSOR_IQ2_XXS) ||
                         weight_type == Q36_VK_TENSOR_IQ2_S ||
                         weight_type == Q36_VK_TENSOR_IQ2_XS ||
                         weight_type == Q36_VK_TENSOR_IQ3_XXS) && out_dim % 4u;
@@ -11270,7 +11275,7 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                     kernel = &q36_vk.dense_iq4_nl_decode;
                     rows = 1u;
                 }
-                if (q36_vk.bc250 && q36_vk.have_storage16 && q36_vk_use_dense_iq3_fast()) {
+                if (q36_vk.rdna2_kernels && q36_vk.have_storage16 && q36_vk_use_dense_iq3_fast()) {
                     for (unsigned i = 0; i < Q36_VK_IQ_DECODE_TILES; i++) {
                         if (weight_type == q36_vk_iq_decode_tiles[i].type &&
                             out_dim % q36_vk_iq_decode_tiles[i].rows == 0) {
@@ -11313,7 +11318,7 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                     rows = 96u;
                 }
                 if (weight_type == Q36_VK_TENSOR_IQ2_S && n_tok % 128u == 0u &&
-                    in_dim == 6656u && out_dim == 19968u && q36_vk.bc250 &&
+                    in_dim == 6656u && out_dim == 19968u && q36_vk.rdna2_kernels &&
                     q36_vk.have_f16 && q36_vk.subgroup_size_control) {
                     kernel = &q36_vk.dense_pack_iq2_s_bm96_mmq;
                     rows = 96u;
@@ -11454,7 +11459,7 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                     kernel = &q36_vk.muse_iq3_s_verify[i];
                 bool raw = kernel->bindings == 5 && in_dim >= 4096u &&
                            out_dim >= 4096u && out_dim % 8u == 0u;
-                if (q36_vk.bc250 && weight_type == Q36_VK_TENSOR_IQ3_S &&
+                if (q36_vk.rdna2_kernels && weight_type == Q36_VK_TENSOR_IQ3_S &&
                     n_tok <= 4u && !raw && (out_dim % 4u != 0u || kernel->bindings == 5))
                     kernel = &q36_vk.dense_iq3_s_verify_tail[i];
                 if (raw) {
@@ -11479,11 +11484,7 @@ int q36_gpu_matmul_iq_quant_q8_scaled_tensor(q36_gpu_tensor *out,
                 bool rows1 = weight_type == Q36_VK_TENSOR_IQ3_S &&
                              out_dim == 48u;
                 /* Eight outputs amortize the grid and wider Q8 input loads. */
-                bool wide = q36_vk.bc250;
-#ifdef Q36_PS5_DIRECT
-                wide |= ps5_wave64;
-#endif
-                bool rows8 = wide && weight_type == Q36_VK_TENSOR_IQ3_S &&
+                bool rows8 = q36_vk.rdna2_kernels && weight_type == Q36_VK_TENSOR_IQ3_S &&
                              out_dim == 5120u && in_dim >= 5120u;
                 bool packed = q36_vk.have_int16 && weight_type == Q36_VK_TENSOR_IQ3_S &&
                               out_dim % 4u == 0u &&
@@ -12053,7 +12054,7 @@ int q36_gpu_moe_ffn_f32_tensor(q36_gpu_tensor *out,
      * schedule and the tile build dispatch is skipped. */
     bool identity = (n_tok == 1u || (q36_vk_micro_batch && n_tok <= 8u && !streamed)) && !overflow;
     bool decode = identity && q36_vk_use_moe_down_sum_decode();
-    bool down_rows = decode && q36_vk.bc250 && !streamed && !down_q4k &&
+    bool down_rows = decode && q36_vk.rdna2_kernels && !streamed && !down_q4k &&
                      mid_dim == 512u && n_used == 8u && out_dim % 2u == 0u;
     bool down_sum_decode = decode && !down_rows;
     /* Prefill batches route to the register-tiled GEMM kernels: wider
@@ -12065,7 +12066,7 @@ int q36_gpu_moe_ffn_f32_tensor(q36_gpu_tensor *out,
     bool gemm = !identity && !q36_vk_micro_batch &&
                 n_tok >= q36_vk_moe_gemm_min() &&
                 q36_vk_env_default_on("Q36_VK_MOE_GEMM");
-    uint32_t gemm_rows = q36_vk.bc250 ? 128u : 64u;
+    uint32_t gemm_rows = q36_vk.rdna2_kernels ? 128u : 64u;
     uint32_t pair_tile = gemm ? Q36_VK_MOE_GEMM_TILE : Q36_VK_MOE_PAIR_TILE;
     uint32_t tile_count = (uint32_t)n_slot;
     if (!identity && !overflow) {

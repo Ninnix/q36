@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* One wave32 owns four adjacent state columns. Keep q/k in registers and
+ * the same four rows per lane as delta_net_cols, including the reduction
+ * order and the half-state store at the end of each token window. */
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) buffer State { f16vec4 s[]; };
+layout(set=0, binding=1) readonly buffer Q { float q[]; };
+layout(set=0, binding=2) readonly buffer K { float k[]; };
+layout(set=0, binding=3) readonly buffer V { vec4 v[]; };
+layout(set=0, binding=4) readonly buffer GB { float gb[]; };
+layout(set=0, binding=5) writeonly buffer Output { vec4 y[]; };
+layout(push_constant) uniform Push {
+    uint n_heads, state_dim, tok0, tok_end;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint base = (h * 128u + lane) * 32u + col;
+    vec4 state[4];
+    for (uint r = 0u; r < 4u; r++)
+        state[r] = vec4(s[base + r * 1024u]);
+
+    for (uint tok = pc.tok0; tok < pc.tok_end; tok++) {
+        uint vec = (tok * pc.n_heads + h) * 128u;
+        uint control = tok * 2u * pc.n_heads + h;
+        float decay = gb[control], beta = gb[control + pc.n_heads];
+        float kr[4], qr[4];
+        vec4 sk = vec4(0);
+        for (uint r = 0u; r < 4u; r++) {
+            uint i = vec + r * 32u + lane;
+            kr[r] = k[i];
+            qr[r] = q[i];
+            state[r] *= decay;
+            sk = fma(state[r], vec4(kr[r]), sk);
+        }
+        vec4 d = (v[vec/4u + col] - subgroupAdd(sk)) * beta;
+        vec4 value = vec4(0);
+        for (uint r = 0u; r < 4u; r++) {
+            state[r] = fma(vec4(kr[r]), d, state[r]);
+            value = fma(state[r], vec4(qr[r]), value);
+        }
+        vec4 result = subgroupAdd(value);
+        if (lane == 0u) y[vec/4u + col] = result * inversesqrt(128.0);
+    }
+    for (uint r = 0u; r < 4u; r++)
+        s[base + r * 1024u] = f16vec4(state[r]);
+}

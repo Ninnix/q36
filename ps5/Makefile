@@ -1,5 +1,6 @@
 # Reuse the engine's shader recipes without touching its host build outputs.
 include $(ROOT)/Makefile
+VULKAN_SHADERS += vulkan/delta_net_cols4_f16.spv
 VPATH := $(ROOT)
 .DEFAULT_GOAL := objects
 PS5_FLAGS := -O2 -march=znver2 -std=c11 -D_GNU_SOURCE -fno-finite-math-only \
@@ -10,6 +11,9 @@ PS5_OBJECTS := $(addprefix engine-,$(addsuffix .o,$(PS5_SOURCES)))
 
 .PHONY: objects
 objects: $(PS5_OBJECTS) engine-shaders.o main.o inference.o http.o dispatch.o
+
+vulkan/delta_net_cols4_f16.spv: $(ROOT)/vulkan/delta_net_cols4_f16.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 engine-%.o: $(ROOT)/%.c
 	$(CC) $(PS5_FLAGS) -c $< -o $@

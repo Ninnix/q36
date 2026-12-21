@@ -62,7 +62,7 @@ The file accepts one setting per line, up to 2 KiB. Lines starting with
 | `mtp` | 0 | Experimental embedded Qwen3 draft block, 2 to 8. Start with 3 |
 | `warmup` | 0 | Set to 1 to prefill and decode a small prompt before the first request, then clear the session |
 | `cache` | 1 | Save and reuse Vulkan pipelines in `pipelines.bin` when supported |
-| `tune` | 0 | Set to 1 to try eight-row IQ3_S decode and packed IQ3_XXS verification on compatible AMD wave64 devices |
+| `tune` | 0 | Set to 1 for optimized prefill, decode and MTP verification on compatible AMD GPUs |
 | `validate` | 0 | Set to 1 to capture top-two scores in `logits.txt` for one prompt with MTP off |
 | `port` | 0 | HTTP disabled. A port from 1024 to 65535 enables chat and requires a key |
 | `key` | unset | 16 to 96 printable ASCII characters without spaces |
@@ -73,6 +73,26 @@ memory use and first-launch pipeline creation time. Start with the defaults,
 then change one setting at a time. Delete `pipelines.bin` with the title
 closed to measure cold startup. Cache files are checked against the driver,
 device and pipeline UUID before reuse.
+
+## GPU tuning
+
+Start with `warmup=1` and `tune=1`. Look for `RDNA2 compute kernels=1`
+in `smoke.log`. A zero means the generic path is active. The fast path
+requires wave64 with selectable wave32, subgroup arithmetic, shuffle and
+clustered operations, FP16, 8/16-bit storage and arithmetic, and integer
+dot products. Queue selection and memory allocation stay on the PS5 path.
+
+The title shares packed matrix kernels with the BC-250 build. For long
+Qwen prompts a wave processes four state columns together, preserving
+the original PS5 summation order and half-precision stores every 128
+tokens. The BC-250 prefill default rounds the recurrent state differently.
+Compare scores with the same driver, GGUF, prompt and context.
+
+Measure plain generation with `mtp=0`. For Qwen GGUFs with an embedded
+draft block, repeat with `mtp=3`. Glimmer's separate DFlash head is
+outside the title's embedded MTP path. Use the generation line after
+warmup and compare the same token count. The first run can include
+compilation of pipelines that the warmup prompt did not exercise.
 
 ## Browser chat and HTTP
 
@@ -212,6 +232,17 @@ The comparison requires identical IDs and exact scores by default.
 `--atol` sets an absolute logit tolerance. Once the first choices differ,
 later steps have different input histories. The tool stops there and
 reports both margins. A matching top-two trace covers only those scores.
+
+Run the following on a compatible Linux GPU to compare `tune=0` and
+`tune=1` with the direct loader. The script checks exact top-two scores
+across a longer prompt, then times separate runs with readback disabled
+and checks the replies byte for byte. It loads one model at a time.
+Omit the second argument for models without embedded MTP.
+
+```sh
+bash tests/ps5_tune.sh gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf 3
+bash tests/ps5_tune.sh gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+```
 
 After building the reference executables, run the chat regression on
 the same Qwen3.8 GGUF. It starts a temporary loopback server with MTP,
