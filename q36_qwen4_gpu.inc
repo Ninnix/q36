@@ -28,6 +28,7 @@ typedef struct {
     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
     q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
     q36_gpu_tensor *prompt_k, *prompt_v;
+    const q36_tensor *final_hc_ffn_up;
     struct q36_q4_ple_prefetch *ple_prefetch;
     struct q36_q4_ple_reader *ple_reader;
     q36_q4_mtp_gpu *mtp;
@@ -223,8 +224,11 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
     bool projected=fused ? q36_gpu_qwen4_hc_down(g->v[Q4_LO],g->v[Q4_INJ],g->v[Q4_TMP3],m->map,m->size,
         down->abs_offset,down->bytes,inject->abs_offset,inject->bytes) : Q4_MM(projection,Q4_LO,Q4_XN);
     if (!projected) return false;
+    /* Plain prefill crops the last FFN to one row. Use the same HC
+     * quantization and reduction when MTP needs every row. */
+    bool decode_math=!g->batch || g->verify.mode || up==g->final_hc_ffn_up;
     bool refine_attention=g->prompt_kv && g->cache.k==Q36_KV_CACHE_Q8_0;
-    bool refine=g->refine_hc && (!g->batch || !g->prompt_kv || g->verify.mode) &&
+    bool refine=g->refine_hc && (decode_math || !g->prompt_kv) &&
         up->type==Q36_TENSOR_Q4_K && rank==256 && up->dim[1]==8192 &&
         (refine_attention || (q36_str_contains(up->name,"blk.") &&
                              q36_str_contains(up->name,".hc_ffn_up.weight")));
@@ -232,15 +236,15 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
     bool q8=up->type==Q36_TENSOR_Q8_0 && packed &&
         (g->matmul_mode & Q36_GPU_MATMUL_WIDE_Q8) && !(g->matmul_mode & Q36_GPU_MATMUL_HC_RESIDUAL);
     bool q4=up->type==Q36_TENSOR_Q4_K && (g->batch ? packed && refine : packed || !inject);
-    if (g->qwen4 && (!g->batch || g->verify.mode) && (q4 || q8) && rank==256 && up->dim[1]==8192) {
+    if (g->qwen4 && decode_math && (q4 || q8) && rank==256 && up->dim[1]==8192) {
         q36_gpu_tensor **r=g->batch ? g->base : g->v;
         if (q36_gpu_qwen4_hc_up(r[Q4_X],inject ? r[Q4_INJ] : NULL,r[Q4_XN],r[Q4_LO],r[Q4_Q],
                 m->map,m->size,up->abs_offset,up->type,refine,g->batch ? g->tokens : 1)) return true;
-        if (g->batch && refine) return false;
+        if (g->batch && g->verify.mode && refine) return false;
     }
     if (!q36_q4_gpu_op(g,1,rank,(rank+255)/256,g->v[Q4_LO],g->v[Q4_INJ],NULL,NULL,NULL,NULL,packed ? 4 : 0,0,0,0)) return false;
-    bool precise=refine && g->batch && q36_gpu_qwen4_hc_batch_up(g->base[Q4_GATE],g->base[Q4_LO],
-                                                                  m->map,m->size,up->abs_offset,g->tokens);
+    bool precise=refine && !decode_math && q36_gpu_qwen4_hc_batch_up(g->base[Q4_GATE],g->base[Q4_LO],
+                                                                     m->map,m->size,up->abs_offset,g->tokens);
     if ((!precise && !Q4_MM(up,Q4_GATE,Q4_LO)) || !q36_q4_gpu_op(g,2,E,(E+255)/256,g->v[Q4_X],g->v[Q4_XN],
             g->v[Q4_GATE],NULL,NULL,NULL,0,0,0,g->qwen4)) return false;
     return !inject || packed || (fused ? Q4_OP(29,4,4,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ,Q4_INJ) :
@@ -841,6 +845,7 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
     g->prompt_kv=quality && g->cache.v==Q36_KV_CACHE_Q4_0 && g->cache.k!=Q36_KV_CACHE_F16;
     q36_kv_cache_type ffn_cache=q8_engram ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q8_0;
     g->refine_hc=g->prompt_kv || (quality && g->cache.k==ffn_cache && g->cache.v==ffn_cache);
+    if (g->refine_hc) g->final_hc_ffn_up=e->weights.layer[Q36_N_LAYER-1].hc_ffn_up;
     if (g->qwen4 && g->resident && e->routed_quant_bits==4 && q36_dist_enabled(&e->distributed)) {
         g->prompt_kv=g->cache.k!=Q36_KV_CACHE_F16 || g->cache.v!=Q36_KV_CACHE_F16;
         g->matmul_mode|=Q36_GPU_MATMUL_WIDE_Q8;

@@ -8908,6 +8908,8 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     int longest = 0;
     bool restored_generated = false;
     float worst_gap = 0.0f, worst_logits = 0.0f;
+    float *prefill = NULL;
+    int prefill_vocab = 0;
     q36_session_snapshot witness={0};
     int witness_anchor=-1, witness_budget=8;
 
@@ -8937,6 +8939,16 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
     if (!spec || !plain) goto done;
     TEST_ASSERT(q36_session_sync(spec, &prompt, err, sizeof(err)) == 0);
     TEST_ASSERT(q36_session_sync(plain, &prompt, err, sizeof(err)) == 0);
+
+    /* Both sessions above share the MTP engine. Save the first logits
+     * to check the cropped Qwen4 prefill after releasing its weights. */
+    if (qwen4 && !sampled) {
+        const float *row = q36_session_logits(spec, &prefill_vocab);
+        TEST_ASSERT(row && prefill_vocab > 0);
+        if (!row || prefill_vocab <= 0) goto done;
+        prefill = test_xcalloc(prefill_vocab, sizeof(float));
+        memcpy(prefill, row, prefill_vocab * sizeof(float));
+    }
 
     FILE *payload = tmpfile();
     TEST_ASSERT(payload != NULL);
@@ -9150,10 +9162,27 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
 
 done:
     q36_session_snapshot_free(&witness);
-    q36_tokens_free(&prompt);
     q36_session_free(plain);
     q36_session_free(spec);
     q36_engine_close(engine);
+    if (prefill) {
+        q36_engine *base = NULL;
+        q36_session *session = NULL;
+        opt.mtp_path = NULL;
+        TEST_ASSERT(q36_engine_open(&base, &opt) == 0);
+        TEST_ASSERT(base && !q36_engine_has_mtp(base));
+        TEST_ASSERT(q36_session_create(&session, base, ctx) == 0);
+        if (session) {
+            int vocab = 0;
+            TEST_ASSERT(q36_session_sync(session, &prompt, err, sizeof(err)) == 0);
+            const float *row = q36_session_logits(session, &vocab);
+            TEST_ASSERT(row && vocab == prefill_vocab && !memcmp(row, prefill, vocab * sizeof(float)));
+        }
+        q36_session_free(session);
+        q36_engine_close(base);
+        free(prefill);
+    }
+    q36_tokens_free(&prompt);
 }
 
 static void test_mtp_verifier_replay(void) {
