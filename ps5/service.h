@@ -5,11 +5,12 @@
 #include <stdint.h>
 
 enum { PS5_PROMPT_MAX = 16384, PS5_REPLY_MAX = 1<<20 };
+enum { PS5_UI_AUTO=-1, PS5_UI_OFF, PS5_UI_MENU, PS5_UI_AGENT };
 
 typedef struct {
     const char *directory;
     char model[1024], key[97];
-    int ctx, tokens, think, mtp, warmup, cache, tune, validate, port, loopback;
+    int ctx, tokens, think, mtp, warmup, cache, tune, validate, port, loopback, ui;
     uint64_t start_ms;
 } ps5_config;
 

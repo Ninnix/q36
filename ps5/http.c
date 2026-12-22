@@ -3,6 +3,10 @@
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#ifdef Q36_PS5_UI
+#include "ui.h"
+#include <sys/select.h>
+#endif
 
 static const char page[] =
 "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -166,11 +170,28 @@ int ps5_serve(const ps5_config *cfg, ps5_generate generate, void *state) {
     }
     Q36_PS5_LOG("q36-ps5: HTTP ready on port %d, %s, one shared conversation\n",
                 cfg->port, cfg->loopback ? "loopback" : "LAN");
+#ifdef Q36_PS5_UI
+    if (cfg->ui) ps5_ui_server_ready(cfg);
+#endif
     for (;;) {
+#ifdef Q36_PS5_UI
+        if (cfg->ui) {
+            if (ps5_ui_server_stop()) { rc=0; break; }
+            if (server>=FD_SETSIZE) break;
+            fd_set read_set;
+            FD_ZERO(&read_set);
+            FD_SET(server,&read_set);
+            struct timeval timeout={.tv_usec=25000};
+            int n=select(server+1,&read_set,NULL,NULL,&timeout);
+            if (!n || (n<0 && errno==EINTR)) continue;
+            if (n<0) break;
+        }
+#endif
         int fd = accept(server, NULL, NULL);
         if (fd < 0 && errno == EINTR) continue;
         if (fd < 0) break;
         int status = request(fd, cfg->key, generate, state, &reply);
+        if (status==499) { close(fd); rc=0; break; }
         if (status > 0) {
             const char *msg = status == 401 ? "Check the access key." :
                               status == 413 ? "Shorten the message or start a new chat." :

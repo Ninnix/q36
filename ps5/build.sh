@@ -82,9 +82,9 @@ PS5_CLANG="$out/clang/clang" radv_link_recipe "$vk" "$sdk" "$archive"
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" "${radv_link_flags[@]}" \
     --version-script "$vk/tooling/native/app-symbols.map" --exclude-libs=ALL \
     --wrap=exit --wrap=getprogname --wrap=strdup --wrap=mbtowc --wrap=__isfinitef --wrap=memchr \
-    --wrap=bsearch --wrap=qsort \
+    --wrap=bsearch --wrap=qsort --wrap=getdents \
     -e _start -o "$out/llvm-pie.elf" "$out/app_crt.o" "$out/app_cpp_runtime.o" \
-    "$out/main.o" "$out/dispatch.o" "$out/inference.o" "$out/http.o" \
+    "$out/main.o" "$out/dispatch.o" "$out/inference.o" "$out/http.o" "$out"/{ui,video,agent}.o \
     "$out"/engine-{q36,q36_vulkan,q36_image,q36_ssd,q36_distributed,shaders}.o "$out/libq36_compat.a" \
     "$out/stubs/libSceAgc.so" "$out/stubs/libSceAgcDriver.so" \
     "${radv_link_inputs[@]}" --as-needed "$sdk"/target/lib/*.so

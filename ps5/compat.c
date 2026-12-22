@@ -3,6 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Directory streams in a title use the public kernel entry point. */
+int sceKernelGetdents(int, char *, int);
+int __wrap_getdents(int fd, char *buf, int size) {
+    int n = sceKernelGetdents(fd, buf, size);
+    if (n >= 0) return n;
+    errno = EIO;
+    return -1;
+}
+
 int __wrap___isfinitef(float value) {
     return __builtin_isfinite(value);
 }

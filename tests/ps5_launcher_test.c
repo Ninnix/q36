@@ -50,6 +50,10 @@ static size_t shaders = 3;
 static const char *expected_model;
 
 size_t q36_ps5_check_shaders(void) { return shaders; }
+int sceKernelGetdents(int fd, char *buf, int size) {
+    (void)buf;
+    return fd < 0 ? -1 : size;
+}
 int sceSystemServiceHideSplashScreen(void) { return 0; }
 int sceSystemServiceLoadExec(const char *file, const char *const *args) {
     (void)file;
@@ -165,6 +169,15 @@ int main(void) {
     check_launch(NULL, model, "tokens=256 think=1 mtp=3");
     assert(!unlink("config.txt") && !unlink("prompt.txt"));
     check_options("port=8080", false);
+    check_options("ui=1", true);
+    check_options("ui=agent", true);
+    check_options("ui=agent\nui=0", false);
+    check_options("ui=agent\nvalidate=1", false);
+    check_options("ui=0\nvalidate=1", true);
+    check_options("ui=1\nvalidate=1", false);
+    check_options("ui=2", false);
+    assert(__wrap_getdents(3,NULL,512)==512);
+    assert(__wrap_getdents(-1,NULL,512)==-1 && errno==EIO);
     check_options("port=8080\nkey=0123456789abcdef", true);
     check_options("port=8080\nkey=short", false);
     check_options("mtp=1", false);

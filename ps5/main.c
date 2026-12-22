@@ -1,6 +1,9 @@
 #include "shaders.h"
 #include "service.h"
 #include "loader.h"
+#ifdef Q36_PS5_UI
+#include "ui.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -49,6 +52,10 @@ static _Noreturn void close_title(void) {
 }
 
 static _Noreturn void leave(int status) {
+#ifdef Q36_PS5_UI
+    if (status) ps5_ui_error("QuarkStar stopped during initialization.");
+    ps5_ui_close();
+#endif
     fflush(NULL);
     char line[64];
     snprintf(line, sizeof(line), "\nq36-ps5: finished status=%d\n", status);
@@ -147,7 +154,7 @@ static bool parse_config(ps5_config *c, char *text) {
         {"warmup", &c->warmup, 0, 1}, {"cache", &c->cache, 0, 1},
         {"tune", &c->tune, 0, 1}, {"validate", &c->validate, 0, 1},
         {"port", &c->port, 0, 65535},
-        {"loopback", &c->loopback, 0, 1}
+        {"loopback", &c->loopback, 0, 1}, {"ui", &c->ui, 0, 1}
     };
     unsigned seen = 0;
     while (*text) {
@@ -170,6 +177,10 @@ static bool parse_config(ps5_config *c, char *text) {
         while (i < sizeof(opts)/sizeof(*opts) && strcmp(line, opts[i].name)) i++;
         if (i == sizeof(opts)/sizeof(*opts) || (seen & (1u<<i))) return false;
         seen |= 1u<<i;
+        if (opts[i].dst==&c->ui && !strcmp(v,"agent")) {
+            c->ui=PS5_UI_AGENT;
+            continue;
+        }
         int n = 0;
         for (; *v; v++) {
             if (*v < '0' || *v > '9') return false;
@@ -181,13 +192,13 @@ static bool parse_config(ps5_config *c, char *text) {
     }
     return c->tokens < c->ctx && c->mtp != 1 &&
            (!c->port || (c->port >= 1024 && c->key[0])) &&
-           (!c->validate || (!c->mtp && !c->port));
+           (!c->validate || (!c->mtp && !c->port && c->ui<=0));
 }
 
 static int run_smoke(int fd, const char *log_path, const char *directory) {
     log_fd = fd;
-    ps5_config cfg = {.directory=directory, .ctx=2048, .tokens=64, .think=1,
-                      .cache=1, .start_ms=ps5_now_ms()};
+    ps5_config cfg = {.directory=directory, .ctx=2048, .think=-1, .tune=-1,
+                      .cache=1, .ui=PS5_UI_AUTO, .start_ms=ps5_now_ms()};
 
     size_t shaders = q36_ps5_check_shaders();
     char line[1152];
@@ -227,17 +238,35 @@ static int run_smoke(int fd, const char *log_path, const char *directory) {
         return 1;
     }
     static char prompt[PS5_PROMPT_MAX+1];
-    strcpy(prompt, "Explain what a radix tree is.");
-    if (!cfg.port && !read_text(directory, "prompt.txt", prompt, sizeof(prompt))) {
+    prompt[0]=0;
+    if ((!cfg.port || cfg.ui>0) && !read_text(directory, "prompt.txt", prompt, sizeof(prompt))) {
         q36_ps5_log("q36-ps5: invalid or unreadable prompt.txt\n");
         return 1;
     }
+    if (cfg.ui<0) cfg.ui=!cfg.port && !cfg.validate && !prompt[0];
+    if (!prompt[0]) strcpy(prompt,"Explain what a radix tree is.");
+#ifdef Q36_PS5_UI
+    if (cfg.ui && !ps5_ui_open(&cfg)) {
+        /* A port configured for the menu must never start listening by itself. */
+        if (cfg.port) return 1;
+        q36_ps5_log("q36-ps5: UI unavailable, running one prompt\n");
+        cfg.ui=0;
+    }
+#else
+    cfg.ui=0;
+#endif
+    if (!cfg.tokens) cfg.tokens=cfg.ui ? (cfg.ctx>512 ? 512 : cfg.ctx-1) : 64;
+    if (cfg.think<0) cfg.think=!cfg.ui;
+    if (cfg.tune<0) cfg.tune=cfg.ui;
     snprintf(line, sizeof(line), "q36-ps5: model %s\n", cfg.model);
     q36_ps5_log(line);
     Q36_PS5_LOG("q36-ps5: ctx=%d tokens=%d think=%d mtp=%d warmup=%d cache=%d tune=%d validate=%d port=%d\n",
                 cfg.ctx, cfg.tokens, cfg.think, cfg.mtp, cfg.warmup, cfg.cache, cfg.tune, cfg.validate, cfg.port);
     int rc = ps5_run(&cfg, prompt);
-    Q36_PS5_LOG("q36-ps5: %s returned %d\n", cfg.port ? "server" : "one-prompt", rc);
+    Q36_PS5_LOG("q36-ps5: %s returned %d\n", cfg.ui ? "launcher" : cfg.port ? "server" : "one-prompt", rc);
+#ifdef Q36_PS5_UI
+    ps5_ui_close();
+#endif
     return rc;
 }
 

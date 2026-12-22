@@ -5,6 +5,9 @@
 #ifdef Q36_PS5_DIRECT
 #include "ps5/loader.h"
 #include "ps5/service.h"
+#ifdef Q36_PS5_UI
+#include "ps5/ui.h"
+#endif
 #endif
 
 #include <errno.h>
@@ -5273,6 +5276,10 @@ bool q36_ps5_upload_weights(int fd, const uint64_t *offsets, const uint64_t *siz
         }
         span->data = data;
         total += bytes;
+#ifdef Q36_PS5_UI
+        if ((i+1)%64 == 0 || i+1 == count)
+            ps5_ui_loading("Loading weights",i+1,count);
+#endif
         if ((i+1)%128 == 0 || i+1 == count)
             Q36_PS5_LOG("q36-ps5: %u/%u tensors, %zu bytes resident\n", i+1, count, (size_t)total);
     }

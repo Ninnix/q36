@@ -1,7 +1,8 @@
 # QuarkStar on PS5
 
 **QuarkStar** (`PPSA99576`) is an experimental, standalone homebrew title.
-It runs one prompt or serves a shared conversation over HTTP. The package includes
+Its native C interface offers local chat, QuarkStar Agent and browser chat.
+It can also run a single prompt in the background. The package includes
 the engine, RADV, embedded SPIR-V, the title runtime and the icon. It requires
 a homebrew-enabled console and a compatible GGUF. You do not need to install
 PS5LM, llama.cpp or a separate Vulkan runtime. MikeM64 verified the earlier
@@ -14,10 +15,11 @@ single-prompt build on a PS5 Pro. The new features need console testing.
 2. Copy the GGUF to `/data/q36/model.gguf`. To reuse a file elsewhere, put
    its absolute console path on the first line of `/data/q36/model.txt`.
    This file takes precedence. Remove it to use the default again.
-3. Launch **QuarkStar** from the home screen. Read the generated text in
-   `/data/q36/output.txt` and diagnostics in `/data/q36/smoke.log`.
-   Save the files before the next run.
-   There is no progress display on the TV.
+3. Connect a DualSense and launch **QuarkStar**. Select **QuarkStar Agent**
+   with the D-pad and press **Cross**. Watch the weights load on the TV.
+   If you already have a prompt or server configuration, set `ui=agent`
+   in `/data/q36/config.txt` to open Agent directly. Save `smoke.log`
+   before launching again if you need diagnostics.
 
 Use `./download_model.sh 27b-gsq` on a PC to get the Qwen3.8 27B model from
 [issue #14](https://github.com/Ninnix/q36/issues/14). Its SHA-256 is
@@ -31,7 +33,57 @@ open the log, it tries `/download0/q36` and then
 `/mnt/sandbox/PPSA99576_<slot>/download0/q36`. Both `model.gguf` and the
 optional `model.txt` are resolved beside the writable log.
 
-The default launch is equivalent to this invocation with MTP disabled.
+## DualSense and QuarkStar Agent
+
+For a first test, put the following in `/data/q36/config.txt`.
+
+```ini
+ui=agent
+ctx=2048
+tokens=512
+think=0
+```
+
+Press **R2** once for a request to create `hello.c`, then **Options** to
+send it. Review the proposed file and press **Options** again to save it
+or **Circle** to decline. Start a new chat with **Triangle**, then press
+**R2** twice to list files or three times to read and explain `hello.c`.
+
+| Screen | Controls |
+|---|---|
+| Launcher | D-pad or left stick to select, Cross to open, Circle to quit |
+| Keyboard | D-pad or left stick to move, Cross to type, Triangle for space, Square to erase, L2 to clear |
+| Keyboard | L1 for case, R1 for symbols, R2 for three examples and then `prompt.txt`, Options to send, Circle for the menu |
+| Generating | Circle to stop decoding and clear the conversation |
+| Reply | Up/down to scroll, Cross to reply, Triangle for a new conversation, Circle for the menu |
+| File review | Scroll to the end of the proposed file with Down to enable Options. Circle declines the change and clears the conversation |
+| HTTP server | Circle to stop serving and return to the menu |
+
+Weights stay resident when switching modes. Each mode starts with a fresh
+conversation. The on-screen font covers printable ASCII. Local replies
+appear on the TV. Single-prompt runs write `output.txt`.
+
+Agent uses the Qwen tool-call format. It can list, read, write and edit
+files in `workspace/` beside `smoke.log` (normally `/data/q36/workspace/`).
+Use a private directory with simple filenames of up to 64 letters, digits,
+dots, underscores or hyphens. Leading dots and subdirectories are excluded.
+Use ASCII text with LF endings, up to 8 KiB per file. File contents must
+also fit in the remaining context. An edit replaces one unique match.
+Every write shows the entire proposed file for approval. A request can use
+up to six tools. There is no shell or code execution. Chat CLI and HTTP
+clients cannot invoke the file tools.
+
+## Background runs
+
+With no `ui` setting, a nonzero `port` starts the server, and a
+`prompt.txt` or `validate=1` runs a single prompt. Otherwise the launcher
+opens. Set `ui=1` to show the launcher even with an existing prompt or
+server configuration. If video or controller initialization fails, check
+`smoke.log`. The fallback runs one prompt unless a port was configured,
+in which case startup stops to avoid opening a listener.
+
+Set `ui=0` alone for the original smoke test, equivalent to this invocation
+with MTP disabled.
 
 ```sh
 Q36_THREADS=2 ./q36 --vulkan -m /data/q36/model.gguf \
@@ -57,14 +109,15 @@ The file accepts one setting per line, up to 2 KiB. Lines starting with
 | Setting | Default | Meaning |
 |---|---:|---|
 | `ctx` | 2048 | 128 to 32768 tokens, subject to available memory |
-| `tokens` | 64 | 1 to 8192, below `ctx`. Stops at EOS or remaining context |
-| `think` | 1 | Set to 0 to request a direct answer |
+| `ui` | auto | `agent` opens Agent, `1` opens the launcher, `0` runs in the background. Validation requires background mode |
+| `tokens` | 512 interactive, 64 background | 1 to 8192, below `ctx`. Stops at EOS or remaining context |
+| `think` | 0 interactive, 1 background | Set to 0 for direct answers. Agent always requests direct answers |
 | `mtp` | 0 | Embedded Qwen draft block, 2 to 8. Start with 2 for Qwen4 or 3 for Qwen3 |
 | `warmup` | 0 | Set to 1 to prefill and decode a small prompt before the first request, then clear the session |
 | `cache` | 1 | Save and reuse Vulkan pipelines in `pipelines.bin` when supported |
-| `tune` | 0 | Set to 1 for optimized prefill, decode and MTP verification on compatible AMD GPUs |
+| `tune` | 1 interactive, 0 background | Set to 1 for optimized prefill, decode and MTP verification on compatible AMD GPUs |
 | `validate` | 0 | Set to 1 to capture top-two scores in `logits.txt` for one prompt with MTP off |
-| `port` | 0 | HTTP disabled. A port from 1024 to 65535 enables chat and requires a key |
+| `port` | 0 | No automatic listener. A configured port from 1024 to 65535 requires a key |
 | `key` | unset | 16 to 96 printable ASCII characters without spaces |
 | `loopback` | 0 | Set to 1 for connections from the same device only |
 
@@ -92,6 +145,7 @@ of the transformer or external draft model is needed.
 Start with this `config.txt` for the accelerated path.
 
 ```ini
+ui=0
 ctx=1024
 tokens=64
 think=0
@@ -133,8 +187,11 @@ allow more tokens and context for the answer.
 ## Browser chat and HTTP
 
 Use a trusted private network. HTTP carries the key and messages in clear
-text. Keep the port off the public internet. On a PC, generate a fresh
-`config.txt` and copy it to `/data/q36/`.
+text. Keep the port off the public internet. Select **HTTP server** in the
+launcher to listen on port 8080 with a temporary access key shown on the TV.
+Use the IP address in the console's Network settings. If you configure a key,
+use that key instead. To start the server automatically, generate a fresh
+`config.txt` on a PC and copy it to `/data/q36/`.
 
 ```sh
 key=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
@@ -159,7 +216,7 @@ curl -H "Authorization: Bearer $key" -X POST "$url/reset"
 curl -H "Authorization: Bearer $key" -X POST "$url/shutdown"
 ```
 
-Remove `port` or set it to 0 to restore single-prompt mode on the next launch.
+Remove `port` or set it to 0 to stop automatic startup on the next launch.
 Keep `config.txt`, cache files, private prompts and replies out of bug reports.
 
 ## GPU self-test
@@ -338,7 +395,7 @@ cp build/runtime-shim/ps5-native-tool build/host/
 Keep the terminal environment and return to the q36 checkout to run these commands.
 
 ```sh
-make test-ps5                       # launcher, GPU self-test, GGUF, ICD dispatch and shaders
+make test-ps5                       # launcher, Agent, GPU self-test, GGUF, ICD dispatch and shaders
 BUILD_JOBS=2 make ps5               # compile, link and sign the native title
 ```
 
