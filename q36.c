@@ -705,6 +705,8 @@ struct q36_session {
     uint64_t reserved_context_bytes;
     float *logits;
     float *sample_probs;
+    float presence_penalty;
+    float *presence_bias, *penalized_logits;
     float *mtp_logits;
     bool logits_host_valid;
     bool gpu_top2_valid;
@@ -908,6 +910,10 @@ static void q36_session_reset_runtime(q36_session *s);
 static int sample_argmax(const float *logits, uint32_t n_vocab);
 #ifndef Q36_NO_GPU
 static int sample_argmax_margin(const float *logits, uint32_t n_vocab, int excluded_id, float *margin);
+
+static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
+                                 int count, int eos, int excluded,
+                                 const q36_gpu_tensor *rows, uint32_t stride);
 
 static uint64_t q36_mtp_stat_calls;
 static uint64_t q36_mtp_stat_drafted;
@@ -12472,26 +12478,34 @@ bool q36_engine_is_qwen4(q36_engine *e) {
     return e && e->variant == Q36_VARIANT_QWEN4_35B;
 }
 
-void q36_engine_sampling_defaults(q36_engine *e, float *temperature,
-                                  int *top_k, float *top_p, float *min_p) {
-    (void)e;
-    if (!temperature || !top_k || !top_p || !min_p) return;
-    if (e && e->variant==Q36_VARIANT_MUSE) {
-        *temperature=1; *top_k=64; *top_p=0.95f; *min_p=0;
-        return;
+/* Resolve after chat controls. A mode switch only changes omitted fields. */
+void q36_apply_sampling_defaults(q36_engine *e, q36_think_mode mode, q36_sampling_options *o) {
+    q36_variant model = e ? e->variant : Q36_VARIANT_35B_A3B;
+    bool thinking = q36_think_mode_enabled(mode);
+    float temperature = 1, top_p = 0.95f, min_p = 0, presence = 0;
+    int top_k = 20;
+
+    if (model == Q36_VARIANT_MUSE) {
+        top_k = 64;
+    } else if (model == Q36_VARIANT_INKLING) {
+        top_k = 0;
+        top_p = 1;
+    } else if (!thinking) {
+        temperature = 0.7f;
+        top_p = 0.8f;
+        presence = 1.5f;
+    } else if (model == Q36_VARIANT_35B_A3B) {
+        presence = 1.5f;
+    } else if (model == Q36_VARIANT_FLASH_NEXT) {
+        top_k = 0;
+        top_p = 1;
+        min_p = 0.05f;
     }
-    if (e && e->ink) {
-        *temperature = 1; *top_k = 0; *top_p = 1; *min_p = 0;
-        return;
-    }
-    if (e && e->variant == Q36_VARIANT_QWEN4_35B) {
-        *temperature = 1; *top_k = 20; *top_p = 0.95f; *min_p = 0;
-        return;
-    }
-    *temperature = Q36_DEFAULT_TEMPERATURE;
-    *top_k = 0;
-    *top_p = Q36_DEFAULT_TOP_P;
-    *min_p = Q36_DEFAULT_MIN_P;
+    if (!o->temperature_set) o->temperature = temperature;
+    if (!o->top_k_set) o->top_k = top_k;
+    if (!o->top_p_set) o->top_p = top_p;
+    if (!o->min_p_set) o->min_p = min_p;
+    if (!o->presence_penalty_set) o->presence_penalty = presence;
 }
 
 int q36_inspect_model(const char *model_path) {
@@ -12782,6 +12796,8 @@ void q36_session_free(q36_session *s) {
     }
     free(s->logits);
     free(s->sample_probs);
+    free(s->presence_bias);
+    free(s->penalized_logits);
     free(s->mtp_logits);
     free(s->vision_spans);
     free(s);
@@ -13433,26 +13449,88 @@ int q36_session_argmax_excluding(q36_session *s, int excluded_id) {
     return best;
 }
 
-int q36_session_sample(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
-    if (!s || !s->logits) return -1;
-    if (!rng || temperature <= 0.0f) return q36_session_argmax(s);
-    if (!q36_session_ensure_logits_host(s)) return -1;
-    return q36_sample_top_p_min_p(s->logits, Q36_N_VOCAB, temperature,
-                                  top_k, top_p, min_p, rng, s->sample_probs);
+void q36_session_begin_sampling(q36_session *s, float presence_penalty) {
+    s->presence_penalty = presence_penalty;
+    if (presence_penalty == 0) return;
+    size_t bytes = Q36_N_VOCAB * sizeof(float);
+    if (!s->presence_bias) {
+        s->presence_bias = xmalloc(bytes);
+        s->penalized_logits = xmalloc(bytes);
+    }
+    memset(s->presence_bias, 0, bytes);
 }
+
+void q36_session_note_output(q36_session *s, int token) {
+    if (s->presence_penalty != 0 && (uint32_t)token < Q36_N_VOCAB)
+        s->presence_bias[token] = s->presence_penalty;
+}
+
+/* Keep raw logits for checkpoints and logprobs. A draft row sees the
+ * preceding tokens in its block, but they are not yet committed. */
+static float *session_sampling_logits(q36_session *s, float *raw,
+                                      const int *pending, int n) {
+    if (s->presence_penalty == 0) return raw;
+    float *out = s->penalized_logits;
+    for (uint32_t i = 0; i < Q36_N_VOCAB; i++) out[i] = raw[i] - s->presence_bias[i];
+    for (int i = 0; i < n; i++) {
+        int id = pending[i];
+        out[id] = raw[id] - s->presence_penalty;
+    }
+    return out;
+}
+
+#ifndef Q36_NO_GPU
+/* A positive penalty cannot dislodge a winner that hasn't appeared yet.
+ * Only read back rows where the winner could change. Keep the cached top
+ * two raw so a rejected draft never changes the next sampling frontier. */
+static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
+                                 int count, int eos, int excluded,
+                                 const q36_gpu_tensor *rows, uint32_t stride) {
+    if (s->presence_penalty == 0)
+        return q36_mtp_accepted_prefix(tokens, tops, count, eos, excluded);
+    int n = 1;
+    while (n < count && tokens[n-1] != eos) {
+        int top = tops[2*(n-1)];
+        if (top == excluded) top = tops[2*(n-1)+1];
+        bool check = s->presence_penalty < 0 || (uint32_t)top >= Q36_N_VOCAB ||
+                     s->presence_bias[top] != 0;
+        for (int i = 0; i < n && !check; i++) check = tokens[i] == top;
+        if (check) {
+            uint64_t offset = (uint64_t)(n-1) * stride * sizeof(float);
+            if (!q36_gpu_tensor_read(rows, offset, s->sample_probs, Q36_N_VOCAB * sizeof(float)))
+                break;
+            float *row = session_sampling_logits(s, s->sample_probs, tokens, n);
+            top = sample_argmax_margin(row, Q36_N_VOCAB, excluded, NULL);
+        }
+        if (tokens[n] != top) break;
+        n++;
+    }
+    return n;
+}
+#endif
 
 int q36_session_sample_excluding(q36_session *s, int excluded_id,
                                   float temperature, int top_k, float top_p,
                                   float min_p, uint64_t *rng) {
-    if (!s || excluded_id < 0 || excluded_id >= (int)Q36_N_VOCAB) return -1;
-    if (!rng || temperature <= 0.0f) return q36_session_argmax_excluding(s, excluded_id);
+    if (!s || !s->logits || excluded_id >= (int)Q36_N_VOCAB) return -1;
+    if (!rng) temperature = 0;
+    if (temperature <= 0 && s->presence_penalty == 0)
+        return q36_session_argmax_excluding(s, excluded_id);
     if (!q36_session_ensure_logits_host(s)) return -1;
-    float saved = s->logits[excluded_id];
-    s->logits[excluded_id] = -INFINITY;
-    int token = q36_sample_top_p_min_p(s->logits, Q36_N_VOCAB, temperature,
+    float *logits = session_sampling_logits(s, s->logits, NULL, 0);
+    float saved = 0;
+    if (excluded_id >= 0) {
+        saved = logits[excluded_id];
+        logits[excluded_id] = -INFINITY;
+    }
+    int token = q36_sample_top_p_min_p(logits, Q36_N_VOCAB, temperature,
                                        top_k, top_p, min_p, rng, s->sample_probs);
-    s->logits[excluded_id] = saved;
+    if (excluded_id >= 0) logits[excluded_id] = saved;
     return token;
+}
+
+int q36_session_sample(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
+    return q36_session_sample_excluding(s, -1, temperature, top_k, top_p, min_p, rng);
 }
 
 int q36_session_sample_penalized(q36_session *s,
@@ -13947,7 +14025,15 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     }
     if (q36_session_eval_internal(s,first,err,errlen)) return -1;
     accepted[0]=first;
-    bool match=tokens[1]==q36_session_argmax_excluding(s,excluded);
+    int top;
+    if (s->presence_penalty != 0) {
+        if (!q36_session_ensure_logits_host(s)) return -1;
+        float *row = session_sampling_logits(s, s->logits, tokens, 1);
+        top = sample_argmax_margin(row, Q36_N_VOCAB, excluded, NULL);
+    } else {
+        top = q36_session_argmax_excluding(s, excluded);
+    }
+    bool match = tokens[1] == top;
     if (match) {
         if (q36_session_eval_internal(s,tokens[1],err,errlen)) return -1;
         accepted[1]=tokens[1];
@@ -14008,7 +14094,7 @@ static int muse_dflash_step(q36_session *s,int first,int budget,int eos,int excl
                 top[2*i]=top[2*i+1]=sample_argmax_margin(rows+i*MUSE_VOCAB,MUSE_VOCAB,excluded,NULL);
         }
         if (ok) {
-            keep=q36_mtp_accepted_prefix(ids,top,n,eos,excluded);
+            keep=session_verify_prefix(s,ids,top,n,eos,excluded,g->logits,MUSE_VOCAB);
             /* The target ring reserves an entire batch beyond the window.
              * Rejected rows are unreachable and overwritten on the next step. */
             ok=df_inject(s,pos,keep) && q36_gpu_tensor_read(g->logits,
@@ -14113,7 +14199,8 @@ static int ink_dspark_step(q36_session *s,int first,int budget,int eos,int exclu
         g->history=history;
         g->verify=false;
         if (ok) {
-            keep=q36_mtp_accepted_prefix(ids,&d->top[0][0],count,eos,excluded);
+            keep=session_verify_prefix(s,ids,&d->top[0][0],count,eos,excluded,
+                                       d->buf[DS_VOCAB],INK_PADDED);
             unsigned channels=bytes/(3*sizeof(float));
             ok=q36_gpu_dspark_op(DS_RESTORE_HISTORY,history,d->buf[DS_HISTORY],NULL,NULL,channels,0,keep,0,0,1,
                                  (channels+63)/64,1,1);
@@ -14317,7 +14404,8 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
             return -1;
         }
 
-        commit_n=q36_mtp_accepted_prefix(verify,row_tops,verify_n,eos_token,excluded_id);
+        commit_n = session_verify_prefix(s, verify, row_tops, verify_n, eos_token,
+                                         excluded_id, rt->spec_logits, Q36_N_VOCAB);
 
         if (commit_n < verify_n && !q36_vulkan_replay_recurrent(s, (uint32_t)commit_n)) {
             if (err && errlen) snprintf(err, errlen, "MTP recurrent rollback failed at pos %u", start_pos);
@@ -16377,7 +16465,7 @@ int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_
         for (uint32_t t=0;t<count;t++)
             if (!q36_gpu_tensor_write(g->row[t][slot],0,hidden+t*width,width*sizeof(float))) return -1;
         if (q36_q4_gpu_mtp_project(s,g,count,top,normalized)) {
-            int keep=q36_mtp_accepted_prefix(tokens,top,count,eos,excluded);
+            int keep=session_verify_prefix(s,tokens,top,count,eos,excluded,g->mtp->logits,Q36_N_VOCAB);
             if (s->engine->distributed.debug && keep==1)
                 fprintf(stderr,"q36: pipeline target at %u token=%d\n",s->slice_spec_pos,top[0]==excluded ? top[1] : top[0]);
             if (q36_q4_gpu_mtp_select(s,g,top,keep)) return keep;
@@ -16393,6 +16481,7 @@ int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_
 /* Once a continuation fails, the transport drains its tail without projecting
  * it. The last projected row is therefore already the committed row. */
 int q36_session_pipeline_project(q36_session *s, const float *hidden,
+        const int *pending, uint32_t count,
         int excluded, int *top, char *err, size_t errlen) {
 #ifndef Q36_NO_GPU
     if (s && !q36_variant_is_qwen4(s->engine->variant) && s->slice_spec_active && top &&
@@ -16400,17 +16489,20 @@ int q36_session_pipeline_project(q36_session *s, const float *hidden,
         q36_vulkan_runtime *rt = s->runtime;
         uint64_t bytes = (uint64_t)Q36_N_VOCAB * sizeof(float);
         int32_t ids[2];
-        if (q36_gpu_top2_rows_tensor(rt->top2, rt->logits, Q36_N_VOCAB, 1u, excluded)) {
+        if (s->presence_penalty == 0 &&
+            q36_gpu_top2_rows_tensor(rt->top2, rt->logits, Q36_N_VOCAB, 1u, excluded)) {
             if (!q36_gpu_tensor_read(rt->top2, 0, ids, sizeof(ids)) || ids[0] < 0) goto fail;
             *top = ids[0];
         } else {
             if (!q36_gpu_tensor_read(rt->logits, 0, s->mtp_logits, bytes)) goto fail;
-            *top = sample_argmax_margin(s->mtp_logits, Q36_N_VOCAB, excluded, NULL);
+            float *row = session_sampling_logits(s, s->mtp_logits, pending, count);
+            *top = sample_argmax_margin(row, Q36_N_VOCAB, excluded, NULL);
         }
         if (*top >= 0) return 0;
     }
 fail:
 #else
+    (void)pending; (void)count;
     (void)s; (void)hidden; (void)excluded; (void)top;
 #endif
     if (err && errlen) snprintf(err, errlen, "pipeline candidate projection failed");

@@ -194,18 +194,23 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     fputc('\n', fp);
 }
 
-static void print_sampling(FILE *fp, const help_colors *c, bool full) {
+static void print_sampling(FILE *fp, const help_colors *c, q36_help_tool tool, bool full) {
     title(fp, c, "Prompt And Sampling");
     opt(fp, c, "-n, --tokens N", "Maximum generated tokens.");
     opt(fp, c, "--temp F", "Sampling temperature. 0 is greedy/deterministic.");
     opt(fp, c, "--top-k N", "Keep only the top N logits. 0 disables the cap.");
     opt(fp, c, "--top-p F", "Nucleus sampling probability.");
     opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
+    if (tool != Q36_HELP_EVAL)
+        opt(fp, c, "--presence-penalty F", "Subtract F once per distinct output token, from -2 to 2.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
     opt(fp, c, "--think-max", "Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
     opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
-    para(fp, c, "Sampling follows the loaded model except in q36-eval. Qwen4 uses temp=1, top-k=20, top-p=0.95, min-p=0.");
+    if (tool == Q36_HELP_EVAL)
+        para(fp, c, "All models use temp=1, top-k=0, top-p=1 and min-p=0.05 by default.");
+    else
+        para(fp, c, "Sampling follows the model and thinking mode. Explicit values survive mode changes.");
     if (full) {
         opt(fp, c, "-sys, --system TEXT", "System prompt. Empty string disables the default where supported.");
         opt(fp, c, "-p, --prompt TEXT", "One-shot prompt text.");
@@ -491,7 +496,7 @@ static void print_examples(FILE *fp, const help_colors *c, q36_help_tool tool, c
 static void print_topic(FILE *fp, const help_colors *c, q36_help_tool tool, const char *topic) {
     if (streq(topic, "all")) {
         print_model_runtime(fp, c, tool, true);
-        if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, true);
+        if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, tool, true);
         if (tool_has_topic(tool, "steering")) print_steering(fp, c, tool);
         if (tool == Q36_HELP_Q36) {
             print_cli_specific(fp, c, true);
@@ -512,7 +517,7 @@ static void print_topic(FILE *fp, const help_colors *c, q36_help_tool tool, cons
     }
 
     if (streq(topic, "runtime")) print_model_runtime(fp, c, tool, true);
-    else if (streq(topic, "sampling")) print_sampling(fp, c, true);
+    else if (streq(topic, "sampling")) print_sampling(fp, c, tool, true);
     else if (streq(topic, "steering")) print_steering(fp, c, tool);
     else if (tool == Q36_HELP_Q36 && streq(topic, "diagnostics")) print_cli_diagnostics(fp, c);
     else if (tool == Q36_HELP_Q36 && streq(topic, "commands")) print_cli_commands(fp, c);
@@ -536,7 +541,7 @@ static void print_default(FILE *fp, const help_colors *c, q36_help_tool tool) {
 
     if (tool == Q36_HELP_Q36) {
         print_cli_specific(fp, c, true);
-        print_sampling(fp, c, false);
+        print_sampling(fp, c, tool, false);
     } else if (tool == Q36_HELP_SERVER) {
         print_server_api(fp, c);
         print_kv_cache(fp, c);

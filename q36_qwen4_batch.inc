@@ -438,7 +438,7 @@ static int q36_q4_gpu_mtp_verify(q36_session *s, const int *tokens, uint32_t n, 
     if (!q36_q4_gpu_verify_begin(st,n,pos,NULL) ||
         !q36_q4_gpu_forward_batch(s,tokens,n,pos,false,0,Q36_N_LAYER-1,NULL,NULL,NULL,NULL) ||
         !q36_q4_gpu_mtp_project(s,g,n,top,false)) return 0;
-    uint32_t keep=q36_mtp_accepted_prefix(tokens,top,n,eos,excluded);
+    uint32_t keep=session_verify_prefix(s,tokens,top,n,eos,excluded,g->mtp->logits,Q36_N_VOCAB);
     if (n==2) q36_q4_gpu_verify_commit(st,keep);
     else if (keep<n) return q36_q4_gpu_lookup_replay(s,tokens,keep,pos) ? keep : 0;
     g->verify.mode=Q4_VERIFY_OFF;

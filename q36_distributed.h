@@ -83,6 +83,7 @@ int q36_session_pipeline_spec_commit(q36_session *s, uint32_t count,
 int q36_session_pipeline_draft(q36_session *s, uint32_t pos, int token,
         float *hidden, char *err, size_t errlen);
 int q36_session_pipeline_project(q36_session *s, const float *hidden,
+        const int *pending, uint32_t count,
         int excluded, int *top, char *err, size_t errlen);
 int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_t count,
         const float *hidden, int eos, int excluded, char *err, size_t errlen);

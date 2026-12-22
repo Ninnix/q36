@@ -75,17 +75,10 @@ typedef struct {
     int n_predict;
     int thinking_budget;
     int ctx_size;
-    float temperature;
-    int top_k;
-    float top_p;
-    float min_p;
+    q36_sampling_options sampling;
     uint64_t seed;
     q36_think_mode think_mode;
     bool think_mode_set;
-    bool temperature_set;
-    bool top_k_set;
-    bool top_p_set;
-    bool min_p_set;
     bool mtp_opportunistic;
 } agent_generation_options;
 
@@ -689,10 +682,6 @@ static agent_config parse_options(int argc, char **argv) {
             .n_predict = 100000,
             .thinking_budget = AGENT_THINKING_BUDGET_DEFAULT,
             .ctx_size = AGENT_RESIDENT_CTX,
-            .temperature = Q36_DEFAULT_TEMPERATURE,
-            .top_k = 0,
-            .top_p = Q36_DEFAULT_TOP_P,
-            .min_p = Q36_DEFAULT_MIN_P,
             .think_mode = Q36_THINK_HIGH,
         },
     };
@@ -773,17 +762,20 @@ static agent_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--thinking-budget")) {
             c.gen.thinking_budget = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--temp")) {
-            c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.temperature_set = true;
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
         } else if (!strcmp(arg, "--top-k")) {
-            c.gen.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
-            c.gen.top_k_set = true;
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.gen.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.top_p_set = true;
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.gen.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.min_p_set = true;
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strncmp(arg, "--", 2) && q36_parse_think_option(arg + 2, &c.gen.think_mode)) {
@@ -895,16 +887,6 @@ static agent_config parse_options(int argc, char **argv) {
         exit(2);
     }
     return c;
-}
-
-static void agent_apply_sampling_defaults(agent_config *c, q36_engine *engine) {
-    float temperature, top_p, min_p;
-    int top_k;
-    q36_engine_sampling_defaults(engine, &temperature, &top_k, &top_p, &min_p);
-    if (!c->gen.temperature_set) c->gen.temperature = temperature;
-    if (!c->gen.top_k_set) c->gen.top_k = top_k;
-    if (!c->gen.top_p_set) c->gen.top_p = top_p;
-    if (!c->gen.min_p_set) c->gen.min_p = min_p;
 }
 
 static void log_context_memory(q36_backend backend,
@@ -7505,7 +7487,7 @@ static void test_agent_streaming_defaults(void) {
     char *samplingv[] = {"q36-agent", "--temp", "0.7", "--top-k", "20",
                          "--top-p", "0.95", "--min-p", "0.05"};
     char *overridev[] = {"q36-agent", "--temp", "0.2", "--top-k", "7",
-                         "--top-p", "0.6", "--min-p", "0.01"};
+                         "--top-p", "0.6", "--min-p", "0.01", "--presence-penalty", "0"};
     char *budgetv[] = {"q36-agent", "--thinking-budget", "32000"};
     char *uptov[] = {"q36-agent", "--edit-upto"};
     agent_config def = parse_options(1, defv);
@@ -7519,10 +7501,10 @@ static void test_agent_streaming_defaults(void) {
     agent_config vulkan = parse_options(2, vulkanv);
     agent_config chunk = parse_options(3, chunkv);
     agent_config sampling = parse_options(9, samplingv);
-    agent_config override = parse_options(9, overridev);
+    agent_config override = parse_options(11, overridev);
     agent_config budget = parse_options(3, budgetv);
     agent_config upto = parse_options(2, uptov);
-    agent_apply_sampling_defaults(&override, NULL);
+    q36_apply_sampling_defaults(NULL, Q36_THINK_NONE, &override.gen.sampling);
 
     AGENT_TEST_ASSERT(!def.engine.ssd_streaming);
     AGENT_TEST_ASSERT(def.gen.n_predict == 100000);
@@ -7564,18 +7546,20 @@ static void test_agent_streaming_defaults(void) {
     AGENT_TEST_ASSERT(!cpu.engine.ssd_streaming);
     AGENT_TEST_ASSERT(cpu.engine.cache_type_k == Q36_KV_CACHE_F16);
     AGENT_TEST_ASSERT(cpu.engine.cache_type_v == Q36_KV_CACHE_F16);
-    AGENT_TEST_ASSERT(sampling.gen.temperature == 0.7f);
-    AGENT_TEST_ASSERT(sampling.gen.top_k == 20);
-    AGENT_TEST_ASSERT(sampling.gen.top_p == 0.95f);
-    AGENT_TEST_ASSERT(sampling.gen.min_p == 0.05f);
-    AGENT_TEST_ASSERT(override.gen.temperature == 0.2f);
-    AGENT_TEST_ASSERT(override.gen.top_k == 7);
-    AGENT_TEST_ASSERT(override.gen.top_p == 0.6f);
-    AGENT_TEST_ASSERT(override.gen.min_p == 0.01f);
-    AGENT_TEST_ASSERT(override.gen.temperature_set);
-    AGENT_TEST_ASSERT(override.gen.top_k_set);
-    AGENT_TEST_ASSERT(override.gen.top_p_set);
-    AGENT_TEST_ASSERT(override.gen.min_p_set);
+    AGENT_TEST_ASSERT(sampling.gen.sampling.temperature == 0.7f);
+    AGENT_TEST_ASSERT(sampling.gen.sampling.top_k == 20);
+    AGENT_TEST_ASSERT(sampling.gen.sampling.top_p == 0.95f);
+    AGENT_TEST_ASSERT(sampling.gen.sampling.min_p == 0.05f);
+    AGENT_TEST_ASSERT(override.gen.sampling.temperature == 0.2f);
+    AGENT_TEST_ASSERT(override.gen.sampling.top_k == 7);
+    AGENT_TEST_ASSERT(override.gen.sampling.top_p == 0.6f);
+    AGENT_TEST_ASSERT(override.gen.sampling.min_p == 0.01f);
+    AGENT_TEST_ASSERT(override.gen.sampling.temperature_set);
+    AGENT_TEST_ASSERT(override.gen.sampling.top_k_set);
+    AGENT_TEST_ASSERT(override.gen.sampling.top_p_set);
+    AGENT_TEST_ASSERT(override.gen.sampling.min_p_set);
+    AGENT_TEST_ASSERT(override.gen.sampling.presence_penalty_set);
+    AGENT_TEST_ASSERT(override.gen.sampling.presence_penalty == 0);
 }
 
 static void test_agent_thinking_budget_modes(void) {
@@ -9995,7 +9979,7 @@ static int worker_eval_generated_tokens(agent_worker *w, int token, int max_toke
     if (suspend) q36_session_set_directional_steering(w->session, 0, 0);
     int n;
     if (max_tokens > 1 &&
-        (w->cfg->gen.temperature <= 0.0f || w->cfg->gen.mtp_opportunistic) &&
+        (w->cfg->gen.sampling.temperature <= 0.0f || w->cfg->gen.mtp_opportunistic) &&
         q36_engine_mtp_draft_tokens(w->engine) > 1 &&
         !getenv("Q36_MTP_SPEC_DISABLE")) {
         int start = q36_session_pos(w->session);
@@ -10017,6 +10001,7 @@ static int worker_eval_generated_tokens(agent_worker *w, int token, int max_toke
 static void worker_emit_generated_token(agent_worker *w, int token,
                                         int *generated, double t0,
                                         agent_stream_renderer *stream) {
+    q36_session_note_output(w->session, token);
     q36_tokens_push(&w->transcript, token);
 
     size_t text_len = 0;
@@ -10144,14 +10129,10 @@ static bool agent_stream_compaction_needs_lookahead(const agent_stream_renderer 
 
 static int worker_sample_with_mode(agent_worker *w, const agent_config *cfg,
                                    bool greedy, int excluded_token, uint64_t *rng) {
-    float temperature = greedy ? 0.0f : cfg->gen.temperature;
-    int top_k = greedy ? 0 : cfg->gen.top_k;
-    float top_p = greedy ? 1.0f : cfg->gen.top_p;
-    float min_p = greedy ? 0.0f : cfg->gen.min_p;
-    if (excluded_token >= 0)
-        return q36_session_sample_excluding(w->session, excluded_token, temperature,
-                                             top_k, top_p, min_p, rng);
-    return q36_session_sample(w->session, temperature, top_k, top_p, min_p, rng);
+    if (greedy) return q36_session_argmax_excluding(w->session, excluded_token);
+    const q36_sampling_options *o = &cfg->gen.sampling;
+    return q36_session_sample_excluding(w->session, excluded_token, o->temperature,
+                                        o->top_k, o->top_p, o->min_p, rng);
 }
 
 static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
@@ -10277,6 +10258,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         q36_think_mode think_mode = agent_worker_think_mode(w);
         int assistant_start = resume_assistant ? resume_start : w->transcript.len;
         if (!resume_assistant) {
+            q36_apply_sampling_defaults(w->engine, think_mode, &cfg->gen.sampling);
+            q36_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
             int shift = q36_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
             assistant_start += shift;
             for (size_t i = 0; i < w->image_count; i++)
@@ -13307,7 +13290,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    agent_apply_sampling_defaults(&cfg, engine);
     log_context_memory(cfg.engine.backend,
                        cfg.gen.ctx_size,
                        cfg.engine.prefill_chunk,

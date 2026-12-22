@@ -250,10 +250,12 @@ for setup and the difference between opportunistic and ordinary sampling.
 ### Output and power
 
 Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
-answers, and `--think` or `/think` to enable it again. Qwen4 defaults to
-temperature 1, top-k 20, top-p 0.95, and min-p 0. Use `--temp 0` for
-greedy output. At an empty, idle `q36-agent` prompt, press Tab to cycle
-the model's supported thinking levels without changing the budget.
+answers, and `--think` or `/think` to enable it again. The
+[sampling defaults](docs/SERVER.md#sampling-defaults) follow the model and
+thinking mode. Use `--temp 0` for greedy output and `--presence-penalty 0`
+to disable the penalty for previously generated tokens. At an empty, idle
+`q36-agent` prompt, press Tab to cycle the model's supported thinking levels
+without changing the budget.
 See the [agent guide](docs/AGENT.md#generation-and-thinking) and
 [server controls](docs/SERVER.md#thinking-modes).
 

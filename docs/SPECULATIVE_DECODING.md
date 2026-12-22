@@ -159,12 +159,14 @@ Opportunistic sampling is the default with `--mtp` at a positive temperature:
 
 Each block samples its first token with the requested temperature, top-k,
 top-p and min-p, then accepts the draft tail while it matches the target's
-greedy continuation. This deliberately changes the sampling distribution.
-The next block samples again from the last committed target state. Target
-logits, KV updates and rejection rollback use the same verifier as greedy MTP.
-This also works in `q36-agent` and in `q36-server` for non-batched text
-requests with zero presence/frequency penalties; other server requests keep
-ordinary sampling. Use `--no-mtp-opportunistic` to sample every token at
+greedy continuation. The verifier applies the presence penalty to tokens
+already emitted and to earlier tokens in the same block. Rejected tokens
+have no effect on later samples. Accepting greedy tails changes the sampling
+distribution. The next block samples again from the last committed target
+state. Target logits, KV updates and rejection rollback use the same
+verifier as greedy MTP. This also works in `q36-agent` and in `q36-server`
+for non-batched text requests without tools or a frequency penalty.
+Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.
 

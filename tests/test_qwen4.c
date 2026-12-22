@@ -173,6 +173,67 @@ static void test_softmax(void) {
     check(x[0] == 0 && x[1] == 1,"softmax remains finite across a large logit gap");
 }
 
+static void test_sampling_defaults(void) {
+    q36_variant qwen[] = {Q36_VARIANT_35B_A3B, Q36_VARIANT_27B, Q36_VARIANT_QWEN4_35B};
+    q36_engine e = {0};
+    q36_sampling_options o = {0};
+    for (size_t i = 0; i < sizeof(qwen)/sizeof(*qwen); i++) {
+        e.variant = qwen[i];
+        q36_apply_sampling_defaults(&e, Q36_THINK_NONE, &o);
+        check(o.temperature == 0.7f && o.top_p == 0.8f && o.top_k == 20 &&
+              o.min_p == 0 && o.presence_penalty == 1.5f, "Qwen direct reply");
+        q36_apply_sampling_defaults(&e, Q36_THINK_HIGH, &o);
+        check(o.temperature == 1 && o.top_p == 0.95f && o.top_k == 20 &&
+              o.min_p == 0 && o.presence_penalty == (i == 0 ? 1.5f : 0), "Qwen thinking");
+    }
+    e.variant = Q36_VARIANT_FLASH_NEXT;
+    q36_apply_sampling_defaults(&e, Q36_THINK_NONE, &o);
+    check(o.temperature == 0.7f && o.top_p == 0.8f && o.top_k == 20 &&
+          o.min_p == 0 && o.presence_penalty == 1.5f, "Flash Next direct reply");
+    e.variant = Q36_VARIANT_INKLING;
+    q36_apply_sampling_defaults(&e, Q36_THINK_NONE, &o);
+    check(o.temperature == 1 && o.top_p == 1 && !o.top_k && !o.min_p &&
+          !o.presence_penalty, "Inkling sampling");
+    e.variant = Q36_VARIANT_MUSE;
+    q36_apply_sampling_defaults(&e, Q36_THINK_NONE, &o);
+    check(o.temperature == 1 && o.top_p == 0.95f && o.top_k == 64 &&
+          !o.min_p && !o.presence_penalty, "Muse sampling");
+
+    e.variant = Q36_VARIANT_27B;
+    o = (q36_sampling_options){.min_p = 0.03f, .min_p_set = true, .presence_penalty_set = true};
+    q36_apply_sampling_defaults(&e, Q36_THINK_HIGH, &o);
+    q36_apply_sampling_defaults(&e, Q36_THINK_NONE, &o);
+    check(o.temperature == 0.7f && o.min_p == 0.03f && !o.presence_penalty,
+          "partial overrides survive switching modes");
+}
+
+static void test_presence_penalty(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape.n_vocab = 3;
+    float logits[] = {3, 2, 1};
+    q36_session s = {.logits = logits, .logits_host_valid = true};
+    uint64_t rng = 1;
+    q36_session_begin_sampling(&s, 1.5f);
+    check(q36_session_sample(&s, 0, 0, 1, 0, &rng) == 0, "fresh reply");
+    q36_session_note_output(&s, 0);
+    q36_session_note_output(&s, 0);
+    check(q36_session_sample(&s, 1, 1, 1, 0, &rng) == 1, "presence before top-k");
+    check(q36_session_sample_excluding(&s, 1, 0, 0, 1, 0, &rng) == 0, "presence applied once");
+    const int draft[] = {0, 1, 1};
+    const float *row = session_sampling_logits(&s, logits, draft, 3);
+    check(row[0] == 1.5f && row[1] == 0.5f && row[2] == 1, "pending draft prefix");
+    check(q36_session_sample(&s, 0, 0, 1, 0, &rng) == 1, "rejected draft has no effect");
+    check(logits[0] == 3 && logits[1] == 2 && logits[2] == 1, "raw logits unchanged");
+    q36_session_begin_sampling(&s, 1.5f);
+    check(q36_session_sample(&s, 0, 0, 1, 0, &rng) == 0, "reset between replies");
+    q36_session_note_output(&s, 0);
+    q36_session_begin_sampling(&s, 0);
+    check(session_sampling_logits(&s, logits, draft, 3) == logits, "presence disabled");
+    free(s.presence_bias);
+    free(s.penalized_logits);
+    g_q36_shape = saved;
+}
+
 static void test_token_logprob(void) {
     q36_shape saved = g_q36_shape;
     g_q36_shape.n_vocab = 3;
@@ -401,6 +462,7 @@ static void test_layer_slices(const char *path) {
 int main(int argc, char **argv) {
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
     test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
+    test_sampling_defaults(); test_presence_penalty();
     test_delta_state(); test_dense_mixed_ffn();
     test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");

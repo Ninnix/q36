@@ -7165,9 +7165,11 @@ static void test_tool_call_quality_one(void) {
     bool saw_tool_end = false;
     qwen_tool_decode_tracker tracker;
     qwen_tool_decode_tracker_init(&tracker);
+    q36_session_begin_sampling(session, r.sampling.presence_penalty);
     for (int i = 0; i < r.max_tokens; i++) {
-        int token = q36_session_sample(session, r.temperature, r.top_k,
-                                       r.top_p, r.min_p, &rng);
+        int token = q36_session_sample(session, r.sampling.temperature, r.sampling.top_k,
+                                       r.sampling.top_p, r.sampling.min_p, &rng);
+        q36_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = q36_token_text(engine, token, &piece_len);
         buf_append(&text, piece, piece_len);
@@ -8723,8 +8725,10 @@ static void test_qwen_tool_call_quality(void) {
     bool saw_tool_end = false;
     qwen_tool_decode_tracker tracker;
     qwen_tool_decode_tracker_init(&tracker);
+    q36_session_begin_sampling(session, r.sampling.presence_penalty);
     for (int i = 0; i < r.max_tokens; i++) {
-        int token = q36_session_sample(session, r.temperature, r.top_k, r.top_p, r.min_p, &rng);
+        int token = q36_session_sample(session, r.sampling.temperature, r.sampling.top_k, r.sampling.top_p, r.sampling.min_p, &rng);
+        q36_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = q36_token_text(engine, token, &piece_len);
         buf_append(&text, piece, piece_len);

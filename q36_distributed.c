@@ -710,8 +710,8 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 else verify->keep = (uint32_t)keep;
             } else if (!rc && verify && !verify->stopped) {
                 int top;
-                rc = q36_session_pipeline_project(owner, rows, verify->excluded,
-                    &top, err, errlen);
+                rc = q36_session_pipeline_project(owner, rows, tokens, index + 1,
+                    verify->excluded, &top, err, errlen);
                 /* Drain rows already in flight, but stop issuing rejected tails. */
                 if (!rc) {
                     verify->tops[index] = top;

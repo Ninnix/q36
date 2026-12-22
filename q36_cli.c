@@ -36,10 +36,7 @@ typedef struct {
     q36_prompt_prefix prefix;
     int n_predict;
     int ctx_size;
-    float temperature;
-    int top_k;
-    float top_p;
-    float min_p;
+    q36_sampling_options sampling;
     uint64_t seed;
     bool mtp_opportunistic;
     bool dump_tokens;
@@ -49,10 +46,6 @@ typedef struct {
     bool perplexity_all;
     q36_think_mode think_mode;
     bool think_mode_set;
-    bool temperature_set;
-    bool top_k_set;
-    bool top_p_set;
-    bool min_p_set;
     bool head_test;
     bool first_token_test;
     bool vulkan_graph_test;
@@ -176,6 +169,8 @@ static void usage(FILE *fp) {
         "      Nucleus sampling probability. 1 disables it. Default: loaded model\n"
         "  --min-p F\n"
         "      Drop tokens below a minimum relative probability floor. Default: loaded model\n"
+        "  --presence-penalty F\n"
+        "      Subtract F once for each distinct output token. Range: -2 to 2.\n"
         "  --seed N\n"
         "      Sampling seed for reproducible non-greedy runs. Default: time-based\n"
         "  --think-minimal | --think-low | --think-medium | --think | --think-xhigh\n"
@@ -576,10 +571,9 @@ static int cli_sample(q36_session *session, const cli_generation_options *gen,
         *excluded_token = q36_token_think_start(printer->engine);
         return q36_token_think_end(printer->engine);
     }
-    if (*excluded_token >= 0)
-        return q36_session_sample_excluding(session, *excluded_token, gen->temperature,
-                                             gen->top_k, gen->top_p, gen->min_p, rng);
-    return q36_session_sample(session, gen->temperature, gen->top_k, gen->top_p, gen->min_p, rng);
+    const q36_sampling_options *o = &gen->sampling;
+    return q36_session_sample_excluding(session, *excluded_token, o->temperature,
+                                        o->top_k, o->top_p, o->min_p, rng);
 }
 
 static void append_injection(q36_engine *engine, q36_tokens *out, q36_think_mode mode, const char *text) {
@@ -655,6 +649,7 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
     int start = q36_session_pos(session), excluded_token = -1;
+    q36_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
     while (generated < max_tokens && !cli_interrupt_requested()) {
         int token = cli_sample(session, &cfg->gen, printer, start, &excluded_token, &rng);
         token = q36_session_eos_to_think_close(session, token);
@@ -664,7 +659,7 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
         int ntok = 0;
         /* One speculative group uses a single strength. */
         if (generated >= cfg->gen.steering_fade && excluded_token < 0 &&
-            (cfg->gen.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
+            (cfg->gen.sampling.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
             ntok = q36_session_eval_speculative_argmax(session,
@@ -694,6 +689,7 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
                 stop = true;
                 break;
             }
+            q36_session_note_output(session, toks[j]);
             if (transcript) q36_tokens_push(transcript, toks[j]);
             print_generated_token(printer, toks[j]);
             generated++;
@@ -1048,7 +1044,8 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             fprintf(stderr, "q36: diagnostic run completed on the %s path.\n",
                     q36_backend_name(cfg->engine.backend));
         }
-    } else if (cfg->gen.inject || cfg->gen.steering_fade || cfg->gen.temperature > 0.0f ||
+    } else if (cfg->gen.inject || cfg->gen.steering_fade || cfg->gen.sampling.temperature > 0.0f ||
+               cfg->gen.sampling.presence_penalty != 0.0f ||
                q36_engine_mtp_draft_tokens(engine) > 1 ||
                q36_engine_is_inkling(engine)) {
         rc = run_sampled_generation(engine, cfg, &prompt);
@@ -1361,6 +1358,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
     };
 
     const double t_decode0 = cli_now_sec();
+    q36_apply_sampling_defaults(engine, think_mode, &cfg->gen.sampling);
     int generated = decode_reply(engine, cfg, chat->session, &printer, &chat->transcript);
     if (cfg->gen.steering_fade && q36_session_set_directional_steering_ffn(
             chat->session, cfg->engine.directional_steering_ffn)) return 1;
@@ -1629,10 +1627,6 @@ static cli_config parse_options(int argc, char **argv) {
             .prompt = NULL,
             .system = "You are a helpful assistant",
             .ctx_size = 32768,
-            .temperature = Q36_DEFAULT_TEMPERATURE,
-            .top_k = 0,
-            .top_p = Q36_DEFAULT_TOP_P,
-            .min_p = Q36_DEFAULT_MIN_P,
             .dump_logprobs_top_k = 20,
             .think_mode = Q36_THINK_HIGH,
         },
@@ -1712,17 +1706,20 @@ static cli_config parse_options(int argc, char **argv) {
             }
             cache_type_v_set = true;
         } else if (!strcmp(arg, "--temp")) {
-            c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.temperature_set = true;
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
         } else if (!strcmp(arg, "--top-k")) {
-            c.gen.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
-            c.gen.top_k_set = true;
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.gen.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.top_p_set = true;
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.gen.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.min_p_set = true;
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--ssd-streaming")) {
@@ -1941,19 +1938,6 @@ static cli_config parse_options(int argc, char **argv) {
     return c;
 }
 
-static void cli_apply_model_sampling_defaults(
-        q36_engine             *engine,
-        cli_generation_options *gen) {
-    if (!engine || !gen) return;
-    float temperature, top_p, min_p;
-    int top_k;
-    q36_engine_sampling_defaults(engine, &temperature, &top_k, &top_p, &min_p);
-    if (!gen->temperature_set) gen->temperature = temperature;
-    if (!gen->top_k_set) gen->top_k = top_k;
-    if (!gen->top_p_set) gen->top_p = top_p;
-    if (!gen->min_p_set) gen->min_p = min_p;
-}
-
 int main(int argc, char **argv) {
     cli_config cfg = parse_options(argc, argv);
     if (cfg.gen.dump_tokens) {
@@ -1982,7 +1966,6 @@ int main(int argc, char **argv) {
     }
     if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
-    cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (!cfg.inspect && cfg.engine.distributed.role == Q36_DISTRIBUTED_WORKER) {
         int rc = q36_dist_run(engine);
         q36_engine_close(engine);
@@ -2004,6 +1987,7 @@ int main(int argc, char **argv) {
     } else if (cfg.gen.prompt == NULL) {
         rc = run_repl(engine, &cfg);
     } else {
+        q36_apply_sampling_defaults(engine, cli_prompt_think_mode(&cfg.gen), &cfg.gen.sampling);
         rc = run_generation(engine, &cfg);
     }
     q36_engine_close(engine);

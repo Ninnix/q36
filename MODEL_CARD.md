@@ -152,10 +152,11 @@ Default sampling metadata in the GGUF is:
 | top_p | 0.95 |
 | top_k | 20 |
 
-Q36 ignores the GGUF sampling metadata and defaults to `temperature=1.0`,
-`top_p=1.0`, `top_k=0`, and `min_p=0.05`: on the Q2 expert mix any fixed-mass
-or fixed-count truncation admits quantization-noise tail tokens, while the
-min-p floor scales with the top token's confidence.
+Q36 uses the [Qwen3.6 general settings](https://huggingface.co/Qwen/Qwen3.6-35B-A3B#best-practices)
+for both Q2 and Q4. Thinking mode uses the values above. Disabling thinking
+switches to `temperature=0.7` and `top_p=0.8`. Both modes use `top_k=20`,
+`min_p=0` and `presence_penalty=1.5`. See [sampling defaults](docs/SERVER.md#sampling-defaults)
+for overrides and the separate evaluator settings.
 
 ## Licensing
 

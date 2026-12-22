@@ -516,16 +516,8 @@ typedef struct {
     tool_schema_orders tool_orders;
     int max_tokens;
     int cached_tokens;
-    int top_k;
-    float temperature;
-    float top_p;
-    float min_p;
-    float presence_penalty;
+    q36_sampling_options sampling;
     float frequency_penalty;
-    bool temperature_set;
-    bool top_p_set;
-    bool min_p_set;
-    bool top_k_set;
     uint64_t seed;
     bool stream;
     bool stream_include_usage;
@@ -655,10 +647,6 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->api = API_OPENAI;
     r->model = xstrdup("qwen3.6-35b-a3b");
     r->max_tokens = max_tokens;
-    r->top_k = 0;
-    r->temperature = Q36_DEFAULT_TEMPERATURE;
-    r->top_p = Q36_DEFAULT_TOP_P;
-    r->min_p = Q36_DEFAULT_MIN_P;
     r->think_mode = Q36_THINK_HIGH;
     r->preserve_thinking = true;
 }
@@ -670,18 +658,8 @@ static void request_set_model_profile(request *r, q36_engine *e) {
     if (q36_engine_is_muse(e)) r->think_mode = Q36_THINK_XHIGH;
 }
 
-static void request_apply_model_sampling_defaults(q36_engine *engine, request *r) {
-    float temperature, top_p, min_p;
-    int top_k;
-    q36_engine_sampling_defaults(engine, &temperature, &top_k, &top_p, &min_p);
-    if (!r->temperature_set) r->temperature = temperature;
-    if (!r->top_k_set) r->top_k = top_k;
-    if (!r->top_p_set) r->top_p = top_p;
-    if (!r->min_p_set) r->min_p = min_p;
-}
-
 static bool request_validate_ignore_eos(const request *r, char *err, size_t errlen) {
-    if (!r->ignore_eos || (r->temperature_set && r->temperature == 0.0f)) return true;
+    if (!r->ignore_eos || (r->sampling.temperature_set && r->sampling.temperature == 0.0f)) return true;
     snprintf(err, errlen, "ignore_eos requires an explicit temperature of 0");
     return false;
 }
@@ -702,14 +680,6 @@ static void request_free(request *r) {
     free(r->repeated_inkling_call);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
-}
-
-static void request_sampling(const request *r, float *temperature, int *top_k,
-                             float *top_p, float *min_p) {
-    *temperature = r->temperature;
-    *top_k = r->top_k;
-    *top_p = r->top_p;
-    *min_p = r->min_p;
 }
 
 static q36_think_mode think_mode_from_enabled(bool enabled, q36_think_mode effort) {
@@ -773,9 +743,41 @@ static bool parse_thinking_switch(const char **p, thinking_switch *sw) {
     return true;
 }
 
+/* All four request formats share the same sampling controls. */
+static bool parse_sampling_option(const char **p, const char *name, request *r) {
+    q36_sampling_options *o = &r->sampling;
+    double v;
+    if (!strcmp(name, "temperature")) {
+        if (!json_number(p, &v)) return false;
+        o->temperature = (float)v;
+        o->temperature_set = true;
+    } else if (!strcmp(name, "top_p")) {
+        if (!json_number(p, &v)) return false;
+        o->top_p = (float)v;
+        o->top_p_set = true;
+    } else if (!strcmp(name, "min_p")) {
+        if (!json_number(p, &v)) return false;
+        o->min_p = (float)v;
+        o->min_p_set = true;
+    } else if (!strcmp(name, "top_k")) {
+        if (!json_int(p, &o->top_k)) return false;
+        o->top_k_set = true;
+    } else if (!strcmp(name, "presence_penalty")) {
+        if (!json_number(p, &v) || v < -2 || v > 2) return false;
+        o->presence_penalty = (float)v;
+        o->presence_penalty_set = true;
+    } else if (!strcmp(name, "frequency_penalty")) {
+        if (!json_number(p, &v)) return false;
+        r->frequency_penalty = (float)v;
+    } else {
+        return json_skip_value(p);
+    }
+    return true;
+}
+
 /* Clients can send a switch and an effort in either order. Keep them
  * separate until we have the model, budget and complete message history. */
-static bool parse_thinking_option(const char **p, const char *name, request *r,
+static bool parse_generation_option(const char **p, const char *name, request *r,
                                   thinking_switch *sw) {
     if (!strcmp(name, "reasoning_effort"))
         return parse_reasoning_effort_value(p, &r->think_mode);
@@ -786,7 +788,7 @@ static bool parse_thinking_option(const char **p, const char *name, request *r,
     bool reasoning = !strcmp(name, "reasoning");
     bool kwargs = !strcmp(name, "chat_template_kwargs");
     bool output = r->api == API_ANTHROPIC && !strcmp(name, "output_config");
-    if (!thinking && !reasoning && !kwargs && !output) return json_skip_value(p);
+    if (!thinking && !reasoning && !kwargs && !output) return parse_sampling_option(p, name, r);
 
     json_ws(p);
     if (json_lit(p, "null")) return true;
@@ -2292,6 +2294,7 @@ static void resolve_request_thinking(q36_engine *e, request *r, chat_msgs *msgs,
     q36_think_mode effort = think_mode_from_budget(r, r->think_mode);
     effort = q36_model_think_mode(e, effort);
     r->think_mode = q36_think_mode_for_context(think_mode_from_enabled(enabled, effort), ctx_size);
+    q36_apply_sampling_defaults(e, r->think_mode, &r->sampling);
 }
 
 static char *leading_system_content(const chat_msgs *msgs, int *count) {
@@ -3076,50 +3079,6 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->min_p = (float)v;
-            r->min_p_set = true;
-        } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->presence_penalty = (float)v;
-        } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->frequency_penalty = (float)v;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
             double v = 0.0;
             if (!json_number(&p, &v)) {
@@ -3147,7 +3106,7 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
+        } else if (!parse_generation_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3431,36 +3390,6 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "presence_penalty")) {
-            double v;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->presence_penalty = (float)v;
-        } else if (!strcmp(key, "frequency_penalty")) {
-            double v;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->frequency_penalty = (float)v;
         } else if (!strcmp(key, "ignore_eos")) {
             if (!json_bool(&p, &r->ignore_eos)) {
                 free(key);
@@ -3471,7 +3400,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
                 free(key);
                 goto bad;
             }
-        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
+        } else if (!parse_generation_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3632,42 +3561,6 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->presence_penalty = (float)v;
-        } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->frequency_penalty = (float)v;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "ignore_eos")) {
             if (!json_bool(&p, &r->ignore_eos)) {
                 free(key);
@@ -3683,7 +3576,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
+        } else if (!parse_generation_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -3818,50 +3711,6 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->min_p = (float)v;
-            r->min_p_set = true;
-        } else if (!strcmp(key, "presence_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->presence_penalty = (float)v;
-        } else if (!strcmp(key, "frequency_penalty")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->frequency_penalty = (float)v;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
             double v = 0.0;
             if (!json_number(&p, &v)) {
@@ -3889,7 +3738,7 @@ static bool parse_completion_request(q36_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!parse_thinking_option(&p, key, r, &thinking)) {
+        } else if (!parse_generation_option(&p, key, r, &thinking)) {
             free(key);
             goto bad;
         }
@@ -8196,11 +8045,11 @@ static uint64_t trace_begin(
             effective_prompt_tokens,
             cached,
             j->req.max_tokens,
-            j->req.temperature,
-            j->req.top_k,
-            j->req.top_p,
-            j->req.min_p,
-            j->req.presence_penalty,
+            j->req.sampling.temperature,
+            j->req.sampling.top_k,
+            j->req.sampling.top_p,
+            j->req.sampling.min_p,
+            j->req.sampling.presence_penalty,
             j->req.frequency_penalty,
             (unsigned long long)j->req.seed);
     fprintf(s->trace, "stream_include_usage: %d\n",
@@ -9256,6 +9105,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
     buf text = {0};
     q36_tokens generated_tokens = {0};
+    const q36_sampling_options *sampling = &j->req.sampling;
+    /* The frequency sampler already counts distinct tokens in its history pass. */
+    float frequency = j->req.frequency_penalty;
+    float presence = frequency != 0 ? sampling->presence_penalty : 0;
+    q36_session_begin_sampling(slot->session, frequency != 0 ? 0 : sampling->presence_penalty);
     size_t plain_stream_pos = 0;
     size_t stop_scan_from = 0;
     const char *finish = "length";
@@ -9308,19 +9162,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
             kv_cache_maybe_store_continued(s, slot);
         }
-        float temperature, top_p, min_p;
-        int top_k;
-        request_sampling(&j->req, &temperature, &top_k, &top_p, &min_p);
-        const float payload_temperature = temperature;
         const bool greedy_tool_syntax = in_tool_call &&
             !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_state);
-        if (greedy_tool_syntax) temperature = 0.0f;
-        float presence_penalty = j->req.presence_penalty;
-        float frequency_penalty = j->req.frequency_penalty;
-        if (in_tool_call && !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_state)) {
-            presence_penalty = 0.0f;
-            frequency_penalty = 0.0f;
-        }
         bool in_think = inkling ? native_tools.chat.thinking :
             think_close_id >= 0 && q36_session_in_think(slot->session);
         bool reasoning_loop = guard_reasoning && in_think &&
@@ -9339,16 +9182,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         bool close_thinking = close_rank > 0 || reasoning_loop;
         if (guard_reasoning && close_thinking) excluded_token = q36_token_think_start(s->engine);
         int token = close_thinking ? think_close_id :
-            q36_session_sample_penalized_excluding(
-                slot->session, excluded_token, temperature, top_k, top_p, min_p,
-                generated_tokens.v, generated_tokens.len,
-                presence_penalty, frequency_penalty, &rng);
+            greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
+            q36_session_sample_penalized_excluding(slot->session, excluded_token,
+                sampling->temperature, sampling->top_k, sampling->top_p, sampling->min_p,
+                generated_tokens.v, generated_tokens.len, presence, frequency, &rng);
         if (close_rank > 0)
             trace_event(s, trace_id, "closing thinking at token=%d rank=%d",
                         completion, close_rank);
         if (j->req.ignore_eos && token == q36_token_eos(s->engine))
-            token = q36_session_argmax_penalized_excluding(slot->session, q36_token_eos(s->engine),
-                generated_tokens.v, generated_tokens.len, presence_penalty, frequency_penalty);
+            token = greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, token) :
+                q36_session_argmax_penalized_excluding(slot->session, token,
+                    generated_tokens.v, generated_tokens.len, presence, frequency);
         else token = q36_session_eos_to_think_close(slot->session, token);
         if (token < 0) {
             finish = "error";
@@ -9368,8 +9212,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if ((!multimodal || (muse_image && !j->req.ignore_eos)) &&
             !s->batched_mode && excluded_token < 0 &&
             !j->req.has_tools &&
-            (temperature <= 0.0f || s->mtp_opportunistic) &&
-            presence_penalty == 0.0f && frequency_penalty == 0.0f &&
+            (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
+            frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL)
         {
@@ -9433,6 +9277,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             completion++;
             kept++;
             q36_tokens_push(&generated_tokens, token);
+            q36_session_note_output(slot->session, token);
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
@@ -9596,7 +9441,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             bool next_greedy = qwen_tool_decode_state_is_tool(qwen_tool_tracker.decode) &&
                 !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_tracker.decode);
-            if (ti + 1 < ntok && payload_temperature > 0.0f &&
+            if (ti + 1 < ntok && sampling->temperature > 0.0f &&
                 next_greedy != greedy_tool_syntax) break;
         }
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
@@ -10187,7 +10032,6 @@ static void *client_main(void *arg) {
         http_error(fd, 400, err);
         goto done;
     }
-    request_apply_model_sampling_defaults(s->engine, &req);
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, &req, req.prompt.len, ctx_size);
         request_free(&req);
@@ -10461,7 +10305,7 @@ static void usage(FILE *fp) {
         "  Disable with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled\n"
         "  or chat_template_kwargs.enable_thinking=false.\n"
         "  Qwen models preserve prior thinking by default; chat_template_kwargs.preserve_thinking=false strips it.\n"
-        "  Qwen defaults are temperature=1, top_k=0, top_p=1, min_p=0.05.\n"
+        "  Sampling defaults follow the loaded model and thinking mode.\n"
         "  Model defaults apply only to omitted sampling knobs; explicit client values win.\n"
         "\n"
         "Disk KV cache:\n"
@@ -11768,47 +11612,32 @@ static void test_streaming_holds_partial_utf8(void) {
 
 static void test_request_defaults_match_qwen_api(void) {
     request r;
+    chat_msgs msgs = {0};
     request_init(&r, REQ_CHAT, 128);
+    resolve_request_thinking(NULL, &r, &msgs, (thinking_switch){0}, 4096);
     TEST_ASSERT(r.think_mode == Q36_THINK_HIGH);
-    TEST_ASSERT(r.temperature == Q36_DEFAULT_TEMPERATURE);
-    TEST_ASSERT(r.top_p == Q36_DEFAULT_TOP_P);
-    TEST_ASSERT(r.top_k == 0);
-    TEST_ASSERT(r.min_p == Q36_DEFAULT_MIN_P);
     TEST_ASSERT(r.preserve_thinking);
-    TEST_ASSERT(!r.temperature_set && !r.top_p_set && !r.top_k_set && !r.min_p_set);
-
-    float temperature, top_p, min_p;
-    int top_k;
-    q36_engine_sampling_defaults(NULL, &temperature, &top_k, &top_p, &min_p);
-    TEST_ASSERT(temperature == Q36_DEFAULT_TEMPERATURE);
-    TEST_ASSERT(top_p == Q36_DEFAULT_TOP_P);
-    TEST_ASSERT(top_k == 0);
-    TEST_ASSERT(min_p == Q36_DEFAULT_MIN_P);
+    TEST_ASSERT(r.sampling.temperature == 1 && r.sampling.top_p == 0.95f);
+    TEST_ASSERT(r.sampling.top_k == 20 && r.sampling.min_p == 0);
+    TEST_ASSERT(r.sampling.presence_penalty == 1.5f);
     request_free(&r);
 }
 
-static void test_explicit_sampling_wins_in_thinking_mode(void) {
+static void test_explicit_sampling_wins(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
-    float temperature, top_p, min_p;
-    int top_k;
-
-    request_sampling(&r, &temperature, &top_k, &top_p, &min_p);
-    TEST_ASSERT(temperature == Q36_DEFAULT_TEMPERATURE);
-    TEST_ASSERT(top_p == Q36_DEFAULT_TOP_P);
-    TEST_ASSERT(top_k == 0);
-    TEST_ASSERT(min_p == Q36_DEFAULT_MIN_P);
-
-    r.temperature = 0.0f;
-    r.top_p = 0.75f;
-    r.top_k = 17;
-    r.min_p = 0.01f;
-    r.temperature_set = r.top_p_set = r.top_k_set = r.min_p_set = true;
-    request_sampling(&r, &temperature, &top_k, &top_p, &min_p);
-    TEST_ASSERT(temperature == 0.0f);
-    TEST_ASSERT(top_p == 0.75f);
-    TEST_ASSERT(top_k == 17);
-    TEST_ASSERT(min_p == 0.01f);
+    const char *keys[] = {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty"};
+    const char *values[] = {"0", "0.75", "0", "0.01", "0", "0.25"};
+    thinking_switch sw = {0};
+    for (size_t i = 0; i < sizeof(keys)/sizeof(*keys); i++) {
+        const char *p = values[i];
+        TEST_ASSERT(parse_generation_option(&p, keys[i], &r, &sw) && !*p);
+    }
+    q36_apply_sampling_defaults(NULL, Q36_THINK_HIGH, &r.sampling);
+    q36_apply_sampling_defaults(NULL, Q36_THINK_NONE, &r.sampling);
+    TEST_ASSERT(r.sampling.temperature == 0 && r.sampling.top_p == 0.75f);
+    TEST_ASSERT(r.sampling.top_k == 0 && r.sampling.min_p == 0.01f);
+    TEST_ASSERT(r.sampling.presence_penalty == 0 && r.frequency_penalty == 0.25f);
     request_free(&r);
 }
 
@@ -11873,25 +11702,28 @@ static void test_api_thinking_controls_parse(void) {
         if (!strcmp(cases[i].key,"output_config")) r.api = API_ANTHROPIC;
         thinking_switch sw = {0};
         const char *p = cases[i].value;
-        TEST_ASSERT(parse_thinking_option(&p, cases[i].key, &r, &sw) && !*p);
+        TEST_ASSERT(parse_generation_option(&p, cases[i].key, &r, &sw) && !*p);
         resolve_request_thinking(NULL, &r, &msgs, sw, 100000);
         TEST_ASSERT(r.think_mode == cases[i].expected);
+        bool think = cases[i].expected != Q36_THINK_NONE;
+        TEST_ASSERT(r.sampling.temperature == (think ? 1 : 0.7f));
+        TEST_ASSERT(r.sampling.top_p == (think ? 0.95f : 0.8f));
         request_free(&r);
     }
 
     request opt = {0};
     thinking_switch sw = {0};
     const char *p = "{\"type\":\"disabled\",\"budget_tokens\":1024}";
-    TEST_ASSERT(parse_thinking_option(&p, "thinking", &opt, &sw));
+    TEST_ASSERT(parse_generation_option(&p, "thinking", &opt, &sw));
     TEST_ASSERT(sw.specified && !sw.enabled && opt.thinking_budget == 1024);
     p = "{\"budget_tokens\":8000.5}";
-    TEST_ASSERT(!parse_thinking_option(&p, "thinking", &opt, &sw));
+    TEST_ASSERT(!parse_generation_option(&p, "thinking", &opt, &sw));
     p = "{\"budget_tokens\":-1}";
-    TEST_ASSERT(!parse_thinking_option(&p, "thinking", &opt, &sw));
+    TEST_ASSERT(!parse_generation_option(&p, "thinking", &opt, &sw));
     p = "\"false\"";
-    TEST_ASSERT(!parse_thinking_option(&p, "enable_thinking", &opt, &sw));
+    TEST_ASSERT(!parse_generation_option(&p, "enable_thinking", &opt, &sw));
     p = "{\"effort\":\"bad\"}";
-    TEST_ASSERT(!parse_thinking_option(&p, "reasoning", &opt, &sw));
+    TEST_ASSERT(!parse_generation_option(&p, "reasoning", &opt, &sw));
 
     request r = {.qwen38 = true, .thinking_budget = 8000};
     TEST_ASSERT(think_mode_from_budget(&r, Q36_THINK_HIGH) == Q36_THINK_LOW);
@@ -14174,7 +14006,7 @@ static void test_chat_template_kwargs_parse(void) {
     const char *p = "{\"enable_thinking\":false,\"preserve_thinking\":true,\"future\":1}";
     request r = {0};
     thinking_switch sw = {0};
-    TEST_ASSERT(parse_thinking_option(&p, "chat_template_kwargs", &r, &sw));
+    TEST_ASSERT(parse_generation_option(&p, "chat_template_kwargs", &r, &sw));
     TEST_ASSERT(sw.specified && !sw.enabled);
     TEST_ASSERT(r.preserve_thinking);
 }
@@ -14680,7 +14512,7 @@ static void q36_server_unit_tests_run(void) {
     test_batched_slot_scoring();
     test_batched_decode_cancellation();
     test_request_defaults_match_qwen_api();
-    test_explicit_sampling_wins_in_thinking_mode();
+    test_explicit_sampling_wins();
     test_reasoning_effort_mapping();
     test_qwen38_effort_prompt();
     test_api_thinking_controls_parse();

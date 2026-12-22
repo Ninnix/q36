@@ -121,7 +121,9 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
 }
 
 int q36_session_pipeline_project(q36_session *s, const float *hidden,
+        const int *pending, uint32_t count,
         int excluded, int *top, char *err, size_t len) {
+    (void)pending; (void)count;
     float *logits = s->candidate_logits;
     int rc = q36_session_project_logits(s, hidden, logits, err, len);
     *top = -1;
@@ -136,7 +138,7 @@ int q36_session_pipeline_verify_block(q36_session *s, const int *tokens, uint32_
         for (uint32_t j = 1; j < s->width; j++)
             assert(hidden[t * s->width + j] == -hidden[t * s->width] * j);
         int top;
-        if (q36_session_pipeline_project(s,hidden+t*s->width,excluded,&top,err,len)) return -1;
+        if (q36_session_pipeline_project(s,hidden+t*s->width,tokens,t+1,excluded,&top,err,len)) return -1;
         if (t+1==count || tokens[t]==eos || tokens[t+1]!=top) return t+1;
     }
     return -1;

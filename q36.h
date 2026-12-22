@@ -67,10 +67,7 @@ typedef struct {
     float logprob;
 } q36_token_score;
 
-/* ds4-style sampling: untouched temperature, no fixed-mass or fixed-count
- * truncation, min-p as the only filter.  The floor scales with the top
- * token, so confident steps prune hard while flat (quant-noise) steps drop
- * the junk tail that fixed top-p/top-k let through on the Q2 expert mix. */
+/* q36-eval keeps the same sampling baseline across models. */
 #define Q36_DEFAULT_TEMPERATURE 1.0f
 #define Q36_DEFAULT_TOP_P 1.0f
 #define Q36_DEFAULT_MIN_P 0.05f
@@ -78,6 +75,17 @@ typedef struct {
 
 typedef struct q36_engine q36_engine;
 typedef struct q36_session q36_session;
+
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty;
+    int top_k;
+    bool temperature_set, top_p_set, min_p_set, presence_penalty_set, top_k_set;
+} q36_sampling_options;
+
+void q36_apply_sampling_defaults(q36_engine *e, q36_think_mode mode, q36_sampling_options *o);
+/* Only emitted tokens in the current assistant message count toward presence. */
+void q36_session_begin_sampling(q36_session *s, float presence_penalty);
+void q36_session_note_output(q36_session *s, int token);
 
 typedef struct {
     q36_session *session;
@@ -214,8 +222,6 @@ int q36_prompt_append_vision(q36_engine *e, q36_tokens *prompt,
                              q36_vision_span *span,
                              q36_vision_embedding *embedding,
                              char *err, size_t errlen);
-void q36_engine_sampling_defaults(q36_engine *e, float *temperature,
-                                  int *top_k, float *top_p, float *min_p);
 const char *q36_backend_name(q36_backend backend);
 const char *q36_kv_cache_type_name(q36_kv_cache_type type);
 bool q36_parse_kv_cache_type(const char *s, q36_kv_cache_type *out);

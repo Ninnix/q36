@@ -48,10 +48,8 @@ strip reasoning before the latest user query. System and user messages may also
 contain `<|think_on|>` or `<|think_off|>`; Q36 removes the control marker before
 rendering and applies it to subsequent turns.
 
-The CLI, agent, and server use the loaded model's sampling defaults.
-Qwen4 uses `temperature=1`, `top_k=20`, `top_p=0.95`, and `min_p=0`.
-Qwen3.6, Qwen3.8, and the evaluator use `temperature=1`, `top_p=1`,
-no top-k cap, and `min_p=0.05`. Explicit values always win.
+All four endpoints use the same [sampling defaults](#sampling-defaults).
+Explicit values override individual settings, including zero.
 
 `/v1/responses` accepts string or message-array input, instructions, direct
 tool schemas, function-call continuations, function-call outputs, sampling
@@ -178,6 +176,30 @@ Start with the matching language model and `--vision FILE`; see
 PNG/JPEG data URIs. Anthropic accepts base64 image sources. Remote image URLs
 are rejected. Vision execution currently requires Vulkan. For
 [Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector.
+
+## Sampling defaults
+
+The CLI, agent and server select defaults for each reply after resolving
+thinking controls. A switch between modes keeps explicit settings.
+
+| Model and mode | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) and [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices), thinking | 1 | 0.95 | 20 | 0 | 0 |
+| [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B#best-practices), thinking | 1 | 0.95 | 20 | 0 | 1.5 |
+| Qwen3.8 Flash Next, thinking | 1 | 1 | 0 | 0.05 | 0 |
+| All Qwen models, thinking disabled | 0.7 | 0.8 | 20 | 0 | 1.5 |
+| Inkling 2 Mini | 1 | 1 | 0 | 0 | 0 |
+| Muse Glimmer 1.5 | 1 | 0.95 | 64 | 0 | 0 |
+
+Presence penalty subtracts a fixed amount from each token's logit once it
+appears in the current reply. The CLI and agent accept `--presence-penalty`
+from -2 to 2. Use `--presence-penalty 0` or send `"presence_penalty": 0` to
+disable it. The server also accepts `frequency_penalty`, which defaults to
+zero and scales with the occurrence count. Q36 applies no multiplicative
+repetition penalty, equivalent to `repetition_penalty=1`.
+
+`q36-eval` keeps a common baseline for all models and modes with temperature 1,
+top-p 1, top-k 0, min-p 0.05 and no penalties.
 
 ## Thinking modes
 

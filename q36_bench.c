@@ -585,13 +585,15 @@ int main(int argc, char **argv) {
     q36_engine *engine = NULL;
     if (q36_engine_open(&engine, &opt) != 0) return 1;
     log_context_memory(&cfg, engine);
-    int top_k;
-    float default_temp, top_p, min_p;
-    q36_engine_sampling_defaults(engine, &default_temp, &top_k, &top_p, &min_p);
-    if (cfg.temperature > 0.0f)
-        fprintf(stderr, "q36-bench: sampling temperature=%g top_k=%d top_p=%g min_p=%g seed=%llu opportunistic=%d\n",
-                cfg.temperature, top_k, top_p, min_p,
-                (unsigned long long)cfg.seed, cfg.mtp_opportunistic);
+    q36_sampling_options sampling = {.temperature = cfg.temperature, .temperature_set = true};
+    if (cfg.temperature > 0) {
+        q36_think_mode mode = cfg.chat_prompt_path ? Q36_THINK_NONE : Q36_THINK_HIGH;
+        q36_apply_sampling_defaults(engine, mode, &sampling);
+        fprintf(stderr, "q36-bench: sampling temperature=%g top_k=%d top_p=%g min_p=%g "
+                "presence_penalty=%g seed=%llu opportunistic=%d\n",
+                cfg.temperature, sampling.top_k, sampling.top_p, sampling.min_p,
+                sampling.presence_penalty, (unsigned long long)cfg.seed, cfg.mtp_opportunistic);
+    }
 
     char *text = read_file(cfg.prompt_path ? cfg.prompt_path : cfg.chat_prompt_path);
     q36_tokens prompt = {0};
@@ -731,6 +733,7 @@ int main(int argc, char **argv) {
         const bool spec_trace = getenv("Q36_BENCH_SPEC_TRACE") != NULL;
         unsigned spec_calls = 0, spec_tokens = 0, spec_hist[18] = {0};
         uint64_t rng = cfg.seed;
+        q36_session_begin_sampling(session, sampling.presence_penalty);
         const double gen_t0 = bench_now_sec();
         for (int i = 0; i < cfg.gen_tokens; ) {
             if (q36_session_pos(session) + 1 >= q36_session_ctx(session)) {
@@ -739,7 +742,7 @@ int main(int argc, char **argv) {
                 break;
             }
             const int token = q36_session_sample_excluding(session, eos,
-                cfg.temperature, top_k, top_p, min_p, &rng);
+                cfg.temperature, sampling.top_k, sampling.top_p, sampling.min_p, &rng);
             if (token < 0) {
                 fprintf(stderr, "q36-bench: failed to choose non-EOS token at frontier %d\n", frontier);
                 rc = 1;
@@ -767,8 +770,10 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "q36-bench: spec calls=%u accepted=%u avg=%.3f\n",
                                 spec_calls, spec_tokens, (double)spec_tokens / spec_calls);
                 }
+                for (int j = 0; j < n; j++) q36_session_note_output(session, toks[j]);
                 i += n;
             } else {
+                q36_session_note_output(session, token);
                 if (q36_session_eval(session, token, err, sizeof(err)) != 0) {
                     fprintf(stderr, "q36-bench: decode at frontier %d failed: %s\n", frontier, err);
                     rc = 1;
