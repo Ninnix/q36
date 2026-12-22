@@ -320,8 +320,9 @@ per full window. Each token after the initial prefix is scored once.
 `avg_nll` is log perplexity in nats per token, also called cross-entropy
 loss. `ppl` is `exp(avg_nll)`. Lower values indicate better prediction on
 the scored text. Keep the file, tokenizer, window size and target count
-fixed. See [inference quality checks](gguf-tools/quality-testing/README.md#raw-text-regression)
-for pinned code samples and a baseline comparison.
+fixed. The [QuarkStar quality benchmark](gguf-tools/quality-testing/README.md#raw-text-regression)
+scores pinned excerpts of `q36.c` and `q36_agent.c` and includes a separate
+23,040-prediction run through the engine source.
 
 ## Speed
 

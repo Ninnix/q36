@@ -10589,33 +10589,8 @@ static uint64_t next_utf8_char(const char *s, uint64_t len, uint64_t pos) {
     return pos + (uint64_t)n;
 }
 
-static bool ascii_alpha(uint8_t c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-static bool ascii_digit(uint8_t c) {
-    return c >= '0' && c <= '9';
-}
-
-static bool ascii_space(uint8_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
 static bool ascii_newline(uint8_t c) {
     return c == '\n' || c == '\r';
-}
-
-static bool qwen_letter_like_at(const char *s, uint64_t len, uint64_t pos) {
-    (void)len;
-    if ((uint8_t)s[pos] < 128) return ascii_alpha((uint8_t)s[pos]);
-    return true;
-}
-
-static bool qwen_punct_symbol_at(const char *s, uint64_t len, uint64_t pos) {
-    uint8_t c;
-    (void)len;
-    c = (uint8_t)s[pos];
-    return c < 128 && !ascii_alpha(c) && !ascii_digit(c) && !ascii_space(c);
 }
 
 static bool qwen_match_suffix(const char *s, uint64_t len, uint64_t pos, uint64_t *out_pos) {
@@ -10632,87 +10607,7 @@ static bool qwen_match_suffix(const char *s, uint64_t len, uint64_t pos, uint64_
     return false;
 }
 
-static uint64_t qwen_consume_letters(const char *s, uint64_t len, uint64_t pos) {
-    while (pos < len && qwen_letter_like_at(s, len, pos)) pos = next_utf8_char(s, len, pos);
-    return pos;
-}
-
 #include "q36_bpe_unicode.inc"
-
-static void bpe_tokenize_text(const q36_vocab *vocab, const char *text, token_vec *out) {
-    if (vocab->qwen4_tokenizer || vocab->inkling_tokenizer) {
-        bpe_tokenize_unicode(vocab,text,out);
-        return;
-    }
-    uint64_t len = strlen(text);
-    uint64_t pos = 0;
-    while (pos < len) {
-        uint64_t start = pos;
-        uint8_t c = (uint8_t)text[pos];
-
-        if (c == ' ' && pos + 1 < len) {
-            uint64_t next = pos + 1;
-            uint8_t nc = (uint8_t)text[next];
-            if (ascii_digit(nc)) {
-                int ndigits = 0;
-                pos++;
-                while (pos < len && ascii_digit((uint8_t)text[pos]) && ndigits < 3) {
-                    pos++;
-                    ndigits++;
-                }
-            } else if (qwen_letter_like_at(text, len, next) ||
-                       (!ascii_newline(nc) && !ascii_digit(nc) && !qwen_letter_like_at(text, len, next) &&
-                        !ascii_space(nc) && next + 1 < len && qwen_letter_like_at(text, len, next + 1))) {
-                uint64_t after = 0;
-                pos++;
-                if (!qwen_letter_like_at(text, len, pos)) pos = next_utf8_char(text, len, pos);
-                pos = qwen_consume_letters(text, len, pos);
-                if (qwen_match_suffix(text, len, pos, &after)) pos = after;
-            } else if (qwen_punct_symbol_at(text, len, next)) {
-                pos++;
-                while (pos < len && qwen_punct_symbol_at(text, len, pos)) pos = next_utf8_char(text, len, pos);
-                while (pos < len && ((uint8_t)text[pos] == '/' || ascii_newline((uint8_t)text[pos]))) pos++;
-            }
-        } else if (ascii_digit(c)) {
-            int ndigits = 0;
-            while (pos < len && ascii_digit((uint8_t)text[pos]) && ndigits < 3) {
-                pos++;
-                ndigits++;
-            }
-        } else if (qwen_letter_like_at(text, len, pos) ||
-                   (!ascii_newline(c) && !ascii_digit(c) && !qwen_letter_like_at(text, len, pos) &&
-                    !ascii_space(c) && pos + 1 < len && qwen_letter_like_at(text, len, pos + 1))) {
-            uint64_t after = 0;
-            if (!qwen_letter_like_at(text, len, pos)) pos = next_utf8_char(text, len, pos);
-            pos = qwen_consume_letters(text, len, pos);
-            if (qwen_match_suffix(text, len, pos, &after)) pos = after;
-        } else if ((c == ' ' && pos + 1 < len && qwen_punct_symbol_at(text, len, pos + 1)) || qwen_punct_symbol_at(text, len, pos)) {
-            if (c == ' ') pos++;
-            while (pos < len && qwen_punct_symbol_at(text, len, pos)) pos = next_utf8_char(text, len, pos);
-            while (pos < len && ((uint8_t)text[pos] == '/' || ascii_newline((uint8_t)text[pos]))) pos++;
-        } else if (ascii_space(c)) {
-            uint64_t p = pos;
-            uint64_t last_newline_end = 0;
-            while (p < len && ascii_space((uint8_t)text[p])) {
-                uint8_t sc = (uint8_t)text[p++];
-                if (ascii_newline(sc)) last_newline_end = p;
-            }
-            if (last_newline_end) {
-                pos = last_newline_end;
-            } else if (p < len && p > pos + 1 &&
-                       (qwen_letter_like_at(text, len, p) || qwen_punct_symbol_at(text, len, p))) {
-                pos = p - 1;
-            } else {
-                pos = p;
-            }
-        } else {
-            pos = next_utf8_char(text, len, pos);
-        }
-
-        if (pos == start) pos = next_utf8_char(text, len, pos);
-        bpe_emit_piece(vocab, (q36_str){ text + start, pos - start }, out);
-    }
-}
 
 static int vocab_lookup(const q36_vocab *vocab, const char *text) {
     int token = -1;

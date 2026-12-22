@@ -7005,10 +7005,11 @@ static void test_llama_parity_seq(void) {
     llama_model = test_llama_load_model(engine, mp);
     TEST_ASSERT(llama_model != NULL);
     if (!llama_model) goto done;
-    if (!strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
+    if (!q36_engine_is_inkling(engine) && !q36_engine_is_muse(engine)) {
         const struct llama_vocab *vocab = llama_model_get_vocab(llama_model);
         const char *samples[] = {"123 ٤٢", "It's I'LL DON'T", "Été. 对不对？",
-                                 "  \r\n\n hello!?\n.. world  ", "a<|im_end|>b"};
+                                 "  \r\n\n hello!?\n.. world  ", "a<|im_end|>b",
+                                 "/* comment */\n    if (ok) {\n        foo();\n    }\n"};
         for (size_t i = 0; i < sizeof(samples)/sizeof(*samples); i++) {
             llama_token ref[128];
             q36_tokens got = {0};

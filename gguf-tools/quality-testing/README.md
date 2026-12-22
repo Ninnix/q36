@@ -1,127 +1,164 @@
-# Q36 Quality Testing
+# QuarkStar quality testing
 
-Use raw text to compare inference changes locally or replay hosted model
-continuations with the OpenRouter scorer.
+Use pinned QuarkStar source code to check inference changes locally. Use
+the OpenRouter scorer to compare a GGUF with a hosted model's predictions
+on fixed answers.
 
 ## Raw-text regression
 
-The [ds4 Mistral 5 quality checks](https://github.com/antirez/ds4/blob/main/docs/MISTRAL5.md#quality-checks)
-give byte offsets for two samples. From the repository root, fetch the
-sources once and save a baseline with the reference build.
+Run from the repository root. The preparation script verifies the SHA-256
+of each source file. If the working copy has changed, it reads the pinned
+revision from local Git history. Keep that revision available when testing
+a different checkout.
 
 ```sh
 dir=gguf-tools/quality-testing
-out=$dir/local/perplexity
-model=gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+out=$dir/local/quarkstar-24ec459
+model=gguf/Qwen3.8-27B-UD-IQ3_S.gguf
 python3 "$dir/fetch_perplexity.py" "$out"
 python3 "$dir/perplexity.py" --save "$out/base.json" \
-    "$out/redis.txt" "$out/agent.txt" -- ./q36 --vulkan -m "$model"
+    "$out/q36-engine.txt" "$out/q36-agent.txt" -- \
+    ./q36 --vulkan -m "$model" -ctk q8_0 -ctv q4_0
 ```
 
-The fetcher checks the SHA-256 of each source and reuses local copies.
-Offsets are zero-based and lengths are in bytes.
+All offsets are zero-based bytes at QuarkStar commit
+`24ec4592aa572a7c7b86fd706728e9dd7486f4a3`. Both short samples begin
+with context from the original source. The long sample covers attention,
+cache management and inference code in a separate part of the engine.
 
-| Sample | Source revision | Offset | Length |
+| Sample | Source | Offset | Bytes |
 | --- | --- | ---: | ---: |
-| `redis.txt` | [Redis src/t_zset.c](https://github.com/redis/redis/blob/6a5fee67583480de1fec323649f43fd000001b49/src/t_zset.c) | 30612 | 6986 |
-| `agent.txt` | [ds4_agent.c](https://github.com/antirez/ds4/blob/e87db232f5a69b99e62ae00e659d3d18ff6b69d3/ds4_agent.c) | 379202 | 3426 |
+| `q36-engine.txt` | `q36.c` | 606714 | 5032 |
+| `q36-agent.txt` | `q36_agent.c` | 308122 | 4667 |
+| `q36-long.txt` | `q36.c` | 307639 | 155591 |
 
-GitHub could not resolve the documented agent revision `94b1ca84`. The
-fetcher uses `e87db232`, the public commit that introduced those instructions.
-The agent excerpt may differ from the original. Qwen4 also uses a different
-tokenizer, so the Mistral token counts and scores do not apply.
-
-After rebuilding with a candidate change, run the same inputs in the
-same order. The example fails if pooled log perplexity increases by more
-than 0.001 nats per token. Choose a tolerance for your experiment or omit
-`--max-delta` to report the change without a cutoff.
+After rebuilding, compare the same inputs in the same order. The example
+fails if pooled log perplexity rises by more than 0.001 nats per target.
+Omit `--max-delta` to report the change without a cutoff.
 
 ```sh
 python3 "$dir/perplexity.py" --baseline "$out/base.json" --max-delta 0.001 \
-    "$out/redis.txt" "$out/agent.txt" -- ./q36 --vulkan -m "$model"
+    "$out/q36-engine.txt" "$out/q36-agent.txt" -- \
+    ./q36 --vulkan -m "$model" -ctk q8_0 -ctv q4_0
 ```
 
-The runner scores files serially, each with a fresh 32-token prefix.
-It checks file hashes, token ID fingerprints, target counts and window
-sizes. Keep the model, backend, engram and KV formats fixed except for the
-change under test. Record the build and runtime settings with the results.
-Review each file's delta as well as the total. The total is the sum of
-negative log probabilities divided by the number of predictions. The
-relative change in perplexity is `100 * expm1(candidate_avg_nll - baseline_avg_nll)` percent.
+Each file starts a fresh sequence with a 32-token prefix. The runner
+checks input hashes, token ID fingerprints, target counts and window
+sizes. Keep the weights, backend, engram and KV formats fixed except for
+the change under test. Review each file's delta alongside the pooled
+result. Pooled log perplexity is total negative log likelihood divided
+by total scored tokens. The relative change in perplexity is
+`100 * expm1(candidate_avg_nll - baseline_avg_nll)` percent.
 
-For a longer check, use 45 windows of 512 targets from the start of the
-pinned Redis source. This is a QuarkStar corpus with the same target count
-as ds4's 23,040-prediction run. The original held-out data is unknown.
+For a longer check, run 45 windows of 512 predictions. Replace `--save`
+with `--baseline` and the same JSON path for the candidate run.
 
 ```sh
-python3 "$dir/perplexity.py" --ctx 544 -n 23040 --save "$out/redis-23k.json" \
-    "$out/t_zset.c" -- ./q36 --vulkan -m "$model"
+python3 "$dir/perplexity.py" --ctx 544 -n 23040 --save "$out/engine-23k.json" \
+    "$out/q36-long.txt" -- ./q36 --vulkan -m "$model" -ctk q8_0 -ctv q4_0
 ```
 
-Any raw text files can replace these samples. Keep evaluation text separate
-from calibration data. The runner defaults to `--ctx 4096` and uses
-`--perplexity-all` to score all targets, including the final partial window.
-It tokenizes a whole file in memory. Each window resets the session and
-prefills the preceding 32 tokens. An explicit `-n` requires exactly that
-many predictions per file and fails if a file is too short.
-
-### Qwen4 reference run
-
-On 2026-12-21 the commands above used the inference engine at `21e314b`
-with the new CLI on one AMD BC-250 (RADV Vulkan). The resident Qwen4-35B-A3B
-UD-IQ2_XXS model used the disk-backed Q8_0 engram, Q8_0 keys and Q4_0
-values. Both excerpts matched the original single-window scorer to nine
-decimal places.
-
-| Input | Context | Targets | Avg NLL | Perplexity |
-| --- | ---: | ---: | ---: | ---: |
-| Redis excerpt | 4096 | 2145 | 0.564227152 | 1.758088522 |
-| Agent excerpt | 4096 | 924 | 0.795361802 | 2.215242331 |
-| Both excerpts pooled | 4096 | 3069 | 0.633816079 | 1.884789378 |
-| Redis from byte zero | 544 | 23040 | 0.869991374 | 2.386890265 |
-
-The longer run overlaps the Redis excerpt. Compare each row with its
-counterpart on the candidate build.
+The runner accepts any raw text. Keep evaluation and calibration data
+separate. By default it uses `--ctx 4096` and `--perplexity-all` to score
+every target, including the final partial window. It tokenizes the whole
+file in memory. Each window resets the session and prefills the preceding
+32 tokens. An explicit `-n` requires exactly that many predictions per file.
 
 ### Single-board leaderboard
 
-On 2026-12-21 we ran six more GGUFs one at a time on the same BC-250,
-using Vulkan, Q8_0 keys and Q4_0 values. Transformer weights and routed
-experts ran resident. Input embeddings used the normal memory-mapped
-lookup. Expert streaming, distributed inference and speculative decoding
-were off. The table includes the earlier Qwen4 run for comparison.
+For the seven GGUFs tested here, the first 32 tokens cover 145 bytes of
+the engine sample and 133 bytes of the agent sample. This leaves 4,887
+and 4,534 scored bytes respectively. We verified each tokenizer's decoded
+bytes, prefix boundaries and token ID fingerprints. Calculate pooled bits
+per byte (BPB) as `(engine_nll + agent_nll) / (9421 * ln(2))`. Lower is
+better. Recheck the byte boundaries before adding a new tokenizer.
 
-Models split the same code into different tokens. For the ranking we
-measured bits per byte (BPB) on exactly the same 10,162 target bytes.
-The last two columns give log perplexity in nats per token with the
-original 32-token prefix. Lower is better in every column.
+The 23,040 predictions cover different byte ranges in the long sample.
+Use that score for regressions with identical token IDs. The short
+samples measure code prediction on two parts of QuarkStar.
 
-| Model | Redis BPB | Agent BPB | Pooled BPB | Excerpts log PPL | Redis 23,040 log PPL |
+On December 21–22, 2026, we ran the seven GGUFs serially on one AMD
+BC-250 with Vulkan, Q8_0 keys and Q4_0 values. Transformer weights and
+routed experts were resident, with no expert streaming, distributed
+inference or speculative decoding. Qwen4 used its disk-backed Q8_0
+engram. Qwen3.6 and Qwen3.8 used the corrected tokenizer.
+
+| Model | Engine BPB | Agent BPB | Pooled BPB | Excerpts log PPL | Engine 23,040 log PPL |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4 35B-A3B UD-IQ2_XXS | 0.253099 | 0.319739 | 0.274818 | 0.633816 | 0.869991 |
-| Muse Glimmer 1.5 30B UD-IQ3_XXS | 0.270684 | 0.288312 | 0.276429 | 0.686566 | 0.948901 |
-| Inkling 2 Mini UD-IQ3_XXS | 0.319706 | 0.305108 | 0.314948 | 0.621880 | 0.967248 |
-| Inkling 2 Mini GSQ-RCO IQ3_S | 0.321122 | 0.303405 | 0.315348 | 0.622046 | 0.990014 |
-| Qwen3.8 27B GSQ-RCO IQ3_XXS | 0.344349 | 0.419921 | 0.368980 | 0.625429 | 1.063291 |
-| Qwen3.6 35B-A3B IQ2_XXS/Q2_K | 0.334818 | 0.451820 | 0.372952 | 0.631389 | 0.956080 |
-| Qwen3.8 27B UD-IQ3_S | 0.348621 | 0.515638 | 0.403055 | 0.683370 | 1.137019 |
+| Muse Glimmer 1.5 30B UD-IQ3_XXS | 0.653449 | 0.220572 | 0.445120 | 1.096867 | 0.863395 |
+| Inkling 2 Mini UD-IQ3_XXS | 0.662573 | 0.230533 | 0.454647 | 0.837728 | 0.736131 |
+| Inkling 2 Mini GSQ-RCO IQ3_S | 0.665801 | 0.233275 | 0.457641 | 0.843246 | 0.753854 |
+| Qwen3.8 27B UD-IQ3_S | 0.677587 | 0.241531 | 0.467729 | 1.058694 | 0.925137 |
+| Qwen4 35B-A3B UD-IQ2_XXS | 0.684929 | 0.248922 | 0.475094 | 1.075366 | 0.912282 |
+| Qwen3.8 27B GSQ-RCO IQ3_XXS | 0.692671 | 0.249520 | 0.479397 | 1.085106 | 0.943802 |
+| Qwen3.6 35B-A3B IQ2_XXS/Q2_K | 0.769104 | 0.320165 | 0.553045 | 1.251807 | 1.068138 |
 
-For BPB we verified that every token sequence decoded to the original
-file. The first shared token boundaries after at least 32 tokens were
-byte 136 of `redis.txt` and byte 114 of `agent.txt`. We kept the preceding
-text as context and subtracted its scored NLL from each file's NLL.
-To repeat the subtraction, run the same file at `--ctx 4096` with `-n`
-set to the following number of initial targets, in Redis and agent order.
-Qwen3.6 and both Qwen3.8 files used 5 and 10, both Inklings used 9 and 7,
-Qwen4 used 4 and 2, and Glimmer needed no subtraction. Divide the sum of
-the remaining NLLs by `10162 * ln(2)`.
+Each Qwen file scored 2,885 targets on the two excerpts. Both Inkling
+files scored 3,544 and Glimmer scored 2,650. In the 45-window engine
+run, Qwen scored 72,274 bytes, Inkling 57,611 and Glimmer 82,773.
 
-The 23,040-target run covered 59,113 bytes for Qwen3.6 and Qwen3.8,
-69,605 for Inkling, 78,906 for Qwen4 and 85,811 for Glimmer. Use this
-column for regressions with matching token IDs. These code samples give
-limited evidence about other workloads.
+### Qwen tokenizer check
+
+The earlier Qwen3.6 and Qwen3.8 tokenizer split indentation into single
+spaces and split some punctuation differently from the GGUF tokenizer.
+On the agent sample it produced 2,090 tokens instead of 1,325. The corrected
+path uses the existing Unicode pre-tokenizer and matched llama.cpp's token
+IDs for all three QuarkStar inputs.
+
+We ran the same GGUFs and Vulkan settings with the old and corrected
+tokenizers. In both runs we scored from byte 145 in the engine sample
+and byte 133 in the agent sample. For the old engine sample we subtracted
+the first eight predictions from the total to reach byte 145.
+
+| Model | Agent BPB before | Agent BPB after | Pooled BPB before | Pooled BPB after |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8 27B UD-IQ3_S | 0.340370 | 0.241531 | 0.547683 | 0.467729 |
+| Qwen3.8 27B GSQ-RCO IQ3_XXS | 0.333870 | 0.249520 | 0.547741 | 0.479397 |
+| Qwen3.6 35B-A3B IQ2_XXS/Q2_K | 0.368992 | 0.320165 | 0.592961 | 0.553045 |
+
+The two dense models switched places on the agent sample. Changing the
+tokenization also changes the number of predictions, so compare BPB over
+the same bytes when evaluating a tokenizer change.
 
 ## OpenRouter Reference
+
+### Qwen3.8 27B against Alibaba
+
+On December 12, 2026, OpenRouter returned 100 answers to `prompts.jsonl`
+for `qwen/qwen3.8-27b` with Alibaba as the provider and fallback disabled.
+We replayed this fixed set on a single BC-250 with Vulkan, Q8_0 keys,
+Q4_0 values and a 2,048-token context. The GGUFs ran one at a time
+without speculative decoding. The hosted precision is unknown.
+
+The requests used the system message "Answer the user's request.",
+reasoning effort none, temperature 1, top-p 1, top-k 0, up to 48 answer
+tokens and five log probabilities per step. The rendered prompts matched
+all provider-reported token counts. OpenRouter did not return prompt token
+IDs. We checked each answer token against its recorded bytes, excluding
+eight terminal markers absent from the visible text.
+
+| Model | Log PPL | Target logprob MAE | Top-1 agreement | Top-5 recall |
+| --- | ---: | ---: | ---: | ---: |
+| Alibaba on its own answers | 0.567012 | — | — | — |
+| UD-IQ3_S | 0.615012 | 0.145814 | 93.44% | 87.87% |
+| GSQ-RCO IQ3_XXS | 0.657073 | 0.212816 | 90.01% | 83.90% |
+
+All 4,375 targets contributed to log perplexity and mean absolute error
+(MAE) in nats. The scorer mapped 4,374 top choices and 21,839 of 21,875
+top-five entries. UD had lower NLL on 71 prompts. GSQ perplexity was 4.30%
+higher. Resampling 100 prompt pairs with replacement 20,000 times gave
+a 95% interval of 0.0258 to 0.0587 nats per target for GSQ minus UD.
+These scores measure how well each file predicts Alibaba's continuations.
+They do not measure free-form answer accuracy.
+
+A Vulkan cross-check with llama.cpp `bbad387cf9` on the same token IDs
+gave 0.613888 for UD and 0.656779 for GSQ. The QuarkStar scorer matched
+the NLL from replaying the recorded target IDs on every prompt to nine
+decimal places. Before the Qwen tokenizer correction, joining and
+re-tokenizing the answers changed the token boundaries in 10 of 100
+cases. Regenerate baselines made with the old tokenizer.
+
+### Qwen3.6 hosted reference
 
 Hosted reference model:
 
@@ -236,7 +273,7 @@ once, and skips unmappable maxima without substituting a lower-probability token
 
 ## Prompt Set
 
-`prompts.jsonl` is the tracked 100-prompt quality corpus shared with DS4. Its
+`prompts.jsonl` is the fixed 100-prompt quality corpus. Its
 tool-format cases request a generic JSON schema.
 Render it for manual generation checks:
 

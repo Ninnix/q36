@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -30,6 +31,22 @@ class PerplexityTest(unittest.TestCase):
                            text=True, capture_output=True)
         self.assertEqual(p.returncode, status, p.stderr + p.stdout)
         return p
+
+    def test_quarkstar_corpus(self):
+        revision = "24ec4592aa572a7c7b86fd706728e9dd7486f4a3"
+        if not (HERE.parents[1] / ".git").exists() or subprocess.run(
+                ["git", "cat-file", "-e", revision], cwd=HERE).returncode:
+            self.skipTest("pinned QuarkStar revision unavailable")
+        out = self.file.parent / "samples"
+        subprocess.run([sys.executable, HERE / "fetch_perplexity.py", out],
+                       cwd=self.file.parent, check=True)
+        expected = {
+            "q36-engine.txt": "e16b36452fe50f790fe2ee2314b841cbf51e99d88902962ddc4f67804d0d5cde",
+            "q36-agent.txt": "3e8f3ca64d5cae4e0a0560d7b6b847582555fc734eecaae92daf530400a65210",
+            "q36-long.txt": "32fea7df30c6aade8778447a61642e83f0d4fd8ee1a17fd954cce6a26f0400ea",
+        }
+        self.assertEqual({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in out.iterdir()}, expected)
 
     def test_cli_guards(self):
         self.assertIn("--perplexity-all", self.cli("--help").stdout)

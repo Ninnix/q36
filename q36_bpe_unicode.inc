@@ -161,19 +161,19 @@ static unsigned bpe_unicode_class(const char *s, uint64_t len, uint64_t pos) {
     return bpe_unicode_ranges[lo] & 3;
 }
 
-static void bpe_tokenize_unicode(const q36_vocab *v, const char *s, token_vec *out) {
+static void bpe_tokenize_text(const q36_vocab *v, const char *s, token_vec *out) {
     uint64_t n = strlen(s), end = 0;
     while (end < n) {
         uint64_t start = end, next = next_utf8_char(s,n,start);
         unsigned c = bpe_unicode_class(s,n,start);
         bool prefix = c != 1 && c != 2 && !ascii_newline(s[start]) && bpe_unicode_class(s,n,next) == 1;
-        /* Qwen4 splits contractions first and accepts an uninterrupted run
+        /* Qwen splits contractions first and accepts an uninterrupted run
          * of letters. Inkling attaches contractions to its case-split words. */
-        if (v->qwen4_tokenizer && qwen_match_suffix(s,n,start,&end)) {
+        if (!v->inkling_tokenizer && qwen_match_suffix(s,n,start,&end)) {
             bpe_emit_piece(v,(q36_str){s+start,end-start},out);
             continue;
         }
-        if (v->qwen4_tokenizer && (c == 1 || prefix)) {
+        if (!v->inkling_tokenizer && (c == 1 || prefix)) {
             end = next;
             while (end < n && bpe_unicode_class(s,n,end) == 1) end = next_utf8_char(s,n,end);
         } else if (c == 1 || prefix) {

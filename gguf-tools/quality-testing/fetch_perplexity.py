@@ -1,43 +1,53 @@
 #!/usr/bin/env python3
-"""Prepare pinned code samples using the offsets in ds4/docs/MISTRAL5.md."""
+"""Extract the pinned QuarkStar quality corpus from the local checkout."""
 
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
-from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[2]
+REVISION = "24ec4592aa572a7c7b86fd706728e9dd7486f4a3"
+SOURCES = {
+    "q36.c": "9f8c3a85a322ff2ed4d7e3e4caea80a25f6e5354b4cbeb5e8c5978825b9e8da8",
+    "q36_agent.c": "2b6d09e5ba2d367122b1603fae972dd6664d3d5dd62d3a8e4e24d984183c31a1",
+}
+
+# The first 32 tokens end at the same byte across the supported tokenizers
+# on both short excerpts. Keep the long run disjoint from the engine excerpt.
+SAMPLES = (
+    ("q36-engine.txt", "q36.c", 606714, 5032),
+    ("q36-agent.txt", "q36_agent.c", 308122, 4667),
+    ("q36-long.txt", "q36.c", 307639, 155591),
+)
 
 
-def source(path, revision, digest):
-    if path.exists():
+def source(name):
+    path = ROOT / name
+    if path.is_file():
         data = path.read_bytes()
-    else:
-        with urlopen("https://raw.githubusercontent.com/" + revision, timeout=30) as f:
-            data = f.read()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise SystemExit(f"{path}: unexpected source SHA-256")
-    if not path.exists():
-        path.write_bytes(data)
+        if hashlib.sha256(data).hexdigest() == SOURCES[name]:
+            return data
+    data = subprocess.check_output(["git", "show", f"{REVISION}:{name}"], cwd=ROOT)
+    if hashlib.sha256(data).hexdigest() != SOURCES[name]:
+        raise ValueError(f"{name}: unexpected SHA-256 at {REVISION}")
     return data
 
 
-def main():
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} DIR")
-    out = Path(sys.argv[1])
+def prepare(out):
+    sources = {name: source(name) for name in SOURCES}
     out.mkdir(parents=True, exist_ok=True)
-    redis = source(out / "t_zset.c",
-                   "redis/redis/6a5fee67583480de1fec323649f43fd000001b49/src/t_zset.c",
-                   "ad8052e32c3b7c23cc1bcc3dcf3e2419b932f52f81f0852c764b9505d33e0fc0")
-    # GitHub did not resolve 94b1ca84. Use the commit publishing the recipe.
-    agent = source(out / "ds4_agent.c",
-                   "antirez/ds4/e87db232f5a69b99e62ae00e659d3d18ff6b69d3/ds4_agent.c",
-                   "4005462b68e8d9e73ebe2395bec932966d5ded7304db72e2b4ceb7c501095c58")
-    (out / "redis.txt").write_bytes(redis[30612:30612 + 6986])
-    (out / "agent.txt").write_bytes(agent[379202:379202 + 3426])
+    for file, name, start, size in SAMPLES:
+        text = sources[name][start:start + size]
+        if len(text) != size:
+            raise ValueError(f"{name}: truncated excerpt")
+        (out / file).write_bytes(text)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: {sys.argv[0]} DIR")
     try:
-        main()
-    except OSError as e:
+        prepare(Path(sys.argv[1]))
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
         sys.exit(f"fetch_perplexity: {e}")
