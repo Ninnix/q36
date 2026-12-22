@@ -14,7 +14,7 @@ import tempfile
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--q36", default="./q36")
-    ap.add_argument("--model", default="gguf/Qwen3.8-27B-UD-IQ3_S.gguf")
+    ap.add_argument("--model", default="gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf")
     profiles = {"qwen3.8-27b": (64, 5120), "qwen3.6-35b-a3b": (40, 2048),
                 "inkling-2-mini": (48, 2304), "qwen4-35b-a3b": (40, 2048),
                 "muse-glimmer-1.5": (52, 6656)}

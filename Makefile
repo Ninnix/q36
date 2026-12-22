@@ -21,10 +21,10 @@ LLAMA_CPP_DIR ?= llama.cpp
 LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
 REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
 MUSE_MODEL ?= gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
-INKLING_MODEL ?= gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf
+INKLING_MODEL ?= gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
 INKLING_DSPARK ?= gguf/Inkling-2-Mini-DSpark-333M.gguf
 QWEN4_MODEL ?= gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
-QWEN27B_MODEL ?= gguf/Qwen3.8-27B-UD-IQ3_S.gguf
+QWEN27B_MODEL ?= gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf
 QWEN27B_PROMPT ?= tests/long_context_story_prompt.txt
 QWEN27B_GEN ?= 128
 QWEN27B_GATE_GEN ?= 32
@@ -799,9 +799,9 @@ help:
 	@echo "  make metal        Build the same binaries with the Metal backend (macOS)"
 	@echo "  make test-metal   Build Metal and run its model-independent unit and kernel tests"
 	@echo "  make test-metal-model  Run Metal model, parity, streaming, and state tests"
-	@echo "  make test-qwen27b-metal-parity  Run short CPU/Metal parity for the IQ3_S 27B model"
-	@echo "  make test-qwen27b-vulkan-parity  Run short CPU/Vulkan parity for the IQ3_S 27B model"
-	@echo "  make test-qwen27b-llama-parity  Run short llama.cpp/CPU parity for the IQ3_S 27B model"
+	@echo "  make test-qwen27b-metal-parity  Run short CPU/Metal parity for the GSQ-RCO 27B model"
+	@echo "  make test-qwen27b-vulkan-parity  Run short CPU/Vulkan parity for the GSQ-RCO 27B model"
+	@echo "  make test-qwen27b-llama-parity  Run short llama.cpp/CPU parity for the GSQ-RCO 27B model"
 	@echo "  make cpu          Build CPU-only ./q36, ./q36-server, ./q36-bench, ./q36-agent, ./q36-eval, and ./q36_test"
 	@echo "  make q36-quality-score  Build the OpenRouter/Q36 local scorer"
 	@echo "  make test         Build and run tests"

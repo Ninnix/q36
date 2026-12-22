@@ -13,27 +13,20 @@ SOURCE = (Path(__file__).resolve().parents[1] / 'download_model.sh').read_text()
 PAYLOAD = b'GGUF test weights\n'
 FILES = dict(re.findall(r'^(\w+_FILE)="([^"]+)"$', SOURCE, re.M))
 TARGETS = {
-    'q2': ['Q2_FILE'],
-    'q4': ['Q4_FILE'],
-    '27b': ['DENSE_FILE'],
-    '27b-gsq': ['DENSE_SMALL_FILE'],
-    '27b-q6': ['DENSE_Q6_FILE'],
+    'q36-q2': ['Q2_FILE'],
+    'q36-q4': ['Q4_FILE'],
+    'q38-27b': ['DENSE_FILE'],
+    'q38-27b-q6': ['DENSE_Q6_FILE'],
     'qwen4-35b': ['QWEN4_FILE', 'QWEN4_ENGRAM_FILE'],
     'qwen4-35b-q4': ['QWEN4_Q4_FILE', 'QWEN4_ENGRAM_FILE'],
     'qwen4-vision': ['QWEN4_VISION_FILE'],
-    'flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
-    'qwen38-flash-next': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
-    'muse-glimmer-1.5': ['MUSE_FILE'],
-    'muse': ['MUSE_FILE'],
+    'q38-fn': ['FLASH_FILE', 'FLASH_NGRAM_FILE'],
+    'glimmer15': ['MUSE_FILE'],
     'muse-vision': ['MUSE_VISION_FILE'],
-    'muse-glimmer-1.5-vision': ['MUSE_VISION_FILE'],
     'muse-dflash2': ['MUSE_DFLASH2_FILE'],
-    'muse-glimmer-1.5-dflash2': ['MUSE_DFLASH2_FILE'],
-    'muse-dflash-bf16': ['MUSE_DFLASH_FILE'],
-    'inkling-2-mini': ['INKLING_FILE'],
-    'inkling-2-mini-gsq': ['INKLING_GSQ_FILE'],
-    'inkling-2-mini-dspark': ['INKLING_DSPARK_FILE'],
-    'inkling-2-mini-vision': ['INKLING_VISION_FILE'],
+    'inkling2-mini': ['INKLING_FILE'],
+    'inkling2-mini-dspark': ['INKLING_DSPARK_FILE'],
+    'inkling2-mini-vision': ['INKLING_VISION_FILE'],
     'qwen36-vision': ['VISION_FILE'],
     'qwen38-vision': ['DENSE_VISION_FILE'],
 }
@@ -89,7 +82,7 @@ with out.open('ab') as dst:
         self.env.pop('CURL_MODE', None)
         self.link = self.root / 'q36moe.gguf'
 
-    def run_model(self, target='q2', *options):
+    def run_model(self, target='q36-q2', *options):
         return subprocess.run(['/bin/sh', str(self.script), target, *options],
                               env=self.env, capture_output=True, text=True)
 
@@ -101,16 +94,12 @@ with out.open('ab') as dst:
     def test_usage(self):
         result = self.run_model('--help')
         self.assertEqual(result.returncode, 0, result.stderr)
-        targets = (
-            'q2', 'q4', '27b', '27b-gsq', '27b-q6', 'qwen4-35b', 'qwen4-35b-q4',
-            'qwen4-vision', 'flash-next', 'muse-glimmer-1.5', 'muse-vision',
-            'muse-dflash2', 'muse-dflash-bf16', 'inkling-2-mini',
-            'inkling-2-mini-gsq', 'inkling-2-mini-dspark', 'inkling-2-mini-vision',
-            'qwen36-vision', 'qwen38-vision',
-        )
         usage = result.stdout.split('Usage:\n')[1].split('\n\n')[0]
         self.assertEqual(usage.splitlines(),
-                         [f'  ./download_model.sh {target} [--token TOKEN]' for target in targets])
+                         [f'  ./download_model.sh {target} [--token TOKEN]' for target in TARGETS])
+        descriptions = result.stdout.split('Targets:\n')[1].split('Options:')[0]
+        self.assertEqual(re.findall(r'^  ([a-z0-9-]+)$', descriptions, re.M), list(TARGETS))
+        self.assertEqual(set(FILES), set().union(*TARGETS.values()))
 
     def test_all_targets_and_existing_files(self):
         for target, keys in TARGETS.items():
@@ -122,11 +111,10 @@ with out.open('ab') as dst:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 for key in keys:
                     self.assertEqual((self.out / FILES[key]).read_bytes(), PAYLOAD)
-                if keys[0] in ('MUSE_VISION_FILE', 'MUSE_DFLASH_FILE'):
+                if keys[0] == 'MUSE_VISION_FILE':
                     self.assertFalse(self.link.is_symlink())
                     base = 'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/'
-                    folder = 'dflash/' if target == 'muse-dflash-bf16' else ''
-                    self.assertEqual(self.log.read_text().splitlines()[-1], base + folder + FILES[keys[0]])
+                    self.assertEqual(self.log.read_text().splitlines()[-1], base + FILES[keys[0]])
                 elif keys[0] == 'MUSE_DFLASH2_FILE':
                     self.assertFalse(self.link.is_symlink())
                     self.assertEqual(self.log.read_text().splitlines()[-1],
@@ -136,36 +124,48 @@ with out.open('ab') as dst:
                 elif 'vision' in target:
                     self.assertFalse(self.link.is_symlink())
                     repo = {
-                        'inkling-2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',
+                        'inkling2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',
                         'qwen36-vision': 'unsloth/Qwen3.6-35B-A3B-GGUF',
                         'qwen38-vision': 'unsloth/Qwen3.8-27B-GGUF',
                         'qwen4-vision': 'unsloth/Qwen4-35B-A3B-GGUF',
                     }[target]
                     self.assertEqual(self.log.read_text().splitlines()[-1],
                                      f'https://huggingface.co/{repo}/resolve/main/mmproj-F16.gguf')
-                elif target == 'inkling-2-mini-dspark':
+                elif target == 'inkling2-mini-dspark':
                     self.assertFalse(self.link.is_symlink())
                     self.assertEqual(self.log.read_text().splitlines()[-1],
                                      'https://huggingface.co/Ninnix96/Inkling-2-Mini-DSpark-GGUF'
                                      '/resolve/main/Inkling-2-Mini-DSpark-333M.gguf')
                 else:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
-                    if target in ('qwen4-35b', 'qwen4-35b-q4'):
+                    if target in ('q36-q2', 'q36-q4'):
+                        base = 'https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/'
+                        self.assertEqual(self.log.read_text().splitlines()[-1], base + FILES[keys[0]])
+                    elif target == 'q38-fn':
+                        base = ('https://huggingface.co/Ninnix96/'
+                                'Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf/resolve/main/')
+                        self.assertEqual(self.log.read_text().splitlines()[-2:],
+                                         [base + FILES[key] for key in keys])
+                    elif target in ('qwen4-35b', 'qwen4-35b-q4'):
                         folder = 'UD-IQ2_XXS' if target == 'qwen4-35b' else 'UD-Q4_K_M'
                         base = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/'
                         self.assertEqual(self.log.read_text().splitlines()[-2:],
                                          [f'{base}{folder}/{FILES[keys[0]]}',
                                           f'{base}engram/{FILES[keys[1]]}'])
-                    elif keys[0] == 'DENSE_SMALL_FILE':
+                    elif target == 'q38-27b':
                         self.assertIn('Enable the embedded MTP head with:', result.stdout)
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF'
                                          '/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
+                    elif target == 'q38-27b-q6':
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/unsloth/Qwen3.8-27B-GGUF'
+                                         '/resolve/main/Qwen3.8-27B-UD-Q6_K.gguf')
                     elif keys[0] == 'MUSE_FILE':
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF'
                                          '/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf')
-                    elif keys[0] == 'INKLING_GSQ_FILE':
+                    elif target == 'inkling2-mini':
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF'
                                          '/resolve/main/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf')
@@ -174,6 +174,18 @@ with out.open('ab') as dst:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count('Verifying SHA-256:'), len(keys))
                 self.assertEqual(self.log.read_text(), calls)
+
+    def test_companions_keep_link_and_show_matching_model(self):
+        self.link.symlink_to('previous.gguf')
+        for target, model in [('qwen38-vision', 'DENSE_FILE'),
+                              ('inkling2-mini-vision', 'INKLING_FILE'),
+                              ('inkling2-mini-dspark', 'INKLING_FILE')]:
+            with self.subTest(target=target):
+                result = self.run_model(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(os.readlink(self.link), 'previous.gguf')
+                self.assertIn(f'-m "{self.out / FILES[model]}"', result.stdout)
+                self.assertIn(f'"{self.out / FILES[TARGETS[target][0]]}"', result.stdout)
 
     def test_qwen4_targets_share_engram(self):
         self.assertEqual(self.run_model('qwen4-35b').returncode, 0)
@@ -226,7 +238,7 @@ with out.open('ab') as dst:
         first.write_bytes(PAYLOAD)
         second.write_bytes(b'X' + PAYLOAD[1:])
         self.link.symlink_to('previous.gguf')
-        result = self.run_model('flash-next')
+        result = self.run_model('q38-fn')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Checksum mismatch', result.stderr)
         self.assertEqual(os.readlink(self.link), 'previous.gguf')

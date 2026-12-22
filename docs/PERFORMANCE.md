@@ -64,22 +64,7 @@ sweep covers 2,048 through 65,536 tokens in 2,048-token intervals with
 
 ![BC-250 Qwen3.8-27B prefill, decode, and MTP decode](../speed-bench/qwen38-xxs_ts.svg)
 
-### Qwen3.8-27B (IQ3_S)
-
-`gguf/Qwen3.8-27B-UD-IQ3_S.gguf`
-
-| Context | Prefill | Decode | MTP decode |
-| ---: | ---: | ---: | ---: |
-| 2,048 | 212.70 | 25.61 | 39.47 |
-| 4,096 | 199.71 | 25.45 | 47.52 |
-| 8,192 | 173.53 | 24.80 | 45.21 |
-| 16,384 | 137.72 | 23.82 | 34.88 |
-| 32,768 | 96.68 | 21.48 | 29.32 |
-| 65,536 | 59.46 | 19.28 | 26.01 |
-
-![BC-250 Qwen3.8-27B IQ3_S prefill, decode, and MTP decode](../speed-bench/qwen38-iq3s_ts.svg)
-
-Both Qwen3.8 sweeps were recorded on 2026-10-25.
+The Qwen3.8 sweep was recorded on 2026-10-25.
 
 ### Qwen4-35B-A3B MoE (UD-IQ2_XXS)
 

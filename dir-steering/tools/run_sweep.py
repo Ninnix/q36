@@ -25,7 +25,7 @@ def read_prompts(path: Path) -> list[str]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--q36", default="./q36")
-    ap.add_argument("--model", default="gguf/Qwen3.8-27B-UD-IQ3_S.gguf")
+    ap.add_argument("--model", default="gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf")
     ap.add_argument("--direction", required=True,
                     help="flat f32 vector file produced by build_direction.py")
     ap.add_argument("--prompts", required=True)

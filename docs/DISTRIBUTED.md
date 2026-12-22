@@ -18,7 +18,7 @@ the same model from the repository root:
 
 ```sh
 make vulkan-bc250
-./download_model.sh q4
+./download_model.sh q36-q4
 ```
 
 Qwen3.6 Q4 and Qwen3.8 Flash Next are recommended for distributed inference
@@ -115,7 +115,7 @@ decoding with the same prompt and context. See [speculative decoding](SPECULATIV
 
 ## Qwen3.8 Flash Next
 
-Use the same setup with the `flash-next` download target. Its 48 layers use
+Use the same setup with the `q38-fn` download target. Its 48 layers use
 `0:23` on the coordinator and `24:output` on the worker. Pass the first shard,
 `gguf/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf`,
 with `-m` on both machines.
@@ -279,7 +279,7 @@ Q36_BENCH_SPEC_TRACE=1 ./q36-bench -m "$model" --vulkan -ctk q8_0 -ctv q4_0 \
 
 ## Qwen3.8-27B Q6_K
 
-Download the Unsloth Dynamic Q6_K model with `./download_model.sh 27b-q6`.
+Download the Unsloth Dynamic Q6_K model with `./download_model.sh q38-27b-q6`.
 Its mixed tensor types and embedded MTP block use the existing dense kernels.
 The measured split is `0:33` on the coordinator and `34:output` on the worker:
 about 10.48 GiB and 8.68 GiB of resident weights respectively, excluding the

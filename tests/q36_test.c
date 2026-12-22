@@ -9328,7 +9328,7 @@ static void test_dense_model_identity(void) {
     const char *quality = getenv("Q36_TEST_DENSE_QUALITY_MODEL");
     const char *paths[] = {
         small && small[0] ? small : "gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
-        quality && quality[0] ? quality : "gguf/Qwen3.8-27B-UD-IQ3_S.gguf",
+        quality && quality[0] ? quality : "gguf/Qwen3.8-27B-UD-Q6_K.gguf",
     };
     int ids[2] = {0};
     for (int i = 0; i < 2; i++) {

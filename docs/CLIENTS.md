@@ -301,18 +301,19 @@ auxiliary:
 
 ## Inkling 2 Mini on one board
 
-Start the native Vulkan server with the Inkling GGUF.
+Download Inkling 2 Mini and start the native Vulkan server.
 
 ```sh
-./q36-server --vulkan -t 16 --ctx 16384 -m gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf
+./download_model.sh inkling2-mini
+./q36-server --vulkan -t 16 --ctx 16384 -m gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
 ```
 
 Enable image input with the separate projector.
 
 ```sh
-./download_model.sh inkling-2-mini-vision
+./download_model.sh inkling2-mini-vision
 ./q36-server --vulkan -t 16 --ctx 16384 \
-  -m gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  -m gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
   --vision gguf/Inkling-2-Mini-mmproj-F16.gguf
 ```
 

@@ -8,7 +8,7 @@ context, and accepted draft length.
 
 ## Enable MTP
 
-The Qwen3.6 `q2` download includes its MTP support in the main GGUF;
+The Qwen3.6 `q36-q2` download includes its MTP support in the main GGUF;
 enable it explicitly with `--mtp`.
 Embedded heads are supported in 41-block MoE GGUFs and in both supported
 65-block Qwen3.8-27B GGUFs. Use `--mtp` without a filename to select the
@@ -41,7 +41,7 @@ routers/norms remain F32. Enable it with:
 For greedy Vulkan generation with the dense embedded head:
 
 ```sh
-./q36 -m gguf/Qwen3.8-27B-UD-IQ3_S.gguf --mtp --temp 0 \
+./q36 -m gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf --mtp --temp 0 \
   -p "Write a C function that reverses a linked list."
 ```
 
@@ -73,7 +73,7 @@ generation length. For an embedded head, pass the target path twice.
 make tests/test_mtp
 model=gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf
 ./tests/test_mtp "$model" "$model" 4 16
-./tests/test_mtp gguf/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+./tests/test_mtp gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
   gguf/Inkling-2-Mini-DSpark-333M.gguf 4 16
 ```
 
@@ -85,7 +85,7 @@ Muse head supports the separate `--calibrate FILE` mode.
 
 ## Inkling 2 Mini on the BC-250
 
-Download `inkling-2-mini` and `inkling-2-mini-dspark` with
+Download `inkling2-mini` and `inkling2-mini-dspark` with
 `download_model.sh`. In `q36`, `q36-server`, or `q36-agent`, pass the target
 GGUF with `-m` and the 333 MB draft GGUF with `--mtp FILE`. The three-layer
 head shares Inkling's token embedding and output projection. Each block begins
@@ -101,7 +101,7 @@ and keeps all 202,048 tokens. QuarkStar officially supports this head only.
 The 787.3 MB full-width variant is an experimental manual download.
 
 ```sh
-./download_model.sh muse-glimmer-1.5
+./download_model.sh glimmer15
 ./download_model.sh muse-dflash2
 model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 small=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf
@@ -153,7 +153,7 @@ It commits the accepted prefix on both boards.
 Opportunistic sampling is the default with `--mtp` at a positive temperature:
 
 ```sh
-./q36 -m gguf/Qwen3.8-27B-UD-IQ3_S.gguf --mtp --temp 1 \
+./q36 -m gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf --mtp --temp 1 \
   -p "Write a C function that reverses a linked list."
 ```
 

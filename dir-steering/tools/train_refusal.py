@@ -59,7 +59,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--q36', default='./q36')
     ap.add_argument('--probe', default='dir-steering/tools/probe')
-    ap.add_argument('--model', default='gguf/Qwen3.8-27B-UD-IQ3_S.gguf')
+    ap.add_argument('--model', default='gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
     ap.add_argument('--profile', choices=MODEL_PROFILES, default='qwen3.8-27b')
     ap.add_argument('--data', default='dir-steering/out/refusal/data')
     ap.add_argument('--out', default='dir-steering/out/refusal')

@@ -160,7 +160,7 @@ and experts stay resident while QuarkStar reads engram rows from SSD on demand.
 ./download_model.sh qwen4-35b
 ```
 
-For [Metal on Apple Silicon](docs/METAL.md), use `./download_model.sh q2`.
+For [Metal on Apple Silicon](docs/METAL.md), use `./download_model.sh q36-q2`.
 
 Downloads go in `gguf/`. Repeat the command to resume an interrupted download.
 The downloader verifies the exact file size and SHA-256, including for existing

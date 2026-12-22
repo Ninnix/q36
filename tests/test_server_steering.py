@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--server', default='./q36-server')
-    ap.add_argument('--model', default='gguf/Qwen3.8-27B-UD-IQ3_S.gguf')
+    ap.add_argument('--model', default='gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
     ap.add_argument('--direction', default='dir-steering/out/refusal-calibrated/refusal.f32')
     ap.add_argument('--out')
     args = ap.parse_args()

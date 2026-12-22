@@ -90,7 +90,7 @@ The MTP predictor has no steering projection and the steered target verifies
 its drafts. Inkling's DSpark predictor receives features from the target.
 
 See [dir-steering/README.md](../dir-steering/README.md) to build a vector for
-`gguf/Qwen3.8-27B-UD-IQ3_S.gguf` from the bundled paired prompt sets.
+`gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf` from the bundled paired prompt sets.
 
 ## Qwen4 parity
 

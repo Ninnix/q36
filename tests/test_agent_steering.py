@@ -15,7 +15,7 @@ import tempfile
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--agent', default='./q36-agent')
-    ap.add_argument('--model', default='gguf/Qwen3.8-27B-UD-IQ3_S.gguf')
+    ap.add_argument('--model', default='gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf')
     ap.add_argument('--direction', default='dir-steering/out/refusal-calibrated/refusal.f32')
     ap.add_argument('--out', help='new output directory; default is a temporary directory')
     ap.add_argument('--include-aggressive', action='store_true',

@@ -14,7 +14,7 @@ a different checkout.
 ```sh
 dir=gguf-tools/quality-testing
 out=$dir/local/quarkstar-24ec459
-model=gguf/Qwen3.8-27B-UD-IQ3_S.gguf
+model=gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf
 python3 "$dir/fetch_perplexity.py" "$out"
 python3 "$dir/perplexity.py" --save "$out/base.json" \
     "$out/q36-engine.txt" "$out/q36-agent.txt" -- \
@@ -66,7 +66,7 @@ file in memory. Each window resets the session and prefills the preceding
 
 ### Single-board leaderboard
 
-For the seven GGUFs tested here, the first 32 tokens cover 145 bytes of
+For the five GGUFs listed here, the first 32 tokens cover 145 bytes of
 the engine sample and 133 bytes of the agent sample. This leaves 4,887
 and 4,534 scored bytes respectively. We verified each tokenizer's decoded
 bytes, prefix boundaries and token ID fingerprints. Calculate pooled bits
@@ -77,7 +77,7 @@ The 23,040 predictions cover different byte ranges in the long sample.
 Use that score for regressions with identical token IDs. The short
 samples measure code prediction on two parts of QuarkStar.
 
-On December 21–22, 2026, we ran the seven GGUFs serially on one AMD
+On December 21–22, 2026, we ran these GGUFs serially on one AMD
 BC-250 with Vulkan, Q8_0 keys and Q4_0 values. Transformer weights and
 routed experts were resident, with no expert streaming, distributed
 inference or speculative decoding. Qwen4 used its disk-backed Q8_0
@@ -86,15 +86,13 @@ engram. Qwen3.6 and Qwen3.8 used the corrected tokenizer.
 | Model | Engine BPB | Agent BPB | Pooled BPB | Excerpts log PPL | Engine 23,040 log PPL |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Muse Glimmer 1.5 30B UD-IQ3_XXS | 0.653449 | 0.220572 | 0.445120 | 1.096867 | 0.863395 |
-| Inkling 2 Mini UD-IQ3_XXS | 0.662573 | 0.230533 | 0.454647 | 0.837728 | 0.736131 |
 | Inkling 2 Mini GSQ-RCO IQ3_S | 0.665801 | 0.233275 | 0.457641 | 0.843246 | 0.753854 |
-| Qwen3.8 27B UD-IQ3_S | 0.677587 | 0.241531 | 0.467729 | 1.058694 | 0.925137 |
 | Qwen4 35B-A3B UD-IQ2_XXS | 0.684929 | 0.248922 | 0.475094 | 1.075366 | 0.912282 |
 | Qwen3.8 27B GSQ-RCO IQ3_XXS | 0.692671 | 0.249520 | 0.479397 | 1.085106 | 0.943802 |
 | Qwen3.6 35B-A3B IQ2_XXS/Q2_K | 0.769104 | 0.320165 | 0.553045 | 1.251807 | 1.068138 |
 
-Each Qwen file scored 2,885 targets on the two excerpts. Both Inkling
-files scored 3,544 and Glimmer scored 2,650. In the 45-window engine
+Each Qwen file scored 2,885 targets on the two excerpts. Inkling
+scored 3,544 and Glimmer scored 2,650. In the 45-window engine
 run, Qwen scored 72,274 bytes, Inkling 57,611 and Glimmer 82,773.
 
 ### Qwen tokenizer check
@@ -112,13 +110,11 @@ the first eight predictions from the total to reach byte 145.
 
 | Model | Agent BPB before | Agent BPB after | Pooled BPB before | Pooled BPB after |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen3.8 27B UD-IQ3_S | 0.340370 | 0.241531 | 0.547683 | 0.467729 |
 | Qwen3.8 27B GSQ-RCO IQ3_XXS | 0.333870 | 0.249520 | 0.547741 | 0.479397 |
 | Qwen3.6 35B-A3B IQ2_XXS/Q2_K | 0.368992 | 0.320165 | 0.592961 | 0.553045 |
 
-The two dense models switched places on the agent sample. Changing the
-tokenization also changes the number of predictions, so compare BPB over
-the same bytes when evaluating a tokenizer change.
+Changing the tokenizer changes the number of predictions. Compare BPB
+over the same bytes when evaluating a tokenizer change.
 
 ## OpenRouter Reference
 
@@ -127,8 +123,8 @@ the same bytes when evaluating a tokenizer change.
 On December 12, 2026, OpenRouter returned 100 answers to `prompts.jsonl`
 for `qwen/qwen3.8-27b` with Alibaba as the provider and fallback disabled.
 We replayed this fixed set on a single BC-250 with Vulkan, Q8_0 keys,
-Q4_0 values and a 2,048-token context. The GGUFs ran one at a time
-without speculative decoding. The hosted precision is unknown.
+Q4_0 values and a 2,048-token context. We disabled speculative decoding.
+The hosted precision is unknown.
 
 The requests used the system message "Answer the user's request.",
 reasoning effort none, temperature 1, top-p 1, top-k 0, up to 48 answer
@@ -140,19 +136,15 @@ eight terminal markers absent from the visible text.
 | Model | Log PPL | Target logprob MAE | Top-1 agreement | Top-5 recall |
 | --- | ---: | ---: | ---: | ---: |
 | Alibaba on its own answers | 0.567012 | — | — | — |
-| UD-IQ3_S | 0.615012 | 0.145814 | 93.44% | 87.87% |
 | GSQ-RCO IQ3_XXS | 0.657073 | 0.212816 | 90.01% | 83.90% |
 
 All 4,375 targets contributed to log perplexity and mean absolute error
 (MAE) in nats. The scorer mapped 4,374 top choices and 21,839 of 21,875
-top-five entries. UD had lower NLL on 71 prompts. GSQ perplexity was 4.30%
-higher. Resampling 100 prompt pairs with replacement 20,000 times gave
-a 95% interval of 0.0258 to 0.0587 nats per target for GSQ minus UD.
-These scores measure how well each file predicts Alibaba's continuations.
-They do not measure free-form answer accuracy.
+top-five entries. These scores measure how well GSQ-RCO predicts
+Alibaba's continuations. Free-form answer accuracy requires a separate test.
 
 A Vulkan cross-check with llama.cpp `bbad387cf9` on the same token IDs
-gave 0.613888 for UD and 0.656779 for GSQ. The QuarkStar scorer matched
+gave 0.656779 log PPL for GSQ-RCO. The QuarkStar scorer matched
 the NLL from replaying the recorded target IDs on every prompt to nine
 decimal places. Before the Qwen tokenizer correction, joining and
 re-tokenizing the answers changed the token boundaries in 10 of 100

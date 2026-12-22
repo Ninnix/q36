@@ -15,7 +15,7 @@ From the repository root:
 
 ```sh
 make metal
-./download_model.sh q2
+./download_model.sh q36-q2
 ./q36 --metal
 ```
 

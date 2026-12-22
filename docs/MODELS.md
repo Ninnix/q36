@@ -4,25 +4,28 @@
 
 QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B,
 Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for supported files.
-`./download_model.sh --help` lists filenames and options.
+`./download_model.sh --help` lists targets and options.
 
 ## Downloads
 
 | Target | Model | File size | Use |
 | --- | --- | --- | --- |
+| `q36-q2` | Qwen3.6-35B-A3B IQ2_XXS/Q2_K | 12.1 GB | Default for Metal builds |
+| `q36-q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Two-board pipeline or SSD streaming |
+| `q38-27b` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Resident dense model with embedded MTP |
+| `q38-27b-q6` | Qwen3.8-27B UD-Q6_K | 20.5 GiB | [Two-board pipeline](DISTRIBUTED.md#qwen38-27b-q6_k) or CPU |
 | `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
-| `q2` | Qwen3.6-35B-A3B IQ2_XXS/Q2_K | About 12.1 GB | Default for Metal builds |
-| `q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Recommended for two-machine distributed inference |
-| `27b` | Qwen3.8-27B UD-IQ3_S | 11.21 GiB | Resident dense model |
-| `27b-gsq` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Smaller dense weights, leaving more room for context |
-| `muse-glimmer-1.5` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
+| `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
+| `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
+| `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
+| `glimmer15` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
 | `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
-| `muse-dflash-bf16` | Muse Glimmer 1.5 DFlash2 BF16 | 5.18 GiB | [Source for the native Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
-| `inkling-2-mini` | Inkling 2 Mini UD-IQ3_XXS | About 10.9 GiB | Resident single-board model with an optional vision projector |
-| `inkling-2-mini-gsq` | Inkling 2 Mini GSQ-RCO IQ3_S | About 10.6 GiB | Single-board model with a file-backed BF16 embedding table and lower GPU memory use |
-| `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
-| `flash-next` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | About 50.8 GB, two shards | Recommended for two-machine distributed inference |
+| `inkling2-mini` | Inkling 2 Mini GSQ-RCO IQ3_S | 10.64 GiB | Single-board model with a file-backed BF16 embedding table |
+| `inkling2-mini-dspark` | Inkling 2 Mini DSpark | 333 MB | [Speculative decoding](SPECULATIVE_DECODING.md#inkling-2-mini-on-the-bc-250) |
+| `inkling2-mini-vision` | Inkling 2 Mini F16 projector | 639 MB | Vulkan image requests |
+| `qwen36-vision` | Qwen3.6-35B-A3B F16 projector | 899 MB | Vulkan image requests |
+| `qwen38-vision` | Qwen3.8-27B F16 projector | 928 MB | Vulkan image requests with either dense model |
 
 For a first run on the BC-250:
 
@@ -50,7 +53,7 @@ no implemented MTP head.
 ## Muse Glimmer 1.5 30B
 
 ```sh
-./download_model.sh muse-glimmer-1.5
+./download_model.sh glimmer15
 model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 ./q36 --vulkan -m "$model" --nothink --temp 0 -n 256 -p "What is the capital of Italy?"
 ```
@@ -104,25 +107,19 @@ Both downloads come from
 
 ## Qwen3.8-27B
 
-Both dense releases use the same CLI, server, agent, evaluation, and vision
-projector. Download and run the smaller model:
+On a single BC-250, use the [ISTA-DASLab GSQ-RCO weights](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF).
+The GPU runs their mixed formats, including BF16 recurrent projections, natively.
 
 ```sh
-./download_model.sh 27b-gsq
+./download_model.sh q38-27b
 ./q36 -m gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf
 ```
 
-For IQ3_S, use the `27b` target and select
-`gguf/Qwen3.8-27B-UD-IQ3_S.gguf`. Dense weights must fit resident; the MoE
-expert-streaming cache does not apply to them.
-
-GSQ-RCO replaces the earlier unofficial UD-IQ3_XXS option. Its mixed formats,
-including BF16 recurrent projections, run natively on the GPU. Each quant has
-its own disk-cache and agent-checkpoint identity.
-
-The downloads come from
-[Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) and
-[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF).
+For [Unsloth Q6_K](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF), use
+`./download_model.sh q38-27b-q6` and follow the [two-board setup](DISTRIBUTED.md#qwen38-27b-q6_k).
+Dense weights must fit in memory because SSD streaming applies only to routed
+experts. The two quantizations share the `qwen38-vision` projector and have
+distinct disk-cache and agent-checkpoint identities.
 
 ## Qwen3.8 Flash Next
 
@@ -130,7 +127,7 @@ The download contains about 22.0 GB of transformer weights and 28.8 GB of
 disk-backed n-grams. Keep both shards together and select the first with `-m`:
 
 ```sh
-./download_model.sh flash-next
+./download_model.sh q38-fn
 ./q36 \
   -m gguf/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf \
   --ssd-streaming --ctx 4096
@@ -196,7 +193,7 @@ For Qwen3.6, download the matching encoder and start the CLI:
 For dense Qwen3.8-27B, use the `qwen38-vision` target and pass
 `--vision gguf/Qwen3.8-27B-mmproj-F16.gguf` with the selected dense model.
 
-For Inkling 2 Mini, use the `inkling-2-mini-vision` target and pass
+For Inkling 2 Mini, use the `inkling2-mini-vision` target and pass
 `--vision gguf/Inkling-2-Mini-mmproj-F16.gguf` with the Inkling language model.
 Inkling vision pads images to 40-pixel boundaries, with larger inputs resized to
 a maximum padded area of 409,600 pixels. See the [Inkling launch example](CLIENTS.md#inkling-2-mini-on-one-board).

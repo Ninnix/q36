@@ -221,11 +221,11 @@ The output model runs directly across all Q36 binaries using the `-m` option:
 ## Muse Glimmer 1.5 DFlash2
 
 Use [the prebuilt head](../docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)
-for inference. To rebuild it from Unsloth BF16, use Python 3.11+ and NumPy.
+for inference. To rebuild it, download the [Unsloth BF16 source](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf)
+into `gguf/` and run the converter with Python 3.11+ and NumPy.
 The bundled selection keeps 13,184 of 19,968 feed-forward channels per layer.
 
 ```sh
-./download_model.sh muse-dflash-bf16
 src=gguf/dflash-Muse-Glimmer-1.5-30B-BF16.gguf
 python3 gguf-tools/muse_dflash.py "$src" gguf/muse-rebuilt.gguf
 ```

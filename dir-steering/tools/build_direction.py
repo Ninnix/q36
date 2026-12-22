@@ -124,7 +124,7 @@ def add_rows(total: list[list[float]], rows: list[list[float]], n_layer: int) ->
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--q36", default="./q36", help="path to the q36 CLI")
-    ap.add_argument("--model", default="gguf/Qwen3.8-27B-UD-IQ3_S.gguf", help="GGUF model path")
+    ap.add_argument("--model", default="gguf/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf", help="GGUF model path")
     ap.add_argument("--profile", choices=MODEL_PROFILES,
                     default="qwen3.8-27b",
                     help="model shape; the CLI renders the native model chat template")

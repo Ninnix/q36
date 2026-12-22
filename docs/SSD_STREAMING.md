@@ -16,7 +16,7 @@ on two BC-250s; SSD streaming on one board offers modest performance.
 On a BC-250, use streaming for the larger Qwen3.6 Q4 model:
 
 ```sh
-./download_model.sh q4
+./download_model.sh q36-q4
 ./q36 -m gguf/Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf --ssd-streaming
 ```
 
@@ -59,7 +59,7 @@ Flash Next streams transformer weights through bounded Vulkan buffers and
 reads n-gram rows from the second shard on demand:
 
 ```sh
-./download_model.sh flash-next
+./download_model.sh q38-fn
 ./q36 \
   -m gguf/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf \
   --ssd-streaming --ctx 4096
