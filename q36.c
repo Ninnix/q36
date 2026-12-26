@@ -13189,43 +13189,120 @@ const q36_vision_span *q36_session_vision_spans(const q36_session *s, size_t *co
     return s && s->checkpoint_valid ? s->vision_spans : NULL;
 }
 
-bool q36_session_vision_prefix_matches(const q36_session *s,
-                                       const q36_vision_span *images, size_t count) {
-    if (!s || !s->checkpoint_valid || (count && !images)) return false;
-    if (count < s->vision_count) return false;
-    for (size_t i = 0; i < s->vision_count; i++) {
-        const q36_vision_span *a = &s->vision_spans[i], *b = &images[i];
-        if (a->token_start != b->token_start ||
-            a->embedding.token_count != b->embedding.token_count ||
-            a->embedding.grid_width != b->embedding.grid_width ||
-            a->embedding.grid_height != b->embedding.grid_height ||
-            memcmp(a->embedding.fingerprint, b->embedding.fingerprint, 32)) return false;
+/* Stop before the opening marker of the first incompatible image. A moved
+ * image can start earlier in either history, even with identical pad tokens. */
+static int vision_prefix_limit(const q36_session *s, const q36_vision_span *images,
+                               size_t count, const char **reason) {
+    if ((count && !images) || (s->vision_state && !s->vision_count)) {
+        *reason = "missing-image-state";
+        return 0;
     }
-    if (s->vision_state && !s->vision_count) return false;
-    for (size_t i = s->vision_count; i < count; i++) {
-        if (!images[i].token_start || images[i].token_start - 1u < (uint32_t)s->checkpoint.len)
-            return false;
+    for (size_t i = 0; i < s->vision_count || i < count; i++) {
+        const q36_vision_span *a = i < s->vision_count ? s->vision_spans+i : NULL;
+        const q36_vision_span *b = i < count ? images+i : NULL;
+        if (!a) *reason = "image-added";
+        else if (!b) *reason = "image-removed";
+        else if (a->token_start != b->token_start) *reason = "image-position";
+        else if (a->embedding.token_count != b->embedding.token_count ||
+                 a->embedding.grid_width != b->embedding.grid_width ||
+                 a->embedding.grid_height != b->embedding.grid_height) *reason = "image-grid";
+        else if (memcmp(a->embedding.fingerprint, b->embedding.fingerprint,
+                        sizeof(a->embedding.fingerprint)))
+            *reason = "image-identity";
+        else continue;
+        uint32_t start = a ? a->token_start : b->token_start;
+        if (b && b->token_start < start) start = b->token_start;
+        if (start > (uint32_t)s->checkpoint.len) break;
+        return start ? (int)start-1 : 0;
     }
-    return true;
+    return s->checkpoint.len;
 }
 
-/* Full attention keeps every row. For Muse the first new query also
- * needs the preceding window minus one row in every sliding layer.
- * Recurrent models can only extend the entire live checkpoint. */
-int q36_session_reusable_prefix(q36_session *s, const q36_tokens *prompt) {
-    int keep = q36_session_common_prefix(s, prompt);
-    if (!keep || keep == s->checkpoint.len) return keep;
-    if (s->vision_state || s->dist || s->engine->variant != Q36_VARIANT_MUSE) return 0;
+bool q36_session_vision_prefix_matches(const q36_session *s,
+                                       const q36_vision_span *images, size_t count) {
+    const char *reason;
+    return s && s->checkpoint_valid &&
+           vision_prefix_limit(s, images, count, &reason) == s->checkpoint.len;
+}
+
+q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
+                                    const q36_vision_span *images, size_t count) {
+    int common = q36_session_common_prefix(s, prompt);
+    q36_prefix_match m = {.common=common, .reason="no-live-checkpoint", .window="none"};
+    if (!s || !s->checkpoint_valid) return m;
+    if (!common) {
+        m.reason = "no-common-prefix";
+        return m;
+    }
+    int live = s->checkpoint.len;
+    m.reason = "match";
+    int limit = vision_prefix_limit(s, images, count, &m.reason);
+    if (common < limit) m.reason = common == prompt->len ? "prompt-shorter" : "token-mismatch";
+    int keep = common < limit ? common : limit;
+    if (!keep) return m;
+
+    /* A disk frontier saved mid-prefill may have no final logits. */
+    if (keep == live && (keep < prompt->len || s->logits_host_valid || s->gpu_top2_valid ||
+        s->engine->backend != Q36_BACKEND_VULKAN ||
+        (!s->engine->ink && s->engine->variant != Q36_VARIANT_MUSE))) {
+        m.reusable = keep;
+        m.window = "live";
+        return m;
+    }
+    if (s->dist || s->engine->variant != Q36_VARIANT_MUSE) return m;
     if (keep == prompt->len) keep--; /* Recover the last token's logits. */
+    m.window = "expired";
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->backend == Q36_BACKEND_VULKAN) {
         const muse_gpu *g = s->runtime;
-        if ((unsigned)keep>=muse_ring_start(g,g->written)) return keep;
-        if (!g->saved_written || (unsigned)keep<muse_ring_start(g,g->saved_written)) return 0;
-        return (unsigned)keep<g->prompt ? keep : (int)g->prompt;
-    }
+        if ((unsigned)keep < muse_ring_start(g,g->written)) {
+            if (!g->saved_written || (unsigned)keep < muse_ring_start(g,g->saved_written))
+                return m;
+            if ((unsigned)keep > g->prompt) keep = g->prompt;
+            m.window = "saved";
+        } else m.window = "live";
+    } else
 #endif
-    return s->checkpoint.len <= MUSE_WINDOW ? keep : 0;
+    {
+        if (live > MUSE_WINDOW) return m;
+        m.window = "live";
+    }
+    m.reusable = keep;
+    return m;
+}
+
+int q36_session_reusable_prefix(q36_session *s, const q36_tokens *prompt) {
+    return q36_session_prefix(s, prompt, NULL, 0).reusable;
+}
+
+/* The probe has already checked the target and draft windows. Restore both
+ * before changing the token frontier or discarding any image identities. */
+static int session_begin_sync(q36_session *s, int keep, int len, char *err, size_t errlen) {
+    if (!keep) {
+        q36_session_invalidate(s);
+        q36_session_trim_inkling_kv(s, len);
+        return 0;
+    }
+    if (keep == s->checkpoint.len) return 0;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->backend == Q36_BACKEND_VULKAN && s->engine->variant == Q36_VARIANT_MUSE) {
+        muse_gpu *g = s->runtime;
+        if ((unsigned)keep < muse_ring_start(g,g->written)) {
+            if (!muse_restore_prompt(g)) {
+                q36_session_invalidate(s);
+                if (err && errlen) snprintf(err,errlen,"failed to restore Muse prompt window");
+                return 1;
+            }
+            g->written = g->saved_written;
+        }
+    }
+#else
+    (void)err;
+    (void)errlen;
+#endif
+    s->checkpoint.len = keep;
+    s->logits_host_valid = s->gpu_top2_valid = false;
+    return 0;
 }
 
 int q36_session_sync(q36_session *s, const q36_tokens *prompt, char *err, size_t errlen) {
@@ -13241,51 +13318,15 @@ int q36_session_sync(q36_session *s, const q36_tokens *prompt, char *err, size_t
         if (err && errlen) snprintf(err, errlen, "prompt exceeds context");
         return 1;
     }
-    if (!s->vision_state && s->checkpoint_valid &&
-        prompt->len >= s->checkpoint.len &&
-        q36_tokens_starts_with(prompt, &s->checkpoint) &&
-        /* A disk frontier saved mid-prefill can extend the prefix, but it
-         * has no logits with which to generate at that exact position. */
-        (prompt->len > s->checkpoint.len || (!s->engine->ink && s->engine->variant!=Q36_VARIANT_MUSE) ||
-         s->engine->backend != Q36_BACKEND_VULKAN ||
-         s->logits_host_valid || s->gpu_top2_valid))
-    {
-        return q36_session_prefill_range(s, prompt, s->checkpoint.len, err, errlen);
+    int keep = q36_session_reusable_prefix(s, prompt);
+    if (session_begin_sync(s, keep, prompt->len, err, errlen)) return 1;
+    if (s->vision_state) {
+        free(s->vision_spans);
+        s->vision_spans = NULL;
+        s->vision_count = 0;
+        s->vision_state = false;
     }
-    if (!s->vision_state && s->engine->variant==Q36_VARIANT_MUSE && !s->dist) {
-        int keep=q36_session_reusable_prefix(s,prompt);
-        if (keep>0 && keep<prompt->len) {
-#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-            if (s->engine->backend==Q36_BACKEND_VULKAN) {
-                muse_gpu *g=s->runtime;
-                if ((unsigned)keep<muse_ring_start(g,g->written)) {
-                    if (!muse_restore_prompt(g)) {
-                        q36_session_invalidate(s);
-                        if (err && errlen) snprintf(err,errlen,"failed to restore Muse prompt window");
-                        return 1;
-                    }
-                    g->written=g->saved_written;
-                }
-            }
-#endif
-            s->checkpoint.len=keep;
-            s->logits_host_valid=false;
-            return q36_session_prefill_range(s,prompt,keep,err,errlen);
-        }
-    }
-    q36_session_reset_runtime(s);
-    q36_session_trim_inkling_kv(s, prompt->len);
-    s->vision_state = false;
-    q36_dist_session_clear_vision(s->dist);
-    free(s->vision_spans);
-    s->vision_spans = NULL;
-    s->vision_count = 0;
-    s->rope_delta = 0;
-
-
-    s->checkpoint.len = 0;
-    s->checkpoint_valid = false;
-    return q36_session_prefill_range(s, prompt, 0, err, errlen);
+    return q36_session_prefill_range(s, prompt, keep, err, errlen);
 }
 
 int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
@@ -13307,14 +13348,13 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
         if (err && errlen) snprintf(err, errlen, "vision prompt exceeds context");
         return 1;
     }
-    bool reuse = q36_session_vision_prefix_matches(s, images, image_count) &&
-                 prompt->len >= s->checkpoint.len &&
-                 q36_tokens_starts_with(prompt, &s->checkpoint);
+    int pos = q36_session_prefix(s, prompt, images, image_count).reusable;
+    size_t first_image = 0;
     uint64_t previous_end = 0;
     for (size_t k = 0; k < image_count; k++) {
         const q36_vision_span *span = &images[k];
         uint64_t end = (uint64_t)span->token_start + span->embedding.token_count;
-        if ((!span->embedding.data && !(reuse && k < s->vision_count)) ||
+        if ((!span->embedding.data && end > (uint64_t)pos) ||
             !span->embedding.token_count ||
             !span->embedding.grid_width || !span->embedding.grid_height ||
             (uint64_t)span->embedding.grid_width * span->embedding.grid_height !=
@@ -13332,18 +13372,11 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
                 return 1;
             }
         }
+        if (end <= (uint64_t)pos) first_image++;
         previous_end = end + 1;
     }
 
-    int pos = 0;
-    size_t first_image = 0;
-    if (reuse) {
-        pos = s->checkpoint.len;
-        first_image = s->vision_count;
-    } else {
-        q36_session_invalidate(s);
-        q36_session_trim_inkling_kv(s, prompt->len);
-    }
+    if (session_begin_sync(s, pos, prompt->len, err, errlen)) return 1;
     q36_vision_span *identities = realloc(s->vision_spans, image_count * sizeof(*identities));
     if (!identities) {
         if (err && errlen) snprintf(err, errlen, "unable to allocate image identities");
@@ -13352,6 +13385,7 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     }
     s->vision_spans = identities;
     s->vision_state = true;
+    s->vision_count = first_image;
 
     if (s->dist) {
         int rc = q36_dist_session_set_vision(s->dist, images, image_count, err, errlen);
@@ -13377,7 +13411,7 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     else
 #endif
         cap = ((q36_vulkan_runtime *)s->runtime)->prefill_cap;
-    if (!reuse) q36_gpu_stream_expert_cache_reset_route_hotness();
+    if (!pos) q36_gpu_stream_expert_cache_reset_route_hotness();
     for (size_t k = first_image; k < image_count; k++) {
         const q36_vision_span *span = &images[k];
         q36_tokens prefix = *prompt;
@@ -13404,6 +13438,7 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
             if (s->cancel && s->cancel(s->cancel_ud)) {
                 if (err && errlen) snprintf(err, errlen, "interrupted");
                 free(positions);
+                s->checkpoint_valid = false;
                 return Q36_SESSION_SYNC_INTERRUPTED;
             }
             uint32_t n = span->embedding.token_count - done;
@@ -13460,7 +13495,12 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
         s->vision_spans[k].embedding.data = NULL;
         s->vision_count = k + 1;
     }
-    return q36_session_prefill_range(s, prompt, pos, err, errlen);
+    int rc = q36_session_prefill_range(s, prompt, pos, err, errlen);
+#ifndef Q36_METAL
+    /* Protect only the complete prompt, never a text run between images. */
+    if (!rc && muse) ((muse_gpu *)s->runtime)->prompt = prompt->len;
+#endif
+    return rc;
 #else
     (void)previous_end;
     (void)pos;
@@ -14773,6 +14813,29 @@ void q36_session_rewind(q36_session *s, int pos) {
 
 int q36_session_pos(q36_session *s) {
     return s ? s->checkpoint.len : 0;
+}
+
+uint64_t q36_session_vision_kv_bytes(const q36_session *s) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->checkpoint_valid && s->engine->variant == Q36_VARIANT_MUSE &&
+        s->engine->backend == Q36_BACKEND_VULKAN && !s->dist) {
+        const muse_gpu *g = s->runtime;
+        unsigned oldest = g->written > g->ring ? g->written - g->ring : 0;
+        unsigned all = 0, sliding = 0;
+        for (size_t i = 0; i < s->vision_count; i++) {
+            const q36_vision_span *span = s->vision_spans+i;
+            unsigned start = span->token_start, end = start + span->embedding.token_count;
+            all += end - start;
+            if (end > oldest) sliding += end - (start > oldest ? start : oldest);
+        }
+        uint64_t row = g->kb + g->vb;
+        uint64_t global = g->hybrid ? 2*q36_muse_global_bytes(all) : all*row;
+        return (MUSE_LAYERS/4) * (global + 3*sliding*row);
+    }
+#else
+    (void)s;
+#endif
+    return 0;
 }
 
 uint64_t q36_session_kv_bytes(const q36_session *s) {

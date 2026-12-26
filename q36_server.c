@@ -419,8 +419,6 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 typedef struct server server;
 static void server_inference_lock(server *s);
 static void server_inference_unlock(server *s);
-static bool server_encode_image(server *s, const server_image_input *input,
-                                q36_vision_embedding *out, char *err, size_t errlen);
 typedef struct server_slot server_slot;
 
 typedef struct {
@@ -504,6 +502,9 @@ typedef struct {
     q36_tokens prompt;
     q36_vision_span *images;
     size_t image_count;
+    server *image_owner;
+    size_t embedding_count, embedding_bytes;
+    unsigned image_hits;
     char *model;
     stop_list stops;
     char *raw_body;
@@ -530,6 +531,10 @@ typedef struct {
     bool prompt_preserves_reasoning;
     tool_replay_stats tool_replay;
 } request;
+
+static bool server_encode_image(server *s, request *r, const server_image_input *input,
+                                q36_vision_embedding *out, char *err, size_t errlen);
+static void server_release_images(request *r);
 
 static void tool_call_free(tool_call *tc) {
     free(tc->id);
@@ -666,8 +671,7 @@ static bool request_validate_ignore_eos(const request *r, char *err, size_t errl
 
 static void request_free(request *r) {
     q36_tokens_free(&r->prompt);
-    for (size_t i = 0; i < r->image_count; i++)
-        q36_vision_embedding_free(&r->images[i].embedding);
+    server_release_images(r);
     free(r->images);
     free(r->model);
     for (int i = 0; i < r->stops.len; i++) free(r->stops.v[i]);
@@ -2954,7 +2958,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
     bool ok = true;
     server_inference_lock(s);
     for (size_t i = 0; i < count; i++) {
-        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
+        if (!server_encode_image(s, r, inputs[i], &embeddings[i], err, errlen)) {
             ok = false;
             break;
         }
@@ -6008,13 +6012,16 @@ typedef struct {
 
 typedef struct {
     server_image_cache_entry entries[SERVER_IMAGE_CACHE_ENTRIES];
-    size_t bytes;
+    size_t bytes, encoded_bytes;
+    size_t active_count, active_bytes;
+    size_t hits, misses, evictions;
     uint64_t clock;
 } server_image_cache;
 
 static void server_image_cache_remove(server_image_cache *cache,
                                       server_image_cache_entry *entry) {
     cache->bytes -= entry->encoded_len + entry->data_bytes;
+    cache->encoded_bytes -= entry->encoded_len;
     free(entry->encoded);
     q36_vision_embedding_free(&entry->embedding);
     memset(entry, 0, sizeof(*entry));
@@ -6034,13 +6041,15 @@ static bool server_image_cache_get(server_image_cache *cache,
         if (!entry->encoded || entry->encoded_len != input->encoded_len ||
             memcmp(entry->encoded, input->encoded, input->encoded_len)) continue;
         float *data = malloc(entry->data_bytes);
-        if (!data) return false;
+        if (!data) break;
         memcpy(data, entry->embedding.data, entry->data_bytes);
         *out = entry->embedding;
         out->data = data;
         entry->used = ++cache->clock;
+        cache->hits++;
         return true;
     }
+    cache->misses++;
     return false;
 }
 
@@ -6071,6 +6080,7 @@ static void server_image_cache_put(server_image_cache *cache,
             }
         }
         server_image_cache_remove(cache, dest);
+        cache->evictions++;
     }
     uint8_t *encoded = malloc(input->encoded_len);
     float *data = malloc((size_t)bytes);
@@ -6088,6 +6098,7 @@ static void server_image_cache_put(server_image_cache *cache,
     };
     dest->embedding.data = data;
     cache->bytes += total;
+    cache->encoded_bytes += input->encoded_len;
 }
 
 
@@ -6137,22 +6148,51 @@ static void server_inference_unlock(server *s) {
     pthread_mutex_unlock(&s->inference_mu);
 }
 
-static bool server_encode_image(server *s, const server_image_input *input,
+/* Count each allocation once, from encoding through prompt construction,
+ * queueing and request cleanup. The LRU owns a separate copy. */
+static bool server_encode_image(server *s, request *r, const server_image_input *input,
                                 q36_vision_embedding *out,
                                 char *err, size_t errlen) {
-    if (server_image_cache_get(&s->image_cache, input, out)) {
-        server_log(Q36_LOG_KVCACHE, "q36-server: vision embedding cache hit");
-        return true;
+    server_image_cache *c = &s->image_cache;
+    uint32_t dim = q36_engine_embd_dim(s->engine);
+    bool hit = server_image_cache_get(c, input, out);
+    if (hit) {
+        r->image_hits |= 1u << r->embedding_count;
+    } else {
+        if (!q36_engine_vision_encode_memory(s->engine, input->encoded,
+                                             input->encoded_len, out, err, errlen))
+            return false;
+        server_image_cache_put(c, input, out, dim, SERVER_IMAGE_CACHE_BYTES);
     }
-    if (!q36_engine_vision_encode_memory(s->engine, input->encoded,
-                                         input->encoded_len, out, err, errlen))
-        return false;
-    server_image_cache_put(&s->image_cache, input, out,
-                            (uint32_t)q36_engine_embd_dim(s->engine),
-                            SERVER_IMAGE_CACHE_BYTES);
-    server_log(Q36_LOG_KVCACHE, "q36-server: vision embedding encoded; cache=%zu bytes",
-               s->image_cache.bytes);
+    size_t bytes = (size_t)out->token_count * dim * sizeof(float);
+    r->image_owner = s;
+    r->embedding_count++;
+    r->embedding_bytes += bytes;
+    c->active_count++;
+    c->active_bytes += bytes;
+    server_log(Q36_LOG_KVCACHE, "q36-server: vision embedding %s cache_encoded_bytes=%zu "
+               "cache_embedding_bytes=%zu hits=%zu misses=%zu evictions=%zu "
+               "active_embeddings=%zu active_bytes=%zu",
+               hit ? "cache hit" : "encoded", c->encoded_bytes, c->bytes-c->encoded_bytes,
+               c->hits, c->misses, c->evictions, c->active_count, c->active_bytes);
     return true;
+}
+
+static void server_release_images(request *r) {
+    for (size_t i = 0; i < r->image_count; i++) {
+        free(r->images[i].embedding.data);
+        r->images[i].embedding.data = NULL;
+    }
+    server *s = r->image_owner;
+    if (!s) return;
+    r->image_owner = NULL;
+    server_image_cache *c = &s->image_cache;
+    server_inference_lock(s);
+    c->active_count -= r->embedding_count;
+    c->active_bytes -= r->embedding_bytes;
+    server_log(Q36_LOG_KVCACHE, "q36-server: vision released active_embeddings=%zu active_bytes=%zu",
+               c->active_count, c->active_bytes);
+    server_inference_unlock(s);
 }
 
 struct server_slot {
@@ -7858,9 +7898,9 @@ static int server_kv_try_load(server *s, server_slot *slot,
 
 typedef struct {
     bool valid;
+    q36_prefix_match match;
     int old_pos;
     int prompt_len;
-    int common;
     int start;
     int count;
     int live_id[TRACE_CACHE_WINDOW];
@@ -7872,13 +7912,14 @@ static void trace_cache_capture(
         const q36_tokens *live,
         const q36_tokens *prompt,
         int old_pos,
-        int common)
+        q36_prefix_match match)
 {
+    int common = match.common;
     memset(d, 0, sizeof(*d));
     d->valid = true;
+    d->match = match;
     d->old_pos = old_pos;
     d->prompt_len = prompt ? prompt->len : 0;
-    d->common = common;
 
     const int live_len = live ? live->len : 0;
     const int prompt_len = prompt ? prompt->len : 0;
@@ -7897,14 +7938,6 @@ static void trace_cache_capture(
         d->live_id[i] = live && pos < live->len ? live->v[pos] : -1;
         d->prompt_id[i] = prompt && pos < prompt->len ? prompt->v[pos] : -1;
     }
-}
-
-static const char *trace_cache_miss_reason(const trace_cache_diag *d) {
-    if (!d || !d->valid) return "unknown";
-    if (d->old_pos == 0) return "no-live-checkpoint";
-    if (d->common != d->old_pos) return "token-mismatch";
-    if (d->prompt_len < d->old_pos) return "incoming-prompt-shorter-than-live-checkpoint";
-    return "live-prefix-match";
 }
 
 static void trace_write_escaped_bytes(FILE *fp, const char *p, size_t len) {
@@ -7960,16 +7993,19 @@ static void trace_write_cache_diag(
             "live_prompt_common: %d\n"
             "memory_token_reusable: %d\n"
             "memory_miss_reason: %s\n"
+            "memory_reusable_tokens: %d\n"
+            "memory_window: %s\n"
             "tool_replay: mem=%d disk=%d canonical=%d missing_ids=%d\n"
             "cache_source: %s\n"
             "cached_tokens: %d\n"
             "disk_cached_tokens: %d\n",
             d && d->valid ? d->old_pos : 0,
             d && d->valid ? d->prompt_len : 0,
-            d && d->valid ? d->common : 0,
-            d && d->valid && d->old_pos > 0 &&
-                d->common == d->old_pos && d->prompt_len >= d->old_pos ? 1 : 0,
-            trace_cache_miss_reason(d),
+            d && d->valid ? d->match.common : 0,
+            d && d->valid && d->old_pos > 0 && d->match.reusable == d->old_pos,
+            d && d->valid ? d->match.reason : "unknown",
+            d && d->valid ? d->match.reusable : 0,
+            d && d->valid ? d->match.window : "none",
             tool_replay ? tool_replay->mem : 0,
             tool_replay ? tool_replay->disk : 0,
             tool_replay ? tool_replay->canonical : 0,
@@ -7980,7 +8016,7 @@ static void trace_write_cache_diag(
     if (disk_path && disk_path[0]) fprintf(s->trace, "disk_cache_file: %s\n", disk_path);
 
     if (!d || !d->valid || d->old_pos == 0 ||
-        (d->common == d->old_pos && d->prompt_len >= d->old_pos))
+        (d->match.common == d->old_pos && d->prompt_len >= d->old_pos))
     {
         return;
     }
@@ -7988,7 +8024,7 @@ static void trace_write_cache_diag(
     fprintf(s->trace,
             "\nfirst_mismatch_token: %d\n"
             "token_window: [%d..%d)\n",
-            d->common,
+            d->match.common,
             d->start,
             d->start + d->count);
     for (int i = 0; i < d->count; i++) {
@@ -8398,10 +8434,7 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const q36_vision_span *images, size_t count,
                                           char *err, size_t errlen) {
     if (!count) return server_session_sync(s, slot, prompt, err, errlen);
-    int live = q36_session_pos(slot->session);
-    int common = q36_session_common_prefix(slot->session, prompt);
-    int done = common == live && prompt->len >= live &&
-               q36_session_vision_prefix_matches(slot->session, images, count) ? live : 0;
+    int done = q36_session_prefix(slot->session, prompt, images, count).reusable;
     bool called = false;
     while (!g_stop_requested && (!called || done < prompt->len)) {
         int quantum = s->batched_mode ? server_prefill_quantum(s) : prompt->len;
@@ -8861,6 +8894,7 @@ static bool request_continue_vision(server *s, server_slot *slot, request *r) {
     }
     free(r->images);
     r->images = images;
+    r->image_hits <<= old_count;
     r->image_count = count;
     free(r->prompt_text);
     r->prompt_text = render_tokens_text(s->engine, &next, NULL);
@@ -8875,25 +8909,30 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     q36_tokens closed = {0};
     const q36_tokens *live = q36_session_tokens(slot->session);
     if (!live || !q36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return;
-    q36_tokens_copy(&closed, live);
     bool ink = q36_engine_is_inkling(s->engine);
     int eos = q36_token_eos(s->engine);
-    if (q36_engine_is_muse(s->engine)) {
-        if (!live->len || live->v[live->len-1]!=eos) q36_tokens_push(&closed,eos);
-    } else if (!ink || !live->len || live->v[live->len - 1] != eos) {
-        const char *end = ink ? "<|end_message|>" : "<|im_end|>\n";
-        char *text = render_tokens_text(s->engine, live, NULL);
-        size_t len = strlen(text), end_len = strlen(end);
-        if (len < end_len || strcmp(text + len - end_len, end))
-            q36_tokenize_rendered_chat(s->engine, end, &closed);
-        free(text);
-        if (ink) q36_tokens_push(&closed, eos);
-    }
     char err[160] = {0};
-    int rc = server_session_sync_multimodal(s, slot, &closed, r->images,
-                                           r->image_count, err, sizeof(err));
-    q36_tokens_free(&closed);
-    if (rc) return;
+    if (q36_engine_is_muse(s->engine)) {
+        /* This closes the generated reply. Starting a new prefill here
+         * would discard the saved prompt window before the client replies. */
+        if ((!live->len || live->v[live->len-1]!=eos) &&
+            server_eval_token(s, slot, eos, err, sizeof(err))) return;
+    } else {
+        q36_tokens_copy(&closed, live);
+        if (!ink || !live->len || live->v[live->len - 1] != eos) {
+            const char *end = ink ? "<|end_message|>" : "<|im_end|>\n";
+            char *text = render_tokens_text(s->engine, live, NULL);
+            size_t len = strlen(text), end_len = strlen(end);
+            if (len < end_len || strcmp(text + len - end_len, end))
+                q36_tokenize_rendered_chat(s->engine, end, &closed);
+            free(text);
+            if (ink) q36_tokens_push(&closed, eos);
+        }
+        int rc = server_session_sync_multimodal(s, slot, &closed, r->images,
+                                               r->image_count, err, sizeof(err));
+        q36_tokens_free(&closed);
+        if (rc) return;
+    }
     slot->pending_ids = xmalloc((size_t)calls->len * sizeof(char *));
     for (int i = 0; i < calls->len; i++)
         slot->pending_ids[slot->pending_count++] = xstrdup(calls->v[i].id);
@@ -8933,33 +8972,40 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     /* A cancelled chunk has KV but may lack final logits or complete image
      * identities. Only a strict text extension can safely resume it. */
     bool vision = multimodal || q36_session_has_vision_state(slot->session);
+    size_t old_images = 0;
+    q36_session_vision_spans(slot->session, &old_images);
+    const int old_pos = q36_session_pos(slot->session);
+    q36_prefix_match match = q36_session_prefix(slot->session, &j->req.prompt,
+                                               j->req.images, j->req.image_count);
+    const int common = match.common;
     bool discard = slot->partial_prefill &&
-        (vision || j->req.prompt.len <= q36_session_pos(slot->session) ||
-         q36_session_common_prefix(slot->session, &j->req.prompt) != q36_session_pos(slot->session));
+        (vision || j->req.prompt.len <= old_pos || common != old_pos);
     slot->partial_prefill = false;
+    if (discard || replay) {
+        match = (q36_prefix_match){.common=common, .reason=discard ? "interrupted" : "seed",
+                                   .window="none"};
+    }
+    trace_cache_diag cache_diag = {0};
+    if (s->trace) {
+        trace_cache_capture(&cache_diag, q36_session_tokens(slot->session),
+                            &j->req.prompt, old_pos, match);
+    }
     if (replay && !discard && !vision && s->kv.enabled &&
-        q36_session_pos(slot->session) >= s->kv.opt.min_tokens)
+        old_pos >= s->kv.opt.min_tokens)
         server_kv_store_current(s, slot, "evict");
-    if (discard || replay || (vision && !q36_session_vision_prefix_matches(
-                          slot->session, j->req.images, j->req.image_count))) {
+    if (discard || replay || (vision && !multimodal && !match.reusable)) {
         pthread_mutex_lock(&s->inference_mu);
         q36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
     }
-    const int old_pos = q36_session_pos(slot->session);
-    const int common = q36_session_common_prefix(slot->session, &j->req.prompt);
-    trace_cache_diag cache_diag = {0};
-    if (s->trace) {
-        trace_cache_capture(&cache_diag, q36_session_tokens(slot->session),
-                            &j->req.prompt, old_pos, common);
-    }
     q36_tokens effective_prompt = {0};
     const q36_tokens *prompt_for_sync = &j->req.prompt;
-    int cached = common == old_pos && j->req.prompt.len >= old_pos ? common : 0;
+    int cached = match.reusable == old_pos ? old_pos : 0;
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    if (!replay && cached == 0) {
+    if (!replay && !discard && cached == 0 &&
+        q36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
             cached = text_cached;
@@ -8973,8 +9019,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     /* A short shared template can coexist with a much longer disk hit. */
-    int rewind = !cached && !multimodal && common > 0 ?
-        q36_session_reusable_prefix(slot->session, &j->req.prompt) : 0;
+    int rewind = cached ? 0 : match.reusable;
     if (!multimodal && s->kv.enabled && cached == 0 &&
         rewind < s->kv.opt.min_tokens && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the resident slot. Persist the
@@ -8989,10 +9034,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
-        } else if (rewind && q36_session_pos(slot->session) == old_pos) {
-            cached = rewind;
-            cache_source = "memory-rewind";
         }
+    }
+    if (!cached && rewind && q36_session_pos(slot->session) == old_pos) {
+        cached = rewind;
+        cache_source = "memory-rewind";
     }
     if (slot->continued_last_store_tokens > cached) slot->continued_last_store_tokens = cached;
     const int prompt_tokens = prompt_for_sync->len;
@@ -9016,11 +9062,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
     server_log(Q36_LOG_PREFILL,
-               "q36-server: %s ctx=%s%s%s prompt start cache=%s live=%d common=%d",
+               "q36-server: %s ctx=%s%s%s prompt start cache=%s live=%d common=%d "
+               "reusable=%d reason=%s window=%s",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
                ctx_span,
                req_flags[0] ? " " : "",
-               req_flags, cache_source, old_pos, common);
+               req_flags, cache_source, old_pos, common, match.reusable, match.reason, match.window);
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
@@ -9075,6 +9122,26 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                req_flags[0] ? " " : "",
                req_flags,
                now_sec() - t0);
+    if (vision) {
+        const request *r = &j->req;
+        server_log(Q36_LOG_KVCACHE, "q36-server: vision previous_images=%zu images=%zu "
+                   "request_embedding_bytes=%zu session_kv_bytes=%llu image_target_kv_bytes=%llu",
+                   old_images, r->image_count, r->embedding_bytes,
+                   (unsigned long long)q36_session_kv_bytes(slot->session),
+                   (unsigned long long)q36_session_vision_kv_bytes(slot->session));
+        for (size_t i = 0; i < r->image_count; i++) {
+            const q36_vision_span *span = r->images+i;
+            const char *source = !span->embedding.data ? "history" :
+                                 r->image_hits & (1u << i) ? "hit" : "encoded";
+            bool reused = span->token_start + span->embedding.token_count <= (unsigned)cached;
+            server_log(Q36_LOG_KVCACHE, "q36-server: vision image=%zu start=%u tokens=%u "
+                       "embedding=%s kv=%s", i, span->token_start, span->embedding.token_count,
+                       source, reused ? "reused" : "prefilled");
+        }
+        /* Muse keeps the sampled turn. Only identities are needed to bind a
+         * later tool result, even if generation takes thousands of tokens. */
+        if (muse_image) server_release_images(&j->req);
+    }
     if (cold_store_len == prompt_for_sync->len) {
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(slot, cold_store_len);
@@ -9255,9 +9322,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             token = toks[ti];
             if (token == q36_token_eos(s->engine)) {
                 if (j->req.ignore_eos) break;
-                /* Keep the closing marker for the next turn. A vision
-                 * checkpoint cannot rewind by replaying the pad tokens. */
-                if (muse_image || (j->req.kind == REQ_CHAT && q36_engine_is_qwen4(s->engine)))
+                /* The next chat turn includes the closing marker. Removing
+                 * a verified EOS here would replay the whole conversation. */
+                if (j->req.kind == REQ_CHAT && (muse || q36_engine_is_qwen4(s->engine)))
                     kept++;
                 finish = "stop";
                 stop_decode = true;
@@ -9687,12 +9754,14 @@ static int job_slot_score(server_slot *slot, const job *j) {
     if (!slot || !j) return INT_MIN;
     if (slot->busy || slot->assigned) return INT_MIN;
     if (slot_pending_matches(slot, &j->req)) return INT_MAX;
-    int common = q36_session_common_prefix(slot->session, &j->req.prompt);
-    if (common && !q36_session_vision_prefix_matches(
-            slot->session, j->req.images, j->req.image_count)) common = 0;
-    return job_slot_score_values(
-            false, false, common,
-            q36_session_pos(slot->session));
+    const request *r = &j->req;
+    int common;
+    if (q36_engine_is_muse(slot->srv->engine))
+        common = q36_session_prefix(slot->session, &r->prompt, r->images, r->image_count).reusable;
+    else
+        common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?
+                 q36_session_common_prefix(slot->session, &r->prompt) : 0;
+    return job_slot_score_values(false, false, common, q36_session_pos(slot->session));
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -14489,14 +14558,15 @@ static void test_server_image_embedding_cache(void) {
     q36_vision_embedding_free(&out);
     key = 3;
     server_image_cache_put(&cache, &input, &src, 2, budget);
-    TEST_ASSERT(cache.bytes == budget);
+    TEST_ASSERT(cache.bytes == budget && cache.encoded_bytes == 2 && cache.evictions == 1);
     key = 2;
     TEST_ASSERT(!server_image_cache_get(&cache, &input, &out));
     key = 1;
     TEST_ASSERT(server_image_cache_get(&cache, &input, &out));
     q36_vision_embedding_free(&out);
+    TEST_ASSERT(cache.hits == 3 && cache.misses == 3);
     server_image_cache_clear(&cache);
-    TEST_ASSERT(cache.bytes == 0 && cache.clock == 0);
+    TEST_ASSERT(cache.bytes == 0 && cache.encoded_bytes == 0 && cache.clock == 0);
     for (key = 1; key <= SERVER_IMAGE_CACHE_ENTRIES + 1; key++)
         server_image_cache_put(&cache, &input, &src, 2, 4096);
     TEST_ASSERT(cache.bytes == SERVER_IMAGE_CACHE_ENTRIES * (sizeof(data) + 1));

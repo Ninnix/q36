@@ -125,8 +125,9 @@ On Vulkan, Muse saves 128-row pages of the sliding attention window
 before decoding overwrites them. This lets a client omit private reasoning or replace the
 last few prompt tokens even after a long reply (`memory-rewind`).
 Once the window wraps, Q36 can usually rewind up to one prefill chunk
-before the end of the latest text prompt. Earlier edits can require a
-disk checkpoint or a fresh prefill. At `--ctx 65536` without DFlash each
+before the end of the latest text or image prompt. Earlier edits can require
+a fresh prefill. Text requests can also use a disk checkpoint.
+At `--ctx 65536` without DFlash each
 full page costs 4.875 MiB with the default Glimmer F16 window. Saving
 the entire window costs about 83 MiB per live slot in F16 or 34 MiB
 with explicit `-ctk q8_0 -ctv q4_0`. The next prefill releases these pages.
@@ -188,6 +189,31 @@ Start with the matching language model and `--vision FILE`; see
 PNG/JPEG data URIs. Anthropic accepts base64 image sources. Remote image URLs
 are rejected. Vision execution currently requires Vulkan. For
 [Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector.
+
+On Muse, resending the same images and editing the end of the conversation
+can reuse the live KV or the saved prompt window. The server compares each
+image's position, grid, token count and fingerprint. If an image changes,
+moves or disappears, reuse stops before its opening marker in either
+history. Image checkpoints stay in memory.
+
+In the prompt log, `common` counts matching token IDs. `reusable` counts
+the rows that can actually be reused from those IDs. Check `reason` for
+the first difference and `window` for the available state. An `expired`
+window means the next query needs rows that have already been overwritten.
+Each image also reports its embedding source and whether the model reused
+its KV or ran prefill again. An embedding cache hit alone saves only the
+image encoding step.
+
+The 32 MiB LRU holds encoded files and cached embeddings. The server reports
+these byte counts separately, along with cache hits, misses and evictions.
+`active_bytes` covers embedding buffers in all requests, including requests
+being prepared or waiting for a slot. Muse releases these buffers after
+prefill and keeps the image identities for tool continuations.
+`session_kv_bytes` includes the shared text and image KV allocation.
+On Muse, `image_target_kv_bytes` measures the
+portion occupied by image rows still present in the target model's global
+and sliding layers. It excludes draft and saved copies. Encoder scratch and
+HTTP request bodies are separate allocations.
 
 ## Sampling defaults
 

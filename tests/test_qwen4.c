@@ -72,6 +72,44 @@ static void test_cache_layout(void) {
     g_q36_shape = saved;
 }
 
+static void test_vision_prefix(void) {
+    int tokens[64] = {0}, next[64] = {0};
+    q36_vision_span old[] = {
+        {.token_start=10, .embedding={.token_count=4,.grid_width=2,.grid_height=2,.fingerprint={1}}},
+        {.token_start=40, .embedding={.token_count=4,.grid_width=2,.grid_height=2,.fingerprint={2}}}
+    };
+    q36_engine e = {.backend=Q36_BACKEND_CPU,.variant=Q36_VARIANT_MUSE};
+    q36_session s = {.engine=&e,.checkpoint_valid=true,.checkpoint={.v=tokens,.len=64},
+                     .vision_state=true,.vision_spans=old,.vision_count=2};
+    q36_tokens t = {.v=next,.len=64};
+    q36_vision_span images[] = {old[0],old[1]};
+    check(q36_session_prefix(&s,&t,images,2).reusable==64,"exact image history");
+    next[52]=1;
+    check(q36_session_prefix(&s,&t,images,2).reusable==52,"edited text after images");
+    t.len=50;
+    check(q36_session_prefix(&s,&t,images,2).reusable==49,"recover shorter prompt logits");
+    check(q36_session_prefix(&s,&t,images,1).reusable==39,"removed final image");
+    check(q36_session_reusable_prefix(&s,&t)==9,"removed all images");
+    images[1].token_start=30;
+    check(q36_session_prefix(&s,&t,images,2).reusable==29,"earlier image");
+    images[1].token_start=42;
+    check(q36_session_prefix(&s,&t,images,2).reusable==39,"later image");
+    images[1]=old[1];
+    images[1].embedding.grid_width=4;
+    images[1].embedding.grid_height=1;
+    check(q36_session_prefix(&s,&t,images,2).reusable==39,"changed grid");
+    images[1].embedding=old[0].embedding;
+    check(q36_session_prefix(&s,&t,images,2).reusable==39,"changed pixels with identical pads");
+    check(!q36_session_vision_prefix_matches(&s,images,2),"no text fallback across changed pixels");
+    images[0].embedding=old[1].embedding;
+    check(q36_session_prefix(&s,&t,images,2).reusable==9,"reordered images");
+    e.variant=Q36_VARIANT_QWEN4_35B;
+    check(!q36_session_prefix(&s,&t,old,2).reusable,"no recurrent rewind");
+    e.variant=Q36_VARIANT_MUSE;
+    s.vision_count=0;
+    check(!q36_session_reusable_prefix(&s,&t),"missing visual checkpoint");
+}
+
 static void test_q2_0(void) {
     uint8_t block[18];
     uint16_t scale = q36_f32_to_f16(0.5f);
@@ -530,6 +568,7 @@ static void test_layer_slices(const char *path) {
 int main(int argc, char **argv) {
     test_cache_defaults();
     test_cache_layout();
+    test_vision_prefix();
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
     test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
     test_sampling_defaults(); test_presence_penalty();

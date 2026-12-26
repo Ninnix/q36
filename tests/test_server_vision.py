@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -127,12 +128,16 @@ def main():
                 if maps.exists():
                     assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped at startup'
 
-                def muse(parts):
+                def muse(parts, limit=192, **options):
                     content = [{'type': 'text', 'text': p} if isinstance(p, str) else p for p in parts]
                     return request('/v1/chat/completions', {
                         'messages': [{'role': 'system', 'content': 'Be concise.'},
                                      {'role': 'user', 'content': content}],
-                        'max_tokens': 192, 'temperature': 0, 'reasoning_effort': 'none'})
+                        'max_tokens': limit, 'temperature': 0, 'reasoning_effort': 'none', **options})
+
+                def image_start(index):
+                    lines = (out / 'server.log').read_text()
+                    return int(re.findall(rf'vision image={index} start=(\d+)', lines)[-1])
 
                 prompt = 'Name the colors and shapes at top left, top right and bottom.'
                 shapes = muse([image_part('spatial', 'chat'), prompt])
@@ -140,11 +145,20 @@ def main():
                 assert all(x in answer for x in ('blue', 'circle', 'red', 'triangle', 'green', 'square')), answer
                 ticket = muse([image_part('text', 'chat'), 'Read the access code.'])
                 assert 'MINT-731' in visible(ticket).upper(), ticket
-                assert cached(ticket) == 0, 'different image reused a conditioned prefix'
-                both = muse(['First: ', image_part('red', 'chat'), ' Second: ', image_part('blue', 'chat'),
-                             ' Name the colors in order.'])
+                assert cached(ticket) < image_start(0), 'different image reused a conditioned prefix'
+                red, blue = image_part('red', 'chat'), image_part('blue', 'chat')
+                pair = ['First: ', red, ' Second: ', blue, ' Name the colors in order.']
+                both = muse(pair)
                 answer = visible(both).lower()
                 assert 0 <= answer.find('red') < answer.find('blue'), answer
+                second = image_start(1)
+                changed = muse(pair[:3] + [red, pair[-1]], 1)
+                assert cached(changed) == second - 1, 'same pad tokens, different pixels'
+                removed = muse(pair[:3] + ['none'], 1)
+                assert image_start(0) < cached(removed) <= second - 1, 'removed only second image'
+                swapped = muse(['First: ', blue, ' Second: ', red, pair[-1]])
+                answer = visible(swapped).lower()
+                assert cached(swapped) < image_start(0) and 0 <= answer.find('blue') < answer.find('red'), swapped
                 repeated = muse([image_part('text', 'chat'), 'What is the train number?'])
                 assert '482' in visible(repeated), repeated
                 assert 'vision embedding cache hit' in (out / 'server.log').read_text()
@@ -168,7 +182,25 @@ def main():
                 answer = visible(continued).lower()
                 assert cached(continued) > 0 and 0 <= answer.find('red') < answer.find('blue'), continued
                 body['messages'][0]['tool_call_id'] = 'unrecognized-call-id'
-                assert cached(request(endpoint, body)) == 0, 'unrecognized call reused image history'
+                unknown = request(endpoint, body)
+                assert cached(unknown) < image_start(0), 'unrecognized call reused image history'
+
+                # The first embedding is still temporary when the second decode fails.
+                bad = {'type': 'image_url', 'image_url': 'data:image/png;base64,YmFk'}
+                request(endpoint, {'messages': [{'role': 'user', 'content': [red, bad]}]}, 400)
+                log = (out / 'server.log').read_text().rsplit('vision embedding ', 1)[-1]
+                assert 'released active_embeddings=0 active_bytes=0' in log, log
+
+                # Overwrite both the prefill margin and the end of the last prompt.
+                # A retry now needs the saved window, including DFlash when enabled.
+                if args.ctx >= 4096:
+                    prefix = [red, ' wind water rain snow light day' * 430]
+                    long = muse(prefix + [' List the numbers from one to a thousand.'], 520, ignore_eos=True)
+                    edited = muse(prefix + [' Name the color in one word.'])
+                    assert cached(edited) >= long['usage']['prompt_tokens'] - 24, edited
+                    assert 'red' in visible(edited).lower(), edited
+                    log = (out / 'server.log').read_text().rsplit('prompt start', 1)[-1]
+                    assert 'window=saved' in log and 'embedding=hit kv=reused' in log, log
                 if maps.exists():
                     assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped after encode'
                 print('PASS Muse spatial, OCR, image identity, interleaved images, embedding reuse and tool results')

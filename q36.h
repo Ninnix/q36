@@ -350,6 +350,14 @@ q36_session_rewrite_result q36_session_rewrite_from_common(
         q36_session *s, const q36_tokens *prompt, int common,
         char *err, size_t errlen);
 int q36_session_common_prefix(q36_session *s, const q36_tokens *prompt);
+/* Token agreement alone cannot establish that the same images and attention
+ * window are still resident. This probe does not modify the session. */
+typedef struct {
+    int common, reusable;
+    const char *reason, *window;
+} q36_prefix_match;
+q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
+                                    const q36_vision_span *images, size_t count);
 /* Token prefix that text sync can actually reuse, including safe rewinds. */
 int q36_session_reusable_prefix(q36_session *s, const q36_tokens *prompt);
 int q36_session_argmax(q36_session *s);
@@ -417,6 +425,8 @@ int q36_session_pos(q36_session *s);
 int q36_session_ctx(q36_session *s);
 /* Allocated attention K and V rows on the active backend. */
 uint64_t q36_session_kv_bytes(const q36_session *s);
+/* Live Muse Vulkan target rows occupied by image pads, included in the above. */
+uint64_t q36_session_vision_kv_bytes(const q36_session *s);
 int q36_engine_routed_quant_bits(q36_engine *e);
 bool q36_engine_has_mtp(q36_engine *e);
 int q36_engine_mtp_draft_tokens(q36_engine *e);
