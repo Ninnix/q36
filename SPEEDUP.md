@@ -14,6 +14,8 @@ This file is a rulebook for implementing new Quarkstar speedups and kernel optim
 
 * RAM efficiency is very important for this tool. Even an additional 100 MB can be a problem. As a general rule, a speedup should not increase RAM usage. An exception can be made for a very good trade-off. For example, a speculative decoding layer that provides a 2x decode speedup at the cost of 500 MB of additional RAM can be a good fit.
 
-* Check temperatures during benchmarks, since temperature can affect performance. Optimizations that reduce temperature or power usage while maintaining or improving performance are also valuable.
+* Use the full resident model for every benchmark, including all experts and any enabled draft head. Check the resident weight and tensor counts in the log. If it does not fit, report the missing measurement. Do not substitute shared weights, synthetic histories or SSD streaming.
+
+* On the BC-250, leave performance mode off and keep the governor's 1500 MHz ceiling. Record temperatures during benchmarks.
 
 Never launch two heavy inference processes at the same time. Do not run benchmarks in parallel. Models are often larger than 11 GB, while test machines may have only 16 GB of RAM.

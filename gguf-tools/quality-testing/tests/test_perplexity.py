@@ -48,6 +48,22 @@ class PerplexityTest(unittest.TestCase):
         self.assertEqual({p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in out.iterdir()}, expected)
 
+        bad = subprocess.run([sys.executable, HERE / "fetch_perplexity.py", out,
+                              "--redis", self.file], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("unexpected Redis excerpt", bad.stderr)
+        self.assertFalse((out / "redis.txt").exists())
+
+    def test_redis_corpus(self):
+        source = HERE / "local/perplexity/t_zset.c"
+        if not source.exists():
+            self.skipTest("local Redis benchmark unavailable")
+        out = self.file.parent / "samples"
+        subprocess.run([sys.executable, HERE / "fetch_perplexity.py", out,
+                        "--redis", source], check=True)
+        self.assertEqual(hashlib.sha256((out / "redis.txt").read_bytes()).hexdigest(),
+                         "148e2bf855b7eb2505c701b95ed4c7f5469e9040f102a3d2f20484dca359bcec")
+
     def test_cli_guards(self):
         self.assertIn("--perplexity-all", self.cli("--help").stdout)
         self.cli("--perplexity-all", status=2)

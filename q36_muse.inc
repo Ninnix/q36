@@ -4,6 +4,13 @@ typedef struct {
     float *scores;
 } muse_state;
 
+static unsigned muse_wht_width(q36_kv_cache_type k, q36_kv_cache_type v) {
+    if (k != Q36_KV_CACHE_Q8_0) return 0;
+    if (v == Q36_KV_CACHE_Q8_0) return 128;
+    if (v == Q36_KV_CACHE_Q4_0) return 64;
+    return 0;
+}
+
 static void muse_free(muse_state *st) {
     for (int i=0;i<MUSE_LAYERS;i++) {
         free(st->kv[i].k);
@@ -58,6 +65,14 @@ static void muse_rope(float *rope,unsigned pos) {
     }
 }
 
+/* Fixed signs decorrelate the value channels before the Hadamard
+ * transform. Apply them last on the inverse, before gating. */
+static void muse_flip(float *x, unsigned n) {
+    static const uint32_t mask[4]={0xcdac7040u,0xa1e46868u,0x8c96b810u,0x0af9d63bu};
+    for (unsigned i=0;i<n;i++)
+        if ((mask[i%128/32]>>(i%32))&1) x[i]=-x[i];
+}
+
 static bool muse_forward(q36_session *s,int token,unsigned pos,bool logits) {
     q36_engine *e=s->engine;
     muse_state *st=s->runtime;
@@ -80,9 +95,21 @@ static bool muse_forward(q36_session *s,int token,unsigned pos,bool logits) {
         MM(l->attn_gate,in,gate);
         muse_heads(q,MUSE_H,W(l->attn_q_norm),muse_sliding(i) ? rope : NULL);
         muse_heads(k,MUSE_KH,W(l->attn_k_norm),muse_sliding(i) ? rope : NULL);
+        unsigned wht=muse_wht_width(c->type_k,c->type_v);
+        if (wht) {
+            q36_kv_wht(q,MUSE_Q,wht);
+            q36_kv_wht(k,MUSE_K,wht);
+            muse_flip(v,MUSE_K);
+            q36_kv_wht(v,MUSE_K,wht);
+        }
         q36_full_attn_cache_store(c,pos%c->cap,k,v);
         for (int h=0;h<MUSE_H;h++)
-            q36_full_attn_head(att+h*MUSE_HD,st->scores,c,q+h*MUSE_HD,gate+h*MUSE_HD,h,pos,NULL,NULL);
+            q36_full_attn_head(att+h*MUSE_HD,st->scores,c,q+h*MUSE_HD,wht ? NULL : gate+h*MUSE_HD,h,pos,NULL,NULL);
+        if (wht) {
+            q36_kv_wht(att,MUSE_Q,wht);
+            muse_flip(att,MUSE_Q);
+            for (int j=0;j<MUSE_Q;j++) att[j]*=q36_sigmoidf(gate[j]);
+        }
         MM(l->attn_output,att,out);
         q36_ref_rms_norm(out,out,W(l->post_attention_norm),MUSE_D,MUSE_POST_EPS);
         q36_directional_steering_project_rows(out,e->directional_steering_dirs,i,1,

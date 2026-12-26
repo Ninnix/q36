@@ -227,7 +227,9 @@ not evidence of parity.
 
 ## 12. Performance And Power
 
-- Put the BC-250 in the documented performance mode and record temperatures.
+- Keep BC-250 performance mode off and the GPU ceiling at 1500 MHz. Record
+  the governor range and temperatures. Use fully resident weights for speed
+  comparisons, including all experts and the enabled draft head.
 - Run `make benchmark-gate` with the default thresholds, then repeat the full
   benchmark sweep used for the previous release.
 - Record resident and streaming results independently.

@@ -32,6 +32,28 @@ cache management and inference code in a separate part of the engine.
 | `q36-agent.txt` | `q36_agent.c` | 308122 | 4667 |
 | `q36-long.txt` | `q36.c` | 307639 | 155591 |
 
+### Redis and QuarkStar code comparison
+
+To include the original Redis sorted-set sample, pass a local copy of
+`t_zset.c`. The extractor verifies the 6,986 bytes starting at byte 30,612
+against the historical sample. It does not download any files.
+
+```sh
+python3 "$dir/fetch_perplexity.py" "$out" --redis "$dir/local/perplexity/t_zset.c"
+python3 "$dir/perplexity.py" --save "$out/code-q8-q4.json" \
+    "$out/redis.txt" "$out/q36-engine.txt" "$out/q36-agent.txt" -- \
+    ./q36 --vulkan -m "$model" -ctk q8_0 -ctv q4_0
+python3 "$dir/perplexity.py" --baseline "$out/code-q8-q4.json" \
+    "$out/redis.txt" "$out/q36-engine.txt" "$out/q36-agent.txt" -- \
+    ./q36 --vulkan -m "$model"
+```
+
+This compares the explicit baseline with the model's automatic cache.
+Keep the per-file scores. The excerpts can be too short to trigger sparse
+selection, so measure long prompts separately when testing the index.
+
+### Comparing builds
+
 After rebuilding, compare the same inputs in the same order. The example
 fails if pooled log perplexity rises by more than 0.001 nats per target.
 Omit `--max-delta` to report the change without a cutoff.

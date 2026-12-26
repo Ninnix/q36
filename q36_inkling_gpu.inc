@@ -88,6 +88,7 @@ typedef struct {
     q36_model *model;
     q36_gpu_tensor *buf[IV_COUNT], *history, *kv[INK_SLOTS], *scores;
     uint32_t cap, nt, batch, allocated, kv_format, kv_row_bytes;
+    unsigned local_row_bytes, active_format;
     q36_gpu_tensor *cached[3], *queries;
     q36_gpu_tensor *messages[12], *message_scale[12], *pair[3], *low[3];
     struct ink_dspark *draft;
@@ -151,7 +152,9 @@ static ink_vk *ink_vk_create(q36_engine *e,unsigned context) {
     g->model=&e->model;
     g->exact_k=e->ink->exact_k;
     g->kv_format=e->cache_type_k+3*e->cache_type_v;
+    g->active_format=g->kv_format;
     g->kv_row_bytes=ink_kv_row_bytes(e->cache_type_k,e->cache_type_v);
+    if (e->hybrid_kv) g->local_row_bytes=ink_kv_row_bytes(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0);
     g->batch=ink_vk_batch(e->prefill_cap_override);
     g->buf[IV_LOGITS]=q36_gpu_tensor_alloc_uninitialized(INK_VOCAB*4);
     if (!g->buf[IV_LOGITS]) goto fail;
@@ -247,6 +250,13 @@ static unsigned ink_vk_ring(const ink_vk *g, unsigned cap, bool full) {
     return full || cap<ring ? cap : ring;
 }
 
+/* The loop shares weights, but each virtual layer owns its cache. */
+static uint64_t ink_vk_bytes(const ink_vk *g,unsigned slot,unsigned rows) {
+    bool full=(slot+1)%6==0;
+    unsigned row=!full && g->local_row_bytes ? g->local_row_bytes : g->kv_row_bytes;
+    return ink_vk_rows(ink_vk_ring(g,rows,full))*row;
+}
+
 enum { INK_VK_KV_SLACK = 4096 };
 
 static bool ink_vk_reserve(q36_session *s, uint32_t need) {
@@ -259,7 +269,7 @@ static bool ink_vk_reserve(q36_session *s, uint32_t need) {
     cap=(unsigned)ink_vk_rows(cap);
     if (cap>(unsigned)s->ctx_size) cap=s->ctx_size;
     for (int i=0;i<INK_SLOTS;i++) {
-        uint64_t bytes=ink_vk_rows(ink_vk_ring(g,cap,(i+1)%6==0))*g->kv_row_bytes;
+        uint64_t bytes=ink_vk_bytes(g,i,cap);
         if (!ink_vk_grow_kv(&g->kv[i],bytes,s->checkpoint.len!=0)) return false;
     }
     g->cap=cap;
@@ -270,7 +280,7 @@ static bool ink_vk_reserve(q36_session *s, uint32_t need) {
 static void ink_vk_trim_kv(ink_vk *g,unsigned rows) {
     if (g->cap<=rows || g->cap-rows<=INK_VK_KV_SLACK) return;
     for (unsigned i=0;i<INK_SLOTS;i++) {
-        uint64_t bytes=ink_vk_rows(ink_vk_ring(g,rows,(i+1)%6==0))*g->kv_row_bytes;
+        uint64_t bytes=ink_vk_bytes(g,i,rows);
         if (q36_gpu_tensor_bytes(g->kv[i])<=bytes) continue;
         q36_gpu_tensor_free(g->kv[i]);
         g->kv[i]=NULL;
@@ -295,7 +305,7 @@ static bool ink_vk_op(ink_vk *g,unsigned op,unsigned groups,q36_gpu_tensor *a,q3
         unsigned n, unsigned k, unsigned j, unsigned m, unsigned t) {
     q36_gpu_tensor *buf[6]={a,b,c,d,e,f};
     uint32_t p[8]={op,n,k,j,m,t,g->nt,groups};
-    return q36_gpu_inkling_op(buf,p,g->kv_format);
+    return q36_gpu_inkling_op(buf,p,g->active_format);
 }
 
 static bool ink_vk_down_i16(const ink_vk *g,unsigned type) {
@@ -440,6 +450,7 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
                              bool shared, q36_gpu_tensor *attn, q36_gpu_tensor *residual) {
     q36_gpu_tensor **v=g->buf, *kv=g->kv[slot];
     bool full=l->dynamic[0]!=NULL;
+    g->active_format=!full && g->local_row_bytes ? Q36_GPU_INK_LOCAL : g->kv_format;
     unsigned hist=slot*(2*INK_K+2*INK_D), cap=ink_vk_ring(g,g->cap,full);
     unsigned window=full ? 0 : INK_WINDOW;
     bool batch_kv=g->exact_k && !full && !g->verify && g->nt>=128 && q36_gpu_inkling_tiled(g->kv_format);
@@ -515,6 +526,8 @@ static bool ink_vk_attention(ink_vk *g, const ink_layer *l, unsigned slot, unsig
         g->nt=nt;
         if (!ok) return false;
     }
+    if (ink_rotated(g->kv_format) && !ink_vk_op(g,4,INK_H,v[IV_CONTEXT],v[IV_GATE],
+            NULL,NULL,NULL,NULL,1,0,0,0,0)) return false;
     return ink_vk_mm(g,l->out,0,INK_D,v[IV_CONTEXT],attn) &&
         ink_vk_conv(g,attn,l->conv[2],INK_D,hist+2*INK_K,NULL,pos,residual);
 }

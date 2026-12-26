@@ -30,7 +30,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 uint pack_half(vec2 pair) {
-    return QWEN4 != 0 ? q36_half(pair.x) | (q36_half(pair.y) << 16) : packHalf2x16(pair);
+    return q36_half(pair.x) | (q36_half(pair.y) << 16);
 }
 
 void main(void) {

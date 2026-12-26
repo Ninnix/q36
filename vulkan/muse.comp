@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 /* A stripe of four lanes computes one key dot. The 128 lanes then own
  * one output channel each, streaming the same 32 probabilities from LDS. */
 layout(local_size_x=128) in;
@@ -11,6 +12,8 @@ layout(push_constant) uniform Params {
     uint op, pos, ring, kt, vt, spans, span_size, n;
 } p;
 
+#include "muse_affine.glsl"
+
 float half_at(uint word,uint i) {
     return unpackHalf2x16(word)[i&1u];
 }
@@ -18,6 +21,7 @@ float half_at(uint word,uint i) {
 /* Each head is four consecutive GGUF blocks. The two-byte scales put
  * alternate blocks on opposite halves of a word. */
 float cache_at(bool key,uint row,uint j,uint fmt) {
+    if ((p.n&4u)!=0) return muse_affine(key,row,j);
     if (fmt==0) {
         uint off=row*64+j/2;
         return half_at(key ? k[off] : v[off],j);
@@ -121,5 +125,5 @@ void main() {
         }
         sum=denom;
     }
-    y[idx]=(acc/sum)/(1.0+exp(-gate[idx]));
+    y[idx]=(p.n&2u)!=0 ? acc/sum : (acc/sum)/(1.0+exp(-gate[idx]));
 }

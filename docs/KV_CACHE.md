@@ -4,29 +4,179 @@
 
 ## Precision
 
-Q36 supports `f16`, `q8_0`, and `q4_0` KV rows. Select key and value types
-independently with `-ctk` and `-ctv`:
+On resident Vulkan, omit both `-ctk` and `-ctv` to let the CLI, server,
+agent, benchmark or evaluator choose the layout after reading the model.
+The table lists the defaults in key/value order.
+
+| Model | Global attention | Sliding window |
+| --- | --- | --- |
+| Glimmer 1.5 | Q4_1/Q4_1 | F16/F16 |
+| Inkling 2 Mini | Q4_0/Q4_0 | Q8_0/Q8_0 |
+| Qwen4-35B-A3B | NVFP4/NVFP4 with an FP8 sparse index | — |
+| Qwen3.6 MoE, Qwen3.8 27B and Flash Next | Q8_0/Q4_0 | — |
+
+On Qwen4, `-ctk q4_0 -ctv q4_0` selects uniform Q4_0 with an FP32 index.
+Both this layout and the NVFP4 default use 576 bytes per token per
+attention layer for the main cache. The default fits one E4M3 scale
+per 16 E2M1 values, rotates index queries and pooled keys in groups
+of 128 and rounds both to E4M3.
+Each completed group of four tokens uses 128 bytes in the index instead
+of 512. The three staging rows stay in FP32. With the index enabled, the
+ten attention layers use 380 MiB at 65,536 slots, down from 440 MiB.
+The context estimate includes the index. The benchmark's K/V byte counter
+reports the main cache only.
+
+Glimmer uses the [hybrid layout in the model guide](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md#L329).
+All 13 global layers store Q4_1 keys and values from the first token.
+Each group of 32 channels uses a half-precision scale and offset plus
+16 bytes of codes. The two KV heads together use 160 bytes per key row
+and 160 per value row. The 39 sliding layers keep both in F16.
+
+QuarkStar rotates each global query, key and value head with a 128-wide
+Walsh–Hadamard transform. It reverses the value transform before applying
+the output gate. For each block the encoder fits the scale and offset to
+reduce reconstruction error. When fitting a key it also measures the
+change in dot products with the current token's 16 queries sharing that
+key. After rounding it can adjust up to two codes per block if that lowers
+the combined error. The cache stores only the resulting Q4_1 block.
+Checkpoints with an F16 global prefix require a fresh prefill.
+
+Inkling rotates queries, keys and signed values in groups of 64 on its
+sliding layers.
+
+The higher precision window can cost more memory at short contexts.
+When Glimmer wraps its sliding window, it saves the prompt rows about to
+be overwritten in pages of 128 rows. Retries restore the original bytes.
+DFlash tracks its own pages because its window wraps at a different row.
+A long reply can still require a full copy of both windows. The session
+byte count includes only saved pages, while the capacity estimate budgets
+for the worst case.
+
+Resident Metal defaults to Q8_0/Q4_0. CPU and SSD streaming default to
+F16/F16. On resident Vulkan, setting either flag disables the hybrid
+layout. Choose `f16`, `q8_0` or `q4_0` independently for keys and values
+across all layers. An omitted key type then defaults to Q8_0 and an
+omitted value type to Q4_0.
 
 ```sh
 ./q36 -ctk q8_0 -ctv q4_0 -p "Explain radix trees."
+./q36-server -ctk q8_0 -ctv q8_0
+./q36-agent -ctk q4_0 -ctv q4_0
 ./q36-server -ctk f16 -ctv f16
 ```
 
 Qwen4-35B-A3B and Qwen3.8 Flash Next use F16 keys and values on CPU.
 On Vulkan both support F16, Q8_0 and Q4_0 independently for K and V.
 QuarkStar applies a normalized Hadamard rotation over 256 channels for K
-or 64 for V before packing a quantized row. Each Q4_0 block stores 32
-four-bit codes and one FP16 scale. For values, the encoder fits that scale
-to preserve the block's projection onto the original value vector.
+or 64 for V before packing a quantized row. Queries use the same transform
+as keys. The attention output gets the inverse value transform.
 
 On the BC-250 Vulkan path, Qwen4 stores the FP16 scales together at the
 start of each Q8_0 key and Q4_0 value row. This gives attention aligned
 loads within the same 544-byte key and 288-byte value rows.
 
-Resident Metal and Vulkan frontends default to Q8_0 keys and Q4_0 values.
-CPU and SSD streaming default to F16 for both. Explicit flags select any
-types supported by the model and backend. KV quantization reduces context
-memory. Qwen3.6 retains its 262144-token native context.
+The following table describes uniform layouts. F16/F16 bypasses these optimizations.
+A Q4_0 block always uses 18 bytes for 32 codes and one FP16 scale. The
+scale search compares 27 candidates per block, allowing some clipping
+to give other channels finer spacing. It averages the least-squares and
+projection-preserving scales unless specified below.
+
+| Model | Quantized KV behavior |
+| --- | --- |
+| Qwen3.6 MoE | Q4 values use the same error-based fit as Q4 keys. |
+| Qwen3.8 27B | Q4/Q4 uses the scale search on V. Q8/Q4 keeps the original value fit. |
+| Qwen4 | Q8/Q4 and Q4/Q4 use the scale search on V. |
+| Qwen3.8 Flash Next | Q8/Q8 refits both scales by least squares. Q4/Q4 uses the scale search. Q8/Q4 keeps the projection fit. |
+| Inkling 2 Mini | Q8/Q8, Q8/Q4 and Q4/Q4 rotate Q and K over 64 channels and signed V over 32. Q8/Q8 refits K by least squares. Q4/Q4 signs both Q and K and uses the least-squares scale from the search on V. |
+| Glimmer 1.5 | Q8/Q8 rotates Q, K and signed V over 128 channels. Q8/Q4 uses 64 channels and the scale search on V. Q4/Q4 keeps the projection fit without rotation. |
+
+For Inkling and Glimmer the value signs are fixed. Attention reverses the
+rotation and signs before applying the gate. Different choices of basis
+are recorded in the Vulkan checkpoint layout.
+
+Checkpoints also identify the hybrid layout. Changing layouts requires a
+fresh prefill. Qwen3.6 retains its 262144-token native context.
+
+## BC-250 results for the hybrid defaults
+
+The December 2026 tests used resident Vulkan weights on a BC-250 with
+the graphics queue and a 1,500 MHz ceiling. Qwen4 used UD-IQ2_XXS,
+Inkling used GSQ-RCO-IQ3_S and Glimmer used UD-IQ3_XXS. The comparisons
+below separate the effect of rotation from the change in cache format.
+
+### Space at a fixed context
+
+These are calculated sizes for live attention rows at the default
+prefill width. They include the sliding window and Qwen4 sparse index.
+They exclude weights, scratch, recurrent state, draft heads and saved
+rewind pages. The 200,000-slot column is a projection. Each pair shows
+uniform Q8_0/Q4_0 followed by the hybrid, in MiB.
+
+| Model | 32,768 slots | 65,536 slots | Saved at 65,536 | 200,000 slots |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 | 300 → 190 | 600 → 380 | 36.67% | 1,831 → 1,160 |
+| Inkling | 483 → 376 | 899 → 664 | 26.18% | 2,606 → 1,845 |
+| Glimmer | 209 → 227 | 372 → 343 | 7.75% | 1,065 → 876 |
+
+Glimmer pays for the F16 window even at short contexts. At 65,536 slots
+its 13 global layers use 260 MiB and the window uses about 83 MiB.
+Rewinding a long reply can require another 83 MiB. The hybrid saves
+more as the global context grows.
+
+### Quality and parity
+
+With Q8_0/Q4_0 held fixed, adding Walsh–Hadamard rotation reduced
+perplexity by 1.071% on Inkling (8,938 targets) and 0.065% on Glimmer
+(2,462 targets). Only Inkling's paired 95% interval excluded zero.
+Glimmer's subsequent value fit reduced log perplexity from 0.284885
+to 0.281789. Qwen4 already used rotation in the baseline.
+
+The next comparison uses 100 saved OpenRouter continuations per model.
+Scores are mean negative log likelihood per target token in nats.
+Lower is better. The QuarkStar Q8/Q4 control includes the rotation and
+encoder fixes. The llama.cpp control used revision `66ec941`.
+
+| Model | Targets | QuarkStar Q8/Q4 | Hybrid | llama.cpp Q8/Q4 | Hybrid PPL change vs QuarkStar Q8/Q4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 | 2,312 | 0.336660 | 0.333806 | 0.333507 | −0.285% |
+| Inkling | 4,517 | 0.688547 | 0.687487 | 0.686140 | −0.106% |
+| Glimmer | 2,462 | 0.281789 | 0.278086 | 0.279310 | −0.370% |
+
+Only Glimmer's improvement over the updated Q8/Q4 control excluded
+zero in a paired 95% bootstrap interval. All three comparisons with
+llama.cpp included zero. On five separate Glimmer continuations crossing
+the sliding window, perplexity rose 2.30% versus Q8/Q4. Across those
+five, the 100 short cases and three code excerpts it changed by +0.009%.
+The short scores alone cannot establish long-context quality.
+
+The short [CPU F16 parity checks](TESTING.md) required the same winner
+and at least 4/5, 15/20 and 40/64 shared tokens. Qwen4 passed 9/9 steps
+with a minimum of 58/64, Inkling 9/9 with 54/64 and Glimmer 27/27 with
+46/64. Glimmer ran the same three prompts with three template dates.
+These fixtures informed tuning and serve as regression tests.
+
+### Throughput
+
+The [speed tests](../SPEEDUP.md) timed the last 2,048 prefill tokens
+of a 32,768-token repeated story and 128 greedy output tokens with
+speculative decoding enabled. Rates are active tokens per second.
+The Q8/Q4 runs used `994b292`. The two builds were measured separately.
+
+| Model | Q8/Q4 prefill | Hybrid prefill | Q8/Q4 MTP decode | Hybrid MTP decode |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 | 434.48 | 426.65 | 126.47 | 126.55 |
+| Inkling | 209.50 | 205.39 | 80.60 | 78.99 |
+| Glimmer | 129.96 | 129.27 | 30.92 | 38.38 |
+
+Repetition helps draft acceptance. Rates exclude explicit cooling and
+memory-pressure pauses. Including those pauses, the final Glimmer run
+delivered 14.31 tokens/s during MTP decode.
+
+Across 16 Glimmer cases, tuning the DFlash2 selector raised active MTP
+decode from 29.07 to 32.65 tokens/s. Prefill changed from 165.96 to
+166.49 and plain decode from 21.49 to 21.56. Both builds used Q4_1
+from the first token. All 832 greedy tokens matched plain decode on
+the final build. Sampling can change when draft block boundaries move.
 
 ## Server disk cache
 
@@ -234,8 +384,8 @@ replay once and can be upgraded with `/save`. The token tape also allows
 replay when the saved KV layout or runtime settings differ.
 
 `q36-server` uses these checkpoints without DSpark in a KV-type-specific
-subdirectory of `--kv-disk-dir`. Version 6 files with incomplete KV pages
-load through token replay. A checkpoint made during prefill can omit logits
+subdirectory of `--kv-disk-dir`. Version 6 files with incomplete pages or
+a different rotation also use token replay. A checkpoint made during prefill can omit logits
 and still resume an extended prompt. At 30,720 tokens with Q8 K and Q4 V,
 a checkpoint is about 460 MiB.
 
@@ -243,7 +393,8 @@ Muse Glimmer 1.5 on a single Vulkan device without DFlash uses version 8
 server checkpoints in a separate `muse-vulkan-k*-v*` directory. They store
 token IDs, available logits, full attention rows, sliding rings and the
 furthest position written. Restore checks the weights, steering, KV types,
-row layout and ring size. Keep `--prefill-chunk` unchanged across restarts.
+row layout and ring size. Old unrotated Q8/Q8 rows are incompatible.
+Keep `--prefill-chunk` unchanged across restarts.
 Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
 For those configurations, disk cached-token counts include replayed tokens.
 

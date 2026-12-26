@@ -8,17 +8,13 @@
  * A vec4 always holds four heads, with the same channel in each. */
 layout(local_size_x=64) in;
 #include "muse_kv.glsl"
-const uint G=fmt<9 || fmt==18 ? 4 : 1;
-shared vec4 query[G][128], prob[G][32];
+shared vec4 prob[G][32];
 
-/* Round the product before adding, as in the scalar attention shader.
- * Contracting these operations can change the next Q8 activation. */
 void add_value(uint i,vec2 val,inout vec4 sx[G],inout vec4 sy[G],inout vec4 dz[G]) {
     for (uint r=0;r<G;r++) {
         vec4 w=prob[r][i];
-        precise vec4 x=sx[r]+val.x*w, y=sy[r]+val.y*w;
-        sx[r]=x;
-        sy[r]=y;
+        sx[r]=add_weight(sx[r],val.x,w);
+        sy[r]=add_weight(sy[r],val.y,w);
         dz[r]+=w;
     }
 }
@@ -99,7 +95,7 @@ void main() {
         vec2 pair=vec2(ax[r][c],ay[r][c]);
         if (p.spans==1) {
             uint o=id*128+2*j;
-            pair=(pair/sum[r][c])/(1.0+exp(-vec2(gate[o],gate[o+1])));
+            pair=(p.n&2u)!=0 ? pair/sum[r][c] : (pair/sum[r][c])/(1.0+exp(-vec2(gate[o],gate[o+1])));
             y[o]=pair.x;
             y[o+1]=pair.y;
         } else {

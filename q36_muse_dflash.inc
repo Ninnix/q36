@@ -7,6 +7,7 @@ enum {
 typedef struct muse_dflash {
     const q36_tensor *layer[DF_L][DF_WEIGHTS];
     const q36_tensor *fc, *enc, *norm, *selector, *prev, *next;
+    float selector_weight;
 } muse_dflash;
 
 typedef struct muse_draft {
@@ -86,6 +87,10 @@ static bool muse_dflash_bind(q36_engine *e,const char *path) {
     w->prev=df_tensor(m,-1,"selector_predecessor",256,MUSE_VOCAB,0,Q36_TENSOR_Q1_0);
     w->next=df_tensor(m,-1,"selector_successor",256,MUSE_VOCAB,0,Q36_TENSOR_Q1_0);
     if (!w->fc || !w->enc || !w->norm || !w->selector || !w->prev || !w->next) return false;
+    /* On short adaptive blocks the Q2-600M transition score often
+     * overrules a correct draft logit. Only adjust proposal ranking. */
+    w->selector_weight=e->hybrid_kv && e->mtp_margin==0 && ff==13184 &&
+        w->prev->type==Q36_TENSOR_Q2_0 && w->next->type==Q36_TENSOR_Q2_0 ? .25f : 1.f;
     /* The selector reads only the 16 candidate rows from the mapping. */
     uint64_t sizes[81];
     unsigned count=0;
@@ -210,7 +215,7 @@ static int df_select(const q36_engine *e,int prev,int excluded,const float *logi
         df_row(m,e->dflash->next,ids[i],b);
         float dot=0;
         for (int j=0;j<256;j++) dot+=a[j]*b[j];
-        float v=scores[i]+dot;
+        float v=scores[i]+e->dflash->selector_weight*dot;
         if (v>best) { second=best; best=v; top=ids[i]; }
         else if (v>second) second=v;
     }

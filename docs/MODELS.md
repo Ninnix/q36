@@ -78,14 +78,16 @@ during encoding and up to 26 MiB and 1,026 context tokens per retained image.
 
 ### Muse context
 
-Vulkan grows the cache on demand and defaults to Q8_0 keys and Q4_0 values
-at every context length. Reserve space for both prompt and output.
+Resident Vulkan grows the [hybrid cache](KV_CACHE.md#precision) on demand.
+Global layers use Q4_1 from the first token and sliding layers use F16.
+The estimates below assume the default prefill size and no DFlash2.
+Saved pages for prompt rewind can add up to 83 MiB per session.
 
-| Context tokens | Single-session KV at default settings |
+| Context tokens | Single-session KV before rewind pages |
 | ---: | ---: |
-| 65,536 | 372 MiB |
-| 131,072 | 710 MiB |
-| 262,144 | 1,386 MiB |
+| 65,536 | 343 MiB |
+| 131,072 | 603 MiB |
+| 262,144 | 1,123 MiB |
 
 Use `-ctk f16 -ctv f16` for [parity](../tests/REGRESSIONS.md#muse-glimmer-15) and
 [continuation scoring](../gguf-tools/quality-testing/README.md#muse-glimmer-15).

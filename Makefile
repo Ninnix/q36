@@ -188,10 +188,11 @@ VULKAN_SHADERS := \
 	vulkan/router_topk_fast.spv \
 	vulkan/moe_tiles.spv \
 	vulkan/kv_store.spv \
-	vulkan/kv_store_quant.spv \
+	vulkan/kv_store_quant.spv vulkan/muse_q4_1.spv vulkan/qwen4_nvfp4.spv \
 	vulkan/kv_store_q4_key.spv \
 	vulkan/kv_store_qwen4.spv \
 	vulkan/rms_norm_rope_kv_qwen_quant.spv \
+	vulkan/rms_norm_rope_kv_qwen_shuffle.spv \
 	vulkan/top2.spv \
 	vulkan/mtp_head_mask.spv \
 	vulkan/mtp_head_q8.spv \
@@ -752,9 +753,13 @@ vulkan/attn_decode_gqa6.spv: vulkan/attn_decode_gqa6.comp
 vulkan/attn_decode_gqa6_q4.spv: vulkan/attn_decode_gqa6.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_K_Q4=1 -o $@ $<
 
-vulkan/kv_store.spv: vulkan/reference_math.glsl
+vulkan/kv_store.spv vulkan/rms_norm_rope_kv_qwen.spv: vulkan/reference_math.glsl
 
-vulkan/kv_store_q4_key.spv: vulkan/kv_store_quant.comp
+vulkan/rms_norm_rope_kv_qwen_quant.spv: vulkan/kv_q4.glsl
+vulkan/rms_norm_rope_kv_qwen_shuffle.spv: vulkan/rms_norm_rope_kv_qwen_quant.comp vulkan/kv_q4.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_Q4_SHUFFLE=1 -o $@ $<
+
+vulkan/kv_store_q4_key.spv: vulkan/kv_store_quant.comp vulkan/kv_q4.glsl vulkan/kv_q4_search.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_KEYS=1 -o $@ $<
 
 vulkan/kv_store_qwen4.spv: vulkan/kv_store_quant.comp vulkan/kv_store_q4_key.spv
@@ -768,6 +773,9 @@ vulkan/attn_prefill_qtile1_gqa6.spv: vulkan/attn_prefill_qtile2.comp
 
 vulkan/attn_prefill_qtile1_gqa6_q4.spv: vulkan/attn_prefill_qtile2.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_QT=1 -DQ36_GQA_HEADS=6 -DQ36_K_Q4=1 -o $@ $<
+
+vulkan/muse_q4_1.spv: vulkan/reference_math.glsl
+vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv: vulkan/muse_affine.glsl
 
 vulkan/muse_verify.spv: vulkan/muse_decode.comp vulkan/muse_kv.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_MUSE_WAVES=4 -o $@ $<
@@ -945,7 +953,7 @@ rax.o: rax.c rax.h rax_malloc.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ rax.c
 
 vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv vulkan/tensor_ops.spv: vulkan/expf.glsl
-vulkan/tensor_ops.spv: vulkan/reference_math.glsl
+vulkan/tensor_ops.spv: vulkan/reference_math.glsl vulkan/kv_q4_search.glsl
 # Older SPIR-V tools can use the equivalent multiply-add shader.
 vulkan/tensor_ops_fma.spv: vulkan/tensor_ops.comp vulkan/expf.glsl vulkan/reference_math.glsl vulkan/tensor_ops.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_FMA=1 -o $@ $< || cp vulkan/tensor_ops.spv $@

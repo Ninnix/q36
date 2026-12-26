@@ -165,7 +165,7 @@ float hadamard(float x, uint width) {
         x=(lane&step)==0 ? x+other : other-x;
         barrier();
     }
-    return x*(width==64 ? 0.125 : 0.0625);
+    return x*inversesqrt(float(width));
 }
 float bf16(float v) {
     uint u = floatBitsToUint(v);
@@ -244,6 +244,15 @@ float kv_aligned_scale(bool key,uint base,uint block) {
     return unpackHalf2x16(kv_word(key,4*(base+block/2)))[block&1u];
 }
 float kv_at(bool key,uint row,uint col) {
+    if (KV_LAYOUT==10) {
+        uint at=row*72;
+        uint c=(kv_word(key,4*(at+col/64))>>(8*(col/16%4)))&255u;
+        uint v=(kv_word(key,4*(at+8+col/8))>>(4*(col%8)))&15u;
+        // Shift the E2M1 code and E4M3 scale into two binary16 fields.
+        // Adjust for the exponent biases and the 1/8 tensor multiplier.
+        vec2 pair=unpackHalf2x16((c<<23)|((v&7u)<<9)|((v&8u)<<12));
+        return pair.x*pair.y*524288.0;
+    }
     if ((p.mode&1024u)!=0) {
         uint base=row*(key ? 136 : 72), block=col/32, j=col%32;
         float scale=kv_aligned_scale(key,base,block);
@@ -265,17 +274,36 @@ float kv_at(bool key,uint row,uint col) {
     int v=type==1 ? int(q^128u)-128 : int((q>>(j>=16 ? 4 : 0))&15u)-8;
     return scale*float(v);
 }
+// QSA compares four normalized queries against one key per four tokens.
+// Only completed keys are packed. The leading three raw rows can straddle
+// a prefill boundary and must retain full precision until pooling.
+uint qsa_e4m3(float value) {
+    float x=min(abs(value),448);
+    uint sign=(floatBitsToUint(value)>>24)&128u;
+    if (x<0.015625) return sign | uint(roundEven(x*512));
+    uint e=(floatBitsToUint(x)>>23)-120;
+    return sign | (8*e+uint(roundEven(x/uintBitsToFloat((e+120)<<23)*8)-8));
+}
+float qsa_float(uint byte) {
+    return unpackHalf2x16(((byte&127u)<<7)|((byte&128u)<<8)).x*256.0;
+}
+float qsa_k(uint at) {
+    if ((p.mode&8u)==0) return B(at);
+    uint off=at-384;
+    uint word=floatBitsToUint(B(384+off/4));
+    return qsa_float(word>>(8*(off%4)));
+}
 #ifdef Q36_QWEN4_FMA
 shared double qsa_exact[OP_KIND==17 ? 512 : 1];
 
 void qsa_exact_score(uint block,uint j) {
-    uint at=(p.mode>=2 ? (3+block)*128 : block*512)+j;
+    uint at=((p.mode&7u)>=2 ? (3+block)*128 : block*512)+j;
     // Fold the reference's first two shuffle stages into each lane.
     const uint offsets[4]=uint[](0,16,8,24);
     vec4 key[4];
     [[unroll]] for (uint k=0;k<4;k++) {
         uint off=at+offsets[k];
-        key[k]=vec4(B(off),B(off+64),B(off+32),B(off+96));
+        key[k]=vec4(qsa_k(off),qsa_k(off+64),qsa_k(off+32),qsa_k(off+96));
     }
     // A product of two FP32 inputs is exact in FP64. Fusing each pair
     // rounds only its sum, at the same point as the reference reduction.
@@ -306,7 +334,20 @@ shared vec4 span_max[span_groups];
 spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
 vec4 span_fma(vec4 a,vec4 b,vec4 c);
 
+// One E4M3 scale serves both E2M1 nibbles.
+vec2 nv_pair(uint c,uint lo,uint hi) {
+    float scale=unpackHalf2x16((c&255u)<<7).x;
+    uint pair=((lo&7u)<<9)|((lo&8u)<<12)|((hi&7u)<<25)|((hi&8u)<<28);
+    return unpackHalf2x16(pair)*(scale*524288.0);
+}
 vec4 span_keys(uint row,uint col) {
+    if (KV_LAYOUT==10) {
+        uint at=row*72, block=col/32, shift=4*(col&7u);
+        uint scales=kv_word(true,4*(at+block/2))>>(16*(block&1u));
+        uint start=4*(at+8+block*4);
+        return vec4(nv_pair(scales,kv_word(true,start)>>shift,kv_word(true,start+4)>>shift),
+                    nv_pair(scales>>8,kv_word(true,start+8)>>shift,kv_word(true,start+12)>>shift));
+    }
     if (OP_KIND>=8192) {
         uint base=row*136, block=col/32;
         float scale=kv_aligned_scale(true,base,block);
@@ -330,6 +371,13 @@ vec4 span_keys(uint row,uint col) {
 const uint span_columns=256/Q36_LOCAL_SIZE;
 const bool span_nibbles=OP_KIND>=8192 && span_columns==2;
 vec2 span_values(uint row,uint col) {
+    if (KV_LAYOUT==10) {
+        if (span_columns==1) return vec2(kv_at(false,row,col),0);
+        uint at=row*72;
+        uint c=kv_word(false,4*(at+col/64))>>(8*(col/16%4));
+        uint word=kv_word(false,4*(at+8+col/8))>>(4*(col&7u));
+        return nv_pair(c,word,word>>4);
+    }
     if (OP_KIND>=8192) {
         uint base=row*72, block=col/32, j=col%32;
         float scale=kv_aligned_scale(false,base,block);
@@ -378,10 +426,10 @@ void attention_span(uint lane,uint group,uint token) {
         [[unroll]] for(uint r=0;r<span_groups;r++) [[unroll]] for(uint k=0;k<4;k++) dot[r][k]=vec4(0);
         if(t<count) for(uint j=lane%8;j<256;j+=32) {
             vec4 value;
-            if ((KV_LAYOUT-1)%3!=0) value=span_keys(row,base+j);
+            if (KV_LAYOUT==10 || (KV_LAYOUT-1)%3!=0) value=span_keys(row,base+j);
             [[unroll]] for(uint k=0;k<4;k++){
                 uint col=j+8*k;
-                vec4 key=vec4((KV_LAYOUT-1)%3==0 ? kv_at(true,row,base+col) : value[k]);
+                vec4 key=vec4(KV_LAYOUT!=10 && (KV_LAYOUT-1)%3==0 ? kv_at(true,row,base+col) : value[k]);
                 [[unroll]] for(uint r=0;r<span_groups;r++) dot[r][k]=span_fma(span_query[256*r+col],key,dot[r][k]);
             }
         }
@@ -694,6 +742,12 @@ void main() {
                 vec2 xy=rope_pair(vec2(A(k),A(k+32)),pos,lane);
                 A(k)=xy.x; A(k+32)=xy.y;
             }
+            if ((p.mode&8u)!=0 && n==128) {
+                memoryBarrierBuffer(); barrier();
+                float rotated=hadamard(lane<128 ? A(base+lane) : 0,128);
+                // Each query is reused by every sparse block and any exact refinement.
+                if (lane<128) A(base+lane)=qsa_float(qsa_e4m3(rotated));
+            }
         }
     } else if (OP == 34) {
         uint width=2*p.n, stream=p.mode!=0 ? i/width : p.pos, col=i%width;
@@ -984,10 +1038,11 @@ void main() {
         }
     }
     else if (OP == 16 || OP == 24) {
+        uint mode=p.mode&7u;
 #ifdef Q36_QWEN4_FMA
-        if (OP_KIND==17 && p.mode!=0) {
+        if (OP_KIND==17 && mode!=0) {
             uint block=32*group+lane/8, j=lane%8;
-            if (p.mode==3) {
+            if (mode==3) {
                 // All 32 blocks in the workgroup use these four queries.
                 for (uint x=lane;x<2048;x+=256) {
                     uint t=4*token+x/512;
@@ -998,7 +1053,7 @@ void main() {
                 if (block>=p.rows) return;
                 uint at=(3+block)*128+j;
                 float key[16];
-                [[unroll]] for (uint k=0;k<16;k++) key[k]=B(at+8*k);
+                [[unroll]] for (uint k=0;k<16;k++) key[k]=qsa_k(at+8*k);
                 // Reuse a pooled key across four consecutive query rows.
                 for (uint t=4*token;t<min(4*token+4,p.aux);t++) {
                     if (block>=(p.pos+t+1)/4) continue;
@@ -1028,7 +1083,7 @@ void main() {
             }
             uint count=p.cap!=0 ? (p.pos+token+1)/4 : p.rows;
             uint mask=uint(block<count);
-            if (p.mode==4) {
+            if (mode==4) {
                 // Each eight-lane group visits only the scores close enough
                 // to the cutoff to change which blocks are selected.
                 block*=32;
@@ -1046,15 +1101,15 @@ void main() {
 #endif
         if (OP==24) group+=p.aux;
         if (group >= (p.cap != 0 ? (p.pos+token+1)/4 : p.rows)) return;
-        uint key_at=p.mode==2 ? (3+group)*128 : group*512;
-        if (OP==16 && p.mode!=0) {
-            if (lane<128) vals[lane]=B(key_at+lane);
+        uint key_at=mode==2 ? (3+group)*128 : group*512;
+        if (OP==16 && mode!=0) {
+            if (lane<128) vals[lane]=qsa_k(key_at+lane);
             barrier();
         } else {
         float pooled = 0;
         if (lane<128) for (uint t=0;t<4;t++) {
             uint row=group*4+t;
-            float raw=p.mode!=2 ? B(row*128+lane) : row<p.pos ? A(t*128+lane) : B((row-p.pos)*16384+lane);
+            float raw=mode!=2 ? B(row*128+lane) : row<p.pos ? A(t*128+lane) : B((row-p.pos)*16384+lane);
             pooled+=raw*0.25;
         }
         double ss=reduce(double(pooled)*pooled);
@@ -1072,7 +1127,19 @@ void main() {
         barrier();
         }
         if (OP==24) {
-            if (lane<128) A(key_at+lane)=vals[lane];
+            if ((p.mode&8u)!=0) {
+                float x=hadamard(lane<128 ? vals[lane] : 0,128);
+                barrier();
+                if (lane<128) vals[lane]=x;
+                barrier();
+            }
+            if ((p.mode&8u)==0) {
+                if (lane<128) A(key_at+lane)=vals[lane];
+            } else if (lane<32) {
+                uint word=0;
+                for (uint j=0;j<4;j++) word|=qsa_e4m3(vals[4*lane+j])<<(8*j);
+                A(384+32*group+lane)=uintBitsToFloat(word);
+            }
             return;
         }
         double total = 0;
@@ -1093,6 +1160,8 @@ void main() {
             return;
         }
         bool cutoff=p.mode==3, shortlist=false;
+        int first_shift=28;
+        uint prefix=0, prefix_mask=0;
         uint shortlist_count=0, shortlist_rank=0;
 #ifdef Q36_ROUTER_SUBGROUP
         if (OP_KIND==93 && p.mode==5) {
@@ -1149,20 +1218,34 @@ void main() {
             shortlist_count=qsa_coarse_count;
             shortlist_rank=qsa_coarse_rank;
             shortlist=shortlist_count<=2048;
-            if (shortlist) {
-                // Radix passes need only the keys in the cutoff bin, in any order.
-                if (lane==0) qsa_collect=0;
-                barrier();
-                for (uint j=4*lane;j<blocks;j+=1024) {
-                    bool whole=j+4<=blocks && (offset_b&3u)==0;
-                    vec4 value=whole ? score_quads[(offset_b+j)/4] : vec4(0);
-                    [[unroll]] for (uint k=0;k<4;k++) if (j+k<blocks) {
-                        uint key=qsa_key(whole ? value[k] : B(j+k));
-                        if (qsa_coarse_key(key)==qsa_coarse_bin)
-                            vals[atomicAdd(qsa_collect,1)]=uintBitsToFloat(key);
-                    }
+            // Find the varying bits in the cutoff bin while collecting its keys.
+            if (lane==0) { qsa_collect=0; qsa_min[0]=~0u; qsa_max[0]=0; }
+            barrier();
+            uint lo=~0u,hi=0;
+            for (uint j=4*lane;j<blocks;j+=1024) {
+                bool whole=j+4<=blocks && (offset_b&3u)==0;
+                vec4 value=whole ? score_quads[(offset_b+j)/4] : vec4(0);
+                [[unroll]] for (uint k=0;k<4;k++) if (j+k<blocks) {
+                    uint key=qsa_key(whole ? value[k] : B(j+k));
+                    if (qsa_coarse_key(key)!=qsa_coarse_bin) continue;
+                    lo=min(lo,key); hi=max(hi,key);
+                    if (shortlist) vals[atomicAdd(qsa_collect,1)]=uintBitsToFloat(key);
                 }
-                barrier();
+            }
+            lo=subgroupMin(lo); hi=subgroupMax(hi);
+            if (gl_SubgroupInvocationID==0) {
+                atomicMin(qsa_min[0],lo);
+                atomicMax(qsa_max[0],hi);
+            }
+            barrier();
+            // A large bin need not fit in shared memory when all its keys
+            // tie. The ordered scatter already resolves those ties by index.
+            lo=qsa_min[0]; hi=qsa_max[0];
+            if (shortlist || lo==hi) {
+                first_shift=findMSB(lo^hi)&~3;
+                prefix_mask=first_shift==28 ? 0u : ~0u<<(first_shift+4);
+                prefix=lo&prefix_mask;
+                shortlist=true;
             }
         }
 #endif
@@ -1207,10 +1290,10 @@ void main() {
 #endif
         }
         if (((p.mode==1 || OP_KIND==93) && qsa_nan==0) || cutoff) {
-            if (lane==0) { qsa_score=0; qsa_mask=0; qsa_rank=shortlist ? shortlist_rank : 511; }
+            if (lane==0) { qsa_score=prefix; qsa_mask=prefix_mask; qsa_rank=shortlist ? shortlist_rank : 511; }
             barrier();
             uint range=shortlist ? shortlist_count : blocks, radix_chunk=(range+255)/256;
-            for (int shift=28;shift>=0;shift-=4) {
+            for (int shift=first_shift;shift>=0;shift-=4) {
                 if (lane<16) ids[lane]=0;
                 barrier();
                 for (uint j=0;j<radix_chunk;j++) {
@@ -1306,7 +1389,13 @@ void main() {
             barrier();
         }
         if (lane==0) A(group)=2*sig(vals[0]*0.25);
-    } else if (OP == 30) { A(i)=hadamard(B(i),p.n); }
+    } else if (OP == 30) {
+        const uvec4 signs=uvec4(0xcdac7040u,0xa1e46868u,0x8c96b810u,0x0af9d63bu);
+        bool flip=((signs[i%128/32]>>(i%32))&1)!=0;
+        float v=hadamard(p.mode==1 && flip ? -B(i) : B(i),p.n);
+        // Undo the optional sign mask before the output gate.
+        A(i)=p.mode>=2 ? (p.mode==2 && flip ? -v : v)/(1.0+exp(-C(i))) : v;
+    }
     else if (OP == 25) { if (i<p.n) A(i*p.aux+p.pos+token)=B(i); }
     else if (OP == 26) { if (i<p.n*p.rows) A((i/p.rows)*p.aux+i%p.rows)=B((i/p.rows)*p.pos+i%p.rows); }
     else if (OP == 17) {

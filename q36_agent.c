@@ -7483,6 +7483,7 @@ static void test_agent_streaming_defaults(void) {
     char *cpuv[] = {"q36-agent", "--cpu"};
     char *metalv[] = {"q36-agent", "--metal"};
     char *vulkanv[] = {"q36-agent", "--vulkan"};
+    char *uniformv[] = {"q36-agent", "--vulkan", "-ctk", "q8_0", "-ctv", "q8_0"};
     char *chunkv[] = {"q36-agent", "--prefill-chunk", "1024"};
     char *samplingv[] = {"q36-agent", "--temp", "0.7", "--top-k", "20",
                          "--top-p", "0.95", "--min-p", "0.05"};
@@ -7499,6 +7500,7 @@ static void test_agent_streaming_defaults(void) {
     agent_config cpu = parse_options(2, cpuv);
     agent_config metal = parse_options(2, metalv);
     agent_config vulkan = parse_options(2, vulkanv);
+    agent_config uniform = parse_options(6, uniformv);
     agent_config chunk = parse_options(3, chunkv);
     agent_config sampling = parse_options(9, samplingv);
     agent_config override = parse_options(11, overridev);
@@ -7515,6 +7517,10 @@ static void test_agent_streaming_defaults(void) {
     AGENT_TEST_ASSERT(def.gen.ctx_size == AGENT_RESIDENT_CTX);
     AGENT_TEST_ASSERT(metal.gen.ctx_size == AGENT_RESIDENT_CTX);
     AGENT_TEST_ASSERT(vulkan.gen.ctx_size == AGENT_RESIDENT_CTX);
+    AGENT_TEST_ASSERT(vulkan.engine.cache_type_k == Q36_KV_CACHE_AUTO);
+    AGENT_TEST_ASSERT(vulkan.engine.cache_type_v == Q36_KV_CACHE_AUTO);
+    AGENT_TEST_ASSERT(uniform.engine.cache_type_k == Q36_KV_CACHE_Q8_0);
+    AGENT_TEST_ASSERT(uniform.engine.cache_type_v == Q36_KV_CACHE_Q8_0);
     AGENT_TEST_ASSERT(def.engine.prefill_chunk == 0);
 #ifndef Q36_NO_GPU
     q36_context_memory auto_metal = q36_context_memory_estimate_configured(
@@ -7525,9 +7531,12 @@ static void test_agent_streaming_defaults(void) {
 #ifdef Q36_NO_GPU
     AGENT_TEST_ASSERT(def.engine.cache_type_k == Q36_KV_CACHE_F16);
     AGENT_TEST_ASSERT(def.engine.cache_type_v == Q36_KV_CACHE_F16);
-#else
+#elif defined(Q36_METAL)
     AGENT_TEST_ASSERT(def.engine.cache_type_k == Q36_KV_CACHE_Q8_0);
     AGENT_TEST_ASSERT(def.engine.cache_type_v == Q36_KV_CACHE_Q4_0);
+#else
+    AGENT_TEST_ASSERT(def.engine.cache_type_k == Q36_KV_CACHE_AUTO);
+    AGENT_TEST_ASSERT(def.engine.cache_type_v == Q36_KV_CACHE_AUTO);
 #endif
     AGENT_TEST_ASSERT(stream.engine.ssd_streaming);
     AGENT_TEST_ASSERT(stream.gen.ctx_size == AGENT_STREAMING_CTX);

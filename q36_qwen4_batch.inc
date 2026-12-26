@@ -57,7 +57,7 @@ static bool q36_q4_gpu_prompt_kv(q36_q4_gpu *g) {
     return g->prompt_k && g->prompt_v &&
         q36_gpu_qwen4_kv_store(g->prompt_k,g->prompt_v,g->base[Q4_TMP],g->base[Q4_Z],
             0,g->tokens,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,g->tokens,
-            q36_q4_gpu_stride(Q4_TMP)/sizeof(float),false);
+            q36_q4_gpu_stride(Q4_TMP)/sizeof(float),false,false);
 }
 
 static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,

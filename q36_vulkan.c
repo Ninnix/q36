@@ -24,6 +24,7 @@ enum {
     Q36_VK_INK_OPS = 44,
     Q36_VK_INK_MAT_TYPES = 43,
     Q36_VK_INK_Q8_Q4 = 7,
+    Q36_VK_INK_Q4_Q4 = 8,
     Q36_VK_INK_KEY_INTERLEAVED = 64*9,
     Q36_VK_INK_ALT_WEIGHT = 64*8192,
     Q36_VK_QWEN4_IQ_PATHS = 16*Q36_VK_INK_ALT_WEIGHT,
@@ -199,7 +200,7 @@ typedef struct {
     q36_vk_kernel qwen4_hc_precise_quant, qwen4_hc_precise_up, hc_batch_quant, hc_batch_projection;
     q36_vk_kernel qwen4_hc_q8_quant, qwen4_hc_q8_up[4];
     q36_vk_kernel qwen4_iq_raw[2][4], qwen4_iq_tile[2][4][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
-    q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][4], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_wide, qwen4_q8_direct[2][2], qwen4_shared_q8[2], qwen4_shared_q8_pair, qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][9];
+    q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][4], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_wide, qwen4_q8_direct[2][2], qwen4_shared_q8[2], qwen4_shared_q8_pair, qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][10];
     q36_gpu_tensor *stream_weight, *stream_input, *flash_batch_input, *flash_batch_output;
     uint64_t stream_weight_used;
     uint64_t stream_bank_seq[2];
@@ -293,7 +294,8 @@ typedef struct {
     q36_vk_kernel moe_tiles, qwen4_moe_tiles;
     q36_vk_kernel kv_store, kv_store_qwen4_half;
     q36_vk_kernel kv_store_quant;
-    q36_vk_kernel kv_store_q4_key;
+    q36_vk_kernel kv_store_q4_key, nvfp4;
+    q36_vk_kernel muse_q4_1;
     q36_vk_kernel kv_store_qwen4;
     q36_vk_kernel rms_norm_rope_kv_quant;
     q36_vk_kernel top2;
@@ -313,9 +315,9 @@ typedef struct {
     q36_vk_kernel moe_matvec;
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
-    q36_vk_kernel muse[2], muse_gqa[20], muse_decode[10], muse_verify[2];
+    q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
-    q36_vk_kernel tensor_ops[9][Q36_VK_INK_OPS];
+    q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
     q36_vk_kernel inkling_matvec[Q36_VK_INK_MAT_TYPES][5], inkling_tile[Q36_VK_INK_MAT_TYPES][5];
     q36_vk_kernel inkling_float_tile[3][5];
     q36_vk_kernel inkling_k_matvec[4][5], inkling_k_tile[4][5];
@@ -1669,7 +1671,8 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         .module = k->shader,
         .pName = "main",
     };
-    bool ink_flash=k==&q36_vk.tensor_ops[Q36_VK_INK_Q8_Q4][42];
+    bool ink_flash=k==&q36_vk.tensor_ops[Q36_VK_INK_Q8_Q4][42] ||
+                   k==&q36_vk.tensor_ops[Q36_VK_INK_Q4_Q4][42];
     bool ink_wave64=ink_flash || k==&q36_vk.tensor_ops[Q36_VK_INK_Q8_Q4][43];
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -2256,7 +2259,9 @@ static void q36_vk_weight_cache_free_unlocked(void) {
 enum { Q36_VK_ARENA_BLOCK_BYTES = 512u << 20 };
 
 static bool q36_vk_arena_plan_unlocked(const uint64_t *sizes, uint32_t count) {
-    const uint64_t cap = 2ull << 30;
+    /* The BC-250 shares its heap with the host. Smaller allocations
+     * spread reclaim over the upload. A large tensor stays contiguous. */
+    const uint64_t cap = q36_vk.bc250 ? 64ull << 20 : 2ull << 30;
     uint64_t *blocks = calloc(count ? count : 1u, sizeof(*blocks));
     uint32_t nblocks = 0;
     uint64_t used = 0;
@@ -2586,7 +2591,7 @@ static q36_gpu_tensor *q36_vk_weight_get_unlocked(const void *source,uint64_t by
 int q36_gpu_inkling_packed(void) { return q36_vk.have_int_dot; }
 bool q36_gpu_inkling_int16(void) { return q36_vk.inkling_down_i16[0].path!=NULL; }
 bool q36_gpu_inkling_situ_i16(void) { return q36_vk.inkling_situ_i16.path!=NULL; }
-int q36_gpu_inkling_tiled(unsigned kv_format) { return kv_format<9 && q36_vk.ink_tiled; }
+int q36_gpu_inkling_tiled(unsigned kv_format) { return kv_format<Q36_GPU_INK_FORMATS && q36_vk.ink_tiled; }
 
 int q36_gpu_inkling_cache(const void *map,uint64_t size,uint64_t offset,uint64_t bytes,
                           unsigned type,unsigned width) {
@@ -3424,7 +3429,7 @@ int q36_gpu_init(void) {
     q36_vk.qwen4_hc_q8_decode[0].path="vulkan/qwen4_hc_q8_decode64.spv";
     q36_vk.qwen4_hc_q8_decode[1]=q36_vk.qwen4_q8_decode[4];
     q36_vk.qwen4_hc_q8_decode[1].path="vulkan/qwen4_hc_q8_decode256.spv";
-    for (unsigned span=0;span<2;span++) for (unsigned fmt=0;fmt<9;fmt++) {
+    for (unsigned span=0;span<2;span++) for (unsigned fmt=0;fmt<10;fmt++) {
         q36_vk_kernel *k=&q36_vk.qwen4_attention[span][fmt];
         *k=Q36_VK_KERNEL("vulkan/qwen4_ops.spv",6,32,1);
         k->tokens=1+(span ? 32 : 12)+64*(fmt+1);
@@ -3566,7 +3571,9 @@ int q36_gpu_init(void) {
     q36_vk.kv_store_qwen4_half = q36_vk.kv_store;
     q36_vk.kv_store_qwen4_half.tokens = 1;
     q36_vk.kv_store_quant = Q36_VK_KERNEL("vulkan/kv_store_quant.spv", 2, 20, 1u << 0);
+    q36_vk.nvfp4 = Q36_VK_KERNEL("vulkan/qwen4_nvfp4.spv", 2, 12, 1u << 0);
     q36_vk.kv_store_q4_key = Q36_VK_KERNEL("vulkan/kv_store_q4_key.spv", 2, 20, 1u << 0);
+    q36_vk.muse_q4_1 = Q36_VK_KERNEL("vulkan/muse_q4_1.spv", 3, 8, 1u << 0);
     q36_vk.kv_store_qwen4 = Q36_VK_KERNEL("vulkan/kv_store_qwen4.spv", 2, 20, 1u << 0);
     q36_vk.rms_norm_rope_kv_quant = Q36_VK_KERNEL("vulkan/rms_norm_rope_kv_qwen_quant.spv", 5, 32, (1u << 2) | (1u << 4));
     q36_vk.moe_gate_up_f32b = Q36_VK_KERNEL("vulkan/moe_gate_up_f32b.spv", 8, 24, 1u << 6);
@@ -3583,9 +3590,12 @@ int q36_gpu_init(void) {
     q36_vk.moe_matvec = Q36_VK_KERNEL("vulkan/moe_matvec.spv", 6, 36, 1u << 4);
     q36_vk.moe_matvec_fast = Q36_VK_KERNEL("vulkan/moe_matvec_fast.spv", 6, 36, 1u << 4);
     q36_vk_verify_kernels(q36_vk.dense_iq3_xxs_decode_batch, "vulkan/dense_iq3_xxs_verify.spv", 4, 20);
-    for (unsigned fmt=0;fmt<9;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) {
+    for (unsigned fmt=0;fmt<Q36_GPU_INK_FORMATS;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) {
         q36_vk.tensor_ops[fmt][i]=Q36_VK_KERNEL("vulkan/tensor_ops.spv",6,32,i==32 ? 5 : i==4 ? 21 : i==11 || i==20 || i==23 || i==36 || i==41 ? 17 : i==3 || i==18 || i==21 || i==22 || i==29 || (i>=37 && i<=40) ? 5 : 1);
-        q36_vk.tensor_ops[fmt][i].tokens=i+64*fmt;
+        /* Nine K/V pairs form one bank. Bank 1 interleaves keys, bank
+         * 2 selects the sliding Q8 pair with 64-channel value rotation. */
+        unsigned layout=fmt==Q36_GPU_INK_LOCAL ? 2*9+4 : fmt;
+        q36_vk.tensor_ops[fmt][i].tokens=i+64*layout;
     }
     q36_vk.dense_iq3_xxs_decode = Q36_VK_KERNEL("vulkan/dense_iq3_xxs_decode.spv", 4, 16, 1u << 2);
     q36_vk.dense_iq3_xxs_decode_r4 = Q36_VK_KERNEL("vulkan/dense_iq3_xxs_decode_r4.spv", 4, 16, 1u << 2);
@@ -3779,6 +3789,8 @@ int q36_gpu_init(void) {
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0;
     q36_vk.subgroup_shuffle =
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    if (q36_vk.subgroup_shuffle && q36_vk.subgroup_size>=32)
+        q36_vk.rms_norm_rope_kv_quant.path="vulkan/rms_norm_rope_kv_qwen_shuffle.spv";
     q36_vk.bc250 = q36_vk.props.vendorID == 0x1002u && q36_vk.props.deviceID == 0x13feu;
     if (q36_vk_env_default_on("Q36_VK_PUSH_DESCRIPTORS") &&
         q36_vk_has_extension(q36_vk.physical,VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
@@ -4053,13 +4065,13 @@ int q36_gpu_init(void) {
 
     q36_vk.muse[0]=Q36_VK_KERNEL("vulkan/muse.spv",5,32,1);
     q36_vk.muse[1]=Q36_VK_KERNEL("vulkan/muse.spv",5,32,3);
-    for (unsigned i=0;i<20;i++) {
+    for (unsigned i=0;i<24;i++) {
         q36_vk.muse_gqa[i]=Q36_VK_KERNEL("vulkan/muse_gqa.spv",5,32,1);
         q36_vk.muse_gqa[i].tokens=i;
     }
-    for (unsigned i=0;i<10;i++) {
+    for (unsigned i=0;i<11;i++) {
         q36_vk.muse_decode[i]=Q36_VK_KERNEL("vulkan/muse_decode.spv",5,32,1);
-        q36_vk.muse_decode[i].tokens=i==9 ? 18 : i;
+        q36_vk.muse_decode[i].tokens=i==10 ? 22 : i==9 ? 18 : i;
     }
     for (unsigned i=0;i<2;i++) {
         q36_vk.muse_verify[i]=Q36_VK_KERNEL("vulkan/muse_verify.spv",5,32,1);
@@ -4101,11 +4113,11 @@ int q36_gpu_init(void) {
                 q36_vk.qwen4_qsa_coarse.tokens=29+64;
             }
         }
-        for (unsigned span=0;span<2;span++) for (unsigned fmt=0;fmt<9;fmt++) {
+        for (unsigned span=0;span<2;span++) for (unsigned fmt=0;fmt<10;fmt++) {
             q36_vk.qwen4_attention[span][fmt].path="vulkan/qwen4_ops_fma.spv";
             q36_vk.qwen4_attention[span][fmt].tokens+=1024*span+(span && fmt ? 4096 : 0);
         }
-        for (unsigned fmt=0;fmt<9;fmt++) {
+        for (unsigned fmt=0;fmt<10;fmt++) {
             q36_vk.qwen4_attention[2][fmt]=q36_vk.qwen4_attention[1][fmt];
             q36_vk.qwen4_attention[2][fmt].path="vulkan/qwen4_span128.spv";
         }
@@ -4174,7 +4186,7 @@ int q36_gpu_init(void) {
             q36_vk.qwen4_expert_raw[5+i].tokens+=Q36_VK_INK_ALT_WEIGHT;
         }
     }
-    if (ink_fma) for (unsigned fmt=0;fmt<9;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) {
+    if (ink_fma) for (unsigned fmt=0;fmt<Q36_GPU_INK_FORMATS;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) {
         q36_vk.tensor_ops[fmt][i].path="vulkan/tensor_ops_fma.spv";
         if (q36_vk.ink_tiled && (i==5 || i==6 || i==21 || i==25 || i==29 || i==30 || i==31 || i==34 || i==37 || i==39 || i==42))
             q36_vk.tensor_ops[fmt][i].tokens+=Q36_VK_INK_KEY_INTERLEAVED;
@@ -4460,9 +4472,9 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.dense_iq3_xxs_decode_r4);
     q36_vk_kernel_destroy(&q36_vk.muse[0]);
     q36_vk_kernel_destroy(&q36_vk.muse[1]);
-    for (unsigned i=0;i<10;i++) q36_vk_kernel_destroy(&q36_vk.muse_decode[i]);
+    for (unsigned i=0;i<11;i++) q36_vk_kernel_destroy(&q36_vk.muse_decode[i]);
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.muse_verify[i]);
-    for (unsigned i=0;i<20;i++) q36_vk_kernel_destroy(&q36_vk.muse_gqa[i]);
+    for (unsigned i=0;i<24;i++) q36_vk_kernel_destroy(&q36_vk.muse_gqa[i]);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.dflash[i]);
     for (unsigned i=0;i<7;i++) {
         q36_vk_kernel_destroy(&q36_vk.muse_q4k_verify[i]);
@@ -4480,7 +4492,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.inkling_nv_tile);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.inkling_expert_verify[i]);
     for (unsigned t=0;t<2;t++) for (unsigned i=0;i<5;i++) q36_vk_kernel_destroy(&q36_vk.inkling_min_tile[t][i]);
-    for (unsigned fmt=0;fmt<9;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) q36_vk_kernel_destroy(&q36_vk.tensor_ops[fmt][i]);
+    for (unsigned fmt=0;fmt<Q36_GPU_INK_FORMATS;fmt++) for (unsigned i=0;i<Q36_VK_INK_OPS;i++) q36_vk_kernel_destroy(&q36_vk.tensor_ops[fmt][i]);
     for (unsigned i=0;i<3;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.inkling_float_tile[i][j]);
     for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++) {
         q36_vk_kernel_destroy(&q36_vk.inkling_k_matvec[i][j]);
@@ -4506,7 +4518,9 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.kv_store);
     q36_vk_kernel_destroy(&q36_vk.kv_store_qwen4_half);
     q36_vk_kernel_destroy(&q36_vk.kv_store_quant);
+    q36_vk_kernel_destroy(&q36_vk.nvfp4);
     q36_vk_kernel_destroy(&q36_vk.kv_store_q4_key);
+    q36_vk_kernel_destroy(&q36_vk.muse_q4_1);
     q36_vk_kernel_destroy(&q36_vk.kv_store_qwen4);
     q36_vk_kernel_destroy(&q36_vk.rms_norm_rope_kv_quant);
     q36_vk_kernel_destroy(&q36_vk.moe_gate_up_f32b);
@@ -4683,7 +4697,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.stream_bf16_split);
     q36_vk_kernel_destroy(&q36_vk.stream_q2_0);
     for (uint32_t i = 0; i < 2; i++) q36_vk_kernel_destroy(&q36_vk.stream_q8_dot[i]);
-    for (unsigned span=0;span<3;span++) for (unsigned fmt=0;fmt<9;fmt++)
+    for (unsigned span=0;span<3;span++) for (unsigned fmt=0;fmt<10;fmt++)
         q36_vk_kernel_destroy(&q36_vk.qwen4_attention[span][fmt]);
     for (uint32_t i=0;i<35;i++) {
         q36_vk_kernel_destroy(&q36_vk.qwen4_ops[i]);
@@ -7355,27 +7369,31 @@ static q36_vk_kernel *q36_vk_qwen4_kernel(uint32_t op) {
     return &q36_vk.qwen4_ops[op+1];
 }
 
-int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6], const uint32_t params[8], uint32_t groups, uint32_t rows, bool qwen4) {
+int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6], const uint32_t params[8], uint32_t groups, uint32_t rows, unsigned variant) {
+    bool qwen4=variant==Q36_GPU_QWEN4;
     const q36_gpu_tensor *bindings[6];
     for (uint32_t i = 0; i < 6; i++) bindings[i] = tensors[i] ? tensors[i] : tensors[0];
     pthread_mutex_lock(&q36_vk_mu);
     q36_vk_kernel *kernel=q36_vk_qwen4_kernel(params[0]);
-    if (qwen4 && q36_vk.ink_tiled && params[0]<34 && kernel==&q36_vk.qwen4_ops[params[0]+1])
+    /* F16 Flash shares the rounded math but uses its own index layout.
+     * Quantized Flash keeps its original Hadamard and projection path. */
+    if (q36_vk.ink_tiled && (qwen4 || (variant==Q36_GPU_FLASH_F16 && params[0]!=16)) &&
+        params[0]<34 && kernel==&q36_vk.qwen4_ops[params[0]+1])
         kernel=&q36_vk.qwen4_35b_ops[params[0]+1];
     if (kernel==&q36_vk.qwen4_35b_ops[1] && params[1]==2048 && q36_vk.qwen4_norm64.path)
         kernel=&q36_vk.qwen4_norm64;
     uint32_t local_params[8];
     if (kernel==&q36_vk.qwen4_35b_ops[17] && params[7]!=0) {
         /* Each of the 32 lane groups checks 32 scores during refinement. */
-        groups=params[7]==4 ? (groups+1023)/1024 : (groups+31)/32;
-        if (params[7]==3) {
+        groups=(params[7]&7u)==4 ? (groups+1023)/1024 : (groups+31)/32;
+        if ((params[7]&7u)==3) {
             memcpy(local_params,params,sizeof(local_params));
             local_params[5]=rows;
             params=local_params;
             rows=(rows+3)/4;
         }
     }
-    bool select_batch=rows>=16 && (params[4]&(1u|(1u<<8)|(1u<<16)))==1u;
+    bool select_batch=rows>1 && (params[4]&(1u|(1u<<8)|(1u<<16)))==1u;
     if (kernel==&q36_vk.qwen4_35b_ops[29] && q36_vk.qwen4_qsa_coarse.path &&
         (select_batch || (rows==1 && params[4]==0)) && groups==1 && params[7]==1 && (params[3]+1)/4>=4096 &&
         q36_gpu_tensor_range_ok(bindings[0],(uint64_t)(rows-1)*65536,6168u*sizeof(float))) {
@@ -7389,7 +7407,7 @@ int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6], const uint32_t param
         local_params[7]=9;
         params=local_params;
     }
-    if ((params[0]==12 || params[0]==32) && params[3]>=1 && params[3]<=9 && kernel!=&q36_vk.qwen4_ops[0]) {
+    if ((params[0]==12 || params[0]==32) && params[3]>=1 && params[3]<=10 && kernel!=&q36_vk.qwen4_ops[0]) {
         bool grouped=params[0]==32 && q36_vk.ink_tiled;
         unsigned span=params[0]==32;
         kernel=&q36_vk.qwen4_attention[span][params[3]-1];
@@ -7836,11 +7854,11 @@ q36_gpu_tensor *q36_gpu_cached_tensor(const void *map, uint64_t size,
 int q36_gpu_inkling_op(q36_gpu_tensor *const tensors[6], const uint32_t p[8], unsigned kv_format) {
     unsigned op=p[0];
     if (op==35 && !q36_gpu_inkling_int16()) op=26;
-    if (op>=Q36_VK_INK_OPS || kv_format>=9) return 0;
+    if (op>=Q36_VK_INK_OPS || kv_format>=Q36_GPU_INK_FORMATS) return 0;
     if (op>=31 && !q36_gpu_inkling_tiled(kv_format)) return 0;
-    if (!(op>=31 || op==5 || op==6 || op==8 || op==21 || op==22 || op==24 || op==25 || op==29 || op==30))
+    if (!(op>=31 || op==4 || op==5 || op==6 || op==8 || op==21 || op==22 || op==24 || op==25 || op==29 || op==30))
         kv_format=0;
-    if (op==32) kv_format=7; /* Shared softmax pipeline for the head tiles. */
+    if (op==32 || op==43) kv_format=Q36_VK_INK_Q8_Q4; /* Both layouts share the softmax and merge. */
     if (op==35 || op==36 || op==40 || op==41) kv_format=0;
     const q36_gpu_tensor *b[6];
     for (int i=0;i<6;i++) b[i]=tensors[i] ? tensors[i] : tensors[0];
@@ -7869,7 +7887,8 @@ int q36_gpu_inkling_op(q36_gpu_tensor *const tensors[6], const uint32_t p[8], un
 }
 
 bool q36_gpu_inkling_flash_supported(unsigned kv_format) {
-    return kv_format==Q36_VK_INK_Q8_Q4 && q36_gpu_inkling_tiled(kv_format) &&
+    return (kv_format==Q36_VK_INK_Q8_Q4 || kv_format==Q36_VK_INK_Q4_Q4) &&
+           q36_gpu_inkling_tiled(kv_format) &&
            q36_vk.subgroup_size==64 && q36_vk_use_attn_fused();
 }
 
@@ -7894,7 +7913,7 @@ int q36_gpu_muse_op(q36_gpu_tensor *out,q36_gpu_tensor *q,
         const uint32_t params[8],uint32_t gx,uint32_t gy,uint32_t gz) {
     const char *names[]={"muse_rope","muse_attn","muse_combine","muse_softcap"};
     if (params[0]>=4) return 0;
-    bool aligned=params[0]==1 && params[7];
+    bool aligned=params[0]==1 && (params[7]&1u);
     if (aligned && (!q36_gpu_muse_aligned() || gx!=32 || params[3]!=1 || params[4]!=2)) return 0;
     const q36_gpu_tensor *buf[]={out,q ? q : out,k ? k : out,v ? v : out,gate ? gate : out};
     pthread_mutex_lock(&q36_vk_mu);
@@ -7907,14 +7926,18 @@ int q36_gpu_muse_op(q36_gpu_tensor *out,q36_gpu_tensor *q,
         bool verify=q36_vk.bc250 && q36_vk_micro_batch && gy>=2 && gy<=4;
         bool split=pairs<24 || (aligned && ((gy==1 && gz<=33) || (verify && pairs<=36)));
         unsigned fmt=3*params[3]+params[4];
+        bool window=params[2] && fmt==0 && (params[7]&Q36_GPU_MUSE_F16_WINDOW);
         /* More independent token/span pairs need fewer waves per tile.
          * The four-wave kernel specializes only Q8 keys and Q4 values. */
         if (q36_vk.bc250 && ((gy==1 && gz<=8) || (verify && pairs<=(fmt==5 ? 9u : 6u))))
-            kernel=&q36_vk.muse_decode[aligned ? 9 : fmt];
+            kernel=&q36_vk.muse_decode[window ? 10 : aligned ? 9 : fmt];
         else if (verify && fmt==5 && pairs<=16)
             kernel=&q36_vk.muse_verify[aligned];
-        else
-            kernel=&q36_vk.muse_gqa[aligned ? 18u+split : 9u*split+fmt];
+        else {
+            bool affine=(params[7]&Q36_GPU_MUSE_AFFINE)!=0;
+            unsigned layout=window ? 22u+split : affine ? 20u+split : aligned ? 18u+split : 9u*split+fmt;
+            kernel=&q36_vk.muse_gqa[layout];
+        }
         gx=split ? 8 : 2;
     }
     int ok=q36_vk_run_unlocked(names[params[0]],kernel,buf,params,32,gx,gy,gz);
@@ -9505,6 +9528,10 @@ int q36_gpu_delta_net_decode_tensor(q36_gpu_tensor *state,
 /* KV cache append, the GPU twin of q36_full_attn_cache_store(): row t of
  * k/v lands at position pos0 + t.  Rows are host-converted when the fast
  * f16 GPU append path is not applicable. */
+typedef enum {
+    Q36_VK_KV_DEFAULT, Q36_VK_KV_PROJECT, Q36_VK_KV_SEARCH, Q36_VK_KV_Q8_FIT
+} q36_vk_kv_fit;
+
 static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
                                  q36_gpu_tensor *v_cache,
                                  const q36_gpu_tensor *k,
@@ -9518,7 +9545,10 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
                                  uint32_t v_cache_type,
                                  uint32_t k_cache_row_bytes,
                                  uint32_t v_cache_row_bytes, uint32_t src_stride,
-                                 bool fit_values, bool aligned) {
+                                 q36_vk_kv_fit fit, bool aligned) {
+    bool fit_values = fit != Q36_VK_KV_DEFAULT;
+    bool search = fit == Q36_VK_KV_SEARCH;
+    bool refit = fit == Q36_VK_KV_Q8_FIT;
     const float *k_host;
     const float *v_host;
     unsigned char *kc;
@@ -9542,7 +9572,6 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
         !q36_gpu_tensor_range_ok(v_cache, 0, (uint64_t)cap * v_cache_row_bytes)) {
         return 0;
     }
-    /* Qwen4 and Muse use CPU rounding. The fused Qwen3 writer uses native packing. */
     if (k_cache_type == 0u && v_cache_type == 0u &&
         k_cache_row_bytes == k_row * sizeof(uint16_t) &&
         v_cache_row_bytes == v_row * sizeof(uint16_t) &&
@@ -9565,6 +9594,8 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
         ok = 0;
     }
 
+    /* Qwen3.6 MoE has two 256-wide KV heads. */
+    bool fit_moe = !fit_values && v_row == 2*256 && v_cache_type == 2u;
     /* GPU quantized KV store: writes Q8_0/Q4_0 blocks directly on the GPU,
      * avoiding the host round-trip that costs ~200 pipeline flushes per run. */
     if ((k_row % 32u) == 0u && (v_row % 32u) == 0u &&
@@ -9574,24 +9605,27 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
         k_cache_type >= 1u && k_cache_type <= 2u &&
         v_cache_type >= 1u && v_cache_type <= 2u &&
         q36_vk_env_default_on("Q36_VK_GPU_KV_STORE")) {
-        uint32_t layout=aligned ? 4u : 0u;
+        uint32_t layout=(aligned ? 4u : 0u) | (refit ? 16u : 0u);
+        uint32_t vtype=fit_values && v_cache_type==2u ? 3u : v_cache_type;
+        if (search) vtype|=8u;
         struct { uint32_t row_elems; uint32_t cache_row_bytes; uint32_t pos0; uint32_t src_stride; uint32_t qtype; } kpush =
             { k_row, k_cache_row_bytes, pos0, ks, k_cache_type|layout };
         struct { uint32_t row_elems; uint32_t cache_row_bytes; uint32_t pos0; uint32_t src_stride; uint32_t qtype; } vpush =
-            { v_row, v_cache_row_bytes, pos0, vs, (fit_values && v_cache_type==2u ? 3u : v_cache_type)|layout };
+            { v_row, v_cache_row_bytes, pos0, vs, vtype|layout };
         const q36_gpu_tensor *kbind[2] = { k_cache, k };
         const q36_gpu_tensor *vbind[2] = { v_cache, v };
         pthread_mutex_lock(&q36_vk_mu);
         bool striped_key=fit_values || k_cache_type==2u;
-        q36_vk_kernel *stripes=fit_values && q36_vk.subgroup_shuffle && q36_vk.subgroup_size>=32 ?
+        bool striped_value=fit_values || fit_moe;
+        q36_vk_kernel *stripes=q36_vk.subgroup_shuffle && q36_vk.subgroup_size>=32 ?
             &q36_vk.kv_store_qwen4 : &q36_vk.kv_store_q4_key;
         ok = q36_vk_run_unlocked("kv_store_quant_k", striped_key ?
                                  stripes : &q36_vk.kv_store_quant,
                                  kbind, &kpush, sizeof(kpush),
                                  striped_key ? k_row / 64u : 1u, n_tok, 1);
         if (ok) {
-            ok=q36_vk_run_unlocked("kv_store_quant_v",fit_values ? stripes : &q36_vk.kv_store_quant,
-                                    vbind,&vpush,sizeof(vpush),fit_values ? v_row/64u : 1u,n_tok,1);
+            ok=q36_vk_run_unlocked("kv_store_quant_v",striped_value ? stripes : &q36_vk.kv_store_quant,
+                                    vbind,&vpush,sizeof(vpush),striped_value ? v_row/64u : 1u,n_tok,1);
         }
         pthread_mutex_unlock(&q36_vk_mu);
         if (ok) return 1;
@@ -9615,7 +9649,8 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
             unsigned char key[544], value[288];
             unsigned blocks=k_row/32, header=2*blocks;
             q36_quant_q8_0(kt,key,k_row);
-            q36_quant_q4_0_value(vt,value,v_row);
+            if (search) q36_quant_q4_0_search(vt,value,v_row);
+            else q36_quant_q4_0_value(vt,value,v_row);
             for (unsigned block=0;block<blocks;block++) {
                 memcpy(kdst+2*block,key+34*block,2);
                 memcpy(vdst+2*block,value+18*block,2);
@@ -9629,7 +9664,8 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
             uint16_t *h = (uint16_t *)kdst;
             for (uint32_t i = 0; i < k_row; i++) h[i] = q36_quant_f32_to_f16(kt[i]);
         } else if (k_cache_type == 1u) {
-            q36_quant_q8_0(kt, kdst, (int64_t)k_row);
+            if (refit) q36_quant_q8_0_fit(kt, kdst, k_row);
+            else q36_quant_q8_0(kt, kdst, k_row);
         } else {
             q36_quant_q4_0_key(kt,kdst,k_row);
         }
@@ -9637,9 +9673,12 @@ static int q36_vk_kv_store(q36_gpu_tensor *k_cache,
             uint16_t *h = (uint16_t *)vdst;
             for (uint32_t i = 0; i < v_row; i++) h[i] = q36_quant_f32_to_f16(vt[i]);
         } else if (v_cache_type == 1u) {
-            q36_quant_q8_0(vt, vdst, (int64_t)v_row);
+            if (refit) q36_quant_q8_0_fit(vt, vdst, v_row);
+            else q36_quant_q8_0(vt, vdst, v_row);
         } else {
-            if (fit_values) q36_quant_q4_0_value(vt,vdst,v_row);
+            if (search) q36_quant_q4_0_search(vt,vdst,v_row);
+            else if (fit_values) q36_quant_q4_0_value(vt,vdst,v_row);
+            else if (fit_moe) q36_quant_q4_0_key(vt,vdst,v_row);
             else q36_quant_q4_0_kv(vt,vdst,v_row);
         }
     }
@@ -9652,23 +9691,62 @@ done:
 int q36_gpu_attn_kv_store_tensor(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
         const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t n,
         uint32_t cap, uint32_t kw, uint32_t vw, uint32_t kt, uint32_t vt, uint32_t kb, uint32_t vb) {
-    return q36_vk_kv_store(kc,vc,k,v,pos,n,cap,kw,vw,kt,vt,kb,vb,0,false,false);
+    /* The 27B model has four 256-wide KV heads. */
+    q36_vk_kv_fit fit = vw==4*256 && kt==2 && vt==2 ? Q36_VK_KV_SEARCH : Q36_VK_KV_DEFAULT;
+    return q36_vk_kv_store(kc,vc,k,v,pos,n,cap,kw,vw,kt,vt,kb,vb,0,fit,false);
+}
+
+int q36_gpu_muse_q4_1_store(q36_gpu_tensor *kc,q36_gpu_tensor *vc,
+        const q36_gpu_tensor *k,const q36_gpu_tensor *v,
+        const q36_gpu_tensor *q,uint32_t pos,uint32_t n) {
+    if (!kc || !vc || !k || !v || !q || !n || n>UINT32_MAX-pos) return 0;
+    uint64_t bytes=q36_muse_global_bytes(pos+n);
+    if (q36_gpu_tensor_bytes(q)<16384ull*n || q36_gpu_tensor_bytes(kc)<bytes || q36_gpu_tensor_bytes(vc)<bytes ||
+        q36_gpu_tensor_bytes(k)<1024ull*n || q36_gpu_tensor_bytes(v)<1024ull*n) return 0;
+    const q36_gpu_tensor *keys[]={kc,k,q}, *values[]={vc,v,q};
+    uint32_t pk[]={pos,1}, pv[]={pos,0};
+    pthread_mutex_lock(&q36_vk_mu);
+    int ok=q36_vk_run_unlocked("muse_key",&q36_vk.muse_q4_1,keys,pk,sizeof pk,8,n,1) &&
+           q36_vk_run_unlocked("muse_value",&q36_vk.muse_q4_1,values,pv,sizeof pv,8,n,1);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
 }
 
 int q36_gpu_muse_kv_store(q36_gpu_tensor *kc,q36_gpu_tensor *vc,
         const q36_gpu_tensor *k,const q36_gpu_tensor *v,uint32_t pos,uint32_t n,
         uint32_t cap,uint32_t width,uint32_t kt,uint32_t vt,bool aligned) {
     if (aligned && (!q36_gpu_muse_aligned() || width!=256)) return 0;
+    q36_vk_kv_fit fit = kt==1 && vt==2 ? Q36_VK_KV_SEARCH : Q36_VK_KV_PROJECT;
     return q36_vk_kv_store(kc,vc,k,v,pos,n,cap,width,width,kt,vt,
-        q36_vk_kv_cache_row_bytes(kt,width),q36_vk_kv_cache_row_bytes(vt,width),0,true,aligned);
+        q36_vk_kv_cache_row_bytes(kt,width),q36_vk_kv_cache_row_bytes(vt,width),0,fit,aligned);
+}
+
+int q36_gpu_qwen4_nvfp4(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
+        const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,
+        uint32_t n, uint32_t stride) {
+    if (!n || n>65535 || pos>cap || n>cap-pos || stride<512) return 0;
+    uint64_t bytes=((uint64_t)(n-1)*stride+512)*sizeof(float);
+    if (!q36_gpu_tensor_range_ok(k,0,bytes) || !q36_gpu_tensor_range_ok(v,0,bytes) ||
+        !q36_gpu_tensor_range_ok(kc,0,288ull*cap) ||
+        !q36_gpu_tensor_range_ok(vc,0,288ull*cap)) return 0;
+    const q36_gpu_tensor *keys[]={kc,k}, *values[]={vc,v};
+    uint32_t kp[]={pos,stride,1}, vp[]={pos,stride,0};
+    pthread_mutex_lock(&q36_vk_mu);
+    int ok=q36_vk_run_unlocked("nvfp4_k",&q36_vk.nvfp4,keys,kp,sizeof kp,8,n,1) &&
+           q36_vk_run_unlocked("nvfp4_v",&q36_vk.nvfp4,values,vp,sizeof vp,8,n,1);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
 }
 
 int q36_gpu_qwen4_kv_store(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
         const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,
-        uint32_t kt, uint32_t vt, uint32_t n, uint32_t src_stride, bool aligned) {
+        uint32_t kt, uint32_t vt, uint32_t n, uint32_t src_stride, bool aligned, bool qwen4) {
+    q36_vk_kv_fit fit = Q36_VK_KV_PROJECT;
+    if (vt==2 && (kt==2 || (qwen4 && kt==1))) fit = Q36_VK_KV_SEARCH;
+    if (!qwen4 && kt==1 && vt==1) fit = Q36_VK_KV_Q8_FIT;
     if (aligned && (kt!=1u || vt!=2u)) return 0;
     return q36_vk_kv_store(kc,vc,k,v,pos,n,cap,512,512,kt,vt,
-        q36_vk_kv_cache_row_bytes(kt,512),q36_vk_kv_cache_row_bytes(vt,512),src_stride,true,aligned);
+        q36_vk_kv_cache_row_bytes(kt,512),q36_vk_kv_cache_row_bytes(vt,512),src_stride,fit,aligned);
 }
 
 /* Full-attention decode: score pass then softmax/weighted-sum/gating pass,

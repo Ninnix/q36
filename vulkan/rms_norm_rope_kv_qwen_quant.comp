@@ -1,4 +1,10 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef Q36_Q4_SHUFFLE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 /* Fused RMS norm + Qwen RoPE + quantized KV store (Q8_0 K / Q4_0 V).
  * Same dataflow as rms_norm_rope_kv_qwen.comp but writes quantized blocks
@@ -19,7 +25,7 @@ layout(push_constant) uniform Push {
 
 shared double sh_sum[256];
 shared float sh_k[256];
-shared float sh_v[256];
+shared float sh_blk[256];
 shared float sh_red[256];
 shared uint  sh_ri[256];
 shared uint  sh_scale_k[8];
@@ -47,6 +53,8 @@ uint f16_rte(float f) {
     uint nonsign = ((bits >> 13) & 0x7c00u) + (bits & 0xfffu);
     return (sign >> 16) | (shl1 > 0xff000000u ? 0x7e00u : nonsign);
 }
+
+#include "kv_q4.glsl"
 
 void main(void) {
     uint lid  = gl_LocalInvocationID.x;
@@ -85,7 +93,7 @@ void main(void) {
     barrier();
 
     /* Phase 3: Load V */
-    sh_v[lid] = v[row * 256u + lid];
+    sh_blk[lid] = v[row * 256u + lid];
     barrier();
 
     /* Phase 4: Quantize K to Q8_0 and write.
@@ -133,7 +141,7 @@ void main(void) {
     {
         uint blk = lid >> 5u;
         uint lane = lid & 31u;
-        float vval = sh_v[lid];
+        float vval = sh_blk[lid];
         sh_red[lid] = vval;
         sh_ri[lid] = lane;
         barrier();
@@ -153,34 +161,22 @@ void main(void) {
         }
         float extreme = sh_red[blk * 32u];
         barrier();
-        float d  = extreme / (-8.0);
-        float id = d != 0.0 ? float(double(1.0) / double(d)) : 0.0;
-        precise float pv = vval * id + 8.5;
-        sh_qv[lid] = clamp(int(pv), 0, 15);
-        barrier();
-        /* Keep the compact cache layout, but reduce value reconstruction
-         * error with a bounded least-squares scale correction. */
-        if (lane == 0u) {
-            double num = 0.0;
-            int den = 0;
-            uint base = blk * 32u;
-            for (uint i = 0u; i < 32u; i++) {
-                int q = sh_qv[base + i] - 8;
-                num += double(sh_v[base + i]) * double(q);
-                den += q * q;
+        float initial = extreme / -8.0;
+        float d;
+#ifdef Q36_Q4_SHUFFLE
+        if (pc.n_head == 2u) d = lane_scale(initial, vval, lane, blk * 32u);
+        else
+#endif
+        {
+            if (lane == 0u) {
+                precise float fit = initial + (key_fit(initial, lid) - initial) * 0.25;
+                sh_red[lid] = pc.n_head == 2u ? key_scale(initial, lid) : fit;
             }
-            if (den != 0) {
-                float fit = float(num / double(den));
-                precise float refined = d + (fit - d) * 0.25;
-                sh_red[base] = refined;
-            } else {
-                sh_red[base] = d;
-            }
+            barrier();
+            d = sh_red[blk * 32u];
         }
-        barrier();
-        d = sh_red[blk * 32u];
         if (extreme == 0.0) d = uintBitsToFloat(0x80000000u);
-        id = d != 0.0 ? float(double(1.0) / double(d)) : 0.0;
+        float id = d != 0.0 ? float(1.0 / double(d)) : 0.0;
         precise float refined = vval * id + 8.5;
         sh_qv[lid] = clamp(int(refined), 0, 15);
         if (lane == 0u) sh_scale_v[blk] = f16_rte(d);

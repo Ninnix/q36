@@ -25,6 +25,16 @@ def chat(url, body):
         return json.load(response)
 
 
+def check_seed(url, model):
+    body = {"model": model, "messages": [{"role": "user", "content": "Name the first five planets."}],
+            "max_tokens": 24, "think": True, "seed": 4711}
+    first = chat(url, body)["choices"][0]["message"]
+    chat(url, dict(body, think=False, seed=0))
+    for _ in range(2):
+        assert chat(url, body)["choices"][0]["message"] == first, "seed depends on prompt history"
+    print("PASS seeded generation across different prompt prefixes", flush=True)
+
+
 def check_replay(url, model):
     schema = {"name": "get_ticket", "description": "Get the ticket code for a station.",
               "parameters": {"type": "object", "properties": {"station": {"type": "string"}},
@@ -336,6 +346,8 @@ def main():
         return restore(args, url, model)
     if args.save:
         args.save.mkdir(mode=0o700)
+    if model == "muse-glimmer-1.5":
+        check_seed(url, model)
     check_replay(url, model)
     prompt = compact(url, model) if args.compact else PROMPT
     for name in ("pi", "opencode", "hermes", "openclaw"):

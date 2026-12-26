@@ -1,0 +1,76 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0) writeonly buffer Cache { uint dst[]; };
+layout(binding=1) readonly buffer Source { float src[]; };
+layout(push_constant) uniform Params { uint pos, stride, project; } p;
+shared float values[64], errors[64], step_size[4];
+shared uint code[64], scale[4];
+
+// Each 512-channel row stores 32 E4M3 scales followed by 512 E2M1 codes.
+// A shared tensor scale of 1/8 leaves headroom for outliers.
+uint e4m3(float a) {
+    a=min(a,448);
+    if (a<0.015625) return uint(roundEven(512*a));
+    uint e=(floatBitsToUint(a)>>23)-120;
+    return 8*e+uint(roundEven(a/uintBitsToFloat((e+120)<<23)*8)-8);
+}
+float decode(uint c) {
+    return c<8 ? float(c)/512 : uintBitsToFloat(((c/8+120)<<23)|((c&7)<<20));
+}
+// E4M3 scales times E2M1 midpoints are exact in FP32. Multiplication
+// by an approximate reciprocal can turn an even tie into an odd code.
+uint e2m1(float x,float d) {
+    float a=abs(x);
+    uint v=uint(a>0.25*d)+uint(a>=0.75*d)+uint(a>1.25*d)+uint(a>=1.75*d)+uint(a>2.5*d)+uint(a>=3.5*d)+uint(a>5.0*d);
+    return v | (x<0 ? 8u : 0u);
+}
+
+void main() {
+    uint t=gl_WorkGroupID.y,b=gl_WorkGroupID.x,l=gl_LocalInvocationID.x;
+    uint row=(p.pos+t)*72, block=l/16, first=16*block;
+    float a=src[t*p.stride+b*64+l];
+    values[l]=abs(a);
+    barrier();
+
+    // Evaluate one scale per lane. Penalizing error along the key direction
+    // limits changes to the query-key dot product after dequantization.
+    float m=0;
+    for (uint i=0;i<16;i++) m=max(m,values[first+i]);
+    uint s=e4m3(m*(8.0/6.0));
+    uint lo=uint(max(1,int(s)-3)), hi=min(126,s+(p.project!=0 ? 9u : 3u));
+    uint c=lo+(l%16);
+    if (s!=0 && c<=hi) {
+        const float lut[8]=float[](0,.5,1,1.5,2,3,4,6);
+        float d=decode(c)*0.125;
+        precise float loss=0,prod=0,norm=0;
+        for (uint i=0;i<16;i++) {
+            float y=values[first+i];
+            precise float e=y-lut[e2m1(y,d)&7]*d;
+            loss+=e*e;
+            prod+=y*e;
+            norm+=y*y;
+        }
+        if (p.project!=0) loss+=4*prod*prod/norm;
+        errors[l]=loss;
+    }
+    barrier();
+    if (l==first) {
+        uint best=0;
+        if (s!=0) {
+            best=lo;
+            for (uint i=lo+1;i<=hi;i++)
+                if (errors[first+i-lo]<errors[first+best-lo]) best=i;
+        }
+        scale[block]=best;
+        step_size[block]=decode(best)*0.125;
+    }
+    barrier();
+    code[l]=step_size[block]==0 ? 0 : e2m1(a,step_size[block]);
+    barrier();
+    if (l==0) dst[row+b]=scale[0]|(scale[1]<<8)|(scale[2]<<16)|(scale[3]<<24);
+    if (l<8) {
+        uint word=0;
+        for (uint j=0;j<8;j++) word|=code[l*8+j]<<(4*j);
+        dst[row+8+b*8+l]=word;
+    }
+}

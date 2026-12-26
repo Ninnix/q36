@@ -88,12 +88,12 @@ enum {
     Q36_CPU_PREFILL_CHUNK_DEFAULT = 16,
 };
 
-/* Only sliding layers rotate keys and queries. The other thirteen layers
+/* Only sliding layers apply RoPE. The other thirteen layers
  * attend to the entire prefix without position encoding. */
 enum {
     MUSE_LAYERS=52, MUSE_D=6656, MUSE_F=19968, MUSE_H=32, MUSE_KH=2,
     MUSE_HD=128, MUSE_Q=MUSE_H*MUSE_HD, MUSE_K=MUSE_KH*MUSE_HD,
-    MUSE_WINDOW=2048, MUSE_VOCAB=202048,
+    MUSE_WINDOW=2048, MUSE_BATCH_MAX=512, MUSE_VOCAB=202048,
     DF_L=5, DF_K=1024, DF_MAX=8, DF_RING=MUSE_WINDOW+DF_MAX, DF_TOP=16,
     DF_SCORE=32*((DF_RING+63)/64)*130, DF_CONV=1664, DF_RANK=256
 };
@@ -651,6 +651,7 @@ struct q36_engine {
     float mtp_expert_weights_scale;
     q36_kv_cache_type cache_type_k;
     q36_kv_cache_type cache_type_v;
+    bool hybrid_kv;
     char *directional_steering_file;
     float *directional_steering_dirs;
     uint64_t directional_steering_hash;
@@ -1049,20 +1050,39 @@ const char *q36_kv_cache_type_name(q36_kv_cache_type type) {
     case Q36_KV_CACHE_F16: return "f16";
     case Q36_KV_CACHE_Q8_0: return "q8_0";
     case Q36_KV_CACHE_Q4_0: return "q4_0";
+    case Q36_KV_CACHE_AUTO: return "auto";
     default: return "unknown";
     }
 }
 
 q36_kv_cache_type q36_default_kv_cache_type_k(q36_backend backend, bool ssd_streaming) {
-    return (backend == Q36_BACKEND_VULKAN || backend == Q36_BACKEND_METAL) &&
-           !ssd_streaming ?
-           Q36_KV_CACHE_Q8_0 : Q36_KV_CACHE_F16;
+    if (ssd_streaming || backend == Q36_BACKEND_CPU) return Q36_KV_CACHE_F16;
+    return backend == Q36_BACKEND_VULKAN ? Q36_KV_CACHE_AUTO : Q36_KV_CACHE_Q8_0;
 }
 
 q36_kv_cache_type q36_default_kv_cache_type_v(q36_backend backend, bool ssd_streaming) {
-    return (backend == Q36_BACKEND_VULKAN || backend == Q36_BACKEND_METAL) &&
-           !ssd_streaming ?
-           Q36_KV_CACHE_Q4_0 : Q36_KV_CACHE_F16;
+    if (ssd_streaming || backend == Q36_BACKEND_CPU) return Q36_KV_CACHE_F16;
+    return backend == Q36_BACKEND_VULKAN ? Q36_KV_CACHE_AUTO : Q36_KV_CACHE_Q4_0;
+}
+
+/* Either explicit flag selects a uniform layout. Keep the historical
+ * default for the other half of a partially specified pair. */
+static bool q36_resolve_kv(q36_backend backend, q36_kv_cache_type *k, q36_kv_cache_type *v) {
+    bool automatic = *k == Q36_KV_CACHE_AUTO && *v == Q36_KV_CACHE_AUTO;
+    if (*k == Q36_KV_CACHE_AUTO)
+        *k = backend == Q36_BACKEND_CPU ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q8_0;
+    if (*v == Q36_KV_CACHE_AUTO)
+        *v = backend == Q36_BACKEND_CPU ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q4_0;
+    if (!automatic || backend != Q36_BACKEND_VULKAN) return false;
+    switch (g_q36_shape.variant) {
+    case Q36_VARIANT_QWEN4_35B:
+    case Q36_VARIANT_INKLING:
+    case Q36_VARIANT_MUSE:
+        *k = Q36_KV_CACHE_Q4_0;
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool q36_parse_kv_cache_type(const char *s, q36_kv_cache_type *out) {
@@ -1643,7 +1663,7 @@ static uint32_t ink_kv_row_bytes(q36_kv_cache_type k, q36_kv_cache_type v) {
 
 static unsigned muse_batch(unsigned requested,unsigned ctx) {
     if (!requested) requested=ctx<=32768 ? 512 : 128;
-    if (requested>512) requested=512;
+    if (requested>MUSE_BATCH_MAX) requested=MUSE_BATCH_MAX;
     return requested<ctx ? requested : ctx;
 }
 
@@ -1665,7 +1685,9 @@ static unsigned ink_vk_batch(unsigned requested) {
     return requested && requested<512 ? requested : 512;
 }
 
-static uint32_t q36_q4_index_rows(uint32_t tokens) { return 3+tokens/4; }
+static uint64_t q36_q4_index_bytes(uint32_t tokens, bool fp8) {
+    return 3*128*sizeof(float)+(uint64_t)(tokens/4)*128*(fp8 ? 1 : sizeof(float));
+}
 
 enum { Q36_Q4_SPAN_BATCH = 256 };
 
@@ -1699,12 +1721,14 @@ q36_context_memory q36_context_memory_estimate_configured(
     uint32_t gpu_prefill_cap = q36_default_gpu_prefill_cap();
 #endif
     if (ctx_size <= 0) return m;
+    bool hybrid = q36_resolve_kv(backend, &cache_type_k, &cache_type_v);
     if (g_q36_shape.variant==Q36_VARIANT_MUSE) {
         uint32_t window=ctx_size<MUSE_WINDOW ? ctx_size : MUSE_WINDOW;
         m.prefill_cap=1;
         m.raw_cap=ctx_size;
         uint32_t row=q36_kv_cache_row_bytes(cache_type_k,MUSE_K)+
                      q36_kv_cache_row_bytes(cache_type_v,MUSE_K);
+        if (hybrid) row=4*MUSE_K;
         m.scratch_bytes=(2ull*MUSE_VOCAB+ctx_size)*sizeof(float);
         if (backend==Q36_BACKEND_VULKAN) {
             unsigned n=muse_batch(prefill_chunk,ctx_size);
@@ -1722,7 +1746,8 @@ q36_context_memory q36_context_memory_estimate_configured(
             }
             if ((unsigned)ctx_size>window) m.raw_bytes+=muse_prompt_bytes(window,row,width>1);
         }
-        m.raw_bytes+=(MUSE_LAYERS/4)*(ctx_size+3ull*window)*row;
+        uint64_t global = hybrid ? 2*q36_muse_global_bytes(ctx_size) : (uint64_t)ctx_size*row;
+        m.raw_bytes+=(MUSE_LAYERS/4)*(global+3ull*window*row);
         m.total_bytes=m.raw_bytes+m.scratch_bytes;
         return m;
     }
@@ -1739,7 +1764,8 @@ q36_context_memory q36_context_memory_estimate_configured(
             if (m.prefill_cap>(unsigned)ctx_size) m.prefill_cap=ctx_size;
             unsigned ring=1024+(m.prefill_cap<32 ? m.prefill_cap : 32)-1;
             if (ring>(unsigned)ctx_size) ring=ctx_size;
-            m.raw_bytes=(8*ink_vk_rows(ctx_size)+40*ink_vk_rows(ring))*row;
+            unsigned local = hybrid ? ink_kv_row_bytes(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0) : row;
+            m.raw_bytes=8*ink_vk_rows(ctx_size)*row + 40*ink_vk_rows(ring)*local;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
             m.scratch_bytes=ink_vk_scratch_bytes(m.prefill_cap,ctx_size,cache_type_k+3*cache_type_v);
 #endif
@@ -1759,12 +1785,12 @@ q36_context_memory q36_context_memory_estimate_configured(
         uint32_t kv = backend == Q36_BACKEND_VULKAN ?
             q36_kv_cache_row_bytes(cache_type_k,512) + q36_kv_cache_row_bytes(cache_type_v,512) :
             1024*sizeof(uint16_t);
-        uint32_t index_rows=ctx_size;
+        uint64_t index_bytes=(uint64_t)ctx_size*128*sizeof(float);
         if (backend==Q36_BACKEND_VULKAN && g_q36_shape.variant==Q36_VARIANT_QWEN4_35B) {
             const char *cache=getenv("Q36_VK_FLASH_QSA_CACHE");
-            if (!cache || strcmp(cache,"0")) index_rows=q36_q4_index_rows(ctx_size);
+            if (!cache || strcmp(cache,"0")) index_bytes=q36_q4_index_bytes(ctx_size,hybrid);
         }
-        m.raw_bytes=(uint64_t)(Q36_N_LAYER/4)*((uint64_t)ctx_size*kv+(uint64_t)index_rows*128*sizeof(float));
+        m.raw_bytes=(uint64_t)(Q36_N_LAYER/4)*((uint64_t)ctx_size*kv+index_bytes);
         uint64_t recurrent = Q36_N_LAYER - Q36_N_LAYER / Q36_FULL_ATTENTION_INTERVAL;
         m.compressed_bytes = (recurrent * (Q36_N_SSM_DT_RANK * 128 * 128 + 3 * Q36_N_SSM_CONV_DIM) +
                               9u * 4 * Q36_N_EMBD) * sizeof(float);
@@ -1956,6 +1982,24 @@ void q36_quant_q8_0(const float *x, void *out, int64_t n) {
     q36_quant_q8_0_impl(x,out,n,false);
 }
 
+/* Keep the rounded codes, then minimize reconstruction error for
+ * that fixed vector. This only changes the scale in each Q8_0 block. */
+void q36_quant_q8_0_fit(const float *x, void *out, int64_t n) {
+    if (!x || !out || n < 0 || n % Q36_QK8_0) return;
+    q36_quant_q8_0(x, out, n);
+    q36_block_q8_0 *b = out;
+    for (; n; n -= Q36_QK8_0, x += Q36_QK8_0, b++) {
+        double dot = 0;
+        int len = 0;
+        for (int i = 0; i < (int)Q36_QK8_0; i++) {
+            int q = b->qs[i];
+            dot += (double)x[i] * q;
+            len += q * q;
+        }
+        if (len) b->d = q36_quant_f32_to_f16((float)(dot / len));
+    }
+}
+
 void q36_quant_q8_0_activation(const float *x, void *out, int64_t n) {
     q36_quant_q8_0_impl(x,out,n,true);
 }
@@ -2083,6 +2127,52 @@ void q36_quant_q4_0_key(const float *x, void *out, int64_t n) {
         }
     }
 }
+
+/* In a value block, clipping the peak can buy finer spacing for
+ * the other channels. For codes q the least-squares error is xx-xq*xq/qq.
+ * The Vulkan encoder tries the same candidates in parallel. */
+static void q36_fit_q4(const float *x,void *out,int64_t n,double projection) {
+    q36_block_q4_0 *y=out;
+    if (!x || !out || n<0 || n%32) return;
+    for (;n;n-=32,x+=32,y++) {
+        float peak=0;
+        double xx=0,xq=0;
+        int qq=1;
+        for (int i=0;i<32;i++) {
+            if (fabsf(x[i])>fabsf(peak)) peak=x[i];
+            xx+=(double)x[i]*x[i];
+        }
+        memset(y->qs,0x88,sizeof(y->qs));
+        for (int j=0;peak && j<=16;j++) {
+            float gain=(float)((6.0+0.25*j)/(double)peak);
+            /* Only one polarity has an eighth level beyond zero. */
+            for (int rev=0;rev<(j>6 ? 2 : 1);rev++) {
+                float inv=rev ? gain : -gain;
+                int q[32],len=0;
+                double dot=0;
+                for (int i=0;i<32;i++) {
+                    int c=(int)(x[i]*inv+8.5f);
+                    q[i]=c<0 ? -8 : c>15 ? 7 : c-8;
+                    dot+=(double)x[i]*q[i];
+                    len+=q[i]*q[i];
+                }
+                if (dot*dot*qq<=xq*xq*len) continue;
+                xq=dot;
+                qq=len;
+                for (int i=0;i<16;i++) y->qs[i]=(q[i]+8)|((q[i+16]+8)<<4);
+            }
+        }
+        /* Inkling fits the codes by least squares. Other value caches
+         * blend that fit with the scale preserving the projection on x. */
+        float d=xq ? (float)((1-projection)*(xq/qq)+projection*(xx/xq)) : -0.0f;
+        y->d=q36_quant_f32_to_f16(d);
+    }
+}
+
+void q36_quant_q4_0_search(const float *x, void *out, int64_t n) {
+    q36_fit_q4(x,out,n,0.5);
+}
+
 /* For values, preserve the projection onto the input: <x, d*q> = <x, x>.
  * Least-squares rounding alone tends to shrink attention output. */
 void q36_quant_q4_0_value(const float *x, void *out, int64_t n) {
@@ -7575,10 +7665,18 @@ static void q36_full_attn_cache_store(q36_full_attn_cache *cache, uint32_t pos, 
         q36_quant_q4_0_key(k, dstk, Q36_N_HEAD_KV * Q36_N_HEAD_DIM);
     else
         q36_kv_cache_store_row(dstk, cache->type_k, k, Q36_N_HEAD_KV * Q36_N_HEAD_DIM);
-    if (g_q36_shape.variant==Q36_VARIANT_MUSE && cache->type_v==Q36_KV_CACHE_Q4_0)
-        q36_quant_q4_0_value(v,dstv,MUSE_K);
+    unsigned n = Q36_N_HEAD_KV * Q36_N_VALUE_DIM;
+    if (cache->type_v != Q36_KV_CACHE_Q4_0)
+        q36_kv_cache_store_row(dstv, cache->type_v, v, n);
+    else if ((g_q36_shape.variant == Q36_VARIANT_MUSE && cache->type_k == Q36_KV_CACHE_Q8_0) ||
+             (g_q36_shape.variant == Q36_VARIANT_27B && cache->type_k == Q36_KV_CACHE_Q4_0))
+        q36_quant_q4_0_search(v, dstv, n);
+    else if (g_q36_shape.variant == Q36_VARIANT_MUSE)
+        q36_quant_q4_0_value(v, dstv, n);
+    else if (g_q36_shape.variant == Q36_VARIANT_35B_A3B)
+        q36_quant_q4_0_key(v, dstv, n);
     else
-        q36_kv_cache_store_row(dstv, cache->type_v, v, Q36_N_HEAD_KV * Q36_N_VALUE_DIM);
+        q36_quant_q4_0_kv(v, dstv, n);
     if (cache->len <= pos) cache->len = pos + 1u;
 }
 
@@ -7785,6 +7883,24 @@ static float q36_kv_dot(const uint8_t *row, q36_kv_cache_type type,
 
 /* Normalize the probabilities before the V product. Scaling the final
  * weighted sum instead changes rounding at the next activation quantizer. */
+/* H/sqrt(n) is its own inverse. Rotate Q with K, then undo the
+ * value transform before applying a channel-dependent gate. */
+static void q36_kv_wht(float *x, unsigned n, unsigned width) {
+    float norm = 1.0f / sqrtf(width);
+    for (unsigned base = 0; base < n; base += width) {
+        for (unsigned step = 1; step < width; step *= 2) {
+            for (unsigned off = base; off < base + width; off += 2*step) {
+                for (unsigned i = off; i < off + step; i++) {
+                    float a = x[i], b = x[i + step];
+                    x[i] = a + b;
+                    x[i + step] = a - b;
+                }
+            }
+        }
+        for (unsigned i = base; i < base + width; i++) x[i] *= norm;
+    }
+}
+
 static void q36_full_attn_head(float *out, float *scores,
                                 const q36_full_attn_cache *cache,
                                 const float *q, const float *gate,
@@ -7820,7 +7936,8 @@ static void q36_full_attn_head(float *out, float *scores,
         }
         for (uint32_t i = 0; i < 8; i++)
             lanes[i] = (sums[i] + sums[i + 8]) + (sums[i + 16] + sums[i + 24]);
-        out[j] = q36_sum8(lanes) * q36_sigmoidf(gate[j]);
+        out[j] = q36_sum8(lanes);
+        if (gate) out[j] *= q36_sigmoidf(gate[j]);
     }
 }
 
@@ -11995,6 +12112,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     e->variant = g_q36_shape.variant;
+    e->hybrid_kv = q36_resolve_kv(e->backend, &e->cache_type_k, &e->cache_type_v);
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
         (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {
         fprintf(stderr,"q36: qwen4exp CPU requires f16 K and V caches\n");
@@ -12938,10 +13056,11 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     muse_gpu *muse=s->engine->variant==Q36_VARIANT_MUSE &&
         s->engine->backend==Q36_BACKEND_VULKAN ? s->runtime : NULL;
-    if (muse) muse->prompt=muse->saved_written=0;
+    if (muse) muse_forget_prompt(muse);
     q36_q4_gpu *ple=s->engine->variant==Q36_VARIANT_QWEN4_35B &&
         s->engine->backend==Q36_BACKEND_VULKAN && !s->engine->ssd_streaming ?
         ((q36_q4_state *)s->runtime)->gpu : NULL;
+    if (ple && ple->mtp && i<prompt->len) ple->mtp->misses=ple->mtp->pause=0;
 #endif
     while (i < prompt->len) {
         if (s->cancel && s->cancel(s->cancel_ud)) {
@@ -13140,7 +13259,7 @@ int q36_session_sync(q36_session *s, const q36_tokens *prompt, char *err, size_t
             if (s->engine->backend==Q36_BACKEND_VULKAN) {
                 muse_gpu *g=s->runtime;
                 if ((unsigned)keep<muse_ring_start(g,g->written)) {
-                    if (!muse_prompt_rings(g,true)) {
+                    if (!muse_restore_prompt(g)) {
                         q36_session_invalidate(s);
                         if (err && errlen) snprintf(err,errlen,"failed to restore Muse prompt window");
                         return 1;
@@ -13977,7 +14096,15 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (batched && count>2 && s->engine->mtp_margin<=0 && !getenv("Q36_MTP_LOOKUP_OFF")) {
         int cap=s->dist ? q36_dist_session_verify_cap(s->dist) : (int)g->batch_cap;
         if (count>cap) count=cap;
-        if (count>2) copied=q36_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+        if (count>2) copied=q36_q4_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+    }
+    /* A rejected pair costs more than a target step. After six misses
+     * probe every fourth token, but always verify a matching passage. */
+    bool adaptive=!s->dist && batched && s->engine->mtp_draft_tokens>2 && s->engine->mtp_margin<=0;
+    q36_q4_mtp_gpu *d=adaptive ? g->mtp : NULL;
+    if (!copied && d && d->pause) {
+        d->pause--;
+        goto single;
     }
     if (!copied) {
         q36_q4_gpu_row(g,0);
@@ -14020,6 +14147,8 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
             return -1;
         }
         q36_mtp_commit_tokens(s,tokens,keep,accepted);
+        if (d && keep>1) d->misses=d->pause=0;
+        else if (d && !copied && ++d->misses>=6) d->pause=3;
         q36_mtp_stats_add(count-1,keep-1,keep==count,count,copied ? 1 : 0);
         return keep;
     }
@@ -14066,6 +14195,7 @@ static int muse_dflash_step(q36_session *s,int first,int budget,int eos,int excl
     if (!muse_gpu_reserve(s,pos+n,pos)) goto fail;
     uint32_t previous=q36_gpu_submit_limit(128);
     q36_gpu_set_micro_batch(true);
+    muse_protect_prompt(g,pos,n);
     bool ok=df_propose(s,ids,n,excluded,margins);
     /* Once whole blocks regularly match, a narrow score gap is a poor
      * reason to discard the last row. Otherwise always try the first
@@ -14144,11 +14274,7 @@ static int ink_dspark_step(q36_session *s,int first,int budget,int eos,int exclu
     if (count>(int)g->batch) count=g->batch;
     int lookup[8];
     int copied=count<2 || !pos || s->engine->mtp_margin>0 || getenv("Q36_MTP_LOOKUP_OFF") ? 0 :
-        q36_mtp_lookup(s->checkpoint.v,pos,first,lookup,count);
-    if (copied>=3 && d->lookup_skip) {
-        d->lookup_skip--;
-        copied=0;
-    }
+        q36_dspark_lookup(s->checkpoint.v,pos,first,lookup,count,&d->lookup_skip);
     if (d->pause && copied<3) {
         if (count>1 && first!=eos) d->paused_tokens++;
         d->pause--;
@@ -14175,7 +14301,7 @@ static int ink_dspark_step(q36_session *s,int first,int budget,int eos,int exclu
     if (copied<3 && (unsigned)count>d->depth) count=d->depth;
     uint32_t previous=q36_gpu_submit_limit(128);
     q36_gpu_set_micro_batch(true);
-    /* An unambiguous twelve-token suffix can supply a complete cheap block.
+    /* An unambiguous continuation can save a draft head pass.
      * The same target verifier checks it; the trained head handles fresh text. */
     bool ok=ink_dspark_flush(d,true);
     if (copied>=3) {
@@ -14240,8 +14366,7 @@ static int ink_dspark_step(q36_session *s,int first,int budget,int eos,int exclu
         if (keep==1) ink_dspark_miss(d);
         else d->retry=probe && keep==2;
     } else if (keep==1) {
-        /* After boilerplate diverges, skip the next four suffix matches
-         * before paying for another copied verification block. */
+        /* Require stronger evidence after boilerplate diverges. */
         d->lookup_skip=4;
     }
     q36_mtp_stats_add(count-1,keep-1,keep==count,count,copied>=3 ? 1 : 0);
@@ -14502,7 +14627,7 @@ static void q36_session_reset_runtime(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
             muse_gpu *g=s->runtime;
-            g->prompt=g->saved_written=0;
+            muse_forget_prompt(g);
         }
 #endif
         return;
@@ -14661,7 +14786,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
                 bytes+=q36_gpu_tensor_bytes(g->k[i])+q36_gpu_tensor_bytes(g->v[i]);
             if (g->draft) for (int i=0;i<DF_L;i++)
                 bytes+=q36_gpu_tensor_bytes(g->draft->kv[i]);
-            if (g->saved) bytes+=muse_prompt_bytes(g->ring,g->kb+g->vb,g->draft!=NULL);
+            bytes+=g->saved_bytes;
             return bytes;
         }
 #endif
@@ -14929,7 +15054,7 @@ static bool ink_payload_has_logits(const q36_session *s) {
 
 static uint64_t ink_payload_kv_bytes(const ink_vk *g, unsigned slot, unsigned rows) {
     /* Keys, values and scales occupy separate planes within each 32-row page. */
-    return ink_vk_rows(ink_vk_ring(g, rows, (slot + 1) % 6 == 0)) * g->kv_row_bytes;
+    return ink_vk_bytes(g,slot,rows);
 }
 
 static uint64_t ink_payload_target_bytes(const ink_vk *g, unsigned rows, bool logits) {
@@ -14973,26 +15098,36 @@ static unsigned muse_disk_rows(const muse_gpu *g, unsigned layer, unsigned rows)
 static uint64_t muse_disk_bytes(const muse_gpu *g, unsigned rows, bool logits) {
     uint64_t bytes = sizeof(muse_disk_header) + (uint64_t)rows * sizeof(int32_t);
     if (logits) bytes += MUSE_VOCAB * sizeof(float);
-    for (unsigned i = 0; i < MUSE_LAYERS; i++)
-        bytes += (uint64_t)muse_disk_rows(g, i, rows) * (g->kb + g->vb);
+    for (unsigned i = 0; i < MUSE_LAYERS; i++) {
+        unsigned n = muse_disk_rows(g, i, rows);
+        bytes += muse_kv_bytes(g,i,n,g->kb) + muse_kv_bytes(g,i,n,g->vb);
+    }
     return bytes;
 }
 
 static int muse_disk_kv(muse_gpu *g, FILE *fp, unsigned rows, uint64_t *remaining,
                         char *err, size_t errlen) {
     for (unsigned i = 0; i < MUSE_LAYERS; i++) {
-        uint64_t n = muse_disk_rows(g, i, rows);
-        if (q36_payload_tensor_io(fp, g->k[i], n*g->kb, remaining, err, errlen) ||
-            q36_payload_tensor_io(fp, g->v[i], n*g->vb, remaining, err, errlen)) return 1;
+        unsigned n = muse_disk_rows(g, i, rows);
+        if (q36_payload_tensor_io(fp, g->k[i], muse_kv_bytes(g,i,n,g->kb), remaining, err, errlen) ||
+            q36_payload_tensor_io(fp, g->v[i], muse_kv_bytes(g,i,n,g->vb), remaining, err, errlen)) return 1;
     }
     return 0;
+}
+
+static unsigned muse_disk_layout(q36_session *s) {
+    /* Old hybrid checkpoints stored a half-precision prefix and used a
+     * different rotation. Never interpret those rows as packed Q4_1. */
+    if (s->engine->hybrid_kv) return 6u;
+    bool wht = muse_wht_width(s->engine->cache_type_k, s->engine->cache_type_v) != 0;
+    return (unsigned)q36_gpu_muse_aligned() | (wht ? 2u : 0u);
 }
 
 static int muse_disk_save(q36_session *s, FILE *fp, unsigned rows, char *err, size_t errlen) {
     muse_gpu *g = s->runtime;
     q36_payload_header h = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_MUSE, rows};
     muse_disk_header m = {s->muse_disk_key, q36_session_directional_steering_key(s),
-        s->engine->cache_type_k, s->engine->cache_type_v, q36_gpu_muse_aligned(),
+        s->engine->cache_type_k, s->engine->cache_type_v, muse_disk_layout(s),
         g->ring, g->written, s->logits_host_valid};
     return q36_payload_write_bytes(fp, &h, sizeof(h), err, errlen) ||
            q36_payload_write_bytes(fp, &m, sizeof(m), err, errlen) ||
@@ -15010,7 +15145,7 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
     if (!s->muse_disk_key || !rows || rows >= (unsigned)s->ctx_size ||
         m.model != s->muse_disk_key || m.steering != q36_session_directional_steering_key(s) ||
         m.key_type != s->engine->cache_type_k || m.value_type != s->engine->cache_type_v ||
-        m.aligned != (unsigned)q36_gpu_muse_aligned() || m.ring != g->ring ||
+        m.aligned != muse_disk_layout(s) || m.ring != g->ring ||
         m.written < rows || m.written > (unsigned)s->ctx_size ||
         (m.written > g->ring && m.written - rows > g->batch) ||
         m.logits > 1 || bytes != muse_disk_bytes(g, rows, m.logits)) {
@@ -15104,12 +15239,17 @@ static void ink_payload_keys(q36_session *s, uint64_t keys[3]) {
     keys[2] = q36_session_directional_steering_key(s);
 }
 
+static unsigned ink_disk_format(const ink_vk *g) {
+    return g->kv_format | (ink_rotated(g->kv_format) ? 0x100 : 0) |
+           (g->local_row_bytes ? 0x200 : 0);
+}
+
 static int ink_save_vk_payload(q36_session *s, FILE *fp, char *err, size_t errlen) {
     ink_vk *g = s->runtime;
     uint32_t rows = (uint32_t)s->checkpoint.len;
     bool logits = ink_payload_has_logits(s);
     ink_dspark *d = ink_payload_draft(s);
-    uint32_t h[INK_DISK_FIELDS] = {g->kv_format, ink_vk_ring(g, UINT32_MAX, false), logits,
+    uint32_t h[INK_DISK_FIELDS] = {ink_disk_format(g), ink_vk_ring(g, UINT32_MAX, false), logits,
                                   d ? ink_dspark_window(d, 1) : 0, d ? d->pending : 0,
                                   q36_gpu_inkling_tiled(g->kv_format)};
     if (logits && !q36_session_ensure_logits_host(s)) {
@@ -15149,8 +15289,8 @@ static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
         q36_payload_set_err(err, errlen, "incompatible Inkling Vulkan KV layout");
         return 1;
     }
-    if (rows % 32 || ring % 32) {
-        /* Older files cut the final page short and can omit live values or scales. */
+    if (rows % 32 || ring % 32 || h[0] != ink_disk_format(g)) {
+        /* Legacy pages may be truncated or in the unrotated basis. */
         q36_tokens prompt = {0};
         int rc = 1;
         for (unsigned i = 0; i < rows; i++) {
@@ -15213,7 +15353,7 @@ static bool ink_payload_layout_matches(q36_session *s, unsigned rows, const uint
     ink_vk *g = s->runtime;
     ink_dspark *d = ink_payload_draft(s);
     unsigned window = h[INK_DISK_DRAFT_WINDOW], injected = rows - h[INK_DISK_PENDING];
-    if (h[INK_DISK_FMT] != g->kv_format || h[INK_DISK_RING] != ink_vk_ring(g, UINT32_MAX, false) ||
+    if (h[INK_DISK_FMT] != ink_disk_format(g) || h[INK_DISK_RING] != ink_vk_ring(g, UINT32_MAX, false) ||
         h[INK_DISK_KEY_INTERLEAVED] != (unsigned)q36_gpu_inkling_tiled(g->kv_format) ||
         !!window != !!d || (d && ink_dspark_ring(d, 1, injected) != (injected < window + 16 ? injected : window + 16)))
         return false;

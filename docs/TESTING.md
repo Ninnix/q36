@@ -83,6 +83,29 @@ Run the tracked reference comparison with:
 make test-reference
 ```
 
+For a resident Vulkan cache comparison, run the same fixtures once with
+the [model default](KV_CACHE.md#precision) and once with the previous
+uniform Q8_0/Q4_0 layout. Leave the CPU reference at F16 in both runs.
+For example, with `MUSE_MODEL` set to the Glimmer GGUF path, run
+
+```sh
+make q36_test
+Q36_TEST_REQUIRE_BACKEND=1 ./q36_test --vulkan-cpu-parity --model "$MUSE_MODEL" --case short,muse_
+Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_VK_CACHE_TYPE_K=q8_0 Q36_TEST_VK_CACHE_TYPE_V=q4_0 \
+  ./q36_test --vulkan-cpu-parity --model "$MUSE_MODEL" --case short,muse_
+```
+
+The `test-muse-vulkan-parity` and `test-inkling-vulkan-parity` make targets
+pin both sides to F16 unless overridden.
+
+To replay the same Qwen3.6 vectors on Vulkan with Q8_0 keys and Q4_0 values, run
+
+```sh
+make q36_test
+Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_CACHE_TYPE_K=q8_0 Q36_TEST_CACHE_TYPE_V=q4_0 \
+  ./q36_test --model gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf --gpu-logprob-vectors
+```
+
 Optional local capture and live llama.cpp comparisons are described in
 [tests/REGRESSIONS.md](../tests/REGRESSIONS.md). They need a separate
 llama.cpp build; normal builds and tracked fixtures do not.

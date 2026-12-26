@@ -71,7 +71,7 @@ static bool resident_stream_errors(void) {
 static bool suffix_cache_growth(void) {
     q36_q4_gpu *g = xcalloc(1,sizeof(*g));
     g->first = 26; g->last = Q36_N_LAYER - 1;
-    g->cache=(q36_q4_cache){Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false};
+    g->cache=(q36_q4_cache){Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false,false};
     bool ok = q36_q4_gpu_reserve(g,2,0);
     uint8_t want[1088], got[1088];
     const uint32_t row_bytes[] = {544,288,128*sizeof(float)};
@@ -109,7 +109,7 @@ static void hadamard(float *x, uint32_t n, uint32_t width) {
             x[j+s]=a-b;
         }
     }
-    for (uint32_t i=0;i<n;i++) x[i]/=sqrtf(width);
+    for (uint32_t i=0;i<n;i++) x[i]*=1.0f/sqrtf(width);
 }
 
 /* Three nonconsecutive rows exercise both halves of each packed scale word,
@@ -122,7 +122,7 @@ static unsigned aligned_kv_byte(unsigned index, unsigned row_bytes, bool key) {
     return row*row_bytes+32+block*(bytes-2)+(key ? 4*(col%8)+col/8 : col);
 }
 
-static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool aligned) {
+static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool aligned, bool qwen4) {
     enum {n=512, rows=8, stride=n+64};
     uint32_t kb=q36_kv_cache_row_bytes(k,n), vb=q36_kv_cache_row_bytes(v,n);
     uint8_t keys[rows*n*2], values[rows*n*2];
@@ -131,7 +131,7 @@ static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool alig
     q36_q4_gpu *g=xcalloc(1,sizeof(*g));
     g->first=g->last=3;
     g->qwen4=true;
-    g->cache=(q36_q4_cache){k,v,aligned};
+    g->cache=(q36_q4_cache){k,v,aligned,false};
     uint32_t layout=aligned ? Q36_GPU_QWEN4_KV_ALIGNED : 0;
     bool ok=q36_q4_gpu_reserve(g,rows,0);
     uint32_t bytes[]={sizeof(got),sizeof(q),sizeof(gate),sizeof(selected)};
@@ -160,18 +160,23 @@ static bool packed_attention(q36_kv_cache_type k, q36_kv_cache_type v, bool alig
             ok=ok && q36_q4_gpu_rotate(NULL,buf[0],64,2);
             hadamard(value,n,64);
         }
-        if (k==Q36_KV_CACHE_Q4_0) q36_quant_q4_0_key(key,keys+t*kb,n);
+        bool refit=!qwen4 && k==Q36_KV_CACHE_Q8_0 && v==Q36_KV_CACHE_Q8_0;
+        if (refit) q36_quant_q8_0_fit(key,keys+t*kb,n);
+        else if (k==Q36_KV_CACHE_Q4_0) q36_quant_q4_0_key(key,keys+t*kb,n);
         else q36_kv_cache_store_row(keys+t*kb,k,key,n);
-        if (v==Q36_KV_CACHE_Q4_0) q36_quant_q4_0_value(value,values+t*vb,n);
+        if (refit) q36_quant_q8_0_fit(value,values+t*vb,n);
+        else if (v==Q36_KV_CACHE_Q4_0 && (k==Q36_KV_CACHE_Q4_0 || (qwen4 && k==Q36_KV_CACHE_Q8_0)))
+            q36_quant_q4_0_search(value,values+t*vb,n);
+        else if (v==Q36_KV_CACHE_Q4_0) q36_quant_q4_0_value(value,values+t*vb,n);
         else q36_kv_cache_store_row(values+t*vb,v,value,n);
-        if (t==0) ok=ok && q36_gpu_qwen4_kv_store(g->k[3],g->value[3],buf[1],buf[0],t,rows,k,v,1,0,aligned);
+        if (t==0) ok=ok && q36_gpu_qwen4_kv_store(g->k[3],g->value[3],buf[1],buf[0],t,rows,k,v,1,0,aligned,qwen4);
         else {
             size_t off=(t-1)*stride*sizeof(float);
             ok=ok && q36_gpu_tensor_copy(batch_k,off,buf[1],0,sizeof(key)) &&
                 q36_gpu_tensor_copy(batch_v,off,buf[0],0,sizeof(value));
         }
     }
-    ok=ok && q36_gpu_qwen4_kv_store(g->k[3],g->value[3],batch_k,batch_v,1,rows,k,v,rows-1,stride,aligned);
+    ok=ok && q36_gpu_qwen4_kv_store(g->k[3],g->value[3],batch_k,batch_v,1,rows,k,v,rows-1,stride,aligned,qwen4);
     q36_gpu_tensor_free(batch_k);
     q36_gpu_tensor_free(batch_v);
     ok=ok && q36_q4_gpu_reserve(g,rows+3,rows);
@@ -350,12 +355,73 @@ static bool sparse_scores(void) {
     return ok;
 }
 
-static bool compact_index_chunks(const q36_model *m) {
+static double qsa_fp8_decode(unsigned c) {
+    unsigned m=c&127;
+    double v=m<8 ? m/512. : ldexp(1.+(m%8)/8.,(int)(m/8)-7);
+    return c>=128 ? -v : v;
+}
+static unsigned rounded(float x) {
+    unsigned low=0,high=126;
+    while (high-low>1) {
+        unsigned mid=(low+high)/2;
+        if (qsa_fp8_decode(mid)<fabsf(x)) low=mid;
+        else high=mid;
+    }
+    double l=fabsf(x)-qsa_fp8_decode(low),h=qsa_fp8_decode(high)-fabsf(x);
+    return (signbit(x)?128:0) | (l<h || (l==h && (low&1)==0) ? low : high);
+}
+
+/* A block containing all E2M1 magnitudes has a unique zero-error scale.
+ * Exercise every finite positive E4M3 scale, including subnormals. */
+static bool nvfp4_rows(void) {
+    enum { rows=4, width=512, stride=width+32 };
+    float x[rows*stride]={0};
+    uint8_t want[rows*288]={0}, got[rows*288];
+    for (unsigned b=1;b<=126;b++) {
+        unsigned row=b/32, block=b%32;
+        want[row*288+block]=b;
+        for (unsigned j=0;j<16;j++) {
+            unsigned code=j==8 ? 0 : j;
+            x[row*stride+16*block+j]=q36_fp4[code]*qsa_fp8_decode(b)/16;
+            want[row*288+32+8*block+j/2]|=code<<(4*(j%2));
+        }
+    }
+    q36_gpu_tensor *src=q36_gpu_tensor_alloc(sizeof(x));
+    q36_gpu_tensor *k=q36_gpu_tensor_alloc(sizeof(got)), *v=q36_gpu_tensor_alloc(sizeof(got));
+    bool ok=src && k && v && q36_gpu_tensor_write(src,0,x,sizeof(x)) &&
+        !q36_gpu_qwen4_nvfp4(k,v,src,src,1,rows,rows,stride) &&
+        q36_gpu_qwen4_nvfp4(k,v,src,src,0,rows,rows,stride);
+    for (int i=0;ok && i<2;i++)
+        ok=q36_gpu_tensor_read(i ? v : k,0,got,sizeof(got)) && !memcmp(got,want,sizeof(got));
+    /* A single selected row has unit mass. The inverse value rotation
+     * and a zero gate leave half the transformed row. */
+    float zero[2*width]={0}, out[width];
+    q36_gpu_tensor *z=q36_gpu_tensor_alloc(sizeof(zero));
+    q36_gpu_tensor *id=q36_gpu_tensor_alloc(sizeof(uint32_t));
+    ok=ok && z && id && q36_gpu_tensor_write(z,0,zero,sizeof(zero));
+    for (uint32_t t=0;ok && t<rows;t++) {
+        ok=q36_gpu_tensor_write(id,0,&t,sizeof(t)) &&
+            q36_q4_gpu_op(NULL,12,256,2,src,z,k,v,z,id,1,10,0,1) &&
+            q36_gpu_tensor_read(src,0,out,sizeof(out));
+        hadamard(x+t*stride,width,64);
+        for (unsigned j=0;ok && j<width;j++) ok=out[j]==0.5f*x[t*stride+j];
+    }
+    q36_gpu_tensor_free(id);
+    q36_gpu_tensor_free(z);
+    q36_gpu_tensor_free(k);
+    q36_gpu_tensor_free(v);
+    q36_gpu_tensor_free(src);
+    fprintf(stderr,"NVFP4 K/V scale and payload bytes: %s\n",ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool compact_index_chunks(const q36_model *m, bool fp8) {
     enum { length=2055, width=128 };
     q36_layer_weights l={.indexer_k_norm=model_find_tensor(m,"blk.3.indexer.k_norm.weight")};
     const q36_tensor *norm=l.indexer_k_norm;
     if (!norm || !q36_gpu_cache_model_range(m->map,m->size,norm->abs_offset,norm->bytes,NULL)) return false;
     q36_q4_gpu *g=xcalloc(1,sizeof(*g));
+    g->cache.nvfp4=fp8;
     g->first=g->last=3; g->qwen4=g->cache_index=g->resident=true;
     q36_gpu_tensor *raw=q36_gpu_tensor_alloc(length*width*4);
     q36_gpu_tensor *input=q36_gpu_tensor_alloc(128*65536);
@@ -387,18 +453,61 @@ static bool compact_index_chunks(const q36_model *m) {
         ok=ok && q36_q4_gpu_index(g,m,&l,3,pos,Q4_TMP);
         pos+=n;
     }
-    ok=ok && q36_gpu_tensor_bytes(g->index[3])==q36_q4_index_rows(length)*width*4;
-    for (unsigned b=0;ok && b<length/4;b++)
-        ok=q36_gpu_tensor_read(raw,b*4*width*4,expected,sizeof(expected)) &&
-            q36_gpu_tensor_read(g->index[3],(3+b)*width*4,got,sizeof(got)) &&
-            !memcmp(expected,got,sizeof(got));
+    if (fp8) {
+        ok=ok && q36_gpu_tensor_bytes(g->index[3])==1536+width*(length/4);
+        uint8_t bytes[128];
+        double reference[length/4];
+        float q[512],score[length/4];
+        for (int i=0;i<512;i++) q[i]=cosf(i*0.17f)*1.127f;
+        q36_gpu_tensor *query=q36_gpu_tensor_alloc(sizeof(q));
+        g->batch=false; g->tokens=1;
+        g->cache.nvfp4=false;
+        ok=ok && query && q36_gpu_tensor_write(input,0,q,sizeof(q)) &&
+            q36_q4_gpu_op(g,11,128,4,query,input,ref[3],NULL,NULL,NULL,0,17,0,1) &&
+            q36_gpu_tensor_read(query,0,q,sizeof(q));
+        hadamard(q,512,128);
+        g->cache.nvfp4=true;
+        ok=ok && q36_q4_gpu_op(g,11,128,4,query,input,ref[3],NULL,NULL,NULL,0,17,0,1);
+        for (int h=0;ok && h<4;h++) {
+            ok=q36_gpu_tensor_read(query,h*sizeof(got),got,sizeof(got));
+            for (int j=0;ok && j<128;j++) ok=got[j]==qsa_fp8_decode(rounded(q[h*128+j]));
+        }
+        for (unsigned b=0;ok && b<length/4;b++) {
+            ok=q36_gpu_tensor_read(raw,b*4*width*4,expected,sizeof(expected)) &&
+                q36_gpu_tensor_read(g->index[3],1536+b*128,bytes,sizeof(bytes));
+            hadamard(expected,128,128);
+            for(unsigned j=0;ok && j<128;j++) {
+                unsigned k=rounded(expected[j]);
+                if(bytes[j]!=k) {fprintf(stderr,"packed key %u/%u %u vs %u\n",b,j,bytes[j],k);ok=false;}
+            }
+            reference[b]=0;
+            for(int h=0;h<4;h++) {
+                double dot=0;
+                for(int j=0;j<128;j++) dot+=qsa_fp8_decode(bytes[j])*qsa_fp8_decode(rounded(q[128*h+j]));
+                reference[b]+=fmax(0,dot);
+            }
+        }
+        ok=ok && q36_q4_gpu_op(g,16,128,length/4,g->scores,g->index[3],query,NULL,NULL,NULL,length/4,0,0,2) &&
+            q36_gpu_tensor_read(g->scores,0,score,sizeof(score));
+        for(unsigned b=0;ok && b<length/4;b++) {
+            if(score[b]!=(float)reference[b]) {fprintf(stderr,"score %u %.9g vs %.9g\n",b,score[b],reference[b]);ok=false;}
+        }
+        q36_gpu_tensor_free(query);
+    } else {
+        ok=ok && q36_gpu_tensor_bytes(g->index[3])==q36_q4_index_bytes(length,false);
+        for (unsigned b=0;ok && b<length/4;b++)
+            ok=q36_gpu_tensor_read(raw,b*4*width*4,expected,sizeof(expected)) &&
+                q36_gpu_tensor_read(g->index[3],(3+b)*width*4,got,sizeof(got)) &&
+                !memcmp(expected,got,sizeof(got));
+    }
     for (unsigned i=0;ok && i<length%4;i++)
         ok=q36_gpu_tensor_read(g->index[3],i*width*4,got,sizeof(got)) &&
             !memcmp(got,keys+((length & ~3u)+i)*width,sizeof(got));
     free(keys); q36_gpu_tensor_free(raw);
     g->base[Q4_TMP]=NULL;
     q36_q4_gpu_free(g);
-    fprintf(stderr,"Packed QSA keys across chunk boundaries, cache growth and a three-row tail: %s\n",ok ? "OK" : "FAIL");
+    fprintf(stderr,"%s QSA keys across chunk boundaries, cache growth and a three-row tail: %s\n",
+            fp8 ? "FP8" : "FP32",ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -407,7 +516,7 @@ static bool sparse_selection(void) {
     q36_gpu_tensor *input=q36_gpu_tensor_alloc(65536*4), *output=q36_gpu_tensor_alloc(65536);
     if (!input || !output) return false;
     uint32_t seed = 1;
-    for (uint32_t k = 0; k < sizeof(sizes)/sizeof(*sizes); k++) for (uint32_t mode = 0; mode < 8; mode++) {
+    for (uint32_t k = 0; k < sizeof(sizes)/sizeof(*sizes); k++) for (uint32_t mode = 0; mode < 10; mode++) {
         uint32_t n = sizes[k];
         float *scores = xmalloc(n*4);
         bool *want = xcalloc(n,sizeof(bool)), *got = xcalloc(n,sizeof(bool));
@@ -416,7 +525,8 @@ static bool sparse_selection(void) {
             scores[i] = mode == 0 ? 0 : mode == 1 ? i : mode == 2 ? n-i :
                         mode == 3 ? (seed%17) : mode==4 ? (float)(int32_t)seed :
                         mode==5 ? (i%2 ? -0.0f : 0.0f) : mode==6 ? (i%3 ? INFINITY : -INFINITY) :
-                        (float)seed*0x1p-27f;
+                        mode==7 ? (float)seed*0x1p-27f :
+                        mode==8 ? (i%43==0 ? 2 : 1) : 1.0f+(seed%4096)*0x1p-23f;
         }
         if (n>4096) q36_q4_gpu_select_blocks(scores,n,want);
         else for (uint32_t i = 0; i < 512; i++) {
@@ -502,13 +612,16 @@ static bool sparse_refinement(void) {
         ok=q36_gpu_tensor_write(keys,0,data,(n+3)*128u*4u);
         if (ok && !s && !ties) ok=sparse_mask(&g,keys);
         uint32_t expected[rows][2052], got[2052], pos=4*n-rows;
-        for (uint32_t mode=0;ok && mode<2;mode++) {
-            ok=q36_q4_gpu_op(&g,16,128,n,g.scores,keys,g.v[Q4_Q],NULL,NULL,NULL,n,pos,0,mode ? 3 : 2);
-            if (ok && mode) ok=
+        for (uint32_t mode=0;ok && mode<3;mode++) {
+            /* A verifier pair must select the same blocks as the first
+             * two queries of the longer prefill. */
+            g.tokens=mode==2 ? 2 : rows;
+            ok=q36_q4_gpu_op(&g,16,128,n,g.scores,keys,g.v[Q4_Q],NULL,NULL,NULL,n,pos,0,mode==1 ? 3 : 2);
+            if (ok && mode==1) ok=
                 q36_q4_gpu_op(&g,28,n,1,g.v[Q4_SEL],g.scores,NULL,NULL,NULL,NULL,0,pos,0,3) &&
                 q36_q4_gpu_op(&g,16,128,n,g.scores,keys,g.v[Q4_Q],NULL,g.v[Q4_SEL],NULL,n,pos,0,4);
             ok=ok && q36_q4_gpu_op(&g,28,n,1,g.v[Q4_SEL],g.scores,NULL,NULL,NULL,NULL,0,pos,0,1);
-            for (uint32_t t=0;ok && t<rows;t++) {
+            for (uint32_t t=0;ok && t<g.tokens;t++) {
                 uint32_t count=2048+(pos+t+1)%4, written=0;
                 ok=q36_gpu_tensor_read(g.v[Q4_SEL],t*65536u,mode ? got : expected[t],count*4) &&
                     q36_gpu_tensor_read(g.v[Q4_SEL],t*65536u+4096*4,&written,4) && written==count &&
@@ -633,10 +746,11 @@ static bool qwen4_shared(const q36_model *m) {
     return ok;
 }
 
-static bool qwen4_hc_verify(const q36_model *m) {
+static bool qwen4_hc_verify_mode(const q36_model *m,bool refine) {
     const q36_tensor *w=model_find_tensor(m,"blk.0.hc_attn_up.weight");
     if (!q36_gpu_inkling_tiled(0) || !w) return true;
     bool q8=w->type==Q36_TENSOR_Q8_0;
+    if (q8 && refine) return true;
     if (q8 ? !q36_gpu_qwen4_q8_pack_supported(256) : w->type!=Q36_TENSOR_Q4_K) return true;
     enum { tokens=8 };
     q36_q4_gpu *g=xcalloc(1,sizeof(*g));
@@ -658,7 +772,7 @@ static bool qwen4_hc_verify(const q36_model *m) {
                 q36_gpu_tensor_write(r[Q4_LO],0,low,sizeof(low));
         } else {
             ok=ok && q36_gpu_qwen4_hc_up(r[Q4_X],r[Q4_INJ],r[Q4_XN],r[Q4_LO],r[Q4_Q],
-                m->map,m->size,w->abs_offset,w->type,true,1);
+                m->map,m->size,w->abs_offset,w->type,refine,1);
         }
         ok=ok && q36_gpu_tensor_read(r[Q4_X],0,ref[t],2048*4) && q36_gpu_tensor_read(r[Q4_INJ],0,ref[t]+2048,16);
     }
@@ -671,14 +785,18 @@ static bool qwen4_hc_verify(const q36_model *m) {
         }
         q36_gpu_tensor **b=g->base;
         ok=ok && q36_gpu_qwen4_hc_up(b[Q4_X],b[Q4_INJ],b[Q4_XN],b[Q4_LO],b[Q4_Q],
-            m->map,m->size,w->abs_offset,w->type,!q8,n);
+            m->map,m->size,w->abs_offset,w->type,refine,n);
         for (unsigned t=0;ok && t<n;t++)
             ok=q36_gpu_tensor_read(g->row[t][Q4_X],0,got,2048*4) &&
                q36_gpu_tensor_read(g->row[t][Q4_INJ],0,got+2048,16) && !memcmp(ref[t],got,sizeof(got));
     }
     q36_q4_gpu_free(g);
-    fprintf(stderr,"HC verification, %u-8 tokens: %s\n",q8 ? 1 : 2,ok ? "OK" : "FAIL");
+    fprintf(stderr,"HC verification%s, %u-8 tokens: %s\n",refine ? " refined" : "",q8 ? 1 : 2,ok ? "OK" : "FAIL");
     return ok;
+}
+
+static bool qwen4_hc_verify(const q36_model *m) {
+    return qwen4_hc_verify_mode(m,false) && qwen4_hc_verify_mode(m,true);
 }
 
 static bool qwen4_router(const q36_model *m) {
@@ -901,7 +1019,8 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     char *saved=setting ? strdup(setting) : NULL;
     q36_engine engine={0};
     engine.model=*m; engine.backend=Q36_BACKEND_VULKAN; engine.variant=g_q36_shape.variant;
-    engine.cache_type_k=key; engine.cache_type_v=value;
+    bool nvfp4=q36_resolve_kv(engine.backend,&key,&value);
+    engine.cache_type_k=key; engine.cache_type_v=value; engine.hybrid_kv=nvfp4;
     bool qwen4=engine.variant==Q36_VARIANT_QWEN4_35B;
     if (qwen4) engine.prefill_cap_override=Q36_GPU_QWEN4_BATCH_MAX;
     else engine.distributed.role=Q36_DISTRIBUTED_WORKER;
@@ -919,6 +1038,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     bool ok=true;
     for (uint32_t k=0; ok && k<nlayer; k++) {
         uint32_t il=layers[k]; engine.layer_start=engine.layer_end=il;
+        if (nvfp4 && il%4!=3) continue;
         char prefix[64]; size_t len=snprintf(prefix,sizeof(prefix),"blk.%u.",il);
         for (uint64_t i=0; ok && i<m->n_tensors; i++) {
             const q36_tensor *t=m->tensors+i;
@@ -948,7 +1068,8 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
         for (uint32_t i=0; i<nt*width; i++) if (fabsf(before[i]-after[i])>max) max=fabsf(before[i]-after[i]);
         ok=ok && !memcmp(before,after,nt*width*4);
         fprintf(stderr,"Batched layer %u %s/%s including following decode: max_abs %.9g %s\n",
-            il,q36_kv_cache_type_name(key),q36_kv_cache_type_name(value),max,ok ? "OK" : "FAIL");
+            il,nvfp4 ? "nvfp4" : q36_kv_cache_type_name(key),
+            nvfp4 ? "nvfp4" : q36_kv_cache_type_name(value),max,ok ? "OK" : "FAIL");
     }
     free(input); free(before); free(after);
     if (saved) { setenv("Q36_VK_FLASH_OPS",saved,1); free(saved); }
@@ -1193,17 +1314,21 @@ int main(int argc, char **argv) {
     if (g_q36_shape.variant == Q36_VARIANT_QWEN4_35B &&
         (!batched_matrices(&m) || !qwen4_hc_verify(&m) || !qwen4_router(&m) || !qwen4_shared(&m) ||
          !qwen4_rope() || !qwen4_controls(&m) || !qwen4_residual() || !qwen4_norm(&m) || !qwen4_delta() ||
-         !packed_attention(Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,false) ||
-         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0,false) ||
-         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false) ||
-         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,true) ||
-         !packed_attention(Q36_KV_CACHE_Q4_0,Q36_KV_CACHE_Q4_0,false))) return 1;
+         !packed_attention(Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,false,false) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0,false,false) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false,false) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,true,false) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q8_0,false,true) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,false,true) ||
+         !packed_attention(Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,true,true) ||
+         !packed_attention(Q36_KV_CACHE_Q4_0,Q36_KV_CACHE_Q4_0,false,true))) return 1;
     if (g_q36_shape.variant==Q36_VARIANT_QWEN4_35B &&
-        (!compact_index_chunks(&m) || !sparse_refinement())) return 1;
+        (!nvfp4_rows() || !compact_index_chunks(&m,false) || !compact_index_chunks(&m,true) || !sparse_refinement())) return 1;
     q36_q4_open_ngrams(&m,argv[1]);
     if (!batched_layers(&m,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16) ||
         (g_q36_shape.variant==Q36_VARIANT_QWEN4_35B &&
-         !batched_layers(&m,Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0)) ||
+         (!batched_layers(&m,Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0) ||
+          !batched_layers(&m,Q36_KV_CACHE_AUTO,Q36_KV_CACHE_AUTO))) ||
         !batched_ple(&m) || !routed_experts(&m) || !context_scores() || !sparse_selection() ||
         !streamed_head(&m) || !sparse_scores() || !resident_stream_errors() || !suffix_cache_growth()) return 1;
     q36_gpu_cleanup(); model_close(&m);

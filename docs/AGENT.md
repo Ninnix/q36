@@ -66,9 +66,12 @@ Historical thinking stays in the append-only transcript until compaction.
 
 ## Context and runtime
 
-Resident Metal and Vulkan both use Q8_0 keys with Q4_0 values and default to a
-100000-token agent context. The backend's automatic resident GPU prefill width
-resolves to 1024 tokens. Compact Metal attention scratch keeps this faster
+Resident Metal and Vulkan default to a 100000-token agent context. Metal uses
+Q8_0 keys and Q4_0 values. Resident Vulkan uses [hybrid KV caches](KV_CACHE.md#precision)
+for Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Other models use Q8_0
+keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to force that pair.
+The automatic prefill width on Metal is 1024 tokens.
+Compact Metal attention scratch keeps this faster
 chunk width practical at long contexts. CPU uses F16 KV. SSD-streamed model
 weights also default to a 100000-token context with F16 KV.
 Explicit `--ctx`, `-ctk`, and `-ctv` values override the preset.

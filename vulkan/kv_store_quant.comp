@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #ifdef Q36_QWEN4_KV
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -28,7 +29,7 @@ layout(push_constant) uniform Push {
     uint cache_row_bytes;
     uint pos0;
     uint src_stride;
-    uint qtype;   /* 1 = Q8_0, 2 = Q4_0, 3 = projection-fitted Q4_0 value, bit 2 = aligned row */
+    uint qtype;   /* 1 = Q8_0, 2 = Q4_0, 3 = projection-fitted Q4_0 value, bit 2 = aligned row, bit 3 = Q4 search, bit 4 = Q8 refit */
 } pc;
 
 const uint QK = 32u;
@@ -67,117 +68,26 @@ uint f16_rte(float f) {
 }
 
 #ifdef Q36_KEYS
-float key_error(float d, uint base) {
-    float dh = unpackHalf2x16(f16_rte(d)).x;
-    float inv = d != 0.0 ? float(1.0 / double(d)) : 0.0;
-    double err = 0.0;
-    for (uint i = 0u; i < QK; i++) {
-        precise float p = sh_blk[base + i] * inv + 8.5;
-        int q = clamp(int(p), 0, 15) - 8;
-        double e = double(sh_blk[base + i]) - double(dh) * double(q);
-        err += e * e;
-    }
-    return float(err);
-}
-float key_fit(float d, uint base) {
-    float inv = d != 0.0 ? float(1.0 / double(d)) : 0.0;
-    double num = 0.0;
-    int den = 0;
-    for (uint i = 0u; i < QK; i++) {
-        precise float p = sh_blk[base + i] * inv + 8.5;
-        int q = clamp(int(p), 0, 15) - 8;
-        num += double(sh_blk[base + i]) * double(q);
-        den += q * q;
-    }
-    return den != 0 ? float(num / double(den)) : d;
-}
-float key_scale(float initial, uint base) {
-    precise float original = initial + (key_fit(initial, base) - initial) * 0.25;
-    float best = original;
-    float error = key_error(best, base);
-    for (uint sign = 0u; sign < 2u; sign++) {
-        float d = sign == 0u ? initial : float(-double(initial) * 8.0 / 7.0);
-        for (uint pass = 0u; pass < 2u; pass++) {
-            d = unpackHalf2x16(f16_rte(d)).x;
-            d = key_fit(d, base);
-            d = unpackHalf2x16(f16_rte(d)).x;
-            float e = key_error(d, base);
-            if (e < error) { error = e; best = d; }
-        }
-    }
-    return best;
-}
-
 #ifdef Q36_QWEN4_KV
-double sum_block(double v) {
-    [[unroll]] for (uint j=16;j>0;j>>=1)
-        v+=packDouble2x32(subgroupShuffleXor(unpackDouble2x32(v),j));
-    return v;
-}
-int sum_block(int v) {
-    [[unroll]] for (uint j=16;j>0;j>>=1) v+=subgroupShuffleXor(v,j);
-    return v;
-}
-float block_first(float v) { return subgroupShuffle(v,gl_SubgroupInvocationID&~31u); }
-
-// Each 32-term sum has one sign. Keep the original accumulation if
-// its FP64 rounding error could move the result across an F32 midpoint.
-bool fit_near_midpoint(double v) {
-    double radius=abs(v)*1.4210854715202004e-14LF;
-    return float(v-radius)!=float(v+radius);
-}
-float lane_fit(float d,float v,uint lane,uint base) {
-    float inv=block_first(lane==0 && d!=0 ? float(1.0LF/double(d)) : 0);
-    precise float p=v*inv+8.5;
-    int q=clamp(int(p),0,15)-8;
-    double num=sum_block(double(v)*double(q));
-    int den=sum_block(q*q);
-    float fit=d;
-    if (lane==0 && den!=0) {
-        double f=num/double(den);
-        fit=fit_near_midpoint(f) ? key_fit(d,base) : float(f);
-    }
-    return block_first(fit);
-}
-float lane_error(float d,float v,uint lane,uint base) {
-    float dh=unpackHalf2x16(f16_rte(d)).x;
-    float inv=block_first(lane==0 && d!=0 ? float(1.0LF/double(d)) : 0);
-    precise float p=v*inv+8.5;
-    int q=clamp(int(p),0,15)-8;
-    double e=double(v)-double(dh)*double(q);
-    double sum=sum_block(e*e);
-    float error=0;
-    if (lane==0) error=fit_near_midpoint(sum) ? key_error(d,base) : float(sum);
-    return block_first(error);
-}
-float lane_scale(float initial,float v,uint lane,uint base) {
-    precise float best=initial+(lane_fit(initial,v,lane,base)-initial)*0.25;
-    float error=lane_error(best,v,lane,base);
-    for (uint sign=0;sign<2;sign++) {
-        float d=initial;
-        if (sign!=0) d=block_first(lane==0 ? float(-double(initial)*8.0/7.0) : 0);
-        for (uint pass=0;pass<2;pass++) {
-            d=unpackHalf2x16(f16_rte(d)).x;
-            d=unpackHalf2x16(f16_rte(lane_fit(d,v,lane,base))).x;
-            float e=lane_error(d,v,lane,base);
-            if (e<error) { error=e; best=d; }
-        }
-    }
-    return best;
-}
+#define Q36_Q4_SHUFFLE
 #endif
+#include "kv_q4.glsl"
 
-/* Two blocks share a workgroup so their 36 or 68 bytes are word aligned. */
-void main(void) {
-    uint qtype=pc.qtype&3u;
-    uint lid = gl_LocalInvocationID.x;
-    uint stripe = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
-    bool q8=qtype==1u;
-    uint blk = lid >> 5u;
-    uint base = blk * 32u;
-    sh_blk[lid] = src[tok * pc.src_stride + stripe * 64u + lid];
+float value_at(uint i) { return sh_blk[i]; }
+#include "kv_q4_search.glsl"
+
+void search_values(uint lid,uint base) {
+    vec2 fit=value_fit(lid,base,0.5LF);
+    if (lid==base) {
+        sh_d[base/32]=fit.x;
+        sh_scale[base/32]=f16_rte(fit.y);
+    }
     barrier();
+    sh_q[lid]=value_code(sh_blk[lid],sh_d[base/32]);
+    barrier();
+}
+
+void pack_blocks(uint lid,uint base,uint blk,uint qtype,bool q8) {
 #ifdef Q36_QWEN4_KV
     uint lane=lid&31u;
     float v=sh_blk[lid], maximum=abs(v);
@@ -213,6 +123,19 @@ void main(void) {
     precise float shifted=product+8.5;
     sh_q[lid]=q8 ? clamp(nearest_int(product),-128,127) : clamp(int(shifted),0,15);
     barrier();
+    if (q8 && (pc.qtype&16u)!=0) {
+        if ((lid&31u)==0) {
+            precise double dot=0;
+            int len=0;
+            for (uint j=base;j<base+32;++j) {
+                int q=sh_q[j];
+                dot+=double(sh_blk[j])*q;
+                len+=q*q;
+            }
+            if (len!=0) sh_scale[blk]=f16_rte(float(dot/len));
+        }
+        barrier();
+    }
     if (qtype == 3u) {
 #ifdef Q36_QWEN4_KV
         double xx=sum_block(double(v)*double(v)), xq=sum_block(double(v)*double(sh_q[lid]-8));
@@ -231,6 +154,21 @@ void main(void) {
         }
         barrier();
     }
+}
+
+/* Two blocks share a workgroup so their 36 or 68 bytes are word aligned. */
+void main(void) {
+    uint qtype=pc.qtype&3u;
+    uint lid = gl_LocalInvocationID.x;
+    uint stripe = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    bool q8=qtype==1u;
+    uint blk = lid >> 5u;
+    uint base = blk * 32u;
+    sh_blk[lid] = src[tok * pc.src_stride + stripe * 64u + lid];
+    barrier();
+    if ((pc.qtype&8u)!=0) search_values(lid,base);
+    else pack_blocks(lid,base,blk,qtype,q8);
     if ((pc.qtype&4u)!=0) {
         // Put both FP16 scales in one word. Q8 groups the four bytes read by each QK lane.
         uint at=(pc.pos0+tok)*pc.cache_row_bytes/4;

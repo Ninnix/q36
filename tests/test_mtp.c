@@ -42,8 +42,12 @@ static void check_retry(q36_session *s) {
     /* OpenCode replaces the last user message when requesting a summary.
      * Pi can instead keep the prompt and omit private reply tokens. */
     int oldest=g->written-g->batch;
+    uint64_t before=q36_session_kv_bytes(s);
     for (unsigned i=0;i<g->batch+8;i++)
         check(!q36_session_eval(s,t.v[i],error,sizeof(error)),"long reply");
+    check(g->saved_bytes && g->saved_bytes<muse_prompt_bytes(g->ring,g->kb+g->vb,g->draft!=NULL),
+          "partial prompt copy");
+    check(q36_session_kv_bytes(s)==before+g->saved_bytes,"prompt copy accounting");
     t.len=oldest;
     check(!q36_session_reusable_prefix(s,&t),"overwritten saved window");
     t.len=oldest+1;
@@ -59,7 +63,8 @@ static void check_retry(q36_session *s) {
     check(q36_session_reusable_prefix(s,&t)==start,"long reply retry boundary");
     check(!q36_session_sync(s,&t,error,sizeof(error)),"long reply retry");
     check(!memcmp(ref,s->logits,bytes),"restored prompt logits");
-    check(!g->saved_written,"consumed prompt window");
+    check(!g->saved_written && !g->saved_bytes && q36_session_kv_bytes(s)==before,
+          "consumed prompt window");
 
     for (unsigned i=1;i<g->batch;i++) q36_tokens_push(&t,t.v[i]);
     check(!q36_session_sync(s,&t,error,sizeof(error)),"retry extension");

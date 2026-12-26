@@ -31,6 +31,7 @@ typedef enum {
     Q36_KV_CACHE_F16,
     Q36_KV_CACHE_Q8_0,
     Q36_KV_CACHE_Q4_0,
+    Q36_KV_CACHE_AUTO, /* Resolve the Vulkan layout after reading the model. */
 } q36_kv_cache_type;
 
 typedef enum {

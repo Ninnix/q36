@@ -12,6 +12,11 @@ The default address is `http://127.0.0.1:8000`. Use `--host` and `--port`
 to change it; pass `-m FILE` to select a supported GGUF. Run from the
 repository root. For Apple Silicon and smaller Macs, see [Metal](METAL.md#server-and-agent).
 
+Resident Vulkan uses [hybrid KV caches](KV_CACHE.md#precision) for
+Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Other models use Q8_0
+keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
+any of the three hybrid models.
+
 ## APIs
 
 - `GET /v1/models`
@@ -116,15 +121,22 @@ as different system instructions or tools. A large `common` with
 Use `--trace FILE` to see the first mismatch. Traces include the prompt
 and tool contents.
 
-On Vulkan, Muse saves the sliding attention window before decoding
-overwrites it. This lets a client omit private reasoning or replace the
+On Vulkan, Muse saves 128-row pages of the sliding attention window
+before decoding overwrites them. This lets a client omit private reasoning or replace the
 last few prompt tokens even after a long reply (`memory-rewind`).
 Once the window wraps, Q36 can usually rewind up to one prefill chunk
 before the end of the latest text prompt. Earlier edits can require a
-disk checkpoint or a fresh prefill. The saved window costs about 34 MiB
-per live slot at `--ctx 65536` with the default Q8_0/Q4_0 cache and no
-DFlash. Qwen's recurrent layers need a matching checkpoint to resume
+disk checkpoint or a fresh prefill. At `--ctx 65536` without DFlash each
+full page costs 4.875 MiB with the default Glimmer F16 window. Saving
+the entire window costs about 83 MiB per live slot in F16 or 34 MiB
+with explicit `-ctk q8_0 -ctv q4_0`. The next prefill releases these pages.
+Qwen's recurrent layers need a matching checkpoint to resume
 an earlier position.
+
+A positive `seed` on a Glimmer request starts prefill at token zero and
+skips disk prefix loads. Prefill and decode can round the same prompt
+differently. Replaying the prompt keeps the seed independent of earlier
+requests at the cost of a full prefill. Omit `seed` to reuse prefixes.
 
 ## Multiple sessions
 

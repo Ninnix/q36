@@ -120,6 +120,19 @@ static void ink_clip(float *x, const float *w, unsigned n, float limit, float ta
     for (unsigned i = 0; i < n; i++) x[i] = ((x[i]*scale)*limit)*tau;
 }
 
+static bool ink_rotated(unsigned fmt) {
+    return fmt == 4 || fmt == 7 || fmt == 8; /* Q8/Q8, Q8/Q4 and Q4/Q4 */
+}
+
+/* Each KV head and its three query heads share the same signs. Use
+ * them on V and its inverse, and on both sides of Q.K for Q4 keys. */
+static float ink_flip(float x, uint32_t i) {
+    uint32_t r=(i+1u)*0x9e3779b9u;
+    r=(r^(r>>16))*0x7feb352du;
+    r=(r^(r>>15))*0x846ca68bu;
+    return (r>>31) ? -x : x;
+}
+
 static void ink_attention(q36_session *s, const ink_layer *l, int slot, unsigned pos,
                           float in[3][INK_D], float *out) {
     q36_engine *e = s->engine;
@@ -146,13 +159,25 @@ static void ink_attention(q36_session *s, const ink_layer *l, int slot, unsigned
         ink_clip(k+h,NULL,INK_HD,22.62741661f,1);
         q36_ref_rms_norm(v+h,v+h,NULL,INK_HD,1e-6f);
     }
-    q36_kv_cache_store_row(now,e->cache_type_k,k,INK_K);
-    q36_kv_cache_store_row(now+INK_KH*kb,e->cache_type_v,v,INK_K);
+    unsigned fmt = e->cache_type_k + 3*e->cache_type_v;
+    bool wht = ink_rotated(fmt);
+    if (wht) {
+        if (fmt == 8) for (int i=0;i<INK_K;i++) k[i]=ink_flip(k[i],i);
+        q36_kv_wht(k,INK_K,64);
+        for (int i=0;i<INK_K;i++) v[i]=ink_flip(v[i],i);
+        q36_kv_wht(v,INK_K,32);
+    }
+    if (fmt == 4) q36_quant_q8_0_fit(k,now,INK_K);
+    else q36_kv_cache_store_row(now,e->cache_type_k,k,INK_K);
+    if (fmt == 8) q36_fit_q4(v,now+INK_KH*kb,INK_K,0);
+    else q36_kv_cache_store_row(now+INK_KH*kb,e->cache_type_v,v,INK_K);
     unsigned start = !full && pos >= INK_WINDOW ? pos+1-INK_WINDOW : 0;
     float tau = full ? 1 + 0.1f*logf(fmaxf(1,(pos+1)/8192.0f)) : 1;
     for (int h = 0; h < INK_H; h++) {
         float *qh = q+h*INK_HD, *rh = rel+h*INK_REL, *ch = ctx+h*INK_HD;
         ink_clip(qh,l->clip_q+h*INK_HD,INK_HD,22.62741661f,tau);
+        if (fmt == 8) for (int j=0;j<INK_HD;j++) qh[j]=ink_flip(qh[j],(h/3)*INK_HD+j);
+        if (wht) q36_kv_wht(qh,INK_HD,64);
         ink_clip(rh,l->clip_rel+h*INK_REL,INK_REL,8,tau);
         float top = 0;
         for (unsigned t = start; t <= pos; t++) {
@@ -189,6 +214,12 @@ static void ink_attention(q36_session *s, const ink_layer *l, int slot, unsigned
                 lanes[i] = (value_sum[i][j]+value_sum[8+i][j]) + (value_sum[16+i][j]+value_sum[24+i][j]);
             ch[j] = q36_sum8(lanes);
         }
+    }
+    if (wht) {
+        q36_kv_wht(ctx,INK_Q,32);
+        for (int h=0;h<INK_H;h++)
+            for (int j=0;j<INK_HD;j++)
+                ctx[h*INK_HD+j]=ink_flip(ctx[h*INK_HD+j],(h/3)*INK_HD+j);
     }
     for (int i = 0; i < INK_Q; i++) ctx[i] *= q36_sigmoidf(gate[i]);
     ink_mm(e,l->out,0,INK_D,ctx,out);

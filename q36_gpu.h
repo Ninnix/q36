@@ -43,8 +43,9 @@ int q36_gpu_cached_copy(q36_gpu_tensor *out, uint64_t out_offset,
     const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes);
 int q36_gpu_cache_model_range_from_fd(const void *model_map, uint64_t model_size,
     uint64_t offset, uint64_t bytes, int fd);
+enum { Q36_GPU_FLASH, Q36_GPU_QWEN4, Q36_GPU_FLASH_F16 };
 int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6],
-    const uint32_t params[8], uint32_t groups, uint32_t rows, bool qwen4);
+    const uint32_t params[8], uint32_t groups, uint32_t rows, unsigned variant);
 enum {
     Q36_GPU_MATMUL_QWEN4 = 1u,
     Q36_GPU_MATMUL_WIDE_Q8 = 2u,
@@ -75,6 +76,7 @@ int q36_gpu_inkling_packed(void);
 bool q36_gpu_inkling_int16(void);
 bool q36_gpu_inkling_situ_i16(void);
 uint64_t q36_gpu_inkling_f32_weight_bytes(const void *data, uint64_t bytes);
+enum { Q36_GPU_INK_LOCAL = 9, Q36_GPU_INK_FORMATS };
 int q36_gpu_inkling_tiled(unsigned kv_format);
 bool q36_gpu_inkling_flash_supported(unsigned kv_format);
 int q36_gpu_inkling_cache(const void *map,uint64_t size,uint64_t offset,uint64_t bytes,
@@ -89,10 +91,20 @@ int q36_gpu_qwen4_native(void);
 int q36_gpu_qwen4_k_shape(unsigned type,unsigned width);
 bool q36_gpu_qwen4_q8_pack_supported(unsigned width);
 uint32_t q36_gpu_submit_limit(uint32_t count);
+int q36_gpu_qwen4_nvfp4(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
+        const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,
+        uint32_t n, uint32_t stride);
 int q36_gpu_qwen4_kv_store(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
         const q36_gpu_tensor *k, const q36_gpu_tensor *v, uint32_t pos, uint32_t cap,
-        uint32_t kt, uint32_t vt, uint32_t n, uint32_t src_stride, bool aligned);
+        uint32_t kt, uint32_t vt, uint32_t n, uint32_t src_stride, bool aligned, bool qwen4);
 bool q36_gpu_muse_aligned(void);
+enum { Q36_GPU_MUSE_AFFINE = 4, Q36_GPU_MUSE_F16_WINDOW = 8 };
+static inline uint64_t q36_muse_global_bytes(uint32_t rows) {
+    return 160ull*rows;
+}
+int q36_gpu_muse_q4_1_store(q36_gpu_tensor *kc, q36_gpu_tensor *vc,
+        const q36_gpu_tensor *k, const q36_gpu_tensor *v,
+        const q36_gpu_tensor *q, uint32_t pos, uint32_t n);
 int q36_gpu_muse_kv_store(q36_gpu_tensor *kc,q36_gpu_tensor *vc,
         const q36_gpu_tensor *k,const q36_gpu_tensor *v,uint32_t pos,uint32_t n,
         uint32_t cap,uint32_t width,uint32_t kt,uint32_t vt,bool aligned);

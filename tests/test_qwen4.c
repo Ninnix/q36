@@ -4,6 +4,74 @@ static void check(bool ok, const char *what) {
     if (!ok) { fprintf(stderr,"FAIL: %s\n",what); exit(1); }
 }
 
+static void test_cache_defaults(void) {
+    static const struct {
+        q36_variant variant;
+        bool hybrid;
+    } models[] = {
+        {Q36_VARIANT_35B_A3B, false},
+        {Q36_VARIANT_27B, false},
+        {Q36_VARIANT_FLASH_NEXT, false},
+        {Q36_VARIANT_QWEN4_35B, true},
+        {Q36_VARIANT_INKLING, true},
+        {Q36_VARIANT_MUSE, true},
+    };
+    q36_variant saved = g_q36_shape.variant;
+    q36_backend vk = Q36_BACKEND_VULKAN;
+    for (size_t i = 0; i < sizeof(models)/sizeof(*models); i++) {
+        g_q36_shape.variant = models[i].variant;
+        q36_kv_cache_type k = q36_default_kv_cache_type_k(vk,false);
+        q36_kv_cache_type v = q36_default_kv_cache_type_v(vk,false);
+        check(q36_resolve_kv(vk,&k,&v) == models[i].hybrid,"Vulkan hybrid selection");
+        check(k == (models[i].hybrid ? Q36_KV_CACHE_Q4_0 : Q36_KV_CACHE_Q8_0) &&
+              v == Q36_KV_CACHE_Q4_0,"Vulkan default KV types");
+        for (q36_kv_cache_type key = Q36_KV_CACHE_F16; key <= Q36_KV_CACHE_AUTO; key++) {
+            for (q36_kv_cache_type value = Q36_KV_CACHE_F16; value <= Q36_KV_CACHE_AUTO; value++) {
+                if (key == Q36_KV_CACHE_AUTO && value == Q36_KV_CACHE_AUTO) continue;
+                k = key;
+                v = value;
+                check(!q36_resolve_kv(vk,&k,&v),"Explicit KV selects uniform layout");
+                check(k == (key == Q36_KV_CACHE_AUTO ? Q36_KV_CACHE_Q8_0 : key) &&
+                      v == (value == Q36_KV_CACHE_AUTO ? Q36_KV_CACHE_Q4_0 : value),"Vulkan KV override");
+            }
+        }
+    }
+    g_q36_shape.variant = saved;
+}
+
+static void test_cache_layout(void) {
+    q36_shape saved = g_q36_shape;
+    const char *index = "Q36_VK_FLASH_QSA_CACHE";
+    char *cache = getenv(index) ? strdup(getenv(index)) : NULL;
+    g_q36_shape.variant = Q36_VARIANT_QWEN4_35B;
+    g_q36_shape.n_layer = 40;
+    q36_kv_cache_type automatic = Q36_KV_CACHE_AUTO, q4 = Q36_KV_CACHE_Q4_0;
+    unsetenv(index);
+    q36_context_memory nv = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,automatic,automatic);
+    q36_context_memory base = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,q4,q4);
+    q36_context_memory q8 = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,Q36_KV_CACHE_Q8_0,q4);
+    q36_context_memory manual = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,q4,automatic);
+    check(base.raw_bytes == 440ull*1024*1024+15360 && manual.raw_bytes == base.raw_bytes,"Qwen4 FP32 index");
+    check(q8.raw_bytes == 600ull*1024*1024+15360,"Qwen4 Q8/Q4 override");
+    check(nv.raw_bytes == 380ull*1024*1024+15360,"Qwen4 FP8 index");
+    setenv(index,"0",1);
+    nv = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,automatic,automatic);
+    check(nv.raw_bytes == 680ull*1024*1024,"Qwen4 raw index");
+    if (cache) setenv(index,cache,1); else unsetenv(index);
+    free(cache);
+
+    g_q36_shape.variant = Q36_VARIANT_INKLING;
+    q36_context_memory ink = q36_context_memory_estimate(Q36_BACKEND_VULKAN,65536);
+    check(ink.raw_bytes == 8ull*65536*1152 + 40ull*1056*2176,"Inkling Q4 global and Q8 sliding KV");
+
+    g_q36_shape.variant = Q36_VARIANT_MUSE;
+    g_q36_shape.dflash_width = 0;
+    q36_context_memory muse = q36_context_memory_estimate(Q36_BACKEND_VULKAN,65536);
+    /* The estimate includes a second sliding ring for prompt rewind. */
+    check(muse.raw_bytes == 13ull*65536*320 + 2*39ull*2175*1024,"Glimmer Q4_1 global and F16 sliding KV");
+    g_q36_shape = saved;
+}
+
 static void test_q2_0(void) {
     uint8_t block[18];
     uint16_t scale = q36_f32_to_f16(0.5f);
@@ -460,6 +528,8 @@ static void test_layer_slices(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    test_cache_defaults();
+    test_cache_layout();
     test_q2_0(); test_activation_rounding(); test_bf16_activation(); test_gdn_norm(); test_rms_norm();
     test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
     test_sampling_defaults(); test_presence_penalty();

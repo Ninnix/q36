@@ -29,7 +29,7 @@ hide reasoning, which still counts toward the output limit.
 
 ```sh
 ./q36-server --vulkan -m gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
-  --ctx 65536 -ctk q8_0 -ctv q4_0 --prefill-chunk 256
+  --ctx 65536 --prefill-chunk 256
 ```
 
 ## Server client tests

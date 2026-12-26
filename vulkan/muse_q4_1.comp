@@ -1,0 +1,160 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "reference_math.glsl"
+
+/* A head has four Q4_1 blocks. One workgroup chooses the two half
+ * parameters for a block, then packs the 32 codes in GGML order. */
+layout(local_size_x=32) in;
+layout(binding=0) writeonly buffer Cache { uint dst[]; };
+layout(binding=1) readonly buffer Source { float src[]; };
+layout(binding=2) readonly buffer Query { float qin[]; };
+layout(push_constant) uniform Params { uint pos, key; } p;
+shared float x[32], minimum, gain, error[32];
+shared float query[16][32], energy[32];
+shared float residual[16], scale;
+shared uint codes[32], option[32];
+
+void main() {
+    uint t=gl_WorkGroupID.y, b=gl_WorkGroupID.x, l=gl_LocalInvocationID.x;
+    uint at=(p.pos+t)*40+5*b;
+    x[l]=src[t*256+b*32+l];
+    if (p.key!=0) {
+        float total=0;
+        for (uint h=0;h<16;h++) {
+            float q=qin[t*4096+(b/4*16+h)*128+b%4*32+l];
+            total+=q*q;
+            query[h][l]=q;
+        }
+        energy[l]=total;
+    }
+    barrier();
+
+    /* Normalize the query term so isotropic errors contribute as much
+     * to it as to the sum of squared errors in the 32 channels. */
+    float w=0;
+    if (p.key!=0) {
+        float total=0;
+        for (int i=0;i<32;i++) total+=energy[i];
+        w=32.0/max(total,1e-20);
+    }
+
+    /* Lane zero keeps the min/max candidate. Other lanes vary its
+     * scale and fit the offset to cancel the mean rounding error. */
+    precise float lo=x[0], hi=lo;
+    for (uint i=1;i<32;i++) { lo=min(lo,x[i]); hi=max(hi,x[i]); }
+    precise float d=q36_div(hi-lo,15), m=lo;
+    if (d>0 && l>0) {
+        d*=1+(float(l)-16)/128;
+        m=(hi+lo-15*d)*.5;
+        for (int it=0;it<2;it++) {
+            float sum=0;
+            for (int i=0;i<32;i++) {
+                float q=clamp(floor((x[i]-m)/d+.5),0,15);
+                sum+=x[i]-q*d;
+            }
+            m=sum/32;
+        }
+    }
+
+    /* Score the rounded parameters the attention kernel will read.
+     * For keys also minimize the change in dot products with the 16
+     * queries that share this head. Only this token's queries are used. */
+    uint packed=q36_half(d)|(q36_half(m)<<16);
+    float best=3.402823e38;
+    uint selected=packed;
+    for (int iter=0;iter<2;iter++) {
+        vec2 dm=unpackHalf2x16(packed);
+        float inv=dm.x==0 ? 0 : q36_div(1,dm.x);
+        float projection[16], along[16], intercept[16];
+        if (p.key!=0) for (int h=0;h<16;h++) projection[h]=along[h]=intercept[h]=0;
+        float loss=0;
+        float aa=0,ab=0,bb=32,ae=0,be=0;
+        for (int i=0;i<32;i++) {
+            precise float q=(x[i]-dm.y)*inv+.5;
+            float code=clamp(floor(q),0,15);
+            float e=x[i]-(dm.x*code+dm.y);
+            aa+=code*code;
+            ab+=code;
+            ae+=code*e;
+            be+=e;
+            loss+=e*e;
+            if (p.key!=0) {
+                [[unroll]] for (int h=0;h<16;h++) {
+                    projection[h]+=e*query[h][i];
+                    along[h]+=code*query[h][i];
+                    intercept[h]+=query[h][i];
+                }
+            }
+        }
+        if (p.key!=0) {
+            for (int h=0;h<16;h++) {
+                float a=along[h], b=intercept[h], r=projection[h];
+                loss+=w*r*r;
+                aa+=w*a*a;
+                ab+=w*a*b;
+                bb+=w*b*b;
+                ae+=w*a*r;
+                be+=w*b*r;
+            }
+        }
+        if (loss<best) { best=loss; selected=packed; }
+        /* With codes fixed the loss is quadratic in the scale and offset.
+         * Try that minimum, retaining the old pair if rounding worsens it. */
+        float det=aa*bb-ab*ab;
+        if (det<=1e-8) break;
+        float step=(bb*ae-ab*be)/det;
+        float shift=(aa*be-ab*ae)/det;
+        packed=q36_half(max(0.,dm.x+step))|(q36_half(dm.y+shift)<<16);
+    }
+    error[l]=best;
+    option[l]=selected;
+    barrier();
+    if (l==0) {
+        uint j=0;
+        for (uint i=1;i<32;i++) if (error[i]<error[j]) j=i;
+        vec2 dm=unpackHalf2x16(option[j]);
+        minimum=dm.y;
+        scale=dm.x;
+        gain=dm.x==0 ? 0 : q36_div(1,dm.x);
+        dst[at]=option[j];
+    }
+    barrier();
+    precise float q=(x[l]-minimum)*gain+0.5;
+    codes[l]=uint(clamp(int(q),0,15));
+    barrier();
+    /* Nearest rounding minimizes plain squared error, but the query
+     * term couples the channels. Twice, try the single code change
+     * that most reduces the combined loss across all 16 queries. */
+    if (p.key!=0) {
+        for (int it=0;it<2;it++) {
+            if (l<16) {
+                float sum=0;
+                for (uint i=0;i<32;i++)
+                    sum+=query[l][i]*(x[i]-(scale*float(codes[i])+minimum));
+                residual[l]=sum;
+            }
+            barrier();
+            float g=x[l]-(scale*float(codes[l])+minimum);
+            for (int h=0;h<16;h++) g+=w*query[h][l]*residual[h];
+            float delta=g>0 ? scale : -scale;
+            int c=int(codes[l])+(g>0 ? 1 : -1);
+            error[l]=c<0 || c>15 ? 0 : delta*(delta*(1+w*energy[l])-2*g);
+            option[l]=uint(c);
+            barrier();
+            if (l==0) {
+                int j=0;
+                for (int i=1;i<32;i++) if (error[i]<error[j]) j=i;
+                if (error[j]<0) codes[j]=option[j];
+            }
+            barrier();
+        }
+    }
+    if (l<4) {
+        uint word=0;
+        for (uint j=0;j<4;j++) {
+            uint i=l*4+j;
+            word|=(codes[i] | (codes[i+16]<<4))<<(8*j);
+        }
+        dst[at+1+l]=word;
+    }
+}

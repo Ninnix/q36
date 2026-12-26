@@ -329,8 +329,24 @@ static void test_quant_primitives(void) {
         }
         TEST_ASSERT(key_error <= old_error * 1.000001 + 1.0e-12);
     }
-    TEST_ASSERT(q36_default_kv_cache_type_k(Q36_BACKEND_VULKAN, false) == Q36_KV_CACHE_Q8_0);
-    TEST_ASSERT(q36_default_kv_cache_type_v(Q36_BACKEND_VULKAN, false) == Q36_KV_CACHE_Q4_0);
+    {
+        /* A peak outside the fitted range exercises clipping and a negative scale. */
+        static const uint8_t want[] = {
+            0x80,0x7a,0x99,0x87,0x6a,0x98,0x87,0x69,
+            0x98,0x76,0xa9,0x87,0x76,0xa9,0x87,0x6a
+        };
+        x0[0]=96;
+        for (int i=1;i<32;i++) x0[i]=(i-1)*17%47-23;
+        q36_quant_q4_0_search(x0,&q4,32);
+        TEST_ASSERT(sizeof(q4)==18 && q4.d==0xc9a8);
+        TEST_ASSERT(!memcmp(q4.qs,want,sizeof(want)));
+        memset(x0,0,sizeof(x0));
+        q36_quant_q4_0_search(x0,&q4,32);
+        TEST_ASSERT(q4.d==0x8000);
+        for (int i=0;i<16;i++) TEST_ASSERT(q4.qs[i]==0x88);
+    }
+    TEST_ASSERT(q36_default_kv_cache_type_k(Q36_BACKEND_VULKAN, false) == Q36_KV_CACHE_AUTO);
+    TEST_ASSERT(q36_default_kv_cache_type_v(Q36_BACKEND_VULKAN, false) == Q36_KV_CACHE_AUTO);
     TEST_ASSERT(q36_default_kv_cache_type_k(Q36_BACKEND_VULKAN, true) == Q36_KV_CACHE_F16);
     TEST_ASSERT(q36_default_kv_cache_type_v(Q36_BACKEND_VULKAN, true) == Q36_KV_CACHE_F16);
     TEST_ASSERT(q36_default_kv_cache_type_k(Q36_BACKEND_METAL, false) == Q36_KV_CACHE_Q8_0);
@@ -2304,6 +2320,8 @@ static void test_vulkan_rms_norm_rope_kv(void) {
         k_host[i] = (float)((int)((i * 13u + 7u) % 97u) - 48) / 31.0f;
         v_host[i] = (float)((int)((i * 19u + 3u) % 89u) - 44) / 29.0f;
     }
+    v_host[0] = 1.0f + 0x1p-11f;
+    v_host[1] = 1.0f + 0x1.8p-10f;
     k = q36_gpu_tensor_alloc(values * sizeof(float));
     v = q36_gpu_tensor_alloc(values * sizeof(float));
     sep = q36_gpu_tensor_alloc(values * sizeof(float));
@@ -2336,6 +2354,9 @@ static void test_vulkan_rms_norm_rope_kv(void) {
     TEST_ASSERT(q36_gpu_tensor_read(vb, (uint64_t)pos0 * cache_row_bytes,
                                     b, (uint64_t)n_tok * cache_row_bytes) != 0);
     TEST_ASSERT(memcmp(a, b, (size_t)n_tok * cache_row_bytes) == 0);
+    /* Two GPU writers can agree while both truncate instead of rounding. */
+    for (uint64_t i = 0; i < values; i++)
+        TEST_ASSERT(((uint16_t *)b)[i] == q36_quant_f32_to_f16(v_host[i]));
 
 done:
     q36_gpu_tensor_free(k);
@@ -2369,11 +2390,11 @@ static void test_kv_quant_diff(const char *label, const unsigned char *exp,
         return;
     }
 }
-static void test_vulkan_kv_store_quant_case(uint32_t type_k, uint32_t type_v) {
+static void test_vulkan_kv_store_quant_case(uint32_t type_k, uint32_t type_v, uint32_t row) {
 #ifdef Q36_NO_GPU
-    (void)type_k; (void)type_v;
+    (void)type_k; (void)type_v; (void)row;
 #else
-    const uint32_t row = 512, n_tok = 5, cap = 8, pos0 = 2;
+    const uint32_t n_tok = 5, cap = 8, pos0 = 2;
     const uint32_t k_row_bytes = (row / 32u) * (type_k == Q36_KV_CACHE_Q8_0 ? 34u : 18u);
     const uint32_t v_row_bytes = (row / 32u) * (type_v == Q36_KV_CACHE_Q8_0 ? 34u : 18u);
     const uint64_t values = (uint64_t)n_tok * row;
@@ -2403,6 +2424,12 @@ static void test_vulkan_kv_store_quant_case(uint32_t type_k, uint32_t type_v) {
             q36_quant_q4_0_key(k_host + (size_t)t * row, k_exp + (size_t)t * k_row_bytes, row);
         if (type_v == Q36_KV_CACHE_Q8_0)
             q36_quant_q8_0(v_host + (size_t)t * row, v_exp + (size_t)t * v_row_bytes, row);
+#ifndef Q36_METAL
+        else if (row == 1024 && type_k == Q36_KV_CACHE_Q4_0)
+            q36_quant_q4_0_search(v_host + (size_t)t * row, v_exp + (size_t)t * v_row_bytes, row);
+        else if (row == 512)
+            q36_quant_q4_0_key(v_host + (size_t)t * row, v_exp + (size_t)t * v_row_bytes, row);
+#endif
         else
             q36_quant_q4_0_kv(v_host + (size_t)t * row, v_exp + (size_t)t * v_row_bytes, row);
     }
@@ -2452,22 +2479,138 @@ done:
 #endif
 }
 
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static void test_vulkan_muse_q4_1(void) {
+    /* The first two rows and a later append use the same compact layout.
+     * Constants and exact unit ramps check the half fields and both nibbles. */
+    const uint32_t pos=255;
+    const uint64_t bytes=q36_muse_global_bytes(pos+2);
+    TEST_ASSERT(q36_muse_global_bytes(0)==0);
+    TEST_ASSERT(q36_muse_global_bytes(1)==160);
+    TEST_ASSERT(bytes==160ull*(pos+2));
+    float x[512];
+    uint16_t got[160];
+    for (int i=0;i<512;i++) {
+        int b=i/32;
+        x[i]=b%8==0 ? 0 : b%8==1 ? -2 : b+(i%16)-8;
+    }
+    q36_gpu_tensor *src=q36_gpu_tensor_alloc(sizeof x);
+    q36_gpu_tensor *kc=q36_gpu_tensor_alloc(bytes);
+    q36_gpu_tensor *vc=q36_gpu_tensor_alloc(bytes);
+    q36_gpu_tensor *queries=q36_gpu_tensor_alloc(2*4096*4);
+    TEST_ASSERT(src && kc && vc && queries);
+    if (!src || !kc || !vc || !queries) goto done;
+    TEST_ASSERT(q36_gpu_tensor_write(src,0,x,sizeof x));
+    for (unsigned i=0;i<16;i++)
+        TEST_ASSERT(q36_gpu_tensor_write(queries,i*sizeof x,x,sizeof x));
+    TEST_ASSERT(!q36_gpu_muse_q4_1_store(kc,vc,src,src,src,0,2));
+    TEST_ASSERT(!q36_gpu_muse_q4_1_store(kc,vc,src,src,queries,pos+1,2));
+    TEST_ASSERT(q36_gpu_muse_q4_1_store(kc,vc,src,src,queries,0,2));
+    TEST_ASSERT(q36_gpu_muse_q4_1_store(kc,vc,src,src,queries,pos,2));
+    for (int side=0;side<2;side++) for (int off=0;off<2;off++) {
+        TEST_ASSERT(q36_gpu_tensor_read(side ? vc : kc,off ? 160ull*pos : 0,got,sizeof got));
+        for (int b=0;b<16;b++) {
+            uint16_t *p=got+b*10;
+            TEST_ASSERT(p[0]==q36_quant_f32_to_f16(b%8<2 ? 0 : 1));
+            TEST_ASSERT(p[1]==q36_quant_f32_to_f16(x[b*32]));
+            const uint8_t *q=(const uint8_t *)(p+2);
+            for (int i=0;i<16;i++) TEST_ASSERT(q[i]==(b%8<2 ? 0 : 17*i));
+        }
+    }
+    /* Only the last query head of the second token sees the inexact
+     * channel. Its key should fit that dot product more closely without
+     * changing earlier tokens, other blocks or the value fit. */
+    float probe[2*4096]={0}, error[2];
+    probe[4096+31*128+3*32+7]=1;
+    for (int i=0;i<512;i++) x[i]=i%16+(i%32==7 ? .375f : 0);
+    TEST_ASSERT(q36_gpu_tensor_write(src,0,x,sizeof x));
+    TEST_ASSERT(q36_gpu_tensor_write(queries,0,probe,sizeof probe));
+    TEST_ASSERT(q36_gpu_muse_q4_1_store(kc,vc,src,src,queries,0,2));
+    TEST_ASSERT(q36_gpu_tensor_read(kc,0,got,sizeof got));
+    for (int b=1;b<15;b++) TEST_ASSERT(!memcmp(got,got+10*b,20));
+    for (int i=0;i<2;i++) {
+        const uint16_t *p=got+150*i;
+        int code=((const uint8_t *)(p+2))[7]&15;
+        error[i]=fabsf(x[7]-(q36_quant_f16_to_f32(p[0])*code+q36_quant_f16_to_f32(p[1])));
+    }
+    TEST_ASSERT(error[1]<error[0]);
+    TEST_ASSERT(q36_gpu_tensor_read(vc,0,got,sizeof got));
+    for (int b=1;b<16;b++) TEST_ASSERT(!memcmp(got,got+10*b,20));
+done:
+    q36_gpu_tensor_free(queries);
+    q36_gpu_tensor_free(src);
+    q36_gpu_tensor_free(kc);
+    q36_gpu_tensor_free(vc);
+}
+
+static void test_vulkan_muse_hybrid(void) {
+    /* Give the first 32 rows value one and the next 32 value three.
+     * Alternate uniform attention and a known logit gap across heads. */
+    enum { history=32, batch=32, width=4096, rows=history+batch };
+    uint16_t cache[rows*256]={0};
+    float *x=test_xcalloc(batch*width,sizeof(float));
+    for (unsigned i=0;i<batch*width;i++) if (i&128) x[i]=1.f/128;
+    q36_gpu_tensor *q=q36_gpu_tensor_alloc(batch*width*4);
+    q36_gpu_tensor *out=q36_gpu_tensor_alloc(batch*width*4);
+    bool ok=q && out && q36_gpu_tensor_write(q,0,x,batch*width*4);
+    float ratio=expf(2.f/sqrtf(128.f)), gate=1.f/(1.f+expf(-1.f/128));
+    const unsigned counts[]={1,2,batch};
+    for (unsigned window=0;ok && window<2;window++) {
+        uint32_t p[]={1,history,0,2,2,1,512,Q36_GPU_MUSE_AFFINE};
+        uint64_t bytes=q36_muse_global_bytes(rows);
+        if (window) {
+            for (unsigned i=0;i<rows*256;i++) cache[i]=i<history*256 ? 0x3c00 : 0x4200;
+            p[2]=rows;
+            p[3]=p[4]=Q36_KV_CACHE_F16;
+            p[7]=Q36_GPU_MUSE_F16_WINDOW;
+            bytes=sizeof cache;
+        } else {
+            for (unsigned i=0;i<rows*80;i+=10) cache[i+1]=i<history*80 ? 0x3c00 : 0x4200;
+        }
+        q36_gpu_tensor *kv=q36_gpu_tensor_alloc(bytes);
+        ok=kv && q36_gpu_tensor_write(kv,0,cache,bytes);
+        for (unsigned j=0;ok && j<sizeof(counts)/sizeof(*counts);j++) {
+            unsigned n=counts[j];
+            ok=q36_gpu_muse_op(out,q,kv,kv,q,p,32,n,1) && q36_gpu_tensor_read(out,0,x,n*width*4);
+            for (unsigned i=0;ok && i<n*width;i++) {
+                float tail=(1+i/width)*(i&128 ? ratio : 1.f);
+                float expected=(i&128 ? gate : .5f)*(history+3*tail)/(history+tail);
+                ok=fabsf(x[i]-expected)<1e-6f;
+            }
+        }
+        q36_gpu_tensor_free(kv);
+    }
+    TEST_ASSERT(ok);
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(q);
+    free(x);
+}
+#endif
+
 static void test_vulkan_kv_store_quant(void) {
 #ifdef Q36_NO_GPU
     test_skip("vulkan-kernels", "CPU-only build");
 #else
-    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q8_0, Q36_KV_CACHE_Q4_0);
-    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q4_0, Q36_KV_CACHE_Q8_0);
+#ifndef Q36_METAL
+    test_vulkan_muse_q4_1();
+    test_vulkan_muse_hybrid();
+#endif
+    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q8_0, Q36_KV_CACHE_Q4_0, 512);
+    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q8_0, Q36_KV_CACHE_Q4_0, 1024);
+    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q4_0, Q36_KV_CACHE_Q8_0, 512);
+    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q4_0, Q36_KV_CACHE_Q4_0, 512);
+    test_vulkan_kv_store_quant_case(Q36_KV_CACHE_Q4_0, Q36_KV_CACHE_Q4_0, 1024);
 #endif
 }
 
 /* Fused norm+rope+quant kernel against the separate norm, rope and quant
  * store kernels: caches must match byte for byte, like the f16 twin above. */
-static void test_vulkan_rms_norm_rope_kv_quant(void) {
+static void test_vulkan_rms_norm_rope_kv_quant(uint32_t n_head) {
 #ifdef Q36_NO_GPU
+    (void)n_head;
     test_skip("vulkan-kernels", "CPU-only build");
 #else
-    const uint32_t n_head = 2, head_dim = 256, n_tok = 2, cap = 8, pos0 = 3;
+    const uint32_t head_dim = 256, n_tok = 2, cap = 8, pos0 = 3;
     const uint32_t row = n_head * head_dim;
     const uint32_t k_row_bytes = n_head * (head_dim / 32u) * 34u;
     const uint32_t v_row_bytes = n_head * (head_dim / 32u) * 18u;
@@ -5215,6 +5358,41 @@ static void test_mtp_lookup(void) {
     top[5]=15;
     TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,-1)==3);
     TEST_ASSERT(q36_mtp_accepted_prefix(block,top,8,-1,99)==8);
+
+    /* A short repeated phrase can cross the draft frontier. Its first
+     * occurrence may have ended differently. */
+    for (int i=0;i<32;i++) repeated[i]=i%3;
+    repeated[12]=77;
+    TEST_ASSERT(q36_q4_mtp_lookup(repeated,32,2,block,8)==8);
+    for (int i=0;i<8;i++) TEST_ASSERT(block[i]==(32+i)%3);
+    TEST_ASSERT(!q36_q4_mtp_lookup(repeated,32,9,block,8));
+    TEST_ASSERT(!q36_q4_mtp_lookup(repeated+14,17,1,block,8));
+    TEST_ASSERT(q36_q4_mtp_lookup(history,27,11,draft,4)==4);
+    TEST_ASSERT(!memcmp(draft,want,sizeof(want)));
+
+    /* Two passages share the last 16 tokens, then branch in the draft.
+     * An earlier token can disambiguate them for DSpark. */
+    int passages[65];
+    for (int i=0;i<65;i++) passages[i]=i%24;
+    passages[23]=-1;
+    passages[24+21]=99;
+    unsigned skip=0;
+    ambiguous[30]=999;
+    TEST_ASSERT(!q36_dspark_lookup(ambiguous,43,11,block,4,&skip));
+    TEST_ASSERT(!q36_mtp_lookup(passages,65,17,block,6));
+    TEST_ASSERT(q36_dspark_lookup(passages,65,17,block,6,&skip)==4);
+    TEST_ASSERT(!memcmp(block,passages+17,4*sizeof(int)));
+    passages[0]=-1;
+    TEST_ASSERT(q36_dspark_lookup(passages,65,17,block,6,&skip)==6);
+    TEST_ASSERT(block[4]==99);
+    skip=4;
+    TEST_ASSERT(!q36_dspark_lookup(passages,65,17,block,6,&skip) && skip==3);
+    passages[0]=0;
+    TEST_ASSERT(!q36_dspark_lookup(passages,65,17,block,6,&skip) && skip==2);
+    passages[21]=99;
+    TEST_ASSERT(q36_dspark_lookup(passages,65,17,block,6,&skip)==6 && skip==2);
+    TEST_ASSERT(!q36_dspark_lookup(passages,65,17,block,2,&skip) && skip==2);
+    TEST_ASSERT(!q36_dspark_lookup(passages,65,18,block,6,&skip) && skip==2);
 }
 
 static void test_vulkan_top2_rows(void) {
@@ -5310,46 +5488,134 @@ done:
 #endif
 }
 
-static void test_vulkan_inkling_flash(void) {
+static void test_vulkan_inkling_kv(void) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    const unsigned fmt = Q36_KV_CACHE_Q8_0 + 3*Q36_KV_CACHE_Q4_0;
+    if (!q36_gpu_init()) return;
+    /* WHT64 repeats (21,13,19,11)/128. The fitted scale rounds to
+     * 0x1548, while a scale based on the peak would give 0x154b. */
+    float x[1024]={1,0.25f,0.0625f};
+    q36_gpu_tensor *input=q36_gpu_tensor_alloc(sizeof(x));
+    q36_gpu_tensor *cache=q36_gpu_tensor_alloc(32*2*576);
+    q36_gpu_tensor *buf[]={cache,input,input,NULL,NULL,NULL};
+    for (unsigned fast=0;fast<2;fast++) {
+        uint32_t p[]={5,0,0,32,fast,0,1,1};
+        uint32_t codes=0, scales=0;
+        x[6]=0;
+        TEST_ASSERT(q36_gpu_tensor_write(input,0,x,sizeof(x)));
+        TEST_ASSERT(q36_gpu_inkling_op(buf,p,4));
+        TEST_ASSERT(q36_gpu_tensor_read(cache,0,&codes,sizeof(codes)));
+        TEST_ASSERT(q36_gpu_tensor_read(cache,32*1024,&scales,sizeof(scales)));
+        TEST_ASSERT(codes==0x43734f7f && scales==0x15481548);
+
+        /* The first negative sign is channel 6. After WHT32 the best
+         * Q4 fit uses a gain of -8.25 divided by the peak. */
+        x[6]=0.25f;
+        p[7]=9; /* Eight key heads and the first value head. */
+        TEST_ASSERT(q36_gpu_tensor_write(input,0,x,sizeof(x)));
+        TEST_ASSERT(q36_gpu_inkling_op(buf,p,8));
+        TEST_ASSERT(q36_gpu_tensor_read(cache,32*576,&codes,sizeof(codes)));
+        TEST_ASSERT(q36_gpu_tensor_read(cache,32*(576+512),&scales,sizeof(scales)));
+        TEST_ASSERT(codes==0x63203052 && (scales&0xffff)==0xb593);
+    }
+    q36_gpu_tensor_free(input);
+    q36_gpu_tensor_free(cache);
+    q36_gpu_cleanup();
+#endif
+}
+
+static void test_vulkan_inkling_verify(void) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (!q36_gpu_init()) return;
+    enum { pos=4096, width=8, pages=pos/32+1, stride=3*(pos+width) };
+    /* A nonzero head offset and an odd batch cover both the paired keys
+     * and the scalar tail. Leave room to catch writes by inactive rows. */
+    unsigned words[]={16*stride,width*3072,1024*16,pages*32*(272+144)};
+    q36_gpu_tensor *buf[6]={0};
+    float *data[4];
+    for (unsigned i=0;i<4;i++) {
+        buf[i]=q36_gpu_tensor_alloc(words[i]*4);
+        data[i]=buf[i] ? q36_gpu_tensor_contents(buf[i]) : NULL;
+        TEST_ASSERT(data[i]);
+        if (!data[i]) goto done;
+        memset(data[i],0,words[i]*4);
+    }
+    buf[4]=buf[5]=buf[2];
+    /* 0x3c003c00 gives scale one. Channel three is -5 in Q4 and 60 in Q8. */
+    for (unsigned i=0;i<words[3];i++) ((uint32_t *)data[3])[i]=0x3c003c00;
+    for (unsigned i=0;i<width*24;i++) data[1][128*i+3]=1+i%3;
+    for (unsigned fmt=7;fmt<=8;fmt++) {
+        if (!q36_gpu_inkling_tiled(fmt)) continue;
+        for (unsigned n=3;n<=width;n+=5) {
+            uint32_t p[]={31,pos,3,pages*32,1,0,n,(pos+n+15)/16};
+            memset(data[0],0,words[0]*4);
+            TEST_ASSERT(q36_gpu_inkling_op(buf,p,fmt));
+            const float *out=q36_gpu_tensor_contents(buf[0]);
+            TEST_ASSERT(out);
+            if (!out) goto done;
+            bool ok=true;
+            for (unsigned t=0;t<n;t++) for (unsigned h=0;h<3;h++) {
+                unsigned length=pos+t+1, row=3*t*(pos+n)+h*length;
+                float want=(fmt==8 ? -5.f : 60.f)*(1+h)/sqrtf(128);
+                for (unsigned i=0;i<length;i++) if (!(fabsf(out[row+i]-want)<2e-6f)) ok=false;
+            }
+            for (unsigned i=n*3*(pos+n);i<words[0];i++) if (out[i]!=0) ok=false;
+            TEST_ASSERT(ok);
+        }
+    }
+done:
+    for (unsigned i=0;i<4;i++) q36_gpu_tensor_free(buf[i]);
+    q36_gpu_cleanup();
+#endif
+}
+
+static void test_vulkan_inkling_flash(unsigned kt) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    const unsigned fmt = kt + 3*Q36_KV_CACHE_Q4_0;
     if (!q36_gpu_init()) return;
     if (!q36_gpu_inkling_flash_supported(fmt)) {
         q36_gpu_cleanup();
         return;
     }
 
-    enum { keys = 513, spans = 2, pages = (keys+31)/32, page_words = 32*416 };
-    float zero[16*1024] = {0}, gate[3072], got[3072];
+    enum { keys = 513, spans = 2, pages = (keys+31)/32 };
+    bool q4 = kt == Q36_KV_CACHE_Q4_0;
+    unsigned kw = q4 ? 144 : 272, page_words = 32*(kw+144);
+    float zero[16*1024] = {0}, gate[3072], got[3072], query[3072]={0};
     uint32_t *packed = test_xcalloc(pages*page_words, sizeof(*packed));
     for (unsigned i = 0; i < sizeof(gate)/sizeof(*gate); i++) gate[i] = 1;
-    /* K is zero. Every packed V value is one, including the last key in
-     * the second split. The zero-valued sink contributes one to the mass. */
+    /* Only the last key has score one. Its value is two. The sink adds
+     * one to the denominator and must be counted just once across splits. */
+    for (unsigned h=0;h<24;h++) query[128*h]=sqrtf(128);
     for (unsigned page = 0; page < pages; page++) {
-        for (unsigned i = 32*272; i < 32*400; i++)
-            packed[page*page_words+i] = 0x99999999u;
-        for (unsigned i = 32*400; i < page_words; i++)
-            packed[page*page_words+i] = 0x3c003c00u;
+        uint32_t *p=packed+page*page_words;
+        bool last=page==pages-1;
+        for (unsigned i=0;i<32*(kw-16);i++)
+            p[i]=q4 ? (last ? 0x99999999u : 0x88888888u) : (last ? 0x01010101u : 0);
+        for (unsigned i=32*(kw-16);i<32*kw;i++) p[i]=0x3c003c00u;
+        for (unsigned i=32*kw;i<page_words-32*16;i++) p[i]=last ? 0xaaaaaaaau : 0x99999999u;
+        for (unsigned i=page_words-32*16;i<page_words;i++) p[i]=0x3c003c00u;
     }
+    q36_gpu_tensor *q = q36_gpu_tensor_alloc(sizeof(query));
     q36_gpu_tensor *z = q36_gpu_tensor_alloc(sizeof(zero));
     q36_gpu_tensor *kv = q36_gpu_tensor_alloc(pages*page_words*sizeof(*packed));
     q36_gpu_tensor *g = q36_gpu_tensor_alloc(sizeof(gate));
     q36_gpu_tensor *out = q36_gpu_tensor_alloc(sizeof(got));
     q36_gpu_tensor *parts = q36_gpu_tensor_alloc(24*spans*130*sizeof(float));
-    TEST_ASSERT(z && kv && g && out && parts);
-    if (z && kv && g && out && parts) {
+    TEST_ASSERT(q && z && kv && g && out && parts);
+    if (q && z && kv && g && out && parts) {
         const uint32_t tile[8] = {42, keys-1, spans, 0, 0, 0, 1, 8*spans};
         const uint32_t merge[8] = {43, keys-1, spans, 0, 0, 0, 1, 24};
-        q36_gpu_tensor *tile_buf[6] = {parts, z, z, kv, z, z};
+        q36_gpu_tensor *tile_buf[6] = {parts, q, z, kv, z, z};
         q36_gpu_tensor *merge_buf[6] = {out, parts, NULL, g, NULL, NULL};
-        bool ok = q36_gpu_tensor_write(z,0,zero,sizeof(zero)) &&
+        bool ok = q36_gpu_tensor_write(q,0,query,sizeof(query)) &&
+                  q36_gpu_tensor_write(z,0,zero,sizeof(zero)) &&
                   q36_gpu_tensor_write(kv,0,packed,pages*page_words*sizeof(*packed)) &&
                   q36_gpu_tensor_write(g,0,gate,sizeof(gate)) &&
                   q36_gpu_inkling_op(tile_buf,tile,fmt) &&
                   q36_gpu_inkling_op(merge_buf,merge,fmt) &&
                   q36_gpu_tensor_read(out,0,got,sizeof(got));
         for (unsigned i = 0; ok && i < sizeof(got)/sizeof(*got); i++)
-            ok = fabsf(got[i] - (float)keys/(keys+1)) < 1e-6f;
+            ok = fabsf(got[i] - (keys-1+2*expf(1))/(keys+expf(1))) < 1e-6f;
         TEST_ASSERT(ok);
     }
     q36_gpu_tensor_free(parts);
@@ -5357,8 +5623,11 @@ static void test_vulkan_inkling_flash(void) {
     q36_gpu_tensor_free(g);
     q36_gpu_tensor_free(kv);
     q36_gpu_tensor_free(z);
+    q36_gpu_tensor_free(q);
     free(packed);
     q36_gpu_cleanup();
+#else
+    (void)kt;
 #endif
 }
 
@@ -5436,6 +5705,16 @@ static void test_vulkan_muse_window(void) {
         TEST_ASSERT(q36_gpu_tensor_write(query,0,q,sizeof(q)));
         q36_gpu_tensor *k=q36_gpu_tensor_alloc(rows*test_kv_row_bytes(1,256));
         q36_gpu_tensor *v=q36_gpu_tensor_alloc(rows*test_kv_row_bytes(2,256));
+        uint8_t ref[8*18], encoded[8*18];
+        q36_quant_q4_0_search(q,ref,256);
+        for (int a=0;a<2;a++) {
+            TEST_ASSERT(q36_gpu_muse_kv_store(k,v,query,query,0,rows,rows,256,1,2,a));
+            TEST_ASSERT(q36_gpu_tensor_read(v,0,encoded,sizeof(encoded)));
+            for (int b=0;b<8;b++) {
+                TEST_ASSERT(!memcmp(ref+18*b,encoded+(a ? 2*b : 18*b),2));
+                TEST_ASSERT(!memcmp(ref+18*b+2,encoded+(a ? 16+16*b : 18*b+2),16));
+            }
+        }
         for (int batch=1;batch<=n;batch*=n) {
             unsigned bytes=batch*width*sizeof(float);
             for (int a=0;a<2;a++) {
@@ -5471,7 +5750,8 @@ static void test_vulkan_kernels(void) {
     test_vulkan_rms_norm_rope();
     test_vulkan_rms_norm_rope_kv();
     test_vulkan_kv_store_quant();
-    test_vulkan_rms_norm_rope_kv_quant();
+    test_vulkan_rms_norm_rope_kv_quant(2);
+    test_vulkan_rms_norm_rope_kv_quant(4);
     test_vulkan_recurrent_conv_decode_case(8192);
     test_vulkan_recurrent_conv_decode_case(10240);
     test_vulkan_delta_verify();
@@ -5483,7 +5763,10 @@ static void test_vulkan_kernels(void) {
     test_vulkan_swiglu_add();
     test_vulkan_directional_steering();
     test_vulkan_attn_decode_fused();
-    test_vulkan_inkling_flash();
+    test_vulkan_inkling_kv();
+    test_vulkan_inkling_verify();
+    test_vulkan_inkling_flash(Q36_KV_CACHE_Q8_0);
+    test_vulkan_inkling_flash(Q36_KV_CACHE_Q4_0);
     test_vulkan_muse_window();
     const uint32_t wide_types[] = {10, 11, 12, 13, 16, 17, 18, 19, 20, 22, 23},
                    wide_bytes[] = {84, 110, 144, 176, 66, 74, 98, 50, 18, 82, 136};
@@ -6463,22 +6746,22 @@ static void test_logprob_vector_case(q36_engine *engine, const test_vec_case *vc
 }
 
 static void test_logprob_vectors_one(const char *test_name,
-                                     const char *env_name,
-                                     const char *default_path,
-                                     bool hf_template) {
+                                     q36_backend backend) {
     if (!test_model_available(test_model_path())) {
         test_skip(test_name, "model file not found");
         return;
     }
-    const char *path = getenv(env_name);
+    const char *path = getenv("Q36_TEST_VECTOR_FILE");
     bool legacy_template = false;
-    if (!path || !path[0]) path = default_path;
+    if (!path || !path[0]) path = "tests/test-vectors/qwen3.6-35b-a3b/llama.vec";
     TEST_ASSERT(test_validate_reference_vector_fixture(path, &legacy_template));
     FILE *fp = fopen(path, "rb");
     TEST_ASSERT(fp != NULL);
     if (!fp) return;
 
-    q36_engine *engine = test_open_runtime_engine(test_model_path(), 0);
+    q36_engine *engine = backend == Q36_BACKEND_CPU ?
+        test_open_runtime_engine(test_model_path(), 0) :
+        test_open_backend_engine(test_model_path(), backend, 0);
     if (!engine) {
         fclose(fp);
         return;
@@ -6494,17 +6777,22 @@ static void test_logprob_vectors_one(const char *test_name,
         if (!test_fill_vector_case(fp, &vc)) break;
         if (!test_vector_case_selected(vc.id)) continue;
         fprintf(stderr, "q36-test: %s %s\n", test_name, vc.id);
-        test_logprob_vector_case(engine, &vc, hf_template, legacy_template);
+        test_logprob_vector_case(engine, &vc, false, legacy_template);
     }
     fclose(fp);
     q36_engine_close(engine);
 }
 
 static void test_logprob_vectors(void) {
-    test_logprob_vectors_one("logprob-vectors",
-                             "Q36_TEST_VECTOR_FILE",
-                             "tests/test-vectors/qwen3.6-35b-a3b/llama.vec",
-                             false);
+    test_logprob_vectors_one("logprob-vectors", Q36_BACKEND_CPU);
+}
+
+static void test_gpu_logprob_vectors(void) {
+#if defined(Q36_NO_GPU) || defined(Q36_METAL)
+    test_skip("gpu-logprob-vectors", "requires Vulkan");
+#else
+    test_logprob_vectors_one("gpu-logprob-vectors", Q36_BACKEND_VULKAN);
+#endif
 }
 
 #ifdef Q36_WITH_LLAMA
@@ -8896,8 +9184,8 @@ static void test_mtp_verifier_replay_sampling(bool sampled) {
         .n_threads = threads ? atoi(threads) : 0,
         .mtp_draft_tokens = draft,
         .mtp_margin = 0.0f,
-        .cache_type_k = compact ? Q36_KV_CACHE_Q8_0 : Q36_KV_CACHE_F16,
-        .cache_type_v = compact ? Q36_KV_CACHE_Q4_0 : Q36_KV_CACHE_F16,
+        .cache_type_k = compact ? q36_default_kv_cache_type_k(Q36_BACKEND_VULKAN, false) : Q36_KV_CACHE_F16,
+        .cache_type_v = compact ? q36_default_kv_cache_type_v(Q36_BACKEND_VULKAN, false) : Q36_KV_CACHE_F16,
     };
     const char *cache_k=getenv("Q36_TEST_CACHE_TYPE_K"), *cache_v=getenv("Q36_TEST_CACHE_TYPE_V");
     if ((cache_k && !q36_parse_kv_cache_type(cache_k,&opt.cache_type_k)) ||
@@ -9414,6 +9702,7 @@ static const q36_test_entry test_entries[] = {
     {"--qwen-tool-call-format", "qwen-tool-call-format", "Qwen tool-call rendering format unit test", test_qwen_tool_call_format},
     {"--vector-fixtures", "vector-fixtures", "llama.cpp fixture consistency check", test_vector_fixtures},
     {"--logprob-vectors", "logprob-vectors", "reference top-logprob vector comparison", test_logprob_vectors},
+    {"--gpu-logprob-vectors", "gpu-logprob-vectors", "Vulkan reference top-logprob vector comparison", test_gpu_logprob_vectors},
 #ifdef Q36_WITH_LLAMA
     {"--llama-quant-dots", "llama-quant-dots", "quantized weight rows against optional llama.cpp kernels", test_llama_quant_kernels},
     {"--llama-parity-seq", "llama-parity-seq", "HF-template Q36 parity against live sequential llama.cpp", test_llama_parity_seq},

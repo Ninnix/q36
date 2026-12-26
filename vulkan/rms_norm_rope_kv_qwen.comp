@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "reference_math.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -79,8 +81,8 @@ void main(void) {
         uint i = lid * 2u;
         uint pos = pc.pos0 + tok;
         uint cache = (pos * pc.n_head + head) * 128u + lid;
-        kc[cache] = packHalf2x16(vec2(sh_k[i], sh_k[i + 1u]));
+        kc[cache] = q36_half(sh_k[i]) | (q36_half(sh_k[i + 1u]) << 16);
         uint src = row * 256u + i;
-        vc[cache] = packHalf2x16(vec2(v[src], v[src + 1u]));
+        vc[cache] = q36_half(v[src]) | (q36_half(v[src + 1u]) << 16);
     }
 }

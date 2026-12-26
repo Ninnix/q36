@@ -93,6 +93,13 @@ with a target token and can propose up to seven more from the full vocabulary.
 The target checks the proposals and commits their matching prefix. Inkling
 DSpark runs on single-board Vulkan.
 
+With the default margin, Inkling can also reuse text from the last 65,536
+tokens. It matches 12 to 128 tokens including the target's first token.
+If equally long matches disagree, DSpark handles short matches itself.
+For matches longer than 16 tokens, it can reuse the shared continuation.
+After a rejected continuation, an early retry needs two matches that agree
+on the entire block. The same target verifier checks both sources.
+
 ## Muse Glimmer 1.5 on the BC-250
 
 The [596.8 MB Q2-600M head](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF)
@@ -106,11 +113,14 @@ The 787.3 MB full-width variant is an experimental manual download.
 model=gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
 small=gguf/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf
 ./q36 --vulkan -m "$model" --mtp "$small" --mtp-draft 4 --mtp-margin 0 \
-  --ctx 8192 --prefill-chunk 256 -ctk q8_0 -ctv q4_0 --temp 0 \
+  --ctx 8192 --prefill-chunk 256 --temp 0 \
   -p "Write a Python function to merge two sorted lists."
 ```
 
 At margin zero the verifier adapts the block size up to four tokens.
+With the hybrid cache and Q2-600M head, the draft adds one quarter of
+the selector's transition score to each candidate logit. This improves
+acceptance on short blocks. The target still verifies each proposed token.
 Use `--temp 0` for exact greedy decoding. Sampling can change the output.
 To check tokens and logits against plain decoding, run
 `make tests/test_mtp` then `./tests/test_mtp "$model" "$small" 4 96`.
@@ -123,7 +133,9 @@ On resident Vulkan, `--mtp` in the CLI, server and agent
 sets an eight-token maximum. The GGUF's one-layer predictor normally
 proposes one token alongside the seed. When the last 12–16 tokens,
 including the seed, match an earlier passage with an unambiguous
-continuation, the engine can copy a longer draft from history.
+continuation, the engine can copy a longer draft from history. When a
+16-token match overlaps the current position, the engine extends the
+repeating pattern through the draft.
 The target verifies every proposed token and stops at the first mismatch.
 
 The pair verifier retains the seed's recurrent state. For longer drafts
@@ -131,6 +143,11 @@ the verifier saves the state before the block and replays the accepted
 prefix on rejection. Only committed tokens update the predictor's history.
 Repetitive text benefits most. Plain runs leave the predictor weights
 out of GPU memory.
+
+On one board with adaptive drafting, six consecutive rejected predictor
+proposals trigger three target-only steps before the next probe. History
+matches can still supply a draft during this pause. An accepted draft or
+new prompt resets the miss count.
 
 Use `--mtp-draft 2` for pairs only or `--mtp-draft 4` to limit history
 drafts to four tokens. A positive `--mtp-margin` disables history lookup

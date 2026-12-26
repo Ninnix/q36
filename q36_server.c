@@ -8927,6 +8927,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool multimodal = j->req.image_count != 0;
     const bool muse = q36_engine_is_muse(s->engine);
     const bool muse_image = multimodal && muse;
+    /* Muse prefill and decode round differently. A seed must start from
+     * the same prompt batches regardless of the previous conversation. */
+    const bool replay = muse && j->req.seed != 0;
     /* A cancelled chunk has KV but may lack final logits or complete image
      * identities. Only a strict text extension can safely resume it. */
     bool vision = multimodal || q36_session_has_vision_state(slot->session);
@@ -8934,7 +8937,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         (vision || j->req.prompt.len <= q36_session_pos(slot->session) ||
          q36_session_common_prefix(slot->session, &j->req.prompt) != q36_session_pos(slot->session));
     slot->partial_prefill = false;
-    if (discard || (vision && !q36_session_vision_prefix_matches(
+    if (replay && !discard && !vision && s->kv.enabled &&
+        q36_session_pos(slot->session) >= s->kv.opt.min_tokens)
+        server_kv_store_current(s, slot, "evict");
+    if (discard || replay || (vision && !q36_session_vision_prefix_matches(
                           slot->session, j->req.images, j->req.image_count))) {
         pthread_mutex_lock(&s->inference_mu);
         q36_session_invalidate(slot->session);
@@ -8953,7 +8959,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
     char *disk_cache_path = NULL;
-    if (cached == 0) {
+    if (!replay && cached == 0) {
         int text_cached = live_text_prefix_prompt(s, slot, &j->req, &effective_prompt);
         if (text_cached > 0) {
             cached = text_cached;
@@ -8976,7 +8982,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         server_kv_store_current(s, slot, "evict");
     }
-    if (!multimodal && cached == 0) {
+    if (!replay && !multimodal && cached == 0) {
         disk_cached = server_kv_try_load(s, slot, &j->req, rewind, &effective_prompt,
                                         &disk_cache_path);
         if (disk_cached > 0) {
@@ -9018,7 +9024,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!multimodal && cached < s->kv.opt.min_tokens &&
+    if (!replay && !multimodal && cached < s->kv.opt.min_tokens &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -10247,9 +10253,11 @@ static void usage(FILE *fp) {
         "  -c, --ctx N\n"
         "      Context size allocated at startup. Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
-        "      KV cache K type: f16, q8_0, or q4_0. Default: Vulkan/Metal resident q8_0, otherwise f16\n"
+        "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
-        "      KV cache V type: f16, q8_0, or q4_0. Default: Vulkan/Metal resident q4_0, otherwise f16\n"
+        "      Use f16, q8_0 or q4_0 values across all layers.\n"
+        "      Omit both flags for model-specific KV on resident Vulkan.\n"
+        "      Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
         "  -n, --tokens N\n"
         "      Default max output tokens when the client omits a limit. Default: 262144 (256K)\n"
         "  -t, --threads N\n"
@@ -14183,7 +14191,12 @@ static void test_server_streaming_options(void) {
 
     char *resident_argv[] = {"q36-server", "--vulkan"};
     c = parse_options(2, resident_argv);
-    TEST_ASSERT(c.engine.cache_type_k == Q36_KV_CACHE_Q8_0);
+    TEST_ASSERT(c.engine.cache_type_k == Q36_KV_CACHE_AUTO);
+    TEST_ASSERT(c.engine.cache_type_v == Q36_KV_CACHE_AUTO);
+
+    char *uniform_argv[] = {"q36-server", "--vulkan", "-ctk", "q4_0", "-ctv", "q4_0"};
+    c = parse_options(6, uniform_argv);
+    TEST_ASSERT(c.engine.cache_type_k == Q36_KV_CACHE_Q4_0);
     TEST_ASSERT(c.engine.cache_type_v == Q36_KV_CACHE_Q4_0);
 
     char *cpu_argv[] = {"q36-server", "--cpu"};

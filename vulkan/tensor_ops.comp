@@ -36,7 +36,8 @@ layout(push_constant) uniform Push { uint op,n,k,j,m,t,u,v; } p;
 // Specialize the operation and both cache types when building the pipeline.
 layout(constant_id=0) const uint MODE=0;
 const uint code=MODE%64, KT=(MODE/64)%3, VT=(MODE/192)%3;
-const bool key_interleaved=MODE>=64*9;
+const bool key_interleaved=(MODE/(64*9))%2!=0;
+const uint value_width=MODE>=64*18 ? 64 : 32;
 const bool tiled=code>=31 && code<=33;
 const bool verify_kv=code>=37 && code<=39;
 const uint OP=code==31 ? 30 : code==32 ? 7 : code==33 ? 8 :
@@ -173,17 +174,47 @@ uint cache_word(uint pos,bool value,bool scale,uint word) {
 
 shared float kv_inv[4];
 shared uint kv_scale[4];
-int quant4(float x,float inv) {
-    precise float q=x*inv+8.5;
-    return clamp(int(q),0,15);
-}
+float value_at(uint i) { return lanes[i]; }
+#include "kv_q4_search.glsl"
+
 float kv_inverse(float d,uint type) {
     if (d==0) return 0;
     return type==1 ? q36_router_round(1.0LF/double(d)) : q36_div(1,d);
 }
+const bool q4_pair=KT==2 && VT==2;
+const bool rotated=(KT==1 && VT!=0) || q4_pair;
+
+float ink_flip(float x,uint i) {
+    uint r=(i+1u)*0x9e3779b9u;
+    r=(r^(r>>16))*0x7feb352du;
+    r=(r^(r>>15))*0x846ca68bu;
+    return (r>>31)!=0 ? -x : x;
+}
+
+float wht(float x,uint l,uint size) {
+    if (!rotated) return x;
+    for (uint step=1;step<size;step*=2) {
+        float other;
+#ifdef INK_FMA
+        if (step<gl_SubgroupSize) other=subgroupShuffleXor(x,step);
+        else
+#endif
+        {
+            lanes[l]=x;
+            barrier();
+            other=lanes[l^step];
+            barrier();
+        }
+        x=(l&step)==0 ? x+other : other-x;
+    }
+    return x*inversesqrt(float(size));
+}
+
 void store_head(float x,uint ch,bool value,uint pos,uint l) {
     double ss=total(square(x),l);
-    lanes[l]=value ? x*inv_norm(ss,128) : clip_head(x,ss,22.62741661);
+    float y=value ? x*inv_norm(ss,128) : clip_head(x,ss,22.62741661);
+    if ((rotated && value) || q4_pair) y=ink_flip(y,ch);
+    lanes[l]=wht(y,l,value ? value_width : 64);
     barrier();
     uint type=value ? VT : KT;
     if (type==0) {
@@ -192,6 +223,13 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
         return;
     }
     uint block=l/32;
+    if (q4_pair && value) {
+        vec2 fit=value_fit(l,l/32*32,0);
+        if (l%32==0) {
+            kv_inv[block]=fit.x;
+            kv_scale[block]=q36_half(fit.y);
+        }
+    } else
 #ifdef INK_FMA
     if ((OP==5 || OP==29) && p.m!=0) {
         float extreme=lanes[l];
@@ -210,7 +248,7 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
         float inv=kv_inverse(d,type);
         if (type==2) {
             float v=lanes[l];
-            int q=quant4(v,inv)-8, den=q*q;
+            int q=value_code(v,inv)-8, den=q*q;
             // Nonzero terms have comparable magnitudes, so their FP64 sum is exact.
             double num=double(v)*double(q);
             [[unroll]] for (uint step=16;step>0;step/=2) {
@@ -237,7 +275,7 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
             double num=0;
             int den=0;
             for (uint j=0;j<32;j++) {
-                int q=quant4(lanes[l+j],inv)-8;
+                int q=value_code(lanes[l+j],inv)-8;
                 num+=double(lanes[l+j])*double(q);
                 den+=q*q;
             }
@@ -251,6 +289,19 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
         kv_scale[block]=q36_half(d);
     }
     barrier();
+    if (KT==1 && VT==1 && !value) {
+        if (l%32==0) {
+            double dot=0;
+            int len=0;
+            for (uint j=l;j<l+32;j++) {
+                int q=int(roundEven(lanes[j]*kv_inv[block]));
+                dot+=double(lanes[j])*q;
+                len+=q*q;
+            }
+            if (len!=0) kv_scale[block]=q36_half(float(dot/len));
+        }
+        barrier();
+    }
     if (l%64==0) a[cache_word(pos,value,true,ch/64)]=
         uintBitsToFloat(kv_scale[block]|(kv_scale[block+1]<<16));
     uint pack=type==1 ? 4 : 8;
@@ -259,7 +310,7 @@ void store_head(float x,uint ch,bool value,uint pos,uint l) {
         for (uint j=0;j<pack;j++) {
             float v=lanes[l+j], inv=kv_inv[block];
             if (type==1) bits|=(uint(int(roundEven(v*inv)))&255)<<(8*j);
-            else bits|=uint(quant4(v,inv))<<(4*j);
+            else bits|=uint(value_code(v,inv))<<(4*j);
         }
         a[cache_word(pos,value,false,ch/pack)]=uintBitsToFloat(bits);
     }
@@ -582,7 +633,7 @@ void flash_merge(uint g,uint l) {
     float acc=0;
     for (uint s=0;s<n;s++) acc=ink_fma(b[at+s*130+l],flash_rescale[s],acc);
     uint dst=g*128+l;
-    a[dst]=(acc*inv)*d[dst];
+    a[dst]=rotated ? acc*inv : (acc*inv)*d[dst];
 }
 #endif
 
@@ -813,6 +864,9 @@ void main() {
         if (part+1==parts && code!=40 && code!=41) for (uint k=0;k<3;k++) {
             if (OP==3) c[hist+k]=prev[k]; else e[hist+k]=prev[k];
         }
+    } else if (OP==4 && p.n==1) {
+        uint at=token*3072+g*128+l;
+        a[at]=ink_flip(wht(a[at],l,value_width),g/3*128+l)*b[at];
     } else if (OP==4) {
         bool relative=g>=24;
         uint n=relative ? 16 : 128, head=(g%24)*n, at=token*24*n+head+l;
@@ -824,7 +878,8 @@ void main() {
         float v=clip_head(x,total(square(x),l),relative ? 8 : 22.62741661);
         if (l<n) {
             v*=p.t+token>8192 && p.t!=0 ? 1+0.1*log(float(p.t+token)/8192) : 1;
-            if (relative) c[at]=v; else a[at]=v;
+            if (relative) c[at]=v;
+            else a[at]=wht(q4_pair ? ink_flip(v,g/3*128+l) : v,l,64);
         }
     } else if (OP==5) {
         bool value=g>=8;
@@ -876,15 +931,17 @@ void main() {
         if (phys>=p.j) phys-=p.j;
 #ifdef INK_FMA
         // Outside the relative-bias window, a pair of tiles shares each query
-        // across 32 keys. Both tiles are wholly below the causal diagonal.
+        // across 32 keys. Use it for full prefill and DSpark blocks.
+        // Short probes do better with one tile per workgroup.
         uint tile=g%tiles;
-        if (OP==30 && KT==1 && VT==2 && window==0 && pos>=4096 && nq==16 && (tile/2+1)*32+1024<=len) {
+        if (OP==30 && (KT==1 || KT==2) && VT==2 && window==0 && pos>=4096 &&
+            (nq==16 || nq==8) && (tile/2+1)*32+1024<=len) {
             if ((tile&1)!=0) return;
             vec4 keys[2][4];
             [[unroll]] for (uint j=0;j<2;j++) [[unroll]] for (uint k=0;k<4;k++)
                 [[unroll]] for (uint u=0;u<4;u++)
                     keys[j][k][u]=cache_key(key+16*j,kh*128+lane+8*u+32*k);
-            for (uint z=0;z<16;z++) [[unroll]] for (uint h=0;h<3;h++) {
+            for (uint z=0;z<nq;z++) [[unroll]] for (uint h=0;h<3;h++) {
                 uint head=3*kh+h;
                 vec4 dot[2]={vec4(0),vec4(0)};
                 [[unroll]] for (uint k=0;k<4;k++) {
@@ -1106,7 +1163,7 @@ void main() {
                 vec2 v=value_sum(acc[z][h][u],l);
                 if (time==0) {
                     uint dst=(p.t+token+z)*3072+(3*kh+h)*128+ch+2*u;
-                    a[dst]=v.x*d[dst]; a[dst+1]=v.y*d[dst+1];
+                    a[dst]=rotated ? v.x : v.x*d[dst]; a[dst+1]=rotated ? v.y : v.y*d[dst+1];
                 }
             }
         }
@@ -1157,7 +1214,7 @@ void main() {
                 vec2 v=value_sum(acc[z][h][u],l);
                 if (time==0) {
                     uint dst=oa+z*3072+(3*kh+h)*128+ch+2*u;
-                    a[dst]=v.x*d[dst]; a[dst+1]=v.y*d[dst+1];
+                    a[dst]=rotated ? v.x : v.x*d[dst]; a[dst+1]=rotated ? v.y : v.y*d[dst+1];
                 }
             }
 #endif
@@ -1178,7 +1235,7 @@ void main() {
 #ifdef INK_FMA
         // Full attention starts at page zero. Scan four complete pages at a
         // time without wrap or causal checks; retain each lane's FMA order.
-        if (KT==1 && VT==2 && p.k==0 && pos>=4096) {
+        if ((KT==1 || KT==2) && VT==2 && p.k==0 && pos>=4096) {
             uint stop=(pos+1)&~127u, stride=32*(row_words(KT)+row_words(VT));
             uint ch=kh*64+pair;
             uint data=cache_word(time,true,false,ch/(1u<<VT)), scale=cache_word(time,true,true,ch/32);
@@ -1213,7 +1270,7 @@ void main() {
             vec2 v=value_sum(acc[z][h],l);
             if (time==0) {
                 uint dst=oa+z*3072+(head+h)*128+2*pair;
-                a[dst]=v.x*d[dst]; a[dst+1]=v.y*d[dst+1];
+                a[dst]=rotated ? v.x : v.x*d[dst]; a[dst+1]=rotated ? v.y : v.y*d[dst+1];
             }
         }
     } else if (OP==9) {
