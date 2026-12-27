@@ -301,6 +301,12 @@ On Qwen3.8 it also selects low through 8000, medium through 16000, high
 through 24000 and xhigh above 24000. Explicit `none` and `max` keep their mode.
 On Qwen4 the budget leaves the requested level unchanged.
 
+Chat, Responses and Messages use the same [repetition checks](AGENT.md#generation-and-thinking)
+as the agent. On a match, the server closes the current reasoning block with
+one native token and lets the model continue. It adds no reminder text.
+This recovery skips raw `/v1/completions` and fixed-length `ignore_eos`
+requests. Pass `--no-loop-escaping` at startup to disable it.
+
 ## Tool history
 
 Muse Glimmer emits one ATEM invocation per tool message. Return the original

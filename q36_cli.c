@@ -57,6 +57,7 @@ typedef struct {
     q36_engine_options engine;
     cli_generation_options gen;
     char *prompt_owned;
+    bool disable_loop_escaping;
     bool inspect;
 } cli_config;
 
@@ -161,6 +162,8 @@ static void usage(FILE *fp) {
         "      Read the prompt text from FILE.\n"
         "  -sys, --system TEXT\n"
         "      System prompt. Empty string disables the default. Default: You are a helpful assistant\n"
+        "  --no-loop-escaping\n"
+        "      Disable automatic recovery from repeated reasoning.\n"
         "  -n, --tokens N\n"
         "      Maximum tokens to generate. Default: 50000\n"
         "  --temp F\n"
@@ -567,17 +570,6 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
-static int cli_sample(q36_session *session, const cli_generation_options *gen,
-                      const token_printer *printer, int start, int *excluded_token, uint64_t *rng) {
-    if (printer->chat.thinking && q36_session_inkling_reasoning_loop(session, start)) {
-        *excluded_token = q36_token_think_start(printer->engine);
-        return q36_token_think_end(printer->engine);
-    }
-    const q36_sampling_options *o = &gen->sampling;
-    return q36_session_sample_excluding(session, *excluded_token, o->temperature,
-                                        o->top_k, o->top_p, o->min_p, rng);
-}
-
 static void append_injection(q36_engine *engine, q36_tokens *out, q36_think_mode mode, const char *text) {
     if (!text) return;
     if (q36_engine_is_muse(engine))
@@ -650,17 +642,23 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
-    int start = q36_session_pos(session), excluded_token = -1;
-    q36_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
+    q36_loop_guard loop = {.thinking = q36_engine_is_muse(engine) ?
+        printer->chat.thinking : q36_session_in_think(session)};
+    if (q36_engine_is_inkling(engine)) printer->chat.thinking = loop.thinking;
+    const q36_sampling_options *o = &cfg->gen.sampling;
+    q36_session_begin_sampling(session, o->presence_penalty);
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        int token = cli_sample(session, &cfg->gen, printer, start, &excluded_token, &rng);
+        int token;
+        bool escape = loop.thinking && !cfg->disable_loop_escaping && generated + 1 < max_tokens &&
+                      !printer->pending_len && q36_session_loop_period(session, &loop, &token);
+        if (!escape) token = q36_session_sample(session, o->temperature, o->top_k, o->top_p, o->min_p, &rng);
         token = q36_session_eos_to_think_close(session, token);
         if (token == q36_token_eos(engine)) break;
 
         int toks[17];
         int ntok = 0;
         /* One speculative group uses a single strength. */
-        if (generated >= cfg->gen.steering_fade && excluded_token < 0 &&
+        if (!escape && generated >= cfg->gen.steering_fade &&
             (cfg->gen.sampling.temperature <= 0.0f || cfg->gen.mtp_opportunistic) &&
             q36_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL) {
@@ -694,6 +692,7 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
             q36_session_note_output(session, toks[j]);
             if (transcript) q36_tokens_push(transcript, toks[j]);
             print_generated_token(printer, toks[j]);
+            q36_loop_note(&loop, engine, toks[j], &printer->chat);
             generated++;
             if (generated >= max_tokens) break;
         }
@@ -734,7 +733,6 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
         return 1;
     }
     q36_session_set_progress(session, NULL, NULL);
-    if (q36_engine_is_inkling(engine)) printer.chat.thinking = q36_session_in_think(session);
     const double t_prefill1 = cli_now_sec();
 
     const double t_decode0 = cli_now_sec();
@@ -1046,32 +1044,8 @@ static int run_generation(q36_engine *engine, const cli_config *cfg) {
             fprintf(stderr, "q36: diagnostic run completed on the %s path.\n",
                     q36_backend_name(cfg->engine.backend));
         }
-    } else if (cfg->gen.inject || cfg->gen.steering_fade || cfg->gen.sampling.temperature > 0.0f ||
-               cfg->gen.sampling.presence_penalty != 0.0f ||
-               q36_engine_mtp_draft_tokens(engine) > 1 ||
-               q36_engine_is_inkling(engine)) {
-        rc = run_sampled_generation(engine, cfg, &prompt);
     } else {
-        token_printer printer = {
-            .engine = engine,
-            .fp = stdout,
-            .format_thinking = q36_think_mode_enabled(cli_prompt_think_mode(&cfg->gen)),
-            .in_think = q36_think_mode_enabled(cli_prompt_think_mode(&cfg->gen)),
-            .use_color = isatty(fileno(stdout)) != 0,
-            .last_output_newline = true,
-        };
-        cli_prefill_progress progress = {
-            .base_tokens = 0,
-            .input_tokens = prompt.len,
-            .use_color = q36_log_is_tty(stderr),
-        };
-        rc = q36_engine_generate_argmax(engine, &prompt, cfg->gen.n_predict,
-                                        cfg->gen.ctx_size,
-                                        print_generated_token,
-                                        generation_done,
-                                        &printer,
-                                        cli_prefill_progress_cb,
-                                        &progress);
+        rc = run_sampled_generation(engine, cfg, &prompt);
     }
 
     q36_tokens_free(&prompt);
@@ -1691,6 +1665,8 @@ static cli_config parse_options(int argc, char **argv) {
             mtp_opportunistic = 0;
         } else if (!strcmp(arg, "--mtp-margin")) {
             c.engine.mtp_margin = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1000.0f);
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.disable_loop_escaping = true;
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {

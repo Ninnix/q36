@@ -16,6 +16,8 @@ python3 tests/test_server_vision.py --pi /usr/bin/pi --output /tmp/q36-pi-vision
 python3 tests/test_agent_compaction.py \
   --model gguf/Qwen3.6-35B-A3B-AntirezExperts-IQ2XXS-gateup-Q2K-down-Q8rest.gguf \
   --ctx 8192 --tokens 2400 --output /tmp/q36-compaction-check
+./q36_agent_test --loop-model --vulkan --ssd-streaming --ctx 2048 \
+  -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf
 python3 tests/test_agent_sessions.py \
   --vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf \
   --output /tmp/q36-session-check

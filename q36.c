@@ -13789,30 +13789,90 @@ bool q36_session_in_think(q36_session *s) {
     return false;
 }
 
-static bool repeated_token_suffix(const int *tokens, int len) {
-    if (len < 48) return false;
-    const int *end = tokens + len;
-    /* Confirm a periodic suffix in the current generation. Short phrases
-     * must repeat for at least 48 tokens before interrupting reasoning. */
-    for (int period = 1; period <= 128 && 3 * period <= len; period++) {
-        if (end[-1] != end[-1 - period] || end[-1] != end[-1 - 2 * period]) continue;
-        int span = period * 3;
-        if (span < 48) span = 48;
-        if (!memcmp(end - span, end - span + period, (size_t)(span - period) * sizeof(int)))
-            return true;
+/* Native recipients are parsed by the chat stream, even with display off.
+ * Qwen uses control IDs, so quoted tag spellings cannot start a block. */
+void q36_loop_note(q36_loop_guard *g, q36_engine *e, int token, const q36_chat_stream *chat) {
+    bool thinking = g->thinking;
+    if (e->ink || q36_engine_is_muse(e)) thinking = chat->thinking;
+    else if (token == e->vocab.think_start_id) thinking = true;
+    else if (token == e->vocab.think_end_id) thinking = false;
+    if (!thinking || !g->thinking || token == e->vocab.think_start_id) {
+        *g = (q36_loop_guard){.thinking = thinking};
+    } else {
+        g->count++;
     }
-    return false;
+}
+
+/* Three copies, including cycles sampled partway through a copy. */
+static int repeated_token_suffix(const int *v, int n, int first, int last, int minimum) {
+    if (n < minimum) return 0;
+    for (int p = first; p <= last && 3*p <= n; p++) {
+        if (v[n-1] != v[n-1-p] || v[n-1] != v[n-1-2*p]) continue;
+        int span = 3*p > minimum ? 3*p : minimum;
+        if (!memcmp(v+n-span, v+n-span+p, (size_t)(span-p)*sizeof(*v))) return p;
+    }
+    return 0;
 }
 
 bool q36_session_inkling_reasoning_loop(q36_session *s, int start) {
     if (!s || !s->engine->ink || !s->checkpoint_valid || start < 0 || start >= s->checkpoint.len)
         return false;
-    return repeated_token_suffix(s->checkpoint.v + start, s->checkpoint.len - start);
+    return repeated_token_suffix(s->checkpoint.v + start, s->checkpoint.len - start, 1, 128, 48) != 0;
+}
+
+static int loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g) {
+    int n = g->count;
+    if (!g->thinking || n < 48 || n > len) return 0;
+    const int *v = tokens + len - n;
+    /* Keep Inkling's early exit for short cycles. Amortize the longer
+     * search and never scan the prompt or a preceding reasoning block. */
+    if (inkling) {
+        int p = repeated_token_suffix(v, n, 1, 128, 48);
+        if (p) return p;
+    }
+    if (n < 384 || n < g->next_check) return 0;
+    g->next_check = n + 32;
+    return repeated_token_suffix(v, n, inkling ? 129 : 1, 2048, 384);
+}
+
+/* Check raw bytes only on a match. Hidden native reasoning may never
+ * reach the terminal's UTF-8 buffer. */
+static bool loop_at_character_boundary(q36_session *s) {
+    int continuation = 0;
+    for (int i = s->checkpoint.len-1; i >= 0; i--) {
+        size_t len;
+        char *piece = q36_token_text(s->engine, s->checkpoint.v[i], &len);
+        while (len) {
+            unsigned char c = piece[--len];
+            if ((c & 0xc0) != 0x80) {
+                free(piece);
+                return continuation >= (c < 0xc0 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3);
+            }
+            if (++continuation == 3) break;
+        }
+        free(piece);
+        if (continuation == 3) break;
+    }
+    return true;
+}
+
+int q36_session_loop_period(q36_session *s, q36_loop_guard *g, int *close_token) {
+    if (!s || !s->checkpoint_valid) return 0;
+    q36_engine *e = s->engine;
+    int period = loop_period(s->checkpoint.v, s->checkpoint.len, e->ink != NULL, g);
+    if (!period) return 0;
+    if (!loop_at_character_boundary(s)) {
+        /* A fixed stride could keep landing in the same split character. */
+        g->next_check = 0;
+        return 0;
+    }
+    *close_token = q36_engine_is_muse(e) ? e->vocab.im_end_id : e->vocab.think_end_id;
+    return *close_token >= 0 ? period : 0;
 }
 
 #ifdef Q36_TEST_HOOKS
-bool q36_test_repeated_token_suffix(const int *tokens, int len) {
-    return repeated_token_suffix(tokens, len);
+int q36_test_loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g) {
+    return loop_period(tokens, len, inkling, g);
 }
 #endif
 

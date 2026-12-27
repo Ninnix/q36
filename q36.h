@@ -300,6 +300,12 @@ typedef struct {
     bool thinking, body;
     unsigned self_prefix;
 } q36_chat_stream;
+/* Start at the generation boundary, excluding the prompt. Note every
+ * committed token, but check for a loop only between decode batches. */
+typedef struct {
+    bool thinking;
+    int count, next_check;
+} q36_loop_guard;
 char *q36_chat_stream_text(q36_engine *e,int token,bool show_thinking,q36_chat_stream *s,size_t *len);
 bool q36_engine_is_muse(q36_engine *e);
 bool q36_engine_is_inkling(q36_engine *e);
@@ -390,10 +396,12 @@ int q36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
                                      float frequency_penalty,
                                      uint64_t *rng, float *prob_scratch);
 uint32_t q36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
-bool q36_test_repeated_token_suffix(const int *tokens, int len);
+int q36_test_loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g);
 #endif
 bool q36_session_in_think(q36_session *s);
 bool q36_session_inkling_reasoning_loop(q36_session *s, int start);
+void q36_loop_note(q36_loop_guard *g, q36_engine *e, int token, const q36_chat_stream *chat);
+int q36_session_loop_period(q36_session *s, q36_loop_guard *g, int *close_token);
 int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
 bool q36_session_token_logprob(q36_session *s, int token, double *logprob);

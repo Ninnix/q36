@@ -88,6 +88,7 @@ typedef struct {
     const char *chdir_path;
     bool non_interactive;
     bool edit_upto;
+    bool loop_escaping;
 } agent_config;
 
 typedef enum {
@@ -392,6 +393,7 @@ typedef struct {
     agent_token_renderer *renderer;
     agent_qwen_tool_parser *parser;
     agent_tool_visualizer viz;
+    q36_loop_guard loop;
     agent_inkling_preview_state native_preview;
     size_t native_preview_offset;
     bool native_preview_args;
@@ -619,6 +621,7 @@ static bool agent_slash_command_known(const char *cmd) {
            !strcmp(cmd, "/new") ||
            agent_slash_command_with_args(cmd, "/power") ||
            agent_slash_command_with_args(cmd, "/steer") ||
+           agent_slash_command_with_args(cmd, "/loop-escaping") ||
            agent_slash_command_with_args(cmd, "/hints") ||
            agent_slash_command_with_args(cmd, "/switch") ||
            agent_slash_command_with_args(cmd, "/del") ||
@@ -685,6 +688,7 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 
 static agent_config parse_options(int argc, char **argv) {
     agent_config c = {
+        .loop_escaping = true,
         .engine = {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_backend(),
@@ -723,6 +727,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.prompt = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--non-interactive")) {
             c.non_interactive = true;
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
         } else if (!strcmp(arg, "--edit-upto")) {
             c.edit_upto = true;
         } else if (!strcmp(arg, "--prefix-file")) {
@@ -1448,7 +1454,7 @@ static const char agent_hints_prompt[] =
     "without waiting for an answer. Later system notes may enable or disable "
     "hints; follow the latest setting.\n";
 
-static bool agent_parse_hints(const char *arg, bool *enabled) {
+static bool agent_parse_on_off(const char *arg, bool *enabled) {
     if (!strcmp(arg, "on")) *enabled = true;
     else if (!strcmp(arg, "off")) *enabled = false;
     else return false;
@@ -7707,6 +7713,8 @@ static void test_agent_streaming_defaults(void) {
     char *budgetv[] = {"q36-agent", "--thinking-budget", "32000"};
     char *uptov[] = {"q36-agent", "--edit-upto"};
     agent_config def = parse_options(1, defv);
+    char *loopv[] = {"q36-agent", "--no-loop-escaping"};
+    AGENT_TEST_ASSERT(def.loop_escaping && !parse_options(2, loopv).loop_escaping);
     agent_config stream = parse_options(2, streamv);
     agent_config streamctx = parse_options(4, streamctxv);
     agent_config ctxstream = parse_options(4, ctxstreamv);
@@ -7933,11 +7941,14 @@ static void test_agent_welcome_banner(void) {
 
 static void test_agent_hints_state(void) {
     bool enabled = false;
-    AGENT_TEST_ASSERT(agent_parse_hints("on", &enabled) && enabled);
-    AGENT_TEST_ASSERT(agent_parse_hints("off", &enabled) && !enabled);
-    AGENT_TEST_ASSERT(!agent_parse_hints("", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("toggle", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("on off", &enabled));
+    AGENT_TEST_ASSERT(agent_parse_on_off("on", &enabled) && enabled);
+    AGENT_TEST_ASSERT(agent_parse_on_off("off", &enabled) && !enabled);
+    AGENT_TEST_ASSERT(!agent_parse_on_off("", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("toggle", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("on off", &enabled));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping"));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping off"));
+    AGENT_TEST_ASSERT(!agent_slash_command_known("/loop-escapingoff"));
     AGENT_TEST_ASSERT(agent_slash_command_known("/hints on"));
     AGENT_TEST_ASSERT(!agent_slash_command_known("/hintson"));
 
@@ -10423,6 +10434,7 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     } else {
         agent_stream_text(stream, text, text_len, false);
     }
+    q36_loop_note(&stream->loop, w->engine, token, &stream->parser->native.chat);
     free(text);
     (*generated)++;
 
@@ -10434,17 +10446,16 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     pthread_mutex_unlock(&w->mu);
 }
 
-static int worker_accept_generated_token(agent_worker *w,
-                                         int token,
-                                         int *generated,
-                                         double t0,
-                                         agent_stream_renderer *stream,
-                                         char *err,
-                                         size_t err_len) {
-    int accepted;
-    if (worker_eval_generated_tokens(w, token, 1, &accepted, 1,
-                                    stream, err, err_len) != 1) return 1;
-    worker_emit_generated_token(w, accepted, generated, t0, stream);
+static int worker_accept_generated_tokens(agent_worker *w, const q36_tokens *tokens,
+                                           int *generated, double t0,
+                                           agent_stream_renderer *stream,
+                                           char *err, size_t err_len) {
+    for (int i = 0; i < tokens->len; i++) {
+        int accepted;
+        if (worker_eval_generated_tokens(w, tokens->v[i], 1, &accepted, 1,
+                                         stream, err, err_len) != 1) return 1;
+        worker_emit_generated_token(w, accepted, generated, t0, stream);
+    }
     return 0;
 }
 
@@ -10463,15 +10474,48 @@ static int worker_force_generated_text(agent_worker *w,
         q36_tokens_free(&tokens);
         return 1;
     }
-    for (int i = 0; i < tokens.len && *generated < max_tokens; i++) {
-        if (worker_accept_generated_token(w, tokens.v[i], generated, t0,
-                                          stream, err, err_len) != 0) {
-            q36_tokens_free(&tokens);
-            return 1;
-        }
-    }
+    int rc = worker_accept_generated_tokens(w, &tokens, generated, t0, stream, err, err_len);
     q36_tokens_free(&tokens);
-    return 0;
+    return rc;
+}
+
+static bool agent_stream_can_escape_loop(const agent_stream_renderer *sr) {
+    return sr->loop.thinking && (sr->in_think || sr->parser->native.chat.thinking) &&
+           !sr->pending_len && !sr->renderer->utf8_pending_len &&
+           !sr->qwen_tool_start_len && !sr->qwen_tool_active && !sr->native_preview_active &&
+           sr->parser->state == AGENT_QWEN_TOOL_SEARCH &&
+           !sr->parser->native.in_header && !sr->parser->native.in_body;
+}
+
+/* Insert a complete correction, including the native control token. Each
+ * token must advance the KV, transcript, sampler and renderer together. */
+static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
+                                      int max_tokens, int *generated, double t0,
+                                      char *err, size_t err_len) {
+    if (stream->loop.count < 48 || !agent_stream_can_escape_loop(stream)) return 0;
+    if (!q36_engine_is_inkling(w->engine) && stream->loop.count < stream->loop.next_check) return 0;
+    pthread_mutex_lock(&w->mu);
+    bool enabled = w->cfg->loop_escaping;
+    pthread_mutex_unlock(&w->mu);
+    if (!enabled) return 0;
+
+    int close;
+    int period = q36_session_loop_period(w->session, &stream->loop, &close);
+    if (!period) return 0;
+    q36_tokens forced = {0};
+    q36_tokenize_text(w->engine,
+        "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately.", &forced);
+    q36_tokens_push(&forced, close);
+    /* Leave at least one sampled token after the closing marker. */
+    if (forced.len >= max_tokens - *generated) {
+        q36_tokens_free(&forced);
+        return 0;
+    }
+    agent_trace(w, "thinking loop period=%d position=%d injecting=%d",
+                period, w->transcript.len, forced.len);
+    int rc = worker_accept_generated_tokens(w, &forced, generated, t0, stream, err, err_len);
+    q36_tokens_free(&forced);
+    return rc ? -1 : 1;
 }
 
 /* ============================================================================
@@ -10716,10 +10760,13 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             .use_color = use_color,
             .last_output_newline = true,
         };
-        agent_qwen_tool_parser qwen_tool = {.state = AGENT_QWEN_TOOL_SEARCH, .native.chat.thinking = in_think};
+        agent_qwen_tool_parser qwen_tool = {.state = AGENT_QWEN_TOOL_SEARCH};
+        if (inkling || q36_engine_is_muse(w->engine))
+            qwen_tool.native.chat.thinking = in_think;
         agent_stream_renderer stream = {
             .renderer = &renderer,
             .parser = &qwen_tool,
+            .loop.thinking = in_think,
             .in_think = in_think,
         };
         agent_edit_upto_forcer upto_forcer = {0};
@@ -10742,9 +10789,18 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool status_greedy_sampling = false;
         int think_close_id = q36_token_think_end(w->engine);
         int think_close_start = cfg->gen.thinking_budget;
-        int generation_start = q36_session_pos(w->session);
         while (generated < max_tokens && !worker_should_interrupt(w)) {
             worker_apply_pending_power(w);
+            /* A speculative batch is already in the KV before its first
+             * token is rendered. Intervene only at a synchronized frontier. */
+            int escaped = worker_break_thinking_loop(w, &stream, max_tokens, &generated,
+                                                     t0, err, sizeof(err));
+            if (escaped < 0) {
+                agent_qwen_tool_parser_free(&qwen_tool);
+                agent_set_error(w, err);
+                return 1;
+            }
+            if (escaped) continue;
             bool greedy_sampling = agent_stream_wants_greedy_sampling(&stream);
             if (greedy_sampling != status_greedy_sampling) {
                 worker_set_greedy_sampling(w, greedy_sampling);
@@ -10752,11 +10808,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             int close_rank = 0;
             int close_rank_limit = 0;
-            bool in_think = inkling ? qwen_tool.native.chat.thinking :
-                think_close_id >= 0 && q36_session_in_think(w->session);
-            bool reasoning_loop = inkling && in_think &&
-                q36_session_inkling_reasoning_loop(w->session, generation_start);
-            if (in_think && !reasoning_loop) {
+            bool in_think = think_close_id >= 0 && stream.loop.thinking;
+            if (in_think) {
                 close_rank_limit = agent_think_close_rank_limit(carried_generation + generated,
                                                                 think_close_start);
                 if (close_rank_limit > 0 && carried_generation + generated == think_close_start)
@@ -10767,7 +10820,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         w->session, think_close_id, close_rank_limit);
             }
             bool hard_close = in_think && !context_limited && generated + 1 >= max_tokens;
-            bool close_thinking = close_rank > 0 || hard_close || reasoning_loop;
+            bool close_thinking = close_rank > 0 || hard_close;
             if (inkling && close_thinking) excluded_token = q36_token_think_start(w->engine);
             int token = close_thinking ? think_close_id :
                 worker_sample_with_mode(w, cfg, greedy_sampling, excluded_token, &rng);
@@ -10778,8 +10831,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             else if (hard_close)
                 agent_trace(w, "closing thinking at hard token budget=%d",
                             max_tokens);
-            else if (reasoning_loop)
-                agent_trace(w, "closing repeated Inkling reasoning at token=%d", generated);
             token = q36_session_eos_to_think_close(w->session, token);
             if (token == q36_token_eos(w->engine)) {
                 model_stopped = true;
@@ -10871,7 +10922,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 int gained = before - w->transcript.len;
                 if (gained > 0) {
                     resumed_call = true;
-                    generation_start = q36_session_pos(w->session) - generated;
                     t0 += now_sec() - start;
                     int limit = cfg->gen.n_predict - carried_generation;
                     max_tokens += gained;
@@ -12716,6 +12766,7 @@ static void runtime_help(void) {
     puts("  /strip SHA   Strip KV payload; /switch rebuilds it by prefill.");
     puts("  /history [N] Show N recent user turns from the current session.");
     puts("  /power N     Set GPU duty cycle percentage, 1..100.");
+    puts("  /loop-escaping [on|off] Show or change automatic thinking loop recovery.");
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
     puts("  /new         Start a fresh session from the system prompt.");
@@ -13514,11 +13565,28 @@ resume_editor:
                             worker_request_power(&worker, power);
                         }
                     }
+                } else if (agent_slash_command_with_args(cmd, "/loop-escaping")) {
+                    char *arg = cmd + strlen("/loop-escaping");
+                    while (*arg == ' ' || *arg == '\t') arg++;
+                    if (busy || had_output_line_open) putchar('\n');
+                    bool enabled = false;
+                    if (*arg && !agent_parse_on_off(arg, &enabled)) {
+                        printf("usage: /loop-escaping [on|off]\n");
+                    } else {
+                        pthread_mutex_lock(&worker.mu);
+                        if (*arg) worker.cfg->loop_escaping = enabled;
+                        enabled = worker.cfg->loop_escaping;
+                        pthread_mutex_unlock(&worker.mu);
+                        printf("loop escaping %s\n", enabled ? "on" : "off");
+                    }
+                    fflush(stdout);
+                    editor_save_output_cursor(&editor);
+                    was_below_output = false;
                 } else if (agent_slash_command_with_args(cmd, "/hints")) {
                     char *arg = cmd + strlen("/hints");
                     while (*arg == ' ' || *arg == '\t') arg++;
                     bool enabled;
-                    if (!agent_parse_hints(arg, &enabled)) {
+                    if (!agent_parse_on_off(arg, &enabled)) {
                         printf("usage: /hints on|off\n");
                     } else {
                         pthread_mutex_lock(&worker.mu);

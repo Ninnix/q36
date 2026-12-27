@@ -4688,7 +4688,6 @@ static bool qwen_tool_find_tool_start_from(const char *raw, size_t raw_len,
     return true;
 }
 
-#ifdef Q36_SERVER_TEST
 static bool raw_suffix_partial_lit(const char *raw, size_t raw_len,
                                    const char *lit, size_t min_len) {
     size_t lit_len = strlen(lit);
@@ -4700,6 +4699,7 @@ static bool raw_suffix_partial_lit(const char *raw, size_t raw_len,
     return false;
 }
 
+#ifdef Q36_SERVER_TEST
 /* Slow reference recognizer used by tests. */
 static qwen_tool_decode_state qwen_tool_decode_state_for_text(const char *raw, size_t raw_len) {
     if (!raw || raw_len == 0) return QWEN_TOOL_DECODE_OUTSIDE;
@@ -6430,6 +6430,7 @@ struct server {
     int default_tokens;
     kv_disk_cache kv;
     tool_memory tool_mem;
+    bool disable_loop_escaping;
     bool disable_exact_tool_replay;
     bool mtp_opportunistic;
     pthread_mutex_t tool_mu;
@@ -8604,6 +8605,15 @@ static bool complete_tool_call_inside_thinking(const char *text, size_t len,
     return complete_tool_text(start);
 }
 
+/* The recovery scanner leaves its cursor at the start of an unfinished
+ * tool call. Don't insert a closing token there or inside a split tag. */
+static bool thinking_loop_boundary(const char *text, size_t len, bool tools, size_t scan_from) {
+    if (tools && (raw_full_lit(text, len, scan_from, Q36_TOOL_CALLS_START) ||
+                  raw_suffix_partial_lit(text, len, Q36_TOOL_CALLS_START, 1))) return false;
+    return !raw_suffix_partial_lit(text, len, "<think>", 1) &&
+           !raw_suffix_partial_lit(text, len, "</think>", 1);
+}
+
 static int server_eval_token(server *s, server_slot *slot, int token,
                              char *err, size_t errlen);
 
@@ -9533,11 +9543,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     const bool show_thinking = q36_think_mode_enabled(j->req.think_mode);
     native_tool_stream native_tools = {0};
-    bool guard_reasoning = inkling && !j->req.ignore_eos;
-    int generation_start = q36_session_pos(slot->session);
+    bool guard_reasoning = j->req.kind == REQ_CHAT && !j->req.ignore_eos &&
+                           !s->disable_loop_escaping;
+    q36_loop_guard loop = {.thinking = !muse && q36_session_in_think(slot->session)};
+    if (inkling) native_tools.chat.thinking = loop.thinking;
     int excluded_token = -1;
-    int think_close_id = guard_reasoning || j->req.thinking_budget > 0 ?
-        q36_token_think_end(s->engine) : -1;
+    int think_close_id = q36_token_think_end(s->engine);
     const bool thinking_gates_tool_markers = q36_think_mode_enabled(j->req.think_mode);
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
@@ -9561,12 +9572,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         const bool greedy_tool_syntax = in_tool_call &&
             !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_state);
-        bool in_think = inkling ? native_tools.chat.thinking :
-            think_close_id >= 0 && q36_session_in_think(slot->session);
-        bool reasoning_loop = guard_reasoning && in_think &&
-            q36_session_inkling_reasoning_loop(slot->session, generation_start);
+        bool in_think = loop.thinking && !in_tool_call && !native_tools.in_body;
+        int close = think_close_id;
+        int period = 0;
+        if (guard_reasoning && in_think && completion + 1 < max_tokens) {
+            if (native_tools.chat.thinking ||
+                (thinking.inside && thinking_loop_boundary(text.ptr, text.len, j->req.has_tools,
+                                                           think_recovery_scan_from)))
+                period = q36_session_loop_period(slot->session, &loop, &close);
+        }
         int close_rank = 0;
-        if (!reasoning_loop && in_think && j->req.thinking_budget > 0) {
+        if (!period && in_think && think_close_id >= 0 && j->req.thinking_budget > 0) {
             int limit = q36_think_close_rank_limit(completion, j->req.thinking_budget);
             if (limit > 0 && completion == j->req.thinking_budget)
                 trace_event(s, trace_id, "thinking closure ranking starts at token=%d",
@@ -9574,11 +9590,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             if (limit > 0)
                 close_rank = q36_session_token_rank(slot->session, think_close_id, limit);
         }
-        if (reasoning_loop)
-            trace_event(s, trace_id, "closing repeated Inkling reasoning at token=%d", completion);
-        bool close_thinking = close_rank > 0 || reasoning_loop;
-        if (guard_reasoning && close_thinking) excluded_token = q36_token_think_start(s->engine);
-        int token = close_thinking ? think_close_id :
+        if (period)
+            trace_event(s, trace_id, "closing thinking loop period=%d token=%d", period, completion);
+        if (inkling && close_rank && !j->req.ignore_eos)
+            excluded_token = q36_token_think_start(s->engine);
+        int token = period || close_rank ? close :
             greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
             q36_session_sample_penalized_excluding(slot->session, excluded_token,
                 sampling->temperature, sampling->top_k, sampling->top_p, sampling->min_p,
@@ -9607,7 +9623,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
         if ((!multimodal || (muse_image && !j->req.ignore_eos)) &&
-            !s->batched_mode && excluded_token < 0 &&
+            !s->batched_mode && !period && excluded_token < 0 &&
             !j->req.has_tools &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
             frequency == 0 &&
@@ -9675,6 +9691,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             kept++;
             q36_tokens_push(&generated_tokens, token);
             q36_session_note_output(slot->session, token);
+            q36_loop_note(&loop, s->engine, token, &native_tools.chat);
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
@@ -10548,6 +10565,7 @@ typedef struct {
     uint64_t kv_disk_space_mb;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
+    bool disable_loop_escaping;
     bool disable_exact_tool_replay;
     bool mtp_opportunistic;
     int tool_memory_max_ids;
@@ -10670,6 +10688,8 @@ static void usage(FILE *fp) {
         "      Use f16, q8_0 or q4_0 values across all layers.\n"
         "      Omit both flags for model-specific KV on resident Vulkan.\n"
         "      Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
+        "  --no-loop-escaping\n"
+        "      Disable automatic recovery from repeated reasoning.\n"
         "  -n, --tokens N\n"
         "      Default max output tokens when the client omits a limit. Default: 262144 (256K)\n"
         "  -t, --threads N\n"
@@ -10848,6 +10868,8 @@ static server_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             cache_type_v_set = true;
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.disable_loop_escaping = true;
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
@@ -11022,6 +11044,7 @@ int main(int argc, char **argv) {
         memset(s.slot_threads, 0, (size_t)slot_count * sizeof(*s.slot_threads));
     }
     s.default_tokens = cfg.default_tokens;
+    s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
     s.mtp_opportunistic = cfg.mtp_opportunistic;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
@@ -13481,6 +13504,10 @@ static void test_thinking_state_tracks_prompt_and_generated_tags(void) {
     r.prompt_text = xstrdup("<|im_start|>assistant\n<think>");
     thinking_state st = thinking_state_from_prompt(&r);
     TEST_ASSERT(st.inside == true);
+    TEST_ASSERT(thinking_loop_boundary("word", 4, true, 0));
+    TEST_ASSERT(!thinking_loop_boundary("x</thi", 6, false, 0));
+    TEST_ASSERT(!thinking_loop_boundary("x<tool_c", 8, true, 0));
+    TEST_ASSERT(!thinking_loop_boundary("x<tool_call>args", 16, true, 1));
     thinking_state_feed(&st, "reasoning body", strlen("reasoning body"));
     TEST_ASSERT(st.inside == true);
     thinking_state_feed(&st, "</thi", strlen("</thi"));
@@ -14893,6 +14920,8 @@ static void test_server_streaming_options(void) {
     };
     server_config c = parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv);
     TEST_ASSERT(c.engine.ssd_streaming);
+    char *loopv[] = {"q36-server", "--no-loop-escaping"};
+    TEST_ASSERT(!c.disable_loop_escaping && parse_options(2, loopv).disable_loop_escaping);
     TEST_ASSERT(c.engine.ssd_streaming_cold);
     TEST_ASSERT(c.engine.ssd_streaming_full_layers == 0);
     TEST_ASSERT(c.engine.ssd_streaming_full_layers_set);

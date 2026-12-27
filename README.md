@@ -256,6 +256,10 @@ thinking mode. Use `--temp 0` for greedy output and `--presence-penalty 0`
 to disable the penalty for previously generated tokens. At an empty, idle
 `q36-agent` prompt, press Tab to cycle the model's supported thinking levels
 without changing the budget.
+
+The CLI, agent and server can close a thinking block when the model gets
+stuck repeating the same passage. Use `--no-loop-escaping` to disable this.
+In `q36-agent`, `/loop-escaping [on|off]` also works during generation.
 See the [agent guide](docs/AGENT.md#generation-and-thinking) and
 [server controls](docs/SERVER.md#thinking-modes).
 

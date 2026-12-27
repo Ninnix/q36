@@ -290,6 +290,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--trace FILE", "Write prompt, token, and native tool-call debug trace.");
     opt(fp, c, "--chdir DIR", "Set the agent tool working directory; runtime assets load first.");
     opt(fp, c, "-n, --tokens N", "Hard output limit per assistant generation. Default: 100000.");
+    opt(fp, c, "--no-loop-escaping", "Disable automatic recovery from repeated reasoning.");
     opt(fp, c, "--thinking-budget N", "Begin adaptive </think> rank closing after N thinking tokens. Default: 50000.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select the initial reasoning effort without changing the budget.");
     opt(fp, c, "--nothink", "Start with thinking off.");
@@ -300,6 +301,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
 
 static void print_agent_sessions(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Runtime Commands");
+    opt(fp, c, "/loop-escaping [on|off]", "Show or change thinking loop recovery, even during generation.");
     opt(fp, c, "/hints on|off", "Enable or disable brief programming hints for this run.");
     opt(fp, c, "/save", "Save the current session in ~/.q36/kvcache.");
     opt(fp, c, "/compact", "Compact the current session context now.");

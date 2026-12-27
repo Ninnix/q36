@@ -166,6 +166,10 @@ class Agent:
         start = len(self.trace())
         self.send('Without tools, list the integers from 1 to 1000, one per line.')
         self.wait(lambda: 'prefill sync done' in self.trace()[start:] and not self.idle(), 'generation active')
+        for cmd, state in [('/loop-escaping off', 'off'), ('/loop-escaping', 'off'), ('/loop-escaping on', 'on')]:
+            offset = len(self.raw)
+            self.send(cmd)
+            self.wait(lambda: f'loop escaping {state}'.encode() in self.raw[offset:], cmd, 5)
         start = len(self.raw)
         os.write(self.master, b'\x04')
         self.wait(lambda: b'Save current session?' in self.raw[start:], 'EOF save prompt')

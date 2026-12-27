@@ -36,6 +36,22 @@ the next `min(N/2, 8192)` tokens, where `N` is `--thinking-budget`. Smaller
 budgets keep the previous ranking schedule. The rank can rise further if
 thinking continues. This is a soft budget; `--tokens` is the hard output limit.
 
+The agent also checks for exact repetition within each thinking block.
+A cycle of up to 2,048 tokens must repeat at least three times and cover
+at least 384 consecutive tokens. Inkling retains a faster check for cycles
+of up to 128 tokens covering at least 48 tokens. The longer check runs
+about every 32 tokens, between decode batches.
+
+When a loop is detected, the agent adds a brief reminder inside the
+reasoning block and closes it using the model's own control token. Both
+count toward `--tokens`. The agent skips the intervention if there is
+insufficient room to resume. Each new thinking block starts a fresh check.
+Replies and tool arguments are excluded.
+
+Use `/loop-escaping` to check the setting or `/loop-escaping on` and
+`/loop-escaping off` to change it while the agent is working. Recovery
+starts enabled unless you pass `--no-loop-escaping`.
+
 Press **Tab** at an empty idle prompt to cycle the model's supported thinking levels.
 The footer shows the selected level and, while thinking is on, the budget.
 Tab leaves `--thinking-budget` unchanged.

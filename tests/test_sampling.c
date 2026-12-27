@@ -258,6 +258,41 @@ static void benchmark(const float *logits, float *scratch, uint32_t n,
            (unsigned long long)checksum);
 }
 
+static void test_reasoning_loops(void) {
+    int v[6200];
+    const struct { int period, span; bool inkling; } cases[] = {
+        {1,384,false}, {8,384,false}, {96,384,false}, {128,384,false},
+        {129,387,false}, {256,768,false}, {2048,6144,false},
+        {3,48,true}, {96,288,true}, {129,387,true}, {512,1536,true}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        int p = cases[i].period, n = cases[i].span;
+        bool ink = cases[i].inkling;
+        for (int j = 0; j < n; j++) v[j] = (j+7)%p;
+        q36_loop_guard g = {.thinking=true, .count=n-1};
+        CHECK(!q36_test_loop_period(v, n, ink, &g), "crossed thinking boundary at period %d", p);
+        g = (q36_loop_guard){.thinking=true, .count=n};
+        CHECK(q36_test_loop_period(v, n, ink, &g) == p, "missed period %d", p);
+        g.next_check = 0;
+        v[n/2] = -1;
+        CHECK(!q36_test_loop_period(v, n, ink, &g), "accepted changed token for period %d", p);
+    }
+    for (int j = 0; j < 6200; j++) v[j] = j%2049;
+    q36_loop_guard g = {.thinking=true, .count=6200};
+    CHECK(!q36_test_loop_period(v, 6200, false, &g), "period exceeds cap");
+
+    for (int j = 0; j < 420; j++) v[j] = j%8;
+    g = (q36_loop_guard){.count=384};
+    CHECK(!q36_test_loop_period(v, 384, false, &g), "visible output must be untouched");
+    g.thinking = true;
+    v[0] = -1;
+    CHECK(!q36_test_loop_period(v, 384, false, &g) && g.next_check == 416, "check interval");
+    g.count = 412;
+    CHECK(!q36_test_loop_period(v, 412, false, &g), "checked too early");
+    g.count = 419;
+    CHECK(q36_test_loop_period(v, 419, false, &g) == 8, "batch crossed scheduled check");
+}
+
 int main(void) {
     CHECK(q36_test_kv_next_cap(32768, 32769, 100000) == 40960,
           "KV growth after 32k should reserve 40k");
@@ -350,15 +385,7 @@ int main(void) {
     CHECK(fabsf(penalty_logits[0]) < 1.0e-6f && penalty_logits[1] == -0.5f,
           "frequency penalty did not restore logits");
 
-    int repeated[288];
-    for (int i = 0; i < 288; i++) repeated[i] = i % 96;
-    CHECK(q36_test_repeated_token_suffix(repeated, 288), "three long repeated thoughts");
-    CHECK(!q36_test_repeated_token_suffix(repeated, 287), "two repeated thoughts can be intentional");
-    for (int i = 0; i < 48; i++) repeated[i] = i % 3;
-    CHECK(q36_test_repeated_token_suffix(repeated, 48), "persistent short repetition");
-    CHECK(!q36_test_repeated_token_suffix(repeated, 47), "wait for a sustained repeat");
-    repeated[47] = 4;
-    CHECK(!q36_test_repeated_token_suffix(repeated, 48), "reasoning resumed making progress");
+    test_reasoning_loops();
 
     free(logits);
     free(scratch);

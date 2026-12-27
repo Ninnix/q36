@@ -1109,6 +1109,104 @@ static void test_compaction_output(void) {
     free(out);
 }
 
+/* Seed a known cycle instead of hoping sampling gets stuck. The actual
+ * escape then runs through the model, including its native close token. */
+static int test_loop_model(int argc, char **argv) {
+    agent_config cfg = parse_options(argc, argv);
+    agent_worker w;
+    test_worker_init(&w, &cfg);
+    cfg.engine.context_size = cfg.gen.ctx_size;
+    if (q36_engine_open(&w.engine, &cfg.engine)) return 1;
+    if (q36_session_create(&w.session, w.engine, cfg.gen.ctx_size)) return 1;
+    q36_encode_chat_prompt(w.engine, NULL, "Test", Q36_THINK_HIGH, &w.transcript);
+    bool muse = q36_engine_is_muse(w.engine), inkling = q36_engine_is_inkling(w.engine);
+    bool thinking = !muse && !inkling;
+    agent_token_renderer r = {.engine = w.engine, .worker = &w, .in_think = thinking,
+                              .format_thinking = true};
+    agent_qwen_tool_parser p = {.state = AGENT_QWEN_TOOL_SEARCH};
+    agent_stream_renderer s = {.renderer = &r, .parser = &p, .in_think = thinking,
+                               .loop.thinking = thinking};
+    q36_tokens prefix = {0}, word = {0};
+    if (muse || inkling)
+        q36_tokenize_rendered_chat(w.engine, muse ? " to=self<|message|>" :
+                                   "<|message_model|><|content_thinking|>", &prefix);
+    q36_tokenize_text(w.engine, "x", &word);
+    int generated = 0;
+    double t0 = now_sec();
+    for (int i = 0; i < prefix.len; i++)
+        worker_emit_generated_token(&w, prefix.v[i], &generated, t0, &s);
+    for (int i = 0; i < 384; i++)
+        worker_emit_generated_token(&w, word.v[0], &generated, t0, &s);
+    AGENT_TEST_ASSERT(s.loop.count == 384 && s.loop.thinking);
+    char err[160] = {0};
+    if (q36_session_sync(w.session, &w.transcript, err, sizeof(err))) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    int before = generated, pos = w.transcript.len;
+    AGENT_TEST_ASSERT(q36_session_inkling_reasoning_loop(w.session, pos-384) == inkling);
+    cfg.loop_escaping = false;
+    AGENT_TEST_ASSERT(worker_break_thinking_loop(&w, &s, before+128, &generated, t0,
+                                                err, sizeof(err)) == 0);
+    cfg.loop_escaping = true;
+    AGENT_TEST_ASSERT(worker_break_thinking_loop(&w, &s, before+2, &generated, t0,
+                                                err, sizeof(err)) == 0);
+    AGENT_TEST_ASSERT(generated == before && w.transcript.len == pos && q36_session_pos(w.session) == pos);
+    s.loop.next_check = 0;
+    AGENT_TEST_ASSERT(worker_break_thinking_loop(&w, &s, before+128, &generated, t0,
+                                                err, sizeof(err)) == 1);
+    AGENT_TEST_ASSERT(!s.loop.thinking && !s.loop.count && !s.in_think && !r.in_think);
+    AGENT_TEST_ASSERT(generated > before+1 && generated < before+128);
+    AGENT_TEST_ASSERT(w.transcript.len == pos + generated - before);
+    const q36_tokens *live = q36_session_tokens(w.session);
+    AGENT_TEST_ASSERT(live->len == w.transcript.len &&
+                      !memcmp(live->v, w.transcript.v, (size_t)live->len * sizeof(int)));
+    int close = muse ? agent_special_token_id(w.engine, "<|eom|>") : q36_token_think_end(w.engine);
+    AGENT_TEST_ASSERT(live->v[live->len-1] == close);
+    if (!agent_test_failures)
+        printf("loop recovery %s: %d tokens, KV matches transcript\n",
+               q36_engine_model_name(w.engine), generated-before);
+    q36_tokens_free(&word);
+    q36_tokens_free(&prefix);
+    q36_tokens_free(&w.transcript);
+    agent_qwen_tool_parser_free(&p);
+    q36_session_free(w.session);
+    q36_engine_close(w.engine);
+    test_worker_free(&w);
+    return agent_test_failures != 0;
+}
+
+static void test_loop_boundaries(void) {
+    agent_token_renderer r = {0};
+    agent_qwen_tool_parser p = {.state = AGENT_QWEN_TOOL_SEARCH};
+    agent_stream_renderer s = {.renderer = &r, .parser = &p};
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.loop.thinking = true;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    p.native.chat.thinking = true;
+    AGENT_TEST_ASSERT(agent_stream_can_escape_loop(&s));
+    p.native.chat.thinking = false;
+    s.in_think = true;
+    AGENT_TEST_ASSERT(agent_stream_can_escape_loop(&s));
+    s.pending_len = 2;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.pending_len = 0;
+    s.qwen_tool_start_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.qwen_tool_start_len = 0;
+    s.qwen_tool_active = true;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.qwen_tool_active = false;
+    r.utf8_pending_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    r.utf8_pending_len = 0;
+    p.native.in_body = true;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    p.native.in_body = false;
+    p.state = AGENT_QWEN_TOOL_PARAM_VALUE;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+}
+
 static void test_compaction_thinking(void) {
     enum { OPEN = 256, CLOSE = 257 };
     agent_compact_output out = {.think_start = OPEN, .think_end = CLOSE};
@@ -1324,6 +1422,7 @@ static void test_mtp_boundaries(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--loop-model")) return test_loop_model(argc-1, argv+1);
     if (argc == 2 && !strcmp(argv[1], "--password-child")) return password_child();
     if (argc == 4 && !strcmp(argv[1], "--password-driver"))
         return password_driver(argv[2], atoi(argv[3]), false);
@@ -1335,6 +1434,7 @@ int main(int argc, char **argv) {
     test_worker_ownership();
     test_worker_pause_ui_waits();
     test_compaction_output();
+    test_loop_boundaries();
     test_compaction_thinking();
     test_compaction_boundaries();
     test_tool_preamble();
