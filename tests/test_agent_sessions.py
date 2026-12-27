@@ -115,7 +115,7 @@ class Agent:
         raise AssertionError('timeout: ' + label + '\n' + self.plain()[-2000:].decode(errors='replace'))
 
     def ready(self):
-        self.wait(lambda: 'tokens label=initial_system_prompt' in self.trace() and self.idle(), 'ready')
+        self.wait(lambda: 'agent worker ready' in self.trace() and self.idle(), 'ready')
 
     def send(self, text):
         os.write(self.master, b'\x1b[200~' + text.encode() + b'\x1b[201~\r')
@@ -223,12 +223,22 @@ try:
 finally:
     agent.close()
 
+logs = out / 'cache' / 'chatlogs'
+original, = logs.glob('chat-*')
+saved_log = original.read_bytes()
+assert b'0001 <user> Remember the code SESSION_ORCHID_42' in saved_log
+assert b'<think>' not in saved_log
+with original.open('ab') as log:
+    log.write(b'9999 <user> Later branch\n')
+
 agent = Agent('restore', args.vision)
 try:
     agent.ready()
     start = len(agent.raw)
     agent.send('/switch ' + sha)
     agent.wait(lambda: b'--- end history ---' in agent.raw[start:] and agent.idle(), 'restore session')
+    branch, = set(logs.glob('chat-*')) - {original}
+    assert branch.read_bytes() == saved_log, 'resumed log must stop at the save point'
     part = agent.turn('What was the code I asked you to remember? Reply with the code only.', 'restored chat')
     assert 'SESSION_ORCHID_42' in decode_trace(part, True)
     assert agent.save() == sha

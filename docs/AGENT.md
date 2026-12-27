@@ -81,6 +81,35 @@ See [Metal](METAL.md#server-and-agent) for Apple Silicon examples.
 then changes to the requested project for agent tools. Built-in path tools also
 expand `~` to the current user's home directory.
 
+## Compaction and recall
+
+The agent normally compacts at 70% context use or when it needs space for
+the next operation. Use `/compact` to request it sooner. The summary starts
+with the current objective, latest evidence and next step. Hidden reasoning
+uses only spare space outside the summary budget. The agent keeps recent turns
+verbatim and prefers boundaries that keep tool calls with their results.
+Compaction messages and summaries stay out of redirected stdout.
+
+If a long tool call reaches the context reserve, the agent can compact earlier
+turns once and resume the same call with the original token limit. If this
+cannot free enough space, the agent discards the unfinished call before
+asking the model to retry. Only complete calls can run.
+
+The agent's bash tool receives `Q36_CHAT_LOG`, the absolute path to the
+current conversation log. The agent can look up an earlier request after
+compaction with a command like
+
+```sh
+grep -nF -- 'cache size' "$Q36_CHAT_LOG" | tail -10
+```
+
+Each line has a turn number and a role. Logs include user messages, visible
+replies, tool summaries and interruption events. They omit hidden reasoning
+and tool output. Prompts, replies, paths and short command previews can still
+contain secrets. Logs are private plaintext files under `~/.q36/chatlogs`
+or `$Q36_AGENT_CACHE_DIR/chatlogs` when the cache directory is overridden.
+They persist even if you decline to save a session or use `/del`.
+
 ## Terminal input
 
 When a command such as `sudo` requests a terminal password, the interactive
@@ -113,7 +142,13 @@ session, `/list` to show saved sessions, and `/switch <sha>` to resume one.
 The session ID remains stable across later saves. `/del <sha>` removes a saved
 session. `/strip <sha>` keeps its transcript and title but removes the KV
 payload; switching to a stripped session rebuilds the KV cache by prefilling
-the saved text. `/compact` compacts the current context immediately.
+the saved text.
+
+`/save` also bookmarks the current log position. `/switch` copies the log
+up to that point into a fresh file, so messages written after the save stay
+on their original branch. For older saves or missing logs, the agent rebuilds
+what it can from the saved transcript and marks the gap.
+
 Exiting during generation stops the worker before asking whether to save.
 Sessions containing images cannot be saved yet; declining to exit after a save
 failure returns to the current chat.

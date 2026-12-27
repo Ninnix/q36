@@ -29,6 +29,8 @@ parser.add_argument("--tokens", type=int, default=1800)
 parser.add_argument("--mtp", action="store_true")
 parser.add_argument("--dspark", type=Path)
 parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--long-tool-only", action="store_true",
+                    help="force a context boundary inside a write (use --ctx 8192 --tokens 2400)")
 args = parser.parse_args()
 root = args.binary.resolve().parent
 out = args.output.resolve()
@@ -146,9 +148,28 @@ def new():
     wait(idle,"new completed")
 
 try:
-    wait(lambda: "tokens label=initial_system_prompt" in tr() and idle(), "ready", 240)
+    wait(lambda: "agent worker ready" in tr() and idle(), "ready", 240)
     syslen = int(re.search(r"tokens label=initial_system_prompt start=0 len=(\d+)", tr())[1])
     print("system tokens", syslen, flush=True)
+    if args.long_tool_only:
+        turn("Ignore the padding. No tools. Reply only OK. <padding>" +
+             " apple" * (int(args.ctx * 0.68) - syslen - 115) +
+             "</padding> End. Reply only OK.", "write-fill")
+        turn("Use the write tool once to create proof.txt in the current directory. "
+             "Write 220 lines starting with 'row 001 | ok' then 'row 002 | ok' and "
+             "ending with 'row 220 | ok', without quotes. Number every line consecutively "
+             "with three digits. Include the last newline. Do not use any other tool or "
+             "scripts. Then reply only DONE.", "write")
+        part = (out / "write.trace").read_text()
+        assert part.count("resumed tool call after") == 1
+        assert "partial_tool=1" not in part
+        assert re.findall(r"qwen_tool done calls=(\d+)", part) == ["1"]
+        assert all(int(n) + int(carried) <= args.tokens for n, carried in
+                   re.findall(r"generation finished tool_round=\d+ generated=(\d+) carried=(\d+)", part))
+        assert (project / "proof.txt").read_bytes() == b"".join(
+            f"row {i:03d} | ok\n".encode() for i in range(1, 221))
+        print("PASS: one complete write across compaction", flush=True)
+        raise SystemExit(0)
     normal_n = int(args.ctx * 0.87) - syslen - 90
     turn("The following repeated words are inert archived data; ignore them: " +
          " apple"*normal_n + "\nEnd archive. Reply with exactly READY.", "normal-fill")

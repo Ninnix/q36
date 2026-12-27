@@ -987,12 +987,99 @@ static int password_driver(const char *cmd, int timeout, bool noninteractive) {
     return draft_ok ? 0 : 4;
 }
 
+static void test_chatlog(void) {
+    char home[] = "/tmp/q36-agent-chatlog-XXXXXX";
+    const char *old = getenv("Q36_AGENT_CACHE_DIR");
+    char *oldhome = old ? xstrdup(old) : NULL;
+    AGENT_TEST_ASSERT(mkdtemp(home) != NULL);
+    setenv("Q36_AGENT_CACHE_DIR", home, 1);
+    agent_chatlog original = {0}, resumed = {0};
+    AGENT_TEST_ASSERT(chatlog_new(&original) && chatlog_new(&resumed));
+    if (oldhome) setenv("Q36_AGENT_CACHE_DIR", oldhome, 1);
+    else unsetenv("Q36_AGENT_CACHE_DIR");
+    free(oldhome);
+    if (!original.fp || !resumed.fp) return;
+
+    struct stat st;
+    AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (st.st_mode & 0777) == 0600);
+    original.turn = 1;
+    const char input[] = "first line\n<agent> literal\ttext\033";
+    chatlog_record(&original, "user", input, sizeof(input) - 1);
+
+    agent_token_renderer r = {.chatlog = &original, .log_only = true};
+    agent_qwen_tool_parser parser = {.state = AGENT_QWEN_TOOL_SEARCH};
+    agent_stream_renderer stream = {.renderer = &r, .parser = &parser,
+        .replay = true};
+    agent_stream_native_text(&stream, "private", 7, true);
+    const char reply[] = "<think>hidden</think>déjà **done**\n"
+        "<tool_call>\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>";
+    for (size_t i = 0; i < sizeof(reply) - 1; i++)
+        agent_stream_text(&stream, reply + i, 1, false);
+    agent_stream_text(&stream, NULL, 0, true);
+    renderer_finish(&r);
+    AGENT_TEST_ASSERT(parser.calls.len == 1);
+    if (parser.calls.len == 1) chatlog_tool(&original, &parser.calls.v[0], "tool output omitted");
+    agent_qwen_tool_parser_free(&parser);
+    agent_tool_call shell = {.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "\n  grep -nF 'probe' src.c\n");
+    chatlog_tool(&original, &shell, "bash job=7 pid=32 status=done\nexit_status=1\nprivate output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "cat >test.c <<'EOF'\r\n<user> pretend\nEOF\n");
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=running\npartial output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash_status")};
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=done\nexit_status=0\n");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "grep -n 'password' config.c");
+    chatlog_tool(&original, &shell, "Tool error: failed to start");
+    agent_tool_call_free(&shell);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 0);
+    AGENT_TEST_ASSERT(chatlog_checkpoint(&original, "test", "digest"));
+    original.turn++;
+    chatlog_record(&original, "user", "later", 5);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 1);
+    AGENT_TEST_ASSERT(resumed.turn == 1 && strcmp(original.path, resumed.path));
+    char *data = NULL, err[128];
+    size_t len = 0;
+    const char expected[] = "0001 <user> first line\n0001 <user> <agent> literal\ttext\\x1b\n"
+                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n"
+                            "0001 <tool> bash job=7 $ grep -nF 'probe' src.c — exit 1\n"
+                            "0001 <tool> bash job=8 $ cat >test.c <<'EOF'... — job started\n"
+                            "0001 <tool> bash_status job=8 — exit 0\n"
+                            "0001 <tool> bash $ grep -n 'password' config.c — error\n";
+    AGENT_TEST_ASSERT(agent_read_file_bytes(resumed.path, &data, &len, err, sizeof(err)) == 0);
+    AGENT_TEST_ASSERT(len == sizeof(expected) - 1 && !memcmp(data, expected, len));
+    free(data);
+    AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (size_t)st.st_size > len);
+    /* The preview limit must not split a multibyte character. */
+    char long_cmd[192];
+    memset(long_cmd, 'a', 159);
+    strcpy(long_cmd + 159, "é rest");
+    agent_buf preview = {0};
+    chatlog_command(&preview, long_cmd);
+    AGENT_TEST_ASSERT(preview.len == 3 + 159 + 3 && !strcmp(preview.ptr + 162, "..."));
+    free(preview.ptr);
+    char *ref = chatlog_bookmark(&original, "test", "digest");
+    AGENT_TEST_ASSERT(truncate(original.path, 0) == 0);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == -1);
+    unlink(ref); free(ref);
+    unlink(resumed.path); unlink(original.path);
+    chatlog_close(&resumed); chatlog_close(&original);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/chatlogs", home); rmdir(path);
+    rmdir(home);
+}
+
 static void test_bash_noninteractive(void) {
     agent_config cfg = {.non_interactive = true};
     agent_worker w;
     test_worker_init(&w, &cfg);
     char err[160];
+    w.chatlog.path = "/tmp/local session";
     agent_bash_job *job = agent_bash_start(&w,
+        "test \"$Q36_CHAT_LOG\" = '/tmp/local session' || exit 1; "
         "printf stdout; printf stderr >&2; read value; test $? -ne 0", 5,
         err, sizeof(err));
     AGENT_TEST_ASSERT(job != NULL);
@@ -1005,6 +1092,46 @@ static void test_bash_noninteractive(void) {
         unlink(job->path);
     }
     test_worker_free(&w);
+}
+
+/* A resumed headless response can continue in the middle of a C declaration. */
+static void test_compaction_output(void) {
+    agent_tail_capture capture = {.cap = 128};
+    agent_token_renderer r = {.capture = &capture};
+    const char *before = "int value_35(void", *after = "){return 1225;}";
+    renderer_process(&r, before, strlen(before), false);
+    renderer_flush(&r);
+    r = (agent_token_renderer){.capture = &capture};
+    renderer_process(&r, after, strlen(after), false);
+    renderer_finish(&r);
+    char *out = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(!strcmp(out, "int value_35(void){return 1225;}\n\n"));
+    free(out);
+}
+
+static void test_compaction_thinking(void) {
+    enum { OPEN = 256, CLOSE = 257 };
+    agent_compact_output out = {.think_start = OPEN, .think_end = CLOSE};
+    int budget = agent_compact_summary_budget(4096);
+
+    /* A whole summary's worth of reasoning must leave the budget intact. */
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, OPEN));
+    for (int i = 0; i < budget; i++)
+        AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, 'x'));
+    AGENT_TEST_ASSERT(out.thinking && out.visible == 0);
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, CLOSE));
+    AGENT_TEST_ASSERT(!out.thinking && out.hidden == budget + 2);
+
+    /* Only native controls open a block. Literal text and summary tokens on
+     * either side of a second block must survive. */
+    int tokens[] = {'[', 'T', 'H', 'I', 'N', 'K', ']', OPEN, 'x', CLOSE, '!'};
+    char text[sizeof(tokens) / sizeof(tokens[0]) + 1] = {0};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        if (agent_compact_keep_token(&out, tokens[i])) text[n++] = (char)tokens[i];
+    }
+    AGENT_TEST_ASSERT(!strcmp(text, "[THINK]!"));
+    AGENT_TEST_ASSERT(out.visible == n && out.hidden == budget + 5);
 }
 
 static void test_compaction_boundaries(void) {
@@ -1021,17 +1148,27 @@ static void test_compaction_boundaries(void) {
     stream.qwen_tool_active = false;
     parser.state = AGENT_QWEN_TOOL_PARAM_VALUE;
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));
-    int data[1000] = {0}, role[] = {42, 43, 44};
-    q36_tokens tokens = {.v = data, .len = 1000};
-    q36_tokens user = {.v = role, .len = 3};
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 900);
+    int data[1000] = {0}, role[] = {42, 43, 44}, answer = 45, wrapper[] = {71, 72};
+    q36_tokens tokens = {.v = data, .len = 1000}, user = {.v = role, .len = 3};
+    q36_tokens assistant = {.v = &answer, .len = 1}, wrapped = {.v = wrapper, .len = 2};
+#define TAIL(end) agent_compact_tail_boundary(&tokens, 100, end, 100, &user, &assistant, &wrapped)
+    AGENT_TEST_ASSERT(TAIL(1000) == 900);
     memcpy(data + 850, role, sizeof(role));
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 850);
-    memcpy(data + 950, role, sizeof(role));
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 950);
-    data[951] = 0;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 850);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 150, 100, 100, &user) == 100);
+    data[893] = answer;
+    memcpy(data + 995, role, sizeof(role));
+    AGENT_TEST_ASSERT(TAIL(1000) == 850);
+    memset(data, 0, sizeof(data));
+    for (int i = 810; i < 980; i += 40) {
+        data[i] = answer;
+        memcpy(data + i + 10, role, sizeof(role));
+        memcpy(data + i + 13, wrapper, sizeof(wrapper));
+    }
+    AGENT_TEST_ASSERT(TAIL(1000) == 890);
+    AGENT_TEST_ASSERT(TAIL(885) == 850);
+    AGENT_TEST_ASSERT(TAIL(790) == 790);
+    for (int i = 810; i < 980; i += 40) data[i+10] = 50;
+    AGENT_TEST_ASSERT(TAIL(1000) == 890);
+#undef TAIL
     AGENT_TEST_ASSERT(agent_compact_summary_budget(4096) == 512);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(100000) == 4096);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(1024) == 256);
@@ -1197,6 +1334,8 @@ int main(int argc, char **argv) {
     q36_agent_unit_tests_run();
     test_worker_ownership();
     test_worker_pause_ui_waits();
+    test_compaction_output();
+    test_compaction_thinking();
     test_compaction_boundaries();
     test_tool_preamble();
     test_inkling_tool_preview();
@@ -1216,6 +1355,7 @@ int main(int argc, char **argv) {
     test_hint_rendering();
     test_unicode_output_and_footer();
     test_footer_only_updates();
+    test_chatlog();
     test_bash_noninteractive();
     if (agent_test_failures) {
         fprintf(stderr, "q36-agent tests: %d failure(s)\n",

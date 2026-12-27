@@ -147,6 +147,15 @@ typedef struct {
 } agent_password_request;
 
 typedef struct {
+    FILE *fp;
+    char *path;
+    unsigned turn;
+    bool midline;
+} agent_chatlog;
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c);
+
+typedef struct {
     q36_engine *engine;
     agent_config *cfg;
     q36_session *session;
@@ -154,6 +163,8 @@ typedef struct {
     q36_vision_span *images;
     size_t image_count;
     size_t image_cap;
+    agent_chatlog chatlog;
+    bool chatlog_needs_prompt;
     char *cache_dir;
     char *sysprompt_path;
     char session_sha[41];
@@ -234,6 +245,8 @@ typedef struct agent_syntax agent_syntax;
 typedef struct {
     q36_engine *engine;
     agent_worker *worker;
+    agent_chatlog *chatlog;
+    bool log_only;
     bool format_thinking;
     bool format_markdown;
     bool in_think;
@@ -1072,6 +1085,10 @@ static bool agent_tool_response_is_error(const char *content) {
  * ============================================================================
  */
 
+#define AGENT_CHATLOG_INSTRUCTION \
+    "Use grep -nF or tail on \"$Q36_CHAT_LOG\" in bash to recall earlier turns after compaction. " \
+    "Lines include the turn number and <user>, <agent>, <tool> or <event>. Tool output is omitted.\n"
+
 #define AGENT_TOOL_CONTRACTS \
     "Read output is limited to 128 KiB. Use more to continue, including within an oversized line; " \
     "whole=true fails rather than returning an excerpt. raw=true omits line numbers but still reports truncation.\n" \
@@ -1120,7 +1137,8 @@ static const char agent_tools_prompt_intro[] =
     "Use more for exact continuation; a byte-limited chunk can end within a line. "
     "If the user explicitly asks you to read a complete file into context, call read with whole=true. "
     "A whole-file read may fail if the result would not fit the current context; then explain that and use chunks.\n\n"
-    AGENT_TOOL_CONTRACTS;
+    AGENT_TOOL_CONTRACTS
+    AGENT_CHATLOG_INSTRUCTION;
 
 static const char agent_tools_prompt_edit_exact[] =
     "## Editing files\n\n"
@@ -2168,6 +2186,7 @@ static char *agent_tail_capture_take(agent_tail_capture *t, size_t *len) {
 }
 
 static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
+    if (r->log_only) return;
     if (r->capture) agent_tail_capture_append(r->capture, s, n);
     else agent_publish(r->worker, s, n);
 }
@@ -3204,6 +3223,8 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 }
 
 static void renderer_write_char(agent_token_renderer *r, char c) {
+    if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
+    if (r->log_only) return;
     if (!r->format_markdown || r->in_think) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
@@ -3295,13 +3316,17 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
     free(buf);
 }
 
-static void renderer_finish(agent_token_renderer *r) {
+static void renderer_flush(agent_token_renderer *r) {
     if (r->format_thinking) {
         renderer_process(r, NULL, 0, true);
     }
     renderer_markdown_finish(r);
     renderer_flush_utf8(r);
     renderer_reset_color(r);
+}
+
+static void renderer_finish(agent_token_renderer *r) {
+    renderer_flush(r);
     if (r->wrote_visible_output) {
         if (!r->last_output_newline) renderer_write(r, "\n", 1);
         renderer_write(r, "\n", 1);
@@ -4038,28 +4063,18 @@ static void agent_stream_native_text(agent_stream_renderer *sr, const char *text
         return;
     }
     /* Native channel tokens delimit reasoning. XML quoted inside it is literal. */
-    if (len) renderer_restore_text_attrs(sr->renderer);
-    for (size_t i = 0; i < len; i++) renderer_write_char(sr->renderer, text[i]);
+    agent_token_renderer *r = sr->renderer;
+    if (len) renderer_restore_text_attrs(r);
+    agent_chatlog *log = r->chatlog;
+    r->chatlog = NULL;
+    for (size_t i = 0; i < len; i++) renderer_write_char(r, text[i]);
+    r->chatlog = log;
 }
 
 static void agent_inkling_preview_value(agent_stream_renderer *sr, const char *value) {
     for (const unsigned char *p = (const unsigned char *)value; *p; p++)
         if ((*p >= ' ' && *p != 0x7f) || *p == '\n' || *p == '\r' || *p == '\t')
             agent_tool_viz_param_raw_byte(sr, (char)*p);
-}
-
-/* Wait for a full escape, including a possible UTF-16 surrogate pair. */
-static size_t agent_inkling_escape_len(const char *p, size_t len) {
-    if (len < 2) return 0;
-    if (p[1] != 'u') return 2;
-    if (len < 6) return 0;
-    const char *next = p;
-    uint32_t hi, lo;
-    if (!json_u16(&next, &hi) || hi < 0xd800 || hi > 0xdbff) return 6;
-    if (len == 6 || (next[0] == '\\' && len == 7)) return 0;
-    if (next[0] != '\\' || next[1] != 'u') return 6;
-    if (len < 12) return 0;
-    return json_u16(&next, &lo) && lo >= 0xdc00 && lo <= 0xdfff ? 12 : 6;
 }
 
 /* Project native arguments while they arrive. Execution still requires the
@@ -4076,13 +4091,9 @@ static void agent_inkling_preview_feed(agent_stream_renderer *sr, const buf *bod
                 sr->native_preview = AGENT_INKLING_PREVIEW_SEPARATOR;
                 p++;
             } else if (*p == '\\') {
-                size_t n = agent_inkling_escape_len(p, (size_t)(end - p));
+                char *value = NULL;
+                size_t n = json_decode_escape(p, end - p, &value);
                 if (!n) break;
-                char quoted[15] = {'"'}, *value = NULL;
-                memcpy(quoted + 1, p, n);
-                quoted[n + 1] = '"';
-                const char *escape = quoted;
-                if (!json_string(&escape, &value)) break;
                 agent_inkling_preview_value(sr, value);
                 free(value);
                 p += n;
@@ -4342,6 +4353,141 @@ static bool agent_mkdir_p(const char *path) {
     return ok;
 }
 
+/* Each live conversation has its own append-only file, including after a
+ * switch. A saved KV records a point in history; a small, separate bookmark
+ * identifies its exact log prefix without changing the KV format. */
+static void chatlog_close(agent_chatlog *log) {
+    if (log->fp) {
+        if (log->midline) fputc('\n', log->fp);
+        fclose(log->fp);
+    }
+    free(log->path);
+    memset(log, 0, sizeof(*log));
+}
+
+static bool chatlog_new(agent_chatlog *log) {
+    const char *home = getenv("HOME");
+    const char *cache = getenv("Q36_AGENT_CACHE_DIR");
+    char *dir = cache && *cache ? q36_kvstore_path_join(cache, "chatlogs") :
+        q36_kvstore_path_join(home && *home ? home : ".", ".q36/chatlogs");
+    struct stat st;
+    bool ok = agent_mkdir_p(dir) && lstat(dir, &st) == 0;
+    if (ok && (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))) {
+        errno = EACCES;
+        ok = false;
+    }
+    char *absolute = ok ? realpath(dir, NULL) : NULL;
+    free(dir);
+    if (!absolute) return false;
+    char *path = q36_kvstore_path_join(absolute, "chat-XXXXXX");
+    free(absolute);
+    int fd = mkstemp(path);
+    if (fd >= 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0)
+            log->fp = fdopen(fd, "w");
+        if (!log->fp) {
+            int saved = errno;
+            close(fd);
+            unlink(path);
+            errno = saved;
+        }
+    }
+    if (!log->fp) { free(path); return false; }
+    setvbuf(log->fp, NULL, _IOLBF, 0);
+    log->path = path;
+    return true;
+}
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c) {
+    if (!log->midline) fprintf(log->fp, "%04u <%s> ", log->turn, role);
+    if ((c < 32 && c != '\n' && c != '\t') || c == 127)
+        fprintf(log->fp, "\\x%02x", c);
+    else
+        fputc(c, log->fp);
+    log->midline = c != '\n';
+}
+
+static bool chatlog_finish_line(agent_chatlog *log) {
+    if (log->midline) fputc('\n', log->fp);
+    log->midline = false;
+    return fflush(log->fp) == 0 && !ferror(log->fp);
+}
+
+static void chatlog_record(agent_chatlog *log, const char *role, const char *s, size_t n) {
+    if (!log->fp) return;
+    if (log->midline) chatlog_finish_line(log);
+    for (size_t i = 0; i < n; i++) chatlog_byte(log, role, (unsigned char)s[i]);
+    if (!n) chatlog_byte(log, role, '\n');
+    chatlog_finish_line(log);
+}
+
+static char *chatlog_sibling(agent_chatlog *log, const char *name) {
+    const char *slash = strrchr(log->path, '/');
+    char *dir = xstrndup(log->path, (size_t)(slash - log->path));
+    char *path = q36_kvstore_path_join(dir, name);
+    free(dir);
+    return path;
+}
+
+static char *chatlog_bookmark(agent_chatlog *log, const char *id, const char *digest) {
+    char name[96];
+    snprintf(name, sizeof(name), "%s-%s.ref", id, digest);
+    return chatlog_sibling(log, name);
+}
+
+static bool chatlog_checkpoint(agent_chatlog *log, const char *id, const char *digest) {
+    if (!chatlog_finish_line(log)) return false;
+    off_t end = ftello(log->fp);
+    if (end < 0) return false;
+    char *tmp = chatlog_sibling(log, ".save-XXXXXX");
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); return false; }
+    const char *base = strrchr(log->path, '/') + 1;
+    bool ok = dprintf(fd, "%s %lld %u\n", base, (long long)end, log->turn) > 0;
+    if (close(fd) != 0) ok = false;
+    char *ref = chatlog_bookmark(log, id, digest);
+    if (ok) ok = rename(tmp, ref) == 0;
+    if (!ok) unlink(tmp);
+    free(ref);
+    free(tmp);
+    return ok;
+}
+
+/* Return 0 for an old save or a removed log, 1 for a restored prefix, and
+ * -1 for an unreadable or damaged checkpoint. Never mix in a later branch. */
+static int chatlog_restore(agent_chatlog *log, const char *id, const char *digest) {
+    char *ref = chatlog_bookmark(log, id, digest);
+    FILE *f = fopen(ref, "r");
+    free(ref);
+    if (!f) return errno == ENOENT ? 0 : -1;
+    char suffix[7], extra;
+    long long end;
+    unsigned turn;
+    int n = fscanf(f, "chat-%6[a-zA-Z0-9] %lld %u %c", suffix, &end, &turn, &extra);
+    fclose(f);
+    if (n != 3 || strlen(suffix) != 6 || end < 0) { errno = EINVAL; return -1; }
+    char base[12];
+    snprintf(base, sizeof(base), "chat-%s", suffix);
+    char *source = chatlog_sibling(log, base);
+    int fd = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(source);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= end;
+    char buf[16384];
+    while (ok && end > 0) {
+        size_t want = end > (long long)sizeof(buf) ? sizeof(buf) : (size_t)end;
+        ssize_t got = read(fd, buf, want);
+        if (got < 0 && errno == EINTR) continue;
+        ok = got > 0 && fwrite(buf, 1, (size_t)got, log->fp) == (size_t)got;
+        if (ok) end -= got;
+    }
+    close(fd);
+    if (!ok || !chatlog_finish_line(log)) { errno = EIO; return -1; }
+    log->turn = turn;
+    return 1;
+}
+
 static char *agent_default_cache_dir(void) {
     const char *cache = getenv("Q36_AGENT_CACHE_DIR");
     if (cache && cache[0]) return xstrdup(cache);
@@ -4392,6 +4538,8 @@ static void agent_worker_clear_session_identity(agent_worker *w) {
 typedef struct {
     bool has_title_trailer;
     bool legacy_identity;
+    char text_digest[41];
+    bool has_chatlog_prompt;
     bool has_vision_tool;
     char *title;
     uint64_t created_at;
@@ -4651,6 +4799,8 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
             agent_kv_session_meta_free(meta_out);
             meta_out->has_title_trailer = has_title;
             meta_out->legacy_identity = !has_title;
+            q36_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
+            meta_out->has_chatlog_prompt = strstr(text, "$Q36_CHAT_LOG") != NULL;
             meta_out->has_vision_tool = agent_saved_tools_have_vision(w->engine, text, text_bytes);
             meta_out->created_at = hdr.created_at;
             agent_kv_identity_sha(&hdr, text, text_bytes, title, meta_out->sha);
@@ -5120,6 +5270,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     pthread_mutex_unlock(&w->mu);
     w->datetime_context_injected = false;
     w->thinking_enabled = thinking;
+    chatlog_close(&w->chatlog);
+    w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
     free(text);
     q36_tokens_free(&sys);
@@ -5180,6 +5332,14 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
     agent_session_identity_sha(w->session_title, w->session_created_at, sha);
     char *path = agent_kv_path_for_sha(w->cache_dir, sha);
 
+    char digest[41];
+    q36_kvstore_sha1_bytes_hex(text, text_len, digest);
+    if (w->chatlog.fp && !chatlog_checkpoint(&w->chatlog, sha, digest)) {
+        snprintf(err, err_len, "saving chat log: %s", strerror(errno));
+        free(path);
+        free(text);
+        return false;
+    }
     bool ok = agent_kv_save_path(w, path, &w->transcript,
                                  "agent-session", sha_out,
                                  w->session_title, w->session_created_at,
@@ -5627,12 +5787,12 @@ static void agent_history_publish_limited(agent_worker *w, const char *p,
     if (end > start && end[-1] != '\n') agent_publish(w, "\n", 1);
 }
 
-static void agent_history_render_assistant(agent_worker *w,
+static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                            const char *p, const char *end) {
     agent_history_trim(&p, &end);
     if (p >= end) return;
     bool source_truncated = false;
-    (void)agent_history_tail_start(p, end,
+    if (!log) (void)agent_history_tail_start(p, end,
                                    AGENT_HISTORY_ASSISTANT_MAX_LINES,
                                    AGENT_HISTORY_ASSISTANT_MAX_BYTES,
                                    &source_truncated);
@@ -5648,8 +5808,10 @@ static void agent_history_render_assistant(agent_worker *w,
          * switching back to a session, not reading a different transcript
          * format.  Tool calls are still dry-rendered below, so replay never
          * executes tools or mutates transcript state. */
-        .format_markdown = true,
-        .use_color = use_color && !source_truncated,
+        .chatlog = log,
+        .log_only = log != NULL,
+        .format_markdown = !log,
+        .use_color = !log && use_color && !source_truncated,
         .last_output_newline = true,
         .capture = source_truncated ? &tail : NULL,
     };
@@ -5765,7 +5927,7 @@ static void agent_history_render_text(agent_worker *w, const char *text,
             } else {
                 agent_publish(w, "Assistant:\n", strlen("Assistant:\n"));
             }
-            agent_history_render_assistant(w, tp, te);
+            agent_history_render_assistant(w, NULL, tp, te);
         }
         p = content_end;
     }
@@ -5779,12 +5941,12 @@ static void agent_history_render_text(agent_worker *w, const char *text,
 }
 
 /* Replay native frames through the same terminal renderer as live output. */
-static char *agent_inkling_history(agent_worker *w, size_t *len) {
+static char *agent_inkling_history(agent_worker *w, const q36_tokens *t, size_t *len) {
     buf history = {0};
     native_tool_stream stream = {0};
     bool assistant = false, user = false, content = false;
-    for (int i = 0; i < w->transcript.len; i++) {
-        int token = w->transcript.v[i];
+    for (int i = 0; i < t->len; i++) {
+        int token = t->v[i];
         size_t n;
         char *piece = q36_token_text(w->engine, token, &n);
         if (!strcmp(piece, "<|message_model|>")) {
@@ -5849,6 +6011,51 @@ static char *agent_muse_history(const char *text,size_t *len) {
     return buf_take(&history);
 }
 
+static char *agent_history_text(agent_worker *w, const q36_tokens *t, size_t *len) {
+    if (q36_engine_is_inkling(w->engine)) return agent_inkling_history(w, t, len);
+    char *text = q36_kvstore_render_tokens_text(w->engine, t, len);
+    if (text && q36_engine_is_muse(w->engine)) {
+        char *history = agent_muse_history(text, len);
+        free(text);
+        text = history;
+    }
+    return text;
+}
+
+/* Old sessions have only the retained transcript. Replay assistant text
+ * through the same filter as live output, without running any tools. */
+static bool chatlog_recover(agent_worker *w, agent_chatlog *log, const q36_tokens *t) {
+    size_t len;
+    char *text = agent_history_text(w, t, &len);
+    if (!text) return false;
+    const char gap[] = "Recovered from saved context. Earlier compacted turns may be missing.";
+    chatlog_record(log, "event", gap, sizeof(gap)-1);
+    const char *p = text, *end = text + len;
+    while (p < end) {
+        agent_history_mark role;
+        size_t n;
+        const char *m = agent_history_next_marker(p, end, &role, &n);
+        if (!m) break;
+        p = m + n;
+        if (role == AGENT_HISTORY_MARK_EOS) continue;
+        const char *next = agent_history_next_marker(p, end, NULL, NULL);
+        if (!next) next = end;
+        if (role == AGENT_HISTORY_MARK_ASSISTANT) {
+            agent_history_render_assistant(w, log, p, next);
+            chatlog_finish_line(log);
+        } else if (!agent_history_is_tool_user(p, next)) {
+            const char *body = p;
+            agent_history_trim(&body, &next);
+            bool summary = agent_history_has_prefix(body, next, "[q36-agent compacted");
+            if (!summary) log->turn++;
+            chatlog_record(log, summary ? "event" : "user", body, next - body);
+        }
+        p = next;
+    }
+    free(text);
+    return chatlog_finish_line(log);
+}
+
 /* Render recent saved transcript text without mutating the live session. */
 static bool agent_worker_show_history(agent_worker *w, int user_turns,
                                       char *err, size_t err_len) {
@@ -5857,16 +6064,10 @@ static bool agent_worker_show_history(agent_worker *w, int user_turns,
         return false;
     }
     size_t text_len = 0;
-    char *text = q36_engine_is_inkling(w->engine) ? agent_inkling_history(w, &text_len) :
-        q36_kvstore_render_tokens_text(w->engine, &w->transcript, &text_len);
+    char *text = agent_history_text(w, &w->transcript, &text_len);
     if (!text) {
         snprintf(err, err_len, "failed to render session text");
         return false;
-    }
-    if (q36_engine_is_muse(w->engine)) {
-        char *history=agent_muse_history(text,&text_len);
-        free(text);
-        text=history;
     }
     agent_history_render_text(w, text, text_len, user_turns);
     free(text);
@@ -6290,7 +6491,21 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
     agent_kv_session_meta meta = {0};
     bool ok = agent_kv_load_path(w, path, sha, NULL, 0, &loaded, &meta,
                                  err, err_len);
+    agent_chatlog log = {0};
     if (ok) {
+        int restored = chatlog_new(&log) ? chatlog_restore(&log, sha, meta.text_digest) : -1;
+        if (restored < 0 || (!restored && !chatlog_recover(w, &log, &loaded))) {
+            snprintf(err, err_len, "restoring chat log: %s", strerror(errno));
+            if (log.path) unlink(log.path);
+            chatlog_close(&log);
+            q36_session_invalidate(w->session);
+            ok = false;
+        }
+    }
+    if (ok) {
+        chatlog_close(&w->chatlog);
+        w->chatlog = log;
+        w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
         agent_worker_images_clear(w);
         q36_tokens_free(&w->transcript);
         w->transcript = loaded;
@@ -8639,7 +8854,27 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     fcntl(tmpfd, F_SETFD, FD_CLOEXEC);
     fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
     fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    /* Build the environment before fork. The child shares no other session's log. */
+    extern char **environ;
+    const char *log_path = w->chatlog.path;
+    size_t nenv = 0;
+    while (environ[nenv]) nenv++;
+    char **env = xmalloc((nenv + 2) * sizeof(*env));
+    size_t n = 0;
+    for (size_t i = 0; i < nenv; i++)
+        if (strncmp(environ[i], "Q36_CHAT_LOG=", 13)) env[n++] = environ[i];
+    agent_buf binding = {0};
+    if (log_path) {
+        agent_buf_puts(&binding, "Q36_CHAT_LOG=");
+        agent_buf_puts(&binding, log_path);
+        env[n++] = binding.ptr;
+    }
+    env[n] = NULL;
     pid_t pid = fork();
+    if (pid != 0) {
+        free(binding.ptr);
+        free(env);
+    }
     if (pid < 0) {
         snprintf(err, err_len, "failed to fork: %s", strerror(errno));
         close(pipefd[0]);
@@ -8673,7 +8908,7 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
-        execl("/bin/sh", "sh", "-c", cmd ? cmd : "", (char *)NULL);
+        execle("/bin/sh", "sh", "-c", cmd ? cmd : "", (char *)NULL, env);
         _exit(127);
     }
 
@@ -9190,6 +9425,59 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
     }
 }
 
+/* One searchable line per call, even for a long script. Keep the command
+ * that introduces a heredoc, never its body. */
+static void chatlog_command(agent_buf *msg, const char *cmd) {
+    if (!cmd) return;
+    while (isspace((unsigned char)*cmd)) cmd++;
+    size_t n = strcspn(cmd, "\r\n");
+    if (!n) return;
+    if (n > 160) {
+        n = 160;
+        while (n && ((unsigned char)cmd[n] & 0xc0) == 0x80) n--;
+    }
+    agent_buf_puts(msg, " $ ");
+    agent_buf_append(msg, cmd, n);
+    cmd += n;
+    if (cmd[strspn(cmd, " \t\r\n")]) agent_buf_puts(msg, "...");
+}
+
+/* Record the outcome, never the command output (which may itself be log text). */
+static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const char *result) {
+    if (!log->fp) return;
+    const char *name = call->name ? call->name : "unknown";
+    const char *path = agent_tool_arg_value(call, "path");
+    const char *status = !strncmp(result, "Tool error:", 11) ? "error" : "ok";
+    char exit_status[48];
+    int job = 0;
+    if (streq_any(name, "bash", "bash_status", "bash_stop", NULL) &&
+        sscanf(result, "bash job=%d", &job) == 1) {
+        const char *line = strchr(result, '\n');
+        int code;
+        if (line && sscanf(line + 1, "exit_status=%d", &code) == 1) {
+            snprintf(exit_status, sizeof(exit_status), "exit %d", code);
+            status = exit_status;
+        } else status = "job started";
+    }
+    agent_buf msg = {0};
+    agent_buf_append(&msg, name, strcspn(name, "\r\n"));
+    if (job > 0) {
+        char label[32];
+        snprintf(label, sizeof(label), " job=%d", job);
+        agent_buf_puts(&msg, label);
+    }
+    if (!strcmp(name, "bash")) {
+        chatlog_command(&msg, agent_tool_arg_value(call, "command"));
+    } else if (path && *path) {
+        agent_buf_puts(&msg, " ");
+        agent_buf_append(&msg, path, strcspn(path, "\r\n"));
+    }
+    agent_buf_puts(&msg, " — ");
+    agent_buf_puts(&msg, status);
+    chatlog_record(log, "tool", msg.ptr, msg.len);
+    free(msg.ptr);
+}
+
 /* Execute all tool calls from one Qwen tool block, preserving per-call labels in the
  * combined result so the model can associate observations with calls. */
 static agent_tool_observation agent_execute_tool_observation(
@@ -9202,10 +9490,13 @@ static agent_tool_observation agent_execute_tool_observation(
                  calls->v[i].name ? calls->v[i].name : "unknown");
         agent_tool_observation_puts(&obs, hdr);
         if (calls->v[i].name && !strcmp(calls->v[i].name, "view_image")) {
+            size_t before = obs.image_count;
             agent_tool_view_image(w, &calls->v[i], &obs);
+            chatlog_tool(&w->chatlog, &calls->v[i], obs.image_count > before ? "ok" : "Tool error:");
             continue;
         }
         char *res = agent_execute_tool_call(w, &calls->v[i]);
+        chatlog_tool(&w->chatlog, &calls->v[i], res);
         agent_tool_observation_puts(&obs, res);
         if (res[0] && res[strlen(res) - 1] != '\n')
             agent_tool_observation_puts(&obs, "\n");
@@ -9445,31 +9736,70 @@ static int agent_special_token_id(q36_engine *engine, const char *rendered) {
     return id;
 }
 
-static int agent_compact_tail_boundary(const q36_tokens *tokens, int bottom,
-                                       int sys_len, int budget,
-                                       const q36_tokens *user) {
-    int target = bottom - budget;
-    if (target < sys_len) target = sys_len;
-    int earliest = bottom - 2 * budget;
-    if (earliest < sys_len) earliest = sys_len;
-    int found = -1;
-    for (int i = earliest; i + user->len <= bottom && user->len > 0; i++) {
-        if (!memcmp(tokens->v + i, user->v, (size_t)user->len * sizeof(int)))
-            found = i;
-    }
-    return found >= 0 ? found : target;
+static bool agent_header_matches(const q36_tokens *header, const int *at, int left) {
+    return header->len && header->len <= left &&
+           !memcmp(header->v, at, (size_t)header->len * sizeof(int));
 }
 
-/* Retain the most recent complete user turn when it fits within twice the tail budget. */
-static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len) {
-    int budget = w->cfg->gen.ctx_size / AGENT_COMPACT_TAIL_DIVISOR;
+/* Prefer a complete exchange near the target. A tool response can have a
+ * user header on older Qwen models. Never drop an unsummarized suffix. */
+static int agent_compact_tail_boundary(const q36_tokens *t, int sys_len,
+                                       int summary_bottom, int budget,
+                                       const q36_tokens *user, const q36_tokens *assistant,
+                                       const q36_tokens *wrapped) {
+    int target = t->len - budget;
+    if (target < sys_len) target = sys_len;
+    if (target > summary_bottom) target = summary_bottom;
+    int first = t->len - 2 * budget;
+    if (first < sys_len) first = sys_len;
+    int closest = target, distance = INT_MAX;
+    bool after_user = false;
+    for (int i = first; i <= summary_bottom && i < t->len; i++) {
+        const int *at = t->v + i;
+        int left = t->len - i;
+        if (agent_header_matches(user, at, left)) {
+            after_user = !agent_header_matches(wrapped, at + user->len, left - user->len);
+            if (!after_user) continue;
+        } else if (agent_header_matches(assistant, at, left)) {
+            if (after_user) {
+                after_user = false;
+                continue;
+            }
+        } else continue;
+        if (abs(i - target) < distance) {
+            closest = i;
+            distance = abs(i - target);
+        }
+    }
+    return closest;
+}
+
+static int agent_compact_tail_budget(int ctx) {
+    int budget = ctx / AGENT_COMPACT_TAIL_DIVISOR;
     if (budget > AGENT_COMPACT_TAIL_CAP_TOKENS) budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
-    if (budget < 1) budget = 1;
-    q36_tokens user = {0};
-    q36_tokenize_rendered_chat(w->engine, q36_engine_is_muse(w->engine) ? "<|start|>user<|message|>" :
-                             q36_engine_is_inkling(w->engine) ? "<|message_user|>" : "<|im_start|>user\n", &user);
-    int start = agent_compact_tail_boundary(&w->transcript, bottom, sys_len, budget, &user);
+    return budget > 0 ? budget : 1;
+}
+
+static int agent_compact_tail_start(agent_worker *w, const q36_tokens *history,
+                                    int sys_len, int summary_bottom) {
+    q36_tokens user = {0}, assistant = {0}, wrapped = {0};
+    q36_engine *e = w->engine;
+    if (q36_engine_is_muse(e)) {
+        q36_tokenize_rendered_chat(e, "<|start|>user<|message|>", &user);
+        q36_tokenize_rendered_chat(e, "<|start|>assistant", &assistant);
+    } else if (q36_engine_is_inkling(e)) {
+        q36_tokenize_rendered_chat(e, "<|message_user|>", &user);
+        q36_tokenize_rendered_chat(e, "<|message_model|>", &assistant);
+    } else {
+        q36_tokenize_rendered_chat(e, "<|im_start|>user\n", &user);
+        q36_tokenize_rendered_chat(e, "<|im_start|>assistant\n", &assistant);
+        if (!q36_engine_is_qwen4(e)) q36_tokenize_rendered_chat(e, "<tool_response>\n", &wrapped);
+    }
+    int start = agent_compact_tail_boundary(history, sys_len, summary_bottom,
+        agent_compact_tail_budget(w->cfg->gen.ctx_size), &user, &assistant, &wrapped);
     q36_tokens_free(&user);
+    q36_tokens_free(&assistant);
+    q36_tokens_free(&wrapped);
     return start;
 }
 
@@ -9487,13 +9817,13 @@ static char *agent_compact_make_prompt(const char *reason) {
     agent_buf b = {0};
     agent_buf_puts(&b,
         "Internal q36-agent context compaction request. This is not a user request.\n"
-        "Write a durable task-state summary of the conversation so far. Preserve only facts that matter for continuing the work:\n"
-        "- user goals, constraints, and preferences\n"
-        "- files inspected or edited\n"
-        "- commands run and important results\n"
-        "- decisions, rejected approaches, known bugs, and pending next steps\n"
-        "- reloadable bulky data with exact paths/ranges/commands when available\n\n"
-        "Do not invent facts. Do not include generic narration. Do not include raw file contents unless they were essential to a conclusion.\n"
+        "Write a short handoff for continuing this conversation. Start with three short lines in this order:\n"
+        "- Current objective and any binding user constraints.\n"
+        "- Latest evidence: what the last relevant test or change established, and what remains uncertain.\n"
+        "- Next step: the pending action or experiment, any blocker, or 'complete' if the task is done.\n\n"
+        "Then preserve only the earlier facts needed to continue: user requirements, decisions, failed approaches, "
+        "files changed, and paths or commands to recover important results. Prefer the latest corrections. "
+        "Omit the chronological activity log and bulky output. Do not invent facts or plans.\n"
         "Do not solve unfinished tasks, calculate new results, or finish incomplete code in the summary. "
         "Record the user's requirements and what actually happened, leaving unfinished work pending.\n"
         "After the summary, stop. Do not continue the user task, do not call tools, and do not output thinking tags or Qwen tool markup.\n"
@@ -9514,12 +9844,42 @@ static int agent_compact_summary_budget(int ctx) {
     return budget;
 }
 
+/* A model may reason despite a direct summary request. Feed it to
+ * the temporary session, but only copy and charge ordinary summary tokens.
+ * Match control IDs so quoted tag spellings in source code remain text. */
+typedef struct {
+    int think_start, think_end;
+    int visible, hidden;
+    bool thinking;
+} agent_compact_output;
+
+static bool agent_compact_keep_token(agent_compact_output *out, int token) {
+    if (token == out->think_start) out->thinking = true;
+    if (out->thinking || token == out->think_end) {
+        if (token == out->think_end) out->thinking = false;
+        out->hidden++;
+        return false;
+    }
+    out->visible++;
+    return true;
+}
+
+/* Native models can start directly in the public text channel. */
+static void agent_summary_prefix(q36_engine *e, q36_tokens *t) {
+    if (q36_engine_is_inkling(e))
+        q36_tokenize_rendered_chat(e, "<|message_model|><|content_text|>", t);
+    else if (q36_engine_is_muse(e))
+        q36_tokenize_rendered_chat(e, "<|start|>assistant to=user<|message|>", t);
+    else
+        q36_chat_append_assistant_prefix(e, t, Q36_THINK_NONE);
+}
+
 static int agent_compact_reserve_tokens(agent_worker *w) {
     if (w->compact_reserve) return w->compact_reserve;
     char *text = agent_compact_make_prompt("context pressure before continuing the current task");
     q36_tokens tokens = {0};
     q36_chat_append_message(w->engine, &tokens, "user", text);
-    q36_chat_append_assistant_prefix(w->engine, &tokens, Q36_THINK_NONE);
+    agent_summary_prefix(w->engine, &tokens);
     int reserve = tokens.len + 64 +
                   agent_compact_summary_budget(w->cfg->gen.ctx_size);
     free(text);
@@ -9546,8 +9906,8 @@ static int agent_compact_image_boundary(const q36_vision_span *images, size_t co
  * may have just seen private compaction instructions that are not part of the
  * real conversation. */
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
-                                  int *open_assistant,
-                                  char *err, size_t err_len) {
+                                            int *open_assistant, bool keep_call,
+                                            char *err, size_t err_len) {
     const int bottom = w->transcript.len;
     if (bottom <= 0) return true;
 
@@ -9558,7 +9918,22 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return true;
     }
 
-    agent_publishf(w,
+    /* The parser owns the open call. Summarize only completed turns and
+     * copy the whole assistant turn unchanged to the rebuilt session. */
+    const int ctx = w->cfg->gen.ctx_size;
+    int summary_budget = agent_compact_summary_budget(ctx);
+    q36_tokens history = w->transcript;
+    if (keep_call) {
+        history.len = *open_assistant;
+        if (history.len <= sys.len + agent_compact_tail_budget(ctx) + 256) {
+            q36_tokens_free(&sys);
+            return true;
+        }
+    }
+
+    bool interactive = !keep_call && !w->cfg->non_interactive && isatty(STDOUT_FILENO);
+    if (w->cfg->non_interactive) fprintf(stderr, "q36-agent: compacting context\n");
+    if (interactive) agent_publishf(w,
         "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n\x1b[38;5;245m",
         reason && reason[0] ? reason : "context");
 
@@ -9568,15 +9943,8 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(prompt_text);
     bool inkling = q36_engine_is_inkling(w->engine);
     bool muse = q36_engine_is_muse(w->engine);
-    /* The native effort message precedes the conversation. Starting a text
-     * frame here lets us summarize directly while reusing the live prefix. */
-    if (inkling)
-        q36_tokenize_rendered_chat(w->engine, "<|message_model|><|content_text|>", &summary_suffix);
-    else
-        q36_chat_append_assistant_prefix(w->engine, &summary_suffix, Q36_THINK_NONE);
-    const int ctx = w->cfg->gen.ctx_size;
-    int summary_budget = agent_compact_summary_budget(ctx);
-    int summary_bottom = bottom;
+    agent_summary_prefix(w->engine, &summary_suffix);
+    int summary_bottom = history.len;
     if (summary_bottom > ctx - summary_suffix.len - summary_budget - 16)
         summary_bottom = ctx - summary_suffix.len - summary_budget - 16;
     summary_bottom = agent_compact_image_boundary(w->images, w->image_count, summary_bottom);
@@ -9584,7 +9952,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         snprintf(err, err_len, "context too small to summarize this conversation; use a larger --ctx");
         q36_tokens_free(&summary_suffix);
         q36_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
     /* A full restored session may have no summary room. Summarize a bounded
@@ -9633,10 +10001,16 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         snprintf(err, err_len, "not enough context left to request compaction summary");
         q36_tokens_free(&prompt);
         q36_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
-    int summary_max = summary_room < summary_budget ? summary_room : summary_budget;
+    int think_budget = summary_room - summary_budget;
+    if (think_budget > AGENT_COMPACT_SUMMARY_MAX_TOKENS)
+        think_budget = AGENT_COMPACT_SUMMARY_MAX_TOKENS;
+    agent_compact_output out = {.think_start = q36_token_think_start(w->engine),
+                                .think_end = q36_token_think_end(w->engine)};
+    int tool_id = agent_special_token_id(w->engine, inkling ? "<|content_invoke_tool_json|>" :
+                                         muse ? "<|eom|>" : "<tool_call>");
 
     q36_session_set_progress(w->session, worker_progress_cb, w);
     q36_session_set_display_progress(w->session, worker_progress_cb, w);
@@ -9658,7 +10032,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             w, "Compaction interrupted; keeping the previous conversation state.");
         q36_tokens_free(&prompt);
         q36_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         worker_clear_interrupt(w);
         return false;
     }
@@ -9666,7 +10040,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         q36_session_invalidate(w->session);
         q36_tokens_free(&prompt);
         q36_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
 
@@ -9676,82 +10050,68 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * cannot accidentally continue from the private compaction exchange. */
     agent_buf summary = {0};
     char eval_err[160] = {0};
-    q36_chat_stream chat = {0};
-    int think_end_id = agent_special_token_id(w->engine, "</think>");
     double t0 = now_sec();
-    for (int i = 0; i < summary_max; i++) {
+    while (out.visible < summary_budget && out.visible + out.hidden < summary_room) {
         if (worker_should_interrupt(w)) {
             snprintf(err, err_len, "interrupted");
             q36_session_invalidate(w->session);
             q36_tokens_free(&prompt);
             q36_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             agent_publish_system_status(
                 w, "Compaction interrupted; keeping the previous conversation state.");
             worker_clear_interrupt(w);
             return false;
         }
-        int token = q36_session_argmax(w->session);
-        if (token == q36_token_eos(w->engine) || (inkling && token == im_end)) break;
-        if (token == think_end_id) {
-            agent_trace(w, "compaction summary stopped before control token id=%d", token);
-            break;
-        }
+        /* A hidden block must leave space for its closing token. */
+        int left = think_budget - out.hidden;
+        int token;
+        if (out.thinking && left == 1) token = out.think_end;
+        else if (inkling || left < 2)
+            token = q36_session_argmax_excluding(w->session, out.think_start);
+        else token = q36_session_argmax(w->session);
+        if (token == q36_token_eos(w->engine) || token == im_end || token == tool_id ||
+            token == im_start || (token == out.think_end && !out.thinking)) break;
         if (q36_session_eval(w->session, token, eval_err, sizeof(eval_err)) != 0) {
             snprintf(err, err_len, "%s", eval_err);
             q36_session_invalidate(w->session);
             q36_tokens_free(&prompt);
             q36_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             return false;
         }
 
-        size_t text_len = 0;
-        char *text = q36_chat_stream_text(w->engine, token, false, &chat, &text_len);
-        agent_buf_append(&summary, text, text_len);
-        agent_publish(w, text, text_len);
-        free(text);
-        char *tool = summary.ptr ? strstr(summary.ptr, "<tool_call>") : NULL;
-        if (tool) {
-            summary.len = (size_t)(tool - summary.ptr);
-            summary.ptr[summary.len] = '\0';
-            agent_trace(w, "compaction summary stopped before tool call");
-            break;
+        if (agent_compact_keep_token(&out, token)) {
+            size_t len;
+            char *text = q36_token_text(w->engine, token, &len);
+            agent_buf_append(&summary, text, len);
+            free(text);
         }
-
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
-        w->status.generated = i + 1;
-        w->status.gen_tps = dt > 0.0 ? (double)(i + 1) / dt : 0.0;
+        w->status.generated = out.visible + out.hidden;
+        w->status.gen_tps = dt > 0.0 ? (double)w->status.generated / dt : 0.0;
         w->status.greedy_sampling = false;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
-    agent_publish(w, "\x1b[0m\n", 5);
     q36_tokens_free(&prompt);
-
-    bool summary_empty = true;
-    for (size_t i = 0; i < summary.len; i++) {
-        if (!isspace((unsigned char)summary.ptr[i])) {
-            summary_empty = false;
-            break;
-        }
-    }
-    if (summary_empty) {
-        agent_trace(w, "compaction summary empty; retaining recent transcript without a summary");
-        agent_publishf(w, "COMPACTING summary unavailable; retaining recent conversation only\n");
+    if (!summary.len || strspn(summary.ptr, " \t\r\n") == summary.len) {
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
+        snprintf(err, err_len, "empty compaction summary; keeping the previous conversation");
+        q36_session_invalidate(w->session);
+        q36_tokens_free(&sys);
         free(summary.ptr);
-        memset(&summary, 0, sizeof(summary));
-        agent_buf_puts(&summary,
-            "Automatic summary was unavailable. Earlier conversation may be missing; "
-            "use the recent transcript below and ask for missing details if needed.\n");
+        return false;
     }
-
+    if (interactive) {
+        agent_publish(w, summary.ptr, summary.len);
+        agent_publish(w, "\x1b[0m\n", 5);
+    }
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
-    int tail_start = agent_compact_tail_start(w, bottom, sys.len);
-    if (tail_start > summary_bottom) tail_start = summary_bottom;
+    int tail_start = agent_compact_tail_start(w, &history, sys.len, summary_bottom);
     tail_start = agent_compact_image_boundary(w->images, w->image_count, tail_start);
     q36_tokens compacted = {0};
     q36_tokens_copy(&compacted, &sys);
@@ -9801,6 +10161,13 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         resumed_start = tail_dst_start + *open_assistant - tail_start;
     agent_tokens_append_range(&compacted, &w->transcript, tail_start, bottom);
     agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
+    if (keep_call && compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
+        /* Too little completed history. Let the caller retry a smaller edit. */
+        q36_tokens_free(&compacted);
+        q36_tokens_free(&sys);
+        q36_session_invalidate(w->session);
+        return true;
+    }
     if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
         snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
         q36_tokens_free(&compacted);
@@ -9840,7 +10207,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         }
     }
 
-    agent_publishf(w,
+    if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
         bottom, compacted.len, bottom - tail_start);
 
@@ -9872,6 +10239,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);
     agent_worker_note_system_prompt_seen(w);
+    w->chatlog_needs_prompt = false;
     q36_tokens_free(&old_transcript);
     q36_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
@@ -9880,7 +10248,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         q36_chat_append_message(w->engine, &w->transcript, "tool", bash_update);
         w->session_dirty = true;
         agent_trace_text(w, "tool-after-compaction", bash_update, strlen(bash_update));
-        agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
+        if (interactive) agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
                       strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
         free(bash_update);
     }
@@ -9893,7 +10261,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
 static bool agent_worker_compact(agent_worker *w, const char *reason,
                                   char *err, size_t err_len) {
-    return agent_worker_compact_transcript(w, reason, NULL, err, err_len);
+    return agent_worker_compact_transcript(w, reason, NULL, false, err, err_len);
 }
 
 static bool agent_worker_user_fits(agent_worker *w, const q36_tokens *message,
@@ -9921,7 +10289,18 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
             ok = false;
         }
     }
-    if (ok) agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    if (ok && !w->chatlog.fp && !chatlog_new(&w->chatlog)) {
+        snprintf(err, err_len, "opening chat log: %s", strerror(errno));
+        ok = false;
+    }
+    if (ok) {
+        w->chatlog.turn++;
+        chatlog_record(&w->chatlog, "user", text, strlen(text));
+        if (ferror(w->chatlog.fp)) {
+            snprintf(err, err_len, "writing chat log: %s", strerror(errno));
+            ok = false;
+        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    }
     q36_tokens_free(&message);
     return ok;
 }
@@ -10197,6 +10576,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
         return 1;
     }
+    if (w->chatlog_needs_prompt) {
+        q36_chat_append_message(w->engine, &w->transcript, "system", AGENT_CHATLOG_INSTRUCTION);
+        w->chatlog_needs_prompt = false;
+    }
     agent_worker_maybe_append_datetime_context(w);
     agent_worker_append_hints_context(w);
     w->thinking_enabled = next_thinking;
@@ -10326,6 +10709,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_token_renderer renderer = {
             .engine = w->engine,
             .worker = w,
+            .chatlog = &w->chatlog,
             .format_thinking = q36_think_mode_enabled(think_mode),
             .format_markdown = use_color,
             .in_think = in_think,
@@ -10343,6 +10727,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool malformed_tool = false;
         bool early_tool_error = false;
         bool model_stopped = false;
+        bool resumed_call = false;
         int compaction_lookahead = 0;
         int generated = 0;
         double t0 = now_sec();
@@ -10457,6 +10842,46 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 malformed_tool = true;
                 break;
             }
+            /* Keep parser, renderer, RNG and sampling penalties alive across
+             * one rebuild. Reclaimed context never extends --tokens. */
+            if (context_limited && generated == max_tokens && !resumed_call &&
+                (stream.qwen_tool_active || qwen_tool.native.in_body) &&
+                !worker_should_interrupt(w)) {
+                int before = w->transcript.len;
+                double start = now_sec();
+                if (!agent_worker_compact_transcript(w, "make room for an unfinished tool call",
+                                                     &assistant_start, true, err, sizeof(err))) {
+                    const char *event = "[Tool call interrupted before execution.]";
+                    w->transcript.len = assistant_start;
+                    q36_session_invalidate(w->session);
+                    q36_chat_append_message(w->engine, &w->transcript, "assistant", event);
+                    chatlog_record(&w->chatlog, "event", event, strlen(event));
+                    agent_stream_text(&stream, NULL, 0, true);
+                    renderer_finish(&renderer);
+                    agent_qwen_tool_parser_free(&qwen_tool);
+                    worker_set_greedy_sampling(w, false);
+                    if (agent_err_is_interrupted(err)) {
+                        worker_clear_interrupt(w);
+                        agent_set_status(w, AGENT_WORKER_IDLE);
+                        return 0;
+                    }
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                int gained = before - w->transcript.len;
+                if (gained > 0) {
+                    resumed_call = true;
+                    generation_start = q36_session_pos(w->session) - generated;
+                    t0 += now_sec() - start;
+                    int limit = cfg->gen.n_predict - carried_generation;
+                    max_tokens += gained;
+                    context_limited = max_tokens < limit;
+                    if (!context_limited) max_tokens = limit;
+                    agent_set_status(w, AGENT_WORKER_GENERATING);
+                    worker_set_greedy_sampling(w, status_greedy_sampling);
+                    agent_trace(w, "resumed tool call after %d tokens, freed %d", generated, gained);
+                }
+            }
             if (context_limited && generated == max_tokens &&
                 compaction_lookahead < 32 && agent_stream_compaction_needs_lookahead(&stream)) {
                 max_tokens++;
@@ -10475,10 +10900,20 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         const bool partial_tool = partial_native_tool ||
                                   stream.qwen_tool_active || stream.qwen_tool_start_len > 0 ||
                                   qwen_tool.state != AGENT_QWEN_TOOL_SEARCH;
+        bool compact = context_limited && generated == max_tokens && !model_stopped &&
+                       !got_tool && !malformed_tool && !early_tool_error && !interrupted;
         agent_stream_text(&stream, NULL, 0, true);
-        renderer_finish(&renderer);
+        if (compact && !partial_tool && (cfg->non_interactive || !use_color))
+            renderer_flush(&renderer);
+        else renderer_finish(&renderer);
         worker_set_greedy_sampling(w, false);
+        if (fflush(w->chatlog.fp) || ferror(w->chatlog.fp)) {
+            agent_qwen_tool_parser_free(&qwen_tool);
+            agent_set_error(w, "failed to flush conversation log");
+            return 1;
+        }
         if (interrupted) {
+            chatlog_record(&w->chatlog, "event", "Interrupted", strlen("Interrupted"));
             q36_tokens_push(&w->transcript, q36_token_eos(w->engine));
             agent_qwen_tool_parser_free(&qwen_tool);
             agent_publish_system_status(w, "Stopped by user");
@@ -10486,10 +10921,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
-        if (context_limited && generated == max_tokens && !model_stopped &&
-            !got_tool && !malformed_tool && !early_tool_error) {
+        if (compact) {
             carried_generation += generated;
             if (partial_tool) {
+                const char *event = "Tool call interrupted before execution. Retrying after compaction.";
+                chatlog_record(&w->chatlog, "event", event, strlen(event));
                 /* No tool from this unfinished round has run. Remove the
                  * partial arguments before asking the model to retry. */
                 w->transcript.len = assistant_start;
@@ -10500,7 +10936,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         generated, partial_tool);
             int open_assistant = assistant_start;
             if (!agent_worker_compact_transcript(w, "generation reached compaction reserve",
-                                       partial_tool ? NULL : &open_assistant,
+                                       partial_tool ? NULL : &open_assistant, false,
                                        compact_err, sizeof(compact_err))) {
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
@@ -10521,6 +10957,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 resume_in_think = stream.in_think;
             }
             continue;
+        }
+        if (!chatlog_finish_line(&w->chatlog)) {
+            agent_qwen_tool_parser_free(&qwen_tool);
+            agent_set_error(w, "failed to finish conversation log entry");
+            return 1;
         }
         if (stream.qwen_tool_in_think) {
             got_tool = false;
@@ -10559,6 +11000,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_tool_step_key(&step, &qwen_tool.calls.v[0]);
         bool tool_loop = agent_tool_loop(recent_tools, &step);
         bool stop_tool_loop = tool_loop && warned_tool_loop;
+        if (tool_loop || early_tool_error || malformed_tool) {
+            const char *event = tool_loop ? "Repeated tool call skipped" :
+                early_tool_error ? "Edit rejected before execution" : "Malformed tool call skipped";
+            chatlog_record(&w->chatlog, "event", event, strlen(event));
+        }
         if (tool_loop) {
             observation.name = qwen_tool.calls.v[0].name;
             agent_tool_observation_puts(&observation,
@@ -10848,6 +11294,7 @@ static void *worker_main(void *arg) {
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 
+    agent_trace(w, "agent worker ready");
     while (worker_wait_for_work(w)) {
         pthread_mutex_lock(&w->mu);
         if (w->stop) {
@@ -12385,6 +12832,7 @@ static void agent_worker_free(agent_worker *w) {
     free(w->queued_user_drain_text);
     if (w->wake_fd[0] >= 0) close(w->wake_fd[0]);
     if (w->wake_fd[1] >= 0) close(w->wake_fd[1]);
+    chatlog_close(&w->chatlog);
     if (w->trace) fclose(w->trace);
     free(w->cmd_text);
     free(w->out);

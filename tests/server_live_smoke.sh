@@ -82,6 +82,7 @@ curl -fsS --max-time 120 "$base/v1/responses" \
     -d '{"model":"qwen3.6-35b-a3b","input":"Reply OK.","max_output_tokens":1,"think":false,"stream":true}' \
     >"$tmp/responses.sse"
 grep -q '^event: response.created' "$tmp/responses.sse"
-grep -q '^event: response.completed' "$tmp/responses.sse"
+grep -q '^event: response.incomplete' "$tmp/responses.sse"
+grep -q '"reason":"max_output_tokens"' "$tmp/responses.sse"
 
 echo "live server smoke: ok"

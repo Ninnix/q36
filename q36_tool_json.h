@@ -117,6 +117,20 @@ static inline bool json_u16(const char **p, uint32_t *out) {
     return true;
 }
 
+/* Wait for a full escape, including a possible UTF-16 surrogate pair. */
+static inline size_t json_escape_length(const char *p, size_t len) {
+    if (len < 2) return 0;
+    if (p[1] != 'u') return 2;
+    if (len < 6) return 0;
+    const char *next = p;
+    uint32_t hi, lo;
+    if (!json_u16(&next, &hi) || hi < 0xd800 || hi > 0xdbff) return 6;
+    if (len == 6 || (next[0] == '\\' && len == 7)) return 0;
+    if (next[0] != '\\' || next[1] != 'u') return 6;
+    if (len < 12) return 0;
+    return json_u16(&next, &lo) && lo >= 0xdc00 && lo <= 0xdfff ? 12 : 6;
+}
+
 static inline bool json_string(const char **p, char **out) {
     *out = NULL;
     json_ws(p);
@@ -166,6 +180,16 @@ static inline bool json_string(const char **p, char **out) {
 fail:
     buf_free(&b);
     return false;
+}
+
+static inline size_t json_decode_escape(const char *p, size_t len, char **value) {
+    size_t n = json_escape_length(p, len);
+    if (!n) return 0;
+    char quoted[15] = {'"'};
+    memcpy(quoted + 1, p, n);
+    quoted[n+1] = '"';
+    const char *part = quoted;
+    return json_string(&part, value) ? n : 0;
 }
 
 static inline bool json_number(const char **p, double *out) {

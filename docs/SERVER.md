@@ -59,9 +59,24 @@ Explicit values override individual settings, including zero.
 `/v1/responses` accepts string or message-array input, instructions, direct
 tool schemas, function-call continuations, function-call outputs, sampling
 controls, reasoning controls, and `max_output_tokens`. It returns native
-Responses API message, reasoning, and function-call output items. With
-`stream:true`, it emits Responses API SSE events through
-`response.completed`.
+Responses API message, reasoning, and function-call output items.
+
+With `stream:true`, `response.created` precedes the output items. Events have
+increasing sequence numbers and stable item IDs. Reasoning and message text
+arrive as deltas. Tool arguments declared as strings can stream while the
+model writes them. Qwen buffers other values until the parameter closes.
+For Inkling and Muse, the server previews leading string arguments of the
+first invocation and sends the remaining arguments after validation. If a
+stop sequence or a repeated-call check could suppress that invocation, the
+server waits for the full call. Treat argument deltas as previews. The server
+checks them against the final parsed calls before sending
+`response.function_call_arguments.done`.
+
+A successful stream ends with `response.completed`. A token limit produces
+`response.incomplete` with `incomplete_details.reason` set to
+`max_output_tokens`. A generation error or a preview that disagrees with
+the final call produces `response.failed`. A truncated or rejected preview
+never becomes an executable call in the terminal response.
 
 `/v1/messages` is the Anthropic-compatible endpoint used by Claude Code
 style clients. It accepts `system`, `messages`, `tools`, `tool_choice`,
@@ -82,6 +97,11 @@ For `stream: true`, the server sends headers after validation, before
 processing the prompt. During long waits it sends SSE comments about every
 10 seconds. These keep the connection active without adding output tokens.
 An absolute client deadline still needs to cover the full request.
+
+While reading request headers or the body, the server allows 60 seconds
+of inactivity between reads. A stalled upload receives HTTP 408 with
+error type `request_timeout` before it enters the inference queue. Malformed
+requests and premature EOF still receive HTTP 400.
 
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
