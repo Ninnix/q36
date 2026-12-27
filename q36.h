@@ -300,6 +300,7 @@ typedef struct {
     bool thinking, body;
     unsigned self_prefix;
 } q36_chat_stream;
+#define Q36_LOOP_MIN_TOKENS 384
 /* Start at the generation boundary, excluding the prompt. Note every
  * committed token, but check for a loop only between decode batches. */
 typedef struct {
@@ -396,7 +397,7 @@ int q36_test_sample_logits_penalized(float *logits, uint32_t n_vocab,
                                      float frequency_penalty,
                                      uint64_t *rng, float *prob_scratch);
 uint32_t q36_test_kv_next_cap(uint32_t cap, uint32_t need, uint32_t limit);
-int q36_test_loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g);
+int q36_test_loop_period(const int *tokens, int len, q36_loop_guard *g);
 #endif
 bool q36_session_in_think(q36_session *s);
 bool q36_session_inkling_reasoning_loop(q36_session *s, int start);

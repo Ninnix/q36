@@ -13803,12 +13803,16 @@ void q36_loop_note(q36_loop_guard *g, q36_engine *e, int token, const q36_chat_s
     }
 }
 
-/* Three copies, including cycles sampled partway through a copy. */
-static int repeated_token_suffix(const int *v, int n, int first, int last, int minimum) {
-    if (n < minimum) return 0;
-    for (int p = first; p <= last && 3*p <= n; p++) {
+/* Require three copies within this thinking block, even when the check
+ * falls partway through a copy. Short cycles must persist for 384 tokens. */
+static int loop_period(const int *tokens, int len, q36_loop_guard *g) {
+    int n = g->count;
+    if (!g->thinking || n < Q36_LOOP_MIN_TOKENS || n > len || n < g->next_check) return 0;
+    g->next_check = n + 32;
+    const int *v = tokens + len - n;
+    for (int p = 1; p <= 2048 && 3*p <= n; p++) {
         if (v[n-1] != v[n-1-p] || v[n-1] != v[n-1-2*p]) continue;
-        int span = 3*p > minimum ? 3*p : minimum;
+        int span = 3*p > Q36_LOOP_MIN_TOKENS ? 3*p : Q36_LOOP_MIN_TOKENS;
         if (!memcmp(v+n-span, v+n-span+p, (size_t)(span-p)*sizeof(*v))) return p;
     }
     return 0;
@@ -13817,22 +13821,8 @@ static int repeated_token_suffix(const int *v, int n, int first, int last, int m
 bool q36_session_inkling_reasoning_loop(q36_session *s, int start) {
     if (!s || !s->engine->ink || !s->checkpoint_valid || start < 0 || start >= s->checkpoint.len)
         return false;
-    return repeated_token_suffix(s->checkpoint.v + start, s->checkpoint.len - start, 1, 128, 48) != 0;
-}
-
-static int loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g) {
-    int n = g->count;
-    if (!g->thinking || n < 48 || n > len) return 0;
-    const int *v = tokens + len - n;
-    /* Keep Inkling's early exit for short cycles. Amortize the longer
-     * search and never scan the prompt or a preceding reasoning block. */
-    if (inkling) {
-        int p = repeated_token_suffix(v, n, 1, 128, 48);
-        if (p) return p;
-    }
-    if (n < 384 || n < g->next_check) return 0;
-    g->next_check = n + 32;
-    return repeated_token_suffix(v, n, inkling ? 129 : 1, 2048, 384);
+    q36_loop_guard g = {.thinking = true, .count = s->checkpoint.len - start};
+    return loop_period(s->checkpoint.v, s->checkpoint.len, &g) != 0;
 }
 
 /* Check raw bytes only on a match. Hidden native reasoning may never
@@ -13859,7 +13849,7 @@ static bool loop_at_character_boundary(q36_session *s) {
 int q36_session_loop_period(q36_session *s, q36_loop_guard *g, int *close_token) {
     if (!s || !s->checkpoint_valid) return 0;
     q36_engine *e = s->engine;
-    int period = loop_period(s->checkpoint.v, s->checkpoint.len, e->ink != NULL, g);
+    int period = loop_period(s->checkpoint.v, s->checkpoint.len, g);
     if (!period) return 0;
     if (!loop_at_character_boundary(s)) {
         /* A fixed stride could keep landing in the same split character. */
@@ -13871,8 +13861,8 @@ int q36_session_loop_period(q36_session *s, q36_loop_guard *g, int *close_token)
 }
 
 #ifdef Q36_TEST_HOOKS
-int q36_test_loop_period(const int *tokens, int len, bool inkling, q36_loop_guard *g) {
-    return loop_period(tokens, len, inkling, g);
+int q36_test_loop_period(const int *tokens, int len, q36_loop_guard *g) {
+    return loop_period(tokens, len, g);
 }
 #endif
 

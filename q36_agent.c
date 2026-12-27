@@ -10492,8 +10492,8 @@ static bool agent_stream_can_escape_loop(const agent_stream_renderer *sr) {
 static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
                                       int max_tokens, int *generated, double t0,
                                       char *err, size_t err_len) {
-    if (stream->loop.count < 48 || !agent_stream_can_escape_loop(stream)) return 0;
-    if (!q36_engine_is_inkling(w->engine) && stream->loop.count < stream->loop.next_check) return 0;
+    if (stream->loop.count < Q36_LOOP_MIN_TOKENS || stream->loop.count < stream->loop.next_check ||
+        !agent_stream_can_escape_loop(stream)) return 0;
     pthread_mutex_lock(&w->mu);
     bool enabled = w->cfg->loop_escaping;
     pthread_mutex_unlock(&w->mu);

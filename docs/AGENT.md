@@ -38,9 +38,8 @@ thinking continues. This is a soft budget; `--tokens` is the hard output limit.
 
 The agent also checks for exact repetition within each thinking block.
 A cycle of up to 2,048 tokens must repeat at least three times and cover
-at least 384 consecutive tokens. Inkling retains a faster check for cycles
-of up to 128 tokens covering at least 48 tokens. The longer check runs
-about every 32 tokens, between decode batches.
+at least 384 consecutive tokens. All models use the same threshold.
+The check runs about every 32 tokens, between decode batches.
 
 When a loop is detected, the agent adds a brief reminder inside the
 reasoning block and closes it using the model's own control token. Both

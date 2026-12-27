@@ -1135,14 +1135,20 @@ static int test_loop_model(int argc, char **argv) {
     double t0 = now_sec();
     for (int i = 0; i < prefix.len; i++)
         worker_emit_generated_token(&w, prefix.v[i], &generated, t0, &s);
-    for (int i = 0; i < 384; i++)
+    for (int i = 0; i < 383; i++)
         worker_emit_generated_token(&w, word.v[0], &generated, t0, &s);
-    AGENT_TEST_ASSERT(s.loop.count == 384 && s.loop.thinking);
+    AGENT_TEST_ASSERT(s.loop.count == 383 && s.loop.thinking);
     char err[160] = {0};
     if (q36_session_sync(w.session, &w.transcript, err, sizeof(err))) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
+    AGENT_TEST_ASSERT(!q36_session_inkling_reasoning_loop(w.session, w.transcript.len-383));
+    AGENT_TEST_ASSERT(worker_break_thinking_loop(&w, &s, generated+128, &generated, t0,
+                                                err, sizeof(err)) == 0);
+    AGENT_TEST_ASSERT(worker_accept_generated_tokens(&w, &word, &generated, t0, &s,
+                                                     err, sizeof(err)) == 0);
+    AGENT_TEST_ASSERT(s.loop.count == 384 && s.loop.thinking);
     int before = generated, pos = w.transcript.len;
     AGENT_TEST_ASSERT(q36_session_inkling_reasoning_loop(w.session, pos-384) == inkling);
     cfg.loop_escaping = false;
