@@ -70,6 +70,15 @@ def check_replay(url, model):
     assert cached >= first["usage"]["prompt_tokens"], "lost tool-call prefix"
     print(f"PASS tool replay with {cached} cached tokens", flush=True)
 
+    # External agents may return only the visible part of the final answer.
+    messages.extend([{"role": "assistant", "content": reply["choices"][0]["message"]["content"]},
+                     {"role": "user", "content": "Repeat that code without calling any tools."}])
+    followup = chat(url, body)
+    cached = followup["usage"]["prompt_tokens_details"]["cached_tokens"]
+    assert cached >= reply["usage"]["prompt_tokens"], "lost prefix after assistant reply"
+    assert code in followup["choices"][0]["message"]["content"]
+    print(f"PASS next user turn with {cached} cached tokens", flush=True)
+
 
 def configure(name, home, work, url, model, ctx, prompt):
     if name.startswith("pi"):

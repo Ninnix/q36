@@ -351,6 +351,9 @@ q36_session_rewrite_result q36_session_rewrite_from_common(
         q36_session *s, const q36_tokens *prompt, int common,
         char *err, size_t errlen);
 int q36_session_common_prefix(q36_session *s, const q36_tokens *prompt);
+/* Keep a recoverable prompt boundary for clients that edit the generated
+ * reply before sending it back. Optional, on supported backends only. */
+void q36_session_preserve_prompt(q36_session *s);
 /* Token agreement alone cannot establish that the same images and attention
  * window are still resident. This probe does not modify the session. */
 typedef struct {

@@ -9278,6 +9278,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     if (job_cancelled(j)) return;
     const bool multimodal = j->req.image_count != 0;
+    const bool inkling = q36_engine_is_inkling(s->engine);
     const bool muse = q36_engine_is_muse(s->engine);
     const bool muse_image = multimodal && muse;
     /* Muse prefill and decode round differently. A seed must start from
@@ -9501,6 +9502,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     /* The frequency sampler already counts distinct tokens in its history pass. */
     float frequency = j->req.frequency_penalty;
     float presence = frequency != 0 ? sampling->presence_penalty : 0;
+    if (inkling && j->req.kind == REQ_CHAT) {
+        pthread_mutex_lock(&s->inference_mu);
+        q36_session_preserve_prompt(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+    }
     q36_session_begin_sampling(slot->session, frequency != 0 ? 0 : sampling->presence_penalty);
     size_t plain_stream_pos = 0;
     size_t stop_scan_from = 0;
@@ -9527,7 +9533,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     const bool show_thinking = q36_think_mode_enabled(j->req.think_mode);
     native_tool_stream native_tools = {0};
-    bool inkling = q36_engine_is_inkling(s->engine);
     bool guard_reasoning = inkling && !j->req.ignore_eos;
     int generation_start = q36_session_pos(slot->session);
     int excluded_token = -1;
@@ -10095,7 +10100,7 @@ static int job_slot_score(server_slot *slot, const job *j) {
     if (slot_pending_matches(slot, &j->req)) return INT_MAX;
     const request *r = &j->req;
     int common;
-    if (q36_engine_is_muse(slot->srv->engine))
+    if (q36_engine_is_muse(slot->srv->engine) || q36_engine_is_inkling(slot->srv->engine))
         common = q36_session_prefix(slot->session, &r->prompt, r->images, r->image_count).reusable;
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?

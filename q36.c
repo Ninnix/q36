@@ -13231,6 +13231,17 @@ bool q36_session_vision_prefix_matches(const q36_session *s,
            vision_prefix_limit(s, images, count, &reason) == s->checkpoint.len;
 }
 
+void q36_session_preserve_prompt(q36_session *s) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (!s || s->dist || s->engine->backend!=Q36_BACKEND_VULKAN || !s->engine->ink) return;
+    ink_forget_prompt(s->runtime);
+    if (s->checkpoint_valid && s->checkpoint.len && !ink_prompt_state(s,false))
+        ink_forget_prompt(s->runtime);
+#else
+    (void)s;
+#endif
+}
+
 q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
                                     const q36_vision_span *images, size_t count) {
     int common = q36_session_common_prefix(s, prompt);
@@ -13255,6 +13266,17 @@ q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
         m.window = "live";
         return m;
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (!s->dist && s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
+        int saved=((ink_vk *)s->runtime)->saved.pos;
+        /* The checkpoint has history but no logits. Require a new suffix. */
+        if (saved && saved<=keep && saved<prompt->len) {
+            m.reusable=saved;
+            m.window="saved";
+        }
+        return m;
+    }
+#endif
     if (s->dist || s->engine->variant != Q36_VARIANT_MUSE) return m;
     if (keep == prompt->len) keep--; /* Recover the last token's logits. */
     m.window = "expired";
@@ -13289,6 +13311,16 @@ static int session_begin_sync(q36_session *s, int keep, int len, char *err, size
         q36_session_trim_inkling_kv(s, len);
         return 0;
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
+        if (keep!=s->checkpoint.len && !ink_restore_prompt(s)) {
+            q36_session_invalidate(s);
+            if (err && errlen) snprintf(err,errlen,"failed to restore Inkling prompt");
+            return 1;
+        }
+        ink_forget_prompt(s->runtime);
+    }
+#endif
     if (keep == s->checkpoint.len) return 0;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->backend == Q36_BACKEND_VULKAN && s->engine->variant == Q36_VARIANT_MUSE) {
@@ -14681,6 +14713,7 @@ static void q36_session_reset_runtime(q36_session *s) {
     if (s->engine->ink) {
         s->ink_batches.len=0;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) ink_forget_prompt(s->runtime);
         if (s->engine->dspark) {
             ink_dspark *d=((ink_vk *)s->runtime)->draft;
             d->pending=d->pause=d->depth=d->lookup_skip=0;
@@ -14870,6 +14903,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
             const ink_vk *g = s->runtime;
+            bytes += g->saved.bytes;
             for (int i=0;i<INK_SLOTS;i++) bytes += q36_gpu_tensor_bytes(g->kv[i]);
             if (g->draft) for (int i=0;i<3;i++) bytes+=q36_gpu_tensor_bytes(g->draft->kv[i]);
             return bytes;

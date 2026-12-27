@@ -84,6 +84,17 @@ static uint64_t ink_vk_scratch_bytes(unsigned nt,unsigned context,unsigned fmt) 
     if (nt*4<12*64) words+=12*64-nt*4;
     return 12ull*4*INK_D*4+4*(words+3ull*INK_VOCAB+ink_vk_score_words(nt,context,fmt));
 }
+enum { INK_PROMPT_PAGES = INK_WINDOW/32+1 };
+
+typedef struct {
+    unsigned pos, pending, depth, pause, lookup_skip;
+    int batches, flushes;
+    bool retry;
+    uint64_t bytes;
+    q36_gpu_tensor *history, *page[INK_PROMPT_PAGES];
+    q36_gpu_tensor *context, *kv[3], *taps[4];
+} ink_prompt;
+
 typedef struct {
     q36_model *model;
     q36_gpu_tensor *buf[IV_COUNT], *history, *kv[INK_SLOTS], *scores;
@@ -92,6 +103,7 @@ typedef struct {
     q36_gpu_tensor *cached[3], *queries;
     q36_gpu_tensor *messages[12], *message_scale[12], *pair[3], *low[3];
     struct ink_dspark *draft;
+    ink_prompt saved;
     bool verify, reuse, cached_k, exact_k;
     uint64_t score_bytes, model_key, draft_key;
 } ink_vk;
@@ -134,8 +146,20 @@ static uint32_t ink_bits(float f) {
     return u;
 }
 
+static void ink_forget_prompt(ink_vk *g) {
+    ink_prompt *p=&g->saved;
+    if (!p->pos) return;
+    q36_gpu_tensor_free(p->history);
+    for (unsigned i=0;i<INK_PROMPT_PAGES;i++) q36_gpu_tensor_free(p->page[i]);
+    q36_gpu_tensor_free(p->context);
+    for (unsigned i=0;i<3;i++) q36_gpu_tensor_free(p->kv[i]);
+    for (unsigned i=0;i<4;i++) q36_gpu_tensor_free(p->taps[i]);
+    *p=(ink_prompt){0};
+}
+
 static void ink_vk_free(ink_vk *g) {
     if (!g) return;
+    ink_forget_prompt(g);
     for (unsigned i=0;i<3;i++) { q36_gpu_tensor_free(g->pair[i]); q36_gpu_tensor_free(g->low[i]); }
     for (int i=0;i<IV_COUNT;i++) q36_gpu_tensor_free(g->buf[i]);
     for (int i=0;i<INK_SLOTS;i++) q36_gpu_tensor_free(g->kv[i]);
@@ -248,6 +272,99 @@ static bool ink_vk_scratch(ink_vk *g, unsigned nt, unsigned end) {
 static unsigned ink_vk_ring(const ink_vk *g, unsigned cap, bool full) {
     unsigned ring=INK_WINDOW+(g->batch<32 ? g->batch : 32)-1;
     return full || cap<ring ? cap : ring;
+}
+
+static bool ink_prompt_copy(ink_prompt *p,q36_gpu_tensor **saved,q36_gpu_tensor *live,
+                            uint64_t offset,uint64_t bytes,bool restore) {
+    if (!bytes) return true;
+    if (restore) return q36_gpu_tensor_copy(live,offset,*saved,0,bytes);
+    *saved=q36_gpu_tensor_alloc_uninitialized(bytes);
+    p->bytes+=bytes;
+    return *saved && q36_gpu_tensor_copy(*saved,0,live,offset,bytes);
+}
+
+/* Preserve the convolution history at the last prompt boundary. A client
+ * can omit the entire thinking frame from the next assistant message. */
+static bool ink_prompt_state(q36_session *s,bool restore) {
+    ink_vk *g=s->runtime;
+    ink_prompt *p=&g->saved;
+    if (!restore) {
+        p->pos=s->checkpoint.len;
+        p->batches=s->ink_batches.len;
+    } else s->ink_batches.len=p->batches;
+    if (!ink_prompt_copy(p,&p->history,g->history,0,q36_gpu_tensor_bytes(g->history),restore)) return false;
+    ink_dspark *d=g->draft;
+    if (!d || s->vision_state || s->engine->mtp_draft_tokens<=1) return true;
+
+    /* A pending feature panel has not entered the draft rings yet. */
+    if (!restore) {
+        p->pending=d->pending;
+        p->flushes=d->flushes.len;
+        p->pause=d->pause;
+        p->depth=d->depth;
+        p->retry=d->retry;
+        p->lookup_skip=d->lookup_skip;
+    } else {
+        d->pending=p->pending;
+        d->pending_pos=p->pos-p->pending;
+        d->flushes.len=p->flushes;
+        d->pause=p->pause;
+        d->depth=p->depth;
+        d->retry=p->retry;
+        d->lookup_skip=p->lookup_skip;
+    }
+    if (!ink_prompt_copy(p,&p->context,d->buf[DS_CONTEXT],0,8*INK_D*4,restore)) return false;
+    for (unsigned i=0;i<3;i++) {
+        if (ink_dspark_window(d,i)>=d->max_rows) continue;
+        unsigned rows=ink_dspark_ring(d,i,p->pos-p->pending);
+        if (!ink_prompt_copy(p,&p->kv[i],d->kv[i],0,4ull*INK_K*rows,restore)) return false;
+    }
+    for (unsigned i=0;i<4;i++)
+        if (!ink_prompt_copy(p,&p->taps[i],d->taps,4ull*i*d->panel_rows*INK_D,
+                             4ull*p->pending*INK_D,restore)) return false;
+    return true;
+}
+
+/* The eight global layers are append-only. The other forty wrap their
+ * keys, values and scales together in physical pages of 32 rows. */
+static bool ink_prompt_page(ink_vk *g,unsigned page,bool restore) {
+    unsigned bytes=32*(g->local_row_bytes ? g->local_row_bytes : g->kv_row_bytes);
+    q36_gpu_tensor **saved=&g->saved.page[page];
+    if (!restore) {
+        if (*saved || 32*page>=g->saved.pos) return true;
+        *saved=q36_gpu_tensor_alloc_uninitialized(40*bytes);
+        if (!*saved) return false;
+        g->saved.bytes+=40*bytes;
+    }
+    for (unsigned i=0,j=0;i<INK_SLOTS;i++) {
+        if ((i+1)%6==0) continue;
+        if (!(restore ? q36_gpu_tensor_copy(g->kv[i],page*bytes,*saved,j,bytes) :
+                        q36_gpu_tensor_copy(*saved,j,g->kv[i],page*bytes,bytes))) return false;
+        j+=bytes;
+    }
+    return true;
+}
+
+static void ink_protect_prompt(ink_vk *g,unsigned pos,unsigned n) {
+    if (!g->saved.pos) return;
+    unsigned ring=ink_vk_ring(g,g->cap,false);
+    for (unsigned i=pos<ring ? ring : pos;i<pos+n;) {
+        unsigned row=i%ring, page=row/32;
+        if (!ink_prompt_page(g,page,false)) {
+            ink_forget_prompt(g);
+            return;
+        }
+        unsigned end=(page+1)*32;
+        i+=(end<ring ? end : ring)-row;
+    }
+}
+
+static bool ink_restore_prompt(q36_session *s) {
+    ink_vk *g=s->runtime;
+    if (!ink_prompt_state(s,true)) return false;
+    for (unsigned i=0;i<INK_PROMPT_PAGES;i++)
+        if (g->saved.page[i] && !ink_prompt_page(g,i,true)) return false;
+    return true;
 }
 
 /* The loop shares weights, but each virtual layer owns its cache. */
@@ -555,6 +672,7 @@ static bool ink_vk_forward(q36_session *s, const int *tokens, const float *embed
                            unsigned nt, unsigned pos, bool logits) {
     q36_engine *e=s->engine;
     ink_vk *g=s->runtime;
+    ink_protect_prompt(g,pos,nt);
     ink_dspark *draft=s->vision_state || e->mtp_draft_tokens<=1 ? NULL : g->draft;
     ink_weights *w=e->ink;
     float attn_scale=s->directional_steering_attn_scale, ffn_scale=s->directional_steering_ffn_scale;

@@ -8159,6 +8159,46 @@ static void test_vulkan_session_batch(void) {
     }
 }
 
+static void test_inkling_prompt_reuse(q36_session *warm, q36_session *cold, const q36_tokens *text) {
+    /* Cross the end of the local ring and overwrite several pages. Leave
+     * one unprojected token in DSpark when the prompt is saved. */
+    q36_tokens next = {0};
+    char err[160] = {0};
+    for (int i = 0; i < 2122; i++) q36_tokens_push(&next, text->v[i % text->len]);
+    q36_tokens prefix = next;
+    prefix.len = 2089;
+    TEST_ASSERT(q36_session_sync(warm, &prefix, err, sizeof(err)) == 0);
+    TEST_ASSERT(q36_session_sync(cold, &prefix, err, sizeof(err)) == 0);
+    TEST_ASSERT(q36_session_eval(warm, next.v[prefix.len], err, sizeof(err)) == 0);
+    TEST_ASSERT(q36_session_eval(cold, next.v[prefix.len], err, sizeof(err)) == 0);
+    prefix.len++;
+    q36_session_preserve_prompt(warm);
+    int x[8], y[8], left = 80;
+    while (left > 0) {
+        int n = q36_session_eval_speculative_argmax(warm, next.v[prefix.len] ^ 1, left, -1,
+                                                     x, 8, err, sizeof(err));
+        TEST_ASSERT(n > 0);
+        if (n <= 0) break;
+        left -= n;
+    }
+    TEST_ASSERT(q36_session_reusable_prefix(warm, q36_session_tokens(warm)) == prefix.len + 80);
+    TEST_ASSERT(q36_session_reusable_prefix(warm, &prefix) == 0);
+    next.v[prefix.len-1] ^= 1;
+    TEST_ASSERT(q36_session_reusable_prefix(warm, &next) == 0);
+    next.v[prefix.len-1] ^= 1;
+    TEST_ASSERT(q36_session_reusable_prefix(warm, &next) == prefix.len);
+    TEST_ASSERT(q36_session_sync(warm, &next, err, sizeof(err)) == 0);
+    TEST_ASSERT(q36_session_sync(cold, &next, err, sizeof(err)) == 0);
+    int n = 0;
+    const float *a = q36_session_logits(warm, &n), *b = q36_session_logits(cold, NULL);
+    TEST_ASSERT(a && b && n > 0 && !memcmp(a, b, n*sizeof(float)));
+    int first = q36_session_argmax(warm);
+    int nx = q36_session_eval_speculative_argmax(warm, first, 8, -1, x, 8, err, sizeof(err));
+    int ny = q36_session_eval_speculative_argmax(cold, first, 8, -1, y, 8, err, sizeof(err));
+    TEST_ASSERT(nx > 0 && nx == ny && !memcmp(x, y, nx*sizeof(int)));
+    q36_tokens_free(&next);
+}
+
 static void test_session_sync_resume_matches_cold_rebuild(void) {
     if (!test_model_available(test_model_path())) {
         test_skip("session-sync-resume", "model file not found");
@@ -8173,6 +8213,8 @@ static void test_session_sync_resume_matches_cold_rebuild(void) {
     q36_engine_options opt = {
         .model_path = test_model_path(),
         .backend = Q36_BACKEND_VULKAN,
+        .mtp_path = getenv("Q36_TEST_MTP"),
+        .mtp_draft_tokens = 4,
     };
     if (q36_engine_open(&engine, &opt) != 0) {
         test_skip("session-sync-resume", "Vulkan backend unavailable");
@@ -8216,6 +8258,11 @@ static void test_session_sync_resume_matches_cold_rebuild(void) {
         return;
     }
 
+    if (q36_engine_is_inkling(engine)) {
+        test_inkling_prompt_reuse(warm, cold, &full);
+        q36_session_invalidate(warm);
+        q36_session_invalidate(cold);
+    }
     TEST_ASSERT(q36_session_sync(warm, &prefix, err, sizeof(err)) == 0);
     int before_rewrite = q36_session_argmax(warm);
     TEST_ASSERT(q36_session_rewrite_from_common(warm, &full, prefix.len - 1,

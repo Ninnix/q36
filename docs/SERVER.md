@@ -151,6 +151,17 @@ At `--ctx 65536` without DFlash each
 full page costs 4.875 MiB with the default Glimmer F16 window. Saving
 the entire window costs about 83 MiB per live slot in F16 or 34 MiB
 with explicit `-ctk q8_0 -ctv q4_0`. The next prefill releases these pages.
+
+On Vulkan, Inkling keeps the state at the end of the last chat prompt.
+If a client omits the model's thinking, the server can resume there and
+process just the visible reply and the new message (`memory-rewind`).
+This requires the same prompt tokens and images through that boundary.
+The server saves the convolution history, any active DSpark state and
+only the 32-row pages that generation would overwrite in the local window.
+With the default cache layout and no DSpark, this costs 3.66 MiB per slot
+plus 2.66 MiB per saved page, up to about 91 MiB in total.
+Edits before that boundary can still require a fresh prefill.
+
 Qwen's recurrent layers need a matching checkpoint to resume
 an earlier position.
 
