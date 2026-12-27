@@ -202,6 +202,7 @@ int q36_engine_vocab_size(q36_engine *e);
 int q36_engine_power(q36_engine *e);
 int q36_engine_set_power(q36_engine *e, int power_percent);
 const char *q36_engine_model_name(q36_engine *e);
+const char *q36_engine_model_display_name(const q36_engine *e);
 const char *q36_engine_external_ngram_path(const q36_engine *e);
 int q36_engine_model_id(q36_engine *e);
 bool q36_engine_is_qwen38(q36_engine *e);

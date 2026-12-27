@@ -168,7 +168,7 @@ static const q36_shape Q36_SHAPE_35B_A3B = {
 };
 
 static const q36_shape Q36_SHAPE_27B = {
-    .name = "Qwen 27B dense",
+    .name = "Qwen 3.8 27B",
     .arch = "qwen35",
     .variant = Q36_VARIANT_27B,
     .n_layer = 64,
@@ -685,6 +685,7 @@ struct q36_engine {
     bool vision_ready;
     bool gsq_rco;
     q36_variant variant;
+    const char *display_name;
 };
 
 struct q36_session {
@@ -12112,6 +12113,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     e->variant = g_q36_shape.variant;
+    e->display_name = g_q36_shape.name;
     e->hybrid_kv = q36_resolve_kv(e->backend, &e->cache_type_k, &e->cache_type_v);
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
         (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {
@@ -12572,6 +12574,10 @@ const char *q36_engine_model_name(q36_engine *e) {
     if (e && e->variant == Q36_VARIANT_FLASH_NEXT) return "qwen3.8-flash-next";
     if (e && e->variant == Q36_VARIANT_27B) return "qwen3.8-27b";
     return "qwen3.6-35b-a3b";
+}
+
+const char *q36_engine_model_display_name(const q36_engine *e) {
+    return e ? e->display_name : Q36_SHAPE_35B_A3B.name;
 }
 
 const char *q36_engine_external_ngram_path(const q36_engine *e) {

@@ -25,6 +25,19 @@ def chat(url, body):
         return json.load(response)
 
 
+def check_model(url):
+    with urllib.request.urlopen(url + "/models", timeout=10) as response:
+        info = json.load(response)["data"][0]
+    model = info["id"]
+    if model == "muse-glimmer-1.5":
+        assert info["name"] == "Muse Glimmer 1.5 30B", info
+    elif model == "qwen3.8-flash-next":
+        assert info["name"] == "Qwen3.8 Flash Next", info
+    with urllib.request.urlopen(url + "/models/" + model, timeout=10) as response:
+        assert json.load(response) == info, "model metadata differs from listing"
+    return model, info["context_length"]
+
+
 def check_seed(url, model):
     body = {"model": model, "messages": [{"role": "user", "content": "Name the first five planets."}],
             "max_tokens": 24, "think": True, "seed": 4711}
@@ -337,9 +350,7 @@ def main():
     if args.pi_compact is not None and (not args.pi or not args.trace or args.restore or args.pi_compact < 1):
         parser.error("--pi-compact requires a positive word count, --pi and --trace without --restore")
     url = f"http://127.0.0.1:{args.port}/v1"
-    with urllib.request.urlopen(url + "/models", timeout=10) as response:
-        info = json.load(response)["data"][0]
-    model, ctx = info["id"], info["context_length"]
+    model, ctx = check_model(url)
     if args.pi_compact and model != "muse-glimmer-1.5":
         parser.error("--pi-compact requires muse-glimmer-1.5")
     if args.restore:

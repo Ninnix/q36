@@ -9973,14 +9973,13 @@ typedef struct {
     int fd;
 } client_arg;
 
-static void append_model_json_profile(buf *b, int ctx, int default_tokens,
-                                      const char *id, const char *name) {
+static void append_model_json_values(buf *b, int ctx, int default_tokens, q36_engine *engine) {
     const int max_completion = default_tokens < ctx ? default_tokens : ctx;
     buf_puts(b, "{\"id\":");
-    json_escape(b, id);
+    json_escape(b, q36_engine_model_name(engine));
     buf_puts(b, ",\"object\":\"model\",\"created\":1767225600,"
                 "\"owned_by\":\"q36.c\",\"name\":");
-    json_escape(b, name);
+    json_escape(b, q36_engine_model_display_name(engine));
     buf_printf(b,
         ","
         "\"context_length\":%d,"
@@ -10009,20 +10008,8 @@ static void append_model_json_profile(buf *b, int ctx, int default_tokens,
         max_completion);
 }
 
-#ifdef Q36_SERVER_TEST
-static void append_model_json_values(buf *b, int ctx, int default_tokens) {
-    append_model_json_profile(b, ctx, default_tokens,
-                              "qwen3.6-35b-a3b", "Qwen 3.6 35B A3B");
-}
-#endif
-
 static void append_model_json(buf *b, const server *s) {
-    const char *id = q36_engine_model_name(s->engine);
-    append_model_json_profile(b, q36_session_ctx(s->session), s->default_tokens, id,
-                              !strcmp(id,"inkling-2-mini") ? "Inkling 2 Mini" :
-                              q36_engine_is_qwen4(s->engine) ? "Qwen4 35B A3B" :
-                              q36_engine_is_qwen38(s->engine) ?
-                              "Qwen 3.8 27B" : "Qwen 3.6 35B A3B");
+    append_model_json_values(b, q36_session_ctx(s->session), s->default_tokens, s->engine);
 }
 
 static bool send_model(server *s, int fd) {
@@ -13004,12 +12991,12 @@ static void test_api_parsers_reject_malformed_duplicate_strings(void) {
 
 static void test_model_metadata_clamps_completion_to_context(void) {
     buf b = {0};
-    append_model_json_values(&b, 32768, 262144);
+    append_model_json_values(&b, 32768, 262144, NULL);
     TEST_ASSERT(strstr(b.ptr, "\"context_length\":32768") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"max_completion_tokens\":32768") != NULL);
     buf_free(&b);
 
-    append_model_json_values(&b, 100000, 4096);
+    append_model_json_values(&b, 100000, 4096, NULL);
     TEST_ASSERT(strstr(b.ptr, "\"context_length\":100000") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"max_completion_tokens\":4096") != NULL);
     buf_free(&b);
