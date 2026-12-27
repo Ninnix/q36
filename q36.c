@@ -706,6 +706,7 @@ struct q36_session {
     int32_t rope_delta;
     uint64_t reserved_context_bytes;
     float *logits;
+    float *prompt_logits;
     float *sample_probs;
     float presence_penalty;
     float *presence_bias, *penalized_logits;
@@ -12919,6 +12920,7 @@ void q36_session_free(q36_session *s) {
         q36_cpu_runtime_free((q36_cpu_runtime *)s->runtime);
     }
     free(s->logits);
+    free(s->prompt_logits);
     free(s->sample_probs);
     free(s->presence_bias);
     free(s->penalized_logits);
@@ -13231,12 +13233,40 @@ bool q36_session_vision_prefix_matches(const q36_session *s,
            vision_prefix_limit(s, images, count, &reason) == s->checkpoint.len;
 }
 
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static int session_saved_prompt(const q36_session *s) {
+    if (s->dist || !s->runtime || s->engine->backend!=Q36_BACKEND_VULKAN) return 0;
+    if (s->engine->ink) return ((ink_vk *)s->runtime)->saved.pos;
+    if (q36_engine_is_qwen4(s->engine)) {
+        const q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+        return g ? g->prompt_pos : 0;
+    }
+    return 0;
+}
+#endif
+
 void q36_session_preserve_prompt(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (!s || s->dist || s->engine->backend!=Q36_BACKEND_VULKAN || !s->engine->ink) return;
-    ink_forget_prompt(s->runtime);
-    if (s->checkpoint_valid && s->checkpoint.len && !ink_prompt_state(s,false))
-        ink_forget_prompt(s->runtime);
+    if (!s || s->dist || s->engine->backend!=Q36_BACKEND_VULKAN) return;
+    q36_q4_gpu *q4=NULL;
+    if (s->engine->ink) ink_forget_prompt(s->runtime);
+    else if (q36_engine_is_qwen4(s->engine)) {
+        q4=((q36_q4_state *)s->runtime)->gpu;
+        q4->prompt_pos=0;
+    } else return;
+    if (!s->checkpoint_valid || !s->checkpoint.len) return;
+
+    /* A retry of exactly the same prompt has no suffix to regenerate logits. */
+    const float *logits=q36_session_logits(s,NULL);
+    if (!logits) return;
+    size_t bytes=Q36_N_VOCAB*sizeof(float);
+    if (!s->prompt_logits) s->prompt_logits=malloc(bytes);
+    if (!s->prompt_logits) return;
+    memcpy(s->prompt_logits,logits,bytes);
+    if (q4) {
+        if (q36_q4_gpu_prompt_state(s,s->checkpoint.len,false)) q4->prompt_pos=s->checkpoint.len;
+        else q36_q4_free_checkpoint(&q4->prompt);
+    } else if (!ink_prompt_state(s,false)) ink_forget_prompt(s->runtime);
 #else
     (void)s;
 #endif
@@ -13267,13 +13297,10 @@ q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
         return m;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (!s->dist && s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
-        int saved=((ink_vk *)s->runtime)->saved.pos;
-        /* The checkpoint has history but no logits. Require a new suffix. */
-        if (saved && saved<=keep && saved<prompt->len) {
-            m.reusable=saved;
-            m.window="saved";
-        }
+    int saved=session_saved_prompt(s);
+    if (saved && saved<=keep) {
+        m.reusable=saved;
+        m.window="saved";
         return m;
     }
 #endif
@@ -13312,13 +13339,25 @@ static int session_begin_sync(q36_session *s, int keep, int len, char *err, size
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
-        if (keep!=s->checkpoint.len && !ink_restore_prompt(s)) {
+    if (session_saved_prompt(s)) {
+        bool rewind=keep!=s->checkpoint.len;
+        if (rewind && !(s->engine->ink ? ink_restore_prompt(s) : q36_q4_gpu_prompt_state(s,keep,true))) {
             q36_session_invalidate(s);
-            if (err && errlen) snprintf(err,errlen,"failed to restore Inkling prompt");
+            if (err && errlen) snprintf(err,errlen,"failed to restore chat prompt");
             return 1;
         }
-        ink_forget_prompt(s->runtime);
+        if (s->engine->ink) ink_forget_prompt(s->runtime);
+        else {
+            q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
+            g->prompt_pos=0;
+        }
+        if (rewind && keep==len) {
+            memcpy(s->logits,s->prompt_logits,Q36_N_VOCAB*sizeof(float));
+            s->checkpoint.len=keep;
+            s->logits_host_valid=true;
+            s->gpu_top2_valid=false;
+            return 0;
+        }
     }
 #endif
     if (keep == s->checkpoint.len) return 0;
@@ -14953,6 +14992,7 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
             const ink_vk *g = s->runtime;
+            if (s->prompt_logits) bytes += Q36_N_VOCAB*sizeof(float);
             bytes += g->saved.bytes;
             for (int i=0;i<INK_SLOTS;i++) bytes += q36_gpu_tensor_bytes(g->kv[i]);
             if (g->draft) for (int i=0;i<3;i++) bytes+=q36_gpu_tensor_bytes(g->draft->kv[i]);
@@ -14969,6 +15009,12 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (st->gpu) {
             const q36_q4_gpu *g = st->gpu;
+            if (s->prompt_logits) {
+                bytes += Q36_N_VOCAB*sizeof(float) + q36_gpu_tensor_bytes(g->prompt_draft) +
+                         q36_gpu_tensor_bytes(g->prompt.ple_hist) + q36_gpu_tensor_bytes(g->prompt.index);
+                for (uint32_t i=0;i<Q36_N_LAYER;i++)
+                    bytes += q36_gpu_tensor_bytes(g->prompt.state[i]) + q36_gpu_tensor_bytes(g->prompt.hist[i]);
+            }
             for (uint32_t il=3;il<Q36_N_LAYER;il+=4)
                 bytes += q36_gpu_tensor_bytes(g->k[il]) + q36_gpu_tensor_bytes(g->value[il]);
             if (g->mtp)

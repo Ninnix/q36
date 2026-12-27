@@ -152,18 +152,21 @@ full page costs 4.875 MiB with the default Glimmer F16 window. Saving
 the entire window costs about 83 MiB per live slot in F16 or 34 MiB
 with explicit `-ctk q8_0 -ctv q4_0`. The next prefill releases these pages.
 
-On Vulkan, Inkling keeps the state at the end of the last chat prompt.
-If a client omits the model's thinking, the server can resume there and
-process just the visible reply and the new message (`memory-rewind`).
-This requires the same prompt tokens and images through that boundary.
-The server saves the convolution history, any active DSpark state and
-only the 32-row pages that generation would overwrite in the local window.
-With the default cache layout and no DSpark, this costs 3.66 MiB per slot
-plus 2.66 MiB per saved page, up to about 91 MiB in total.
-Edits before that boundary can still require a fresh prefill.
+On a single Vulkan server, Qwen4 35B and Inkling keep a checkpoint at the
+end of the last chat prompt. If a client omits reasoning or reformats a
+tool call, the server can resume there and process just the returned reply
+and the new message (`memory-rewind`). Retrying that prompt can reuse its
+logits without any prefill. Both paths require the same tokens and images
+through the checkpoint. Earlier edits or a different conversation replacing
+the slot can still require a fresh prefill.
 
-Qwen's recurrent layers need a matching checkpoint to resume
-an earlier position.
+Qwen4 saves recurrent state and the unfinished attention index group, about
+64 MiB per slot including logits. Inkling saves the convolution history,
+any active DSpark state and the 32-row pages generation would overwrite
+in the local window. With the default cache layout and no DSpark, this
+costs 4.42 MiB per slot plus 2.66 MiB per saved page, up to about 92 MiB.
+Inkling saves before any one-turn warning about repeated tool results so
+the client can omit the warning from the next request.
 
 A positive `seed` on a Glimmer request starts prefill at token zero and
 skips disk prefix loads. Prefill and decode can round the same prompt

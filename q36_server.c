@@ -515,6 +515,7 @@ typedef struct {
     int native_tool_suffix;
     char *tool_schema_key;
     char *repeated_inkling_call;
+    int reminder_tokens;
     tool_schema_orders tool_orders;
     int max_tokens;
     int cached_tokens;
@@ -2909,11 +2910,14 @@ static char *render_request_chat(q36_engine *e, request *r,
         }
     }
     if (r->has_tools) r->repeated_inkling_call = inkling_repeated_tool(msgs);
-    if (r->repeated_inkling_call)
+    if (r->repeated_inkling_call) {
+        int before = tokens.len;
         q36_chat_append_message(e, &tokens, "system",
             "The last two identical tool calls returned the same result. "
             "Repeating that call is blocked for this reply. "
             "Use a different call if it can make progress, or report the result.");
+        r->reminder_tokens = tokens.len - before;
+    }
     q36_chat_append_assistant_prefix(e,&tokens,r->think_mode);
     char *text = render_tokens_text(e,&tokens,NULL);
     q36_tokens_free(&tokens);
@@ -9419,8 +9423,20 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         q36_tokens_free(&prefix);
     }
 
-    if (!rc) rc = server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                                  j->req.images, j->req.image_count, err, sizeof(err));
+    /* A repeated-call warning belongs to this reply only. The client will
+     * send back the tool result followed directly by the assistant. */
+    q36_tokens stable = *prompt_for_sync;
+    stable.len -= j->req.reminder_tokens;
+    if (!rc) rc = server_session_sync_multimodal(s, slot, &stable,
+                                                 j->req.images, j->req.image_count, err, sizeof(err));
+    if (!rc && j->req.kind == REQ_CHAT && (inkling || q36_engine_is_qwen4(s->engine))) {
+        pthread_mutex_lock(&s->inference_mu);
+        q36_session_preserve_prompt(slot->session);
+        if (j->req.reminder_tokens)
+            rc = q36_session_rewrite_from_common(slot->session, prompt_for_sync, stable.len,
+                                                 err, sizeof(err)) != Q36_SESSION_REWRITE_OK;
+        pthread_mutex_unlock(&s->inference_mu);
+    }
     q36_session_set_progress(slot->session, NULL, NULL);
     pthread_mutex_lock(&j->mu);
     j->responding = true;
@@ -9512,11 +9528,6 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     /* The frequency sampler already counts distinct tokens in its history pass. */
     float frequency = j->req.frequency_penalty;
     float presence = frequency != 0 ? sampling->presence_penalty : 0;
-    if (inkling && j->req.kind == REQ_CHAT) {
-        pthread_mutex_lock(&s->inference_mu);
-        q36_session_preserve_prompt(slot->session);
-        pthread_mutex_unlock(&s->inference_mu);
-    }
     q36_session_begin_sampling(slot->session, frequency != 0 ? 0 : sampling->presence_penalty);
     size_t plain_stream_pos = 0;
     size_t stop_scan_from = 0;
@@ -10117,7 +10128,8 @@ static int job_slot_score(server_slot *slot, const job *j) {
     if (slot_pending_matches(slot, &j->req)) return INT_MAX;
     const request *r = &j->req;
     int common;
-    if (q36_engine_is_muse(slot->srv->engine) || q36_engine_is_inkling(slot->srv->engine))
+    if (q36_engine_is_muse(slot->srv->engine) || q36_engine_is_inkling(slot->srv->engine) ||
+        q36_engine_is_qwen4(slot->srv->engine))
         common = q36_session_prefix(slot->session, &r->prompt, r->images, r->image_count).reusable;
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?

@@ -79,6 +79,35 @@ def check_replay(url, model):
     assert code in followup["choices"][0]["message"]["content"]
     print(f"PASS next user turn with {cached} cached tokens", flush=True)
 
+    if model == "qwen4-35b-a3b":
+        messages = [{"role": "user", "content": f"My ticket is {code}. Reply with only the code."}]
+        body = dict(model=model, messages=messages, temperature=0, max_tokens=384, reasoning_effort="high")
+        first = chat(url, body)
+        answer = first["choices"][0]["message"]
+        assert answer.get("reasoning_content") and code in answer["content"]
+        messages.extend([{"role": "assistant", "content": answer["content"]},
+                         {"role": "user", "content": "Repeat only the code."}])
+        followup = chat(url, body)
+        cached = followup["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert cached >= first["usage"]["prompt_tokens"], "lost prefix after omitted reasoning"
+        assert code in followup["choices"][0]["message"]["content"]
+        print(f"PASS omitted reasoning with {cached} cached tokens", flush=True)
+
+    if model == "inkling-2-mini":
+        # A second identical tool result adds a one-turn server reminder.
+        # The next client message cannot echo that reminder.
+        del messages[3:]
+        second = dict(call, id=call["id"] + "_2")
+        messages.extend([dict(assistant, tool_calls=[second]),
+                         {"role": "tool", "tool_call_id": second["id"], "content": code}])
+        answer = chat(url, body)["choices"][0]["message"]
+        messages.extend([answer, {"role": "user", "content": "Repeat only the code."}])
+        followup = chat(url, body)
+        cached = followup["usage"]["prompt_tokens_details"]["cached_tokens"]
+        assert cached >= reply["usage"]["prompt_tokens"], "lost prefix after tool reminder"
+        assert code in followup["choices"][0]["message"]["content"]
+        print(f"PASS repeated tool result with {cached} cached tokens", flush=True)
+
 
 def configure(name, home, work, url, model, ctx, prompt):
     if name.startswith("pi"):

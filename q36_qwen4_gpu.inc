@@ -32,7 +32,9 @@ typedef struct {
     struct q36_q4_ple_prefetch *ple_prefetch;
     struct q36_q4_ple_reader *ple_reader;
     q36_q4_mtp_gpu *mtp;
-    q36_q4_verify_gpu verify;
+    q36_q4_verify_gpu verify, prompt;
+    q36_gpu_tensor *prompt_draft;
+    uint32_t prompt_pos;
     uint32_t cap, first, last, row_cap, tokens, batch_cap, score_stride, span_stride;
     q36_q4_cache cache;
     bool qwen4, resident, input_q8, batch, cache_index, radix_select, refine_hc, prompt_kv;
@@ -808,6 +810,17 @@ static bool q36_q4_gpu_reserve(q36_q4_gpu *g, uint32_t cap, uint32_t rows) {
     return true;
 }
 
+static void q36_q4_free_checkpoint(q36_q4_verify_gpu *d) {
+    for (uint32_t i=0; i<Q36_N_LAYER; i++) {
+        q36_gpu_tensor_free(d->state[i]);
+        q36_gpu_tensor_free(d->hist[i]);
+    }
+    q36_gpu_tensor_free(d->ple_hist);
+    q36_gpu_tensor_free(d->index);
+    free(d->input);
+    *d=(q36_q4_verify_gpu){0};
+}
+
 static void q36_q4_gpu_free(q36_q4_gpu *g) {
     if (!g) return;
     q36_q4_gpu_ple_discard(g);
@@ -825,13 +838,9 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
     q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
     q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
     q36_gpu_tensor_free(g->rope_positions);
-    for (uint32_t i=0; i<Q36_N_LAYER; i++) {
-        q36_gpu_tensor_free(g->verify.state[i]);
-        q36_gpu_tensor_free(g->verify.hist[i]);
-    }
-    q36_gpu_tensor_free(g->verify.ple_hist);
-    q36_gpu_tensor_free(g->verify.index);
-    free(g->verify.input);
+    q36_q4_free_checkpoint(&g->verify);
+    q36_q4_free_checkpoint(&g->prompt);
+    q36_gpu_tensor_free(g->prompt_draft);
     if (g->mtp) {
         q36_gpu_tensor_free(g->mtp->hidden);
         q36_gpu_tensor_free(g->mtp->residual);
@@ -906,6 +915,7 @@ static bool q36_q4_gpu_reset(q36_q4_state *st) {
     q36_gpu_tensor_free(g->rope_positions);
     g->rope_positions=NULL;
     g->tokens=1; g->batch=false; g->input_q8=false; g->verify.mode=Q4_VERIFY_OFF;
+    g->prompt_pos=0;
     if (g->mtp) g->mtp->cached=g->mtp->misses=g->mtp->pause=0;
     q36_q4_gpu_row(g,0);
     if (!q36_gpu_tensor_zero(g->v[Q4_R]) || !q36_gpu_tensor_zero(g->v[Q4_X]) ||

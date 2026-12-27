@@ -8159,9 +8159,9 @@ static void test_vulkan_session_batch(void) {
     }
 }
 
-static void test_inkling_prompt_reuse(q36_session *warm, q36_session *cold, const q36_tokens *text) {
-    /* Cross the end of the local ring and overwrite several pages. Leave
-     * one unprojected token in DSpark when the prompt is saved. */
+static void test_chat_prompt_reuse(q36_session *warm, q36_session *cold, const q36_tokens *text) {
+    /* Leave a partial Qwen4 index group or an unprojected DSpark token.
+     * The discarded reply also wraps Inkling's sliding window. */
     q36_tokens next = {0};
     char err[160] = {0};
     for (int i = 0; i < 2122; i++) q36_tokens_push(&next, text->v[i % text->len]);
@@ -8182,7 +8182,7 @@ static void test_inkling_prompt_reuse(q36_session *warm, q36_session *cold, cons
         left -= n;
     }
     TEST_ASSERT(q36_session_reusable_prefix(warm, q36_session_tokens(warm)) == prefix.len + 80);
-    TEST_ASSERT(q36_session_reusable_prefix(warm, &prefix) == 0);
+    TEST_ASSERT(q36_session_reusable_prefix(warm, &prefix) == prefix.len);
     next.v[prefix.len-1] ^= 1;
     TEST_ASSERT(q36_session_reusable_prefix(warm, &next) == 0);
     next.v[prefix.len-1] ^= 1;
@@ -8192,6 +8192,12 @@ static void test_inkling_prompt_reuse(q36_session *warm, q36_session *cold, cons
     int n = 0;
     const float *a = q36_session_logits(warm, &n), *b = q36_session_logits(cold, NULL);
     TEST_ASSERT(a && b && n > 0 && !memcmp(a, b, n*sizeof(float)));
+    q36_session_preserve_prompt(warm);
+    TEST_ASSERT(q36_session_eval(warm, q36_session_argmax(warm), err, sizeof(err)) == 0);
+    TEST_ASSERT(q36_session_reusable_prefix(warm, &next) == next.len);
+    TEST_ASSERT(q36_session_sync(warm, &next, err, sizeof(err)) == 0);
+    a = q36_session_logits(warm, NULL);
+    TEST_ASSERT(a && b && !memcmp(a, b, n*sizeof(float)));
     int first = q36_session_argmax(warm);
     int nx = q36_session_eval_speculative_argmax(warm, first, 8, -1, x, 8, err, sizeof(err));
     int ny = q36_session_eval_speculative_argmax(cold, first, 8, -1, y, 8, err, sizeof(err));
@@ -8258,8 +8264,8 @@ static void test_session_sync_resume_matches_cold_rebuild(void) {
         return;
     }
 
-    if (q36_engine_is_inkling(engine)) {
-        test_inkling_prompt_reuse(warm, cold, &full);
+    if (q36_engine_is_inkling(engine) || q36_engine_is_qwen4(engine)) {
+        test_chat_prompt_reuse(warm, cold, &full);
         q36_session_invalidate(warm);
         q36_session_invalidate(cold);
     }

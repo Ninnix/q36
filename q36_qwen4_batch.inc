@@ -301,8 +301,7 @@ failed_layer:
     return false;
 }
 
-static bool q36_q4_gpu_verify_buffers(q36_q4_gpu *g) {
-    q36_q4_verify_gpu *d=&g->verify;
+static bool q36_q4_gpu_verify_buffers(q36_q4_gpu *g,q36_q4_verify_gpu *d) {
     for (uint32_t il=0; il<Q36_N_LAYER; il++) if (g->state[il]) {
         if (!d->state[il]) d->state[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->state[il]));
         if (!d->hist[il]) d->hist[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->hist[il]));
@@ -374,9 +373,8 @@ static void q36_q4_gpu_verify_commit(q36_q4_state *st,uint32_t keep) {
  * pre-block state and replay just the accepted prefix after a rejection.
  * KV and pooled keys append past the frontier. Save only the unfinished
  * group of raw index keys on each stage. */
-static bool q36_q4_gpu_lookup_state(q36_q4_state *st, uint32_t pos, bool restore) {
+static bool q36_q4_gpu_lookup_state(q36_q4_state *st, q36_q4_verify_gpu *d, uint32_t pos, bool restore) {
     q36_q4_gpu *g=st->gpu;
-    q36_q4_verify_gpu *d=&g->verify;
     uint32_t tail=g->cache_index ? (pos%4)*128*sizeof(float) : 0;
     if (tail && !d->index) {
         d->index=q36_gpu_tensor_alloc_uninitialized(Q36_N_LAYER/4*3*128*sizeof(float));
@@ -405,10 +403,37 @@ static bool q36_q4_gpu_lookup_state(q36_q4_state *st, uint32_t pos, bool restore
     return q36_gpu_tensor_copy(d->ple_hist,0,g->ple_hist,0,q36_gpu_tensor_bytes(g->ple_hist));
 }
 
+/* The next request can omit reasoning or normalize a tool call. Keep the
+ * prompt separate from the verifier, which can run many times per reply. */
+static bool q36_q4_gpu_prompt_state(q36_session *s,uint32_t pos,bool restore) {
+    q36_q4_state *st=s->runtime;
+    q36_q4_gpu *g=st->gpu;
+    if (!restore && !q36_q4_gpu_verify_buffers(g,&g->prompt)) return false;
+    if (!q36_q4_gpu_lookup_state(st,&g->prompt,pos,restore)) return false;
+    q36_q4_mtp_gpu *d=g->mtp;
+    if (!d || s->vision_state) return true;
+
+    /* The predictor pairs each residual with the following token, so its
+     * unfinished index group ends one row before the target's. */
+    uint32_t bytes=q36_gpu_tensor_bytes(d->hidden);
+    uint32_t tail=g->cache_index ? ((pos-1)%4)*128*sizeof(float) : 0;
+    q36_gpu_tensor *index=g->index[Q36_N_LAYER];
+    if (restore) {
+        d->cached=pos-1;
+        d->misses=d->pause=0;
+        return q36_gpu_tensor_copy(d->hidden,0,g->prompt_draft,0,bytes) &&
+               (!tail || q36_gpu_tensor_copy(index,0,g->prompt_draft,bytes,tail));
+    }
+    if (!g->prompt_draft) g->prompt_draft=q36_gpu_tensor_alloc_uninitialized(bytes+3*128*sizeof(float));
+    return d->cached==pos-1 && g->prompt_draft &&
+           q36_gpu_tensor_copy(g->prompt_draft,0,d->hidden,0,bytes) &&
+           (!tail || q36_gpu_tensor_copy(g->prompt_draft,bytes,index,0,tail));
+}
+
 static bool q36_q4_gpu_verify_begin(q36_q4_state *st,uint32_t n,uint32_t pos,const float *input) {
     q36_q4_gpu *g=st->gpu;
     q36_q4_verify_gpu *d=&g->verify;
-    if (n<2 || n>Q36_MTP_VERIFY_MAX || n>g->batch_cap || !q36_q4_gpu_verify_buffers(g)) return false;
+    if (n<2 || n>Q36_MTP_VERIFY_MAX || n>g->batch_cap || !q36_q4_gpu_verify_buffers(g,d)) return false;
     d->mode=n==2 ? Q4_VERIFY_PAIR : Q4_VERIFY_LOOKUP;
     if (n==2) return true;
     /* A worker can replay locally without another transfer from the coordinator. */
@@ -417,14 +442,14 @@ static bool q36_q4_gpu_verify_begin(q36_q4_state *st,uint32_t n,uint32_t pos,con
         if (!d->input) d->input=xmalloc(Q36_MTP_VERIFY_MAX*bytes);
         memcpy(d->input,input,n*bytes);
     }
-    return q36_q4_gpu_lookup_state(st,pos,false);
+    return q36_q4_gpu_lookup_state(st,d,pos,false);
 }
 
 static bool q36_q4_gpu_lookup_replay(q36_session *s,const int *tokens,uint32_t keep,uint32_t pos) {
     q36_q4_state *st=s->runtime;
     q36_q4_gpu *g=st->gpu;
     g->verify.mode=Q4_VERIFY_REPLAY;
-    bool ok=q36_q4_gpu_lookup_state(st,pos,true) &&
+    bool ok=q36_q4_gpu_lookup_state(st,&g->verify,pos,true) &&
         q36_q4_gpu_forward_batch(s,tokens,keep,pos,!s->engine->dist,g->first,g->last,
                                  g->verify.input,NULL,NULL,NULL);
     g->verify.mode=Q4_VERIFY_OFF;
