@@ -2695,12 +2695,17 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
         buf_puts(&header,"\n\n# Tools\n\nYou may call one or more functions to assist with the user query."
                          "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         buf_puts(&header,tools);
-        buf_puts(&header,"\n</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-                         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
-                         "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        buf_puts(&header,"\n</tools>\n\nIf you choose to call a function, use exactly this format:\n");
     }
-    q36_chat_append_message(e,&r->prompt,"system",header.ptr);
+    q36_tokenize_rendered_chat(e,"<|im_start|>system\n",&r->prompt);
+    q36_tokenize_text(e,header.ptr,&r->prompt);
     buf_free(&header);
+    /* Teach the same delimiters used by assistant turns. Tool descriptions
+     * come from the client and must stay ordinary text. */
+    if (tools && *tools)
+        q36_tokenize_rendered_chat(e,"<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                                    "{parameter-value}\n</parameter>\n</function>\n</tool_call>",&r->prompt);
+    q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
     if (r->continuation_count) r->native_tool_suffix = r->prompt.len;
     int last_query = last_chat_query(msgs);
     for (int i = 0; i < msgs->len; i++) {

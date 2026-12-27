@@ -17,6 +17,26 @@ make test
 make test-vulkan
 ```
 
+With `spirv-val` installed, `make test-tensor-ops` checks the shaders shared
+by Qwen4 and Inkling without loading a model. Both test targets above include
+this check. Run `make -B test-tensor-ops` after switching shader compilers.
+
+To check the first resident prompt, run these commands from the repository
+root. Each invocation runs the server, agent, CLI, benchmark and evaluator
+one at a time. The optional Pi and OpenCode flags give each client its own
+server and temporary workspace.
+
+```sh
+python3 tests/test_first_prefill.py --pi "$(command -v pi)" --opencode "$(command -v opencode)"
+python3 tests/test_first_prefill.py -m gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
+```
+
+The test leaves context, prefill chunk size and cache types at their defaults
+for the server, agent and CLI. It checks Qwen4 tool replay, an uncached first
+request and successful generation. The benchmark uses a single 2,048-token
+frontier. The evaluator runs one question and checks that it reached decode
+regardless of the grade.
+
 With the release Q2 model downloaded, run generation and CPU/Vulkan parity:
 
 ```sh

@@ -183,6 +183,9 @@ float kv_inverse(float d,uint type) {
 }
 const bool q4_pair=KT==2 && VT==2;
 const bool rotated=(KT==1 && VT!=0) || q4_pair;
+// KT is modulo 3. glslang 16.4 can emit an invalid OpSpecConstantOp
+// when (KT==1 || KT==2) is nested in a longer specialization condition.
+const bool packed_q4_values=KT!=0 && VT==2;
 
 float ink_flip(float x,uint i) {
     uint r=(i+1u)*0x9e3779b9u;
@@ -934,7 +937,7 @@ void main() {
         // across 32 keys. Use it for full prefill and DSpark blocks.
         // Short probes do better with one tile per workgroup.
         uint tile=g%tiles;
-        if (OP==30 && (KT==1 || KT==2) && VT==2 && window==0 && pos>=4096 &&
+        if (OP==30 && packed_q4_values && window==0 && pos>=4096 &&
             (nq==16 || nq==8) && (tile/2+1)*32+1024<=len) {
             if ((tile&1)!=0) return;
             vec4 keys[2][4];
@@ -1235,7 +1238,7 @@ void main() {
 #ifdef INK_FMA
         // Full attention starts at page zero. Scan four complete pages at a
         // time without wrap or causal checks; retain each lane's FMA order.
-        if ((KT==1 || KT==2) && VT==2 && p.k==0 && pos>=4096) {
+        if (packed_q4_values && p.k==0 && pos>=4096) {
             uint stop=(pos+1)&~127u, stride=32*(row_words(KT)+row_words(VT));
             uint ch=kh*64+pair;
             uint data=cache_word(time,true,false,ch/(1u<<VT)), scale=cache_word(time,true,true,ch/32);

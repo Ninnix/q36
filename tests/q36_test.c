@@ -7437,6 +7437,15 @@ static void test_tool_call_quality_one(void) {
     char err[160];
     TEST_ASSERT(parse_chat_request(engine, NULL, test_tool_call_request_json(),
                                    512, 4096, &r, err, sizeof(err)));
+    if (q36_engine_is_qwen4(engine)) {
+        /* This fixture has no control text in the schema or the user turn.
+         * The template's tool example must round-trip as protocol tokens. */
+        q36_tokens rendered = {0};
+        q36_tokenize_rendered_chat(engine, r.prompt_text, &rendered);
+        TEST_ASSERT(rendered.len == r.prompt.len &&
+                    !memcmp(rendered.v, r.prompt.v, rendered.len * sizeof(int)));
+        q36_tokens_free(&rendered);
+    }
 
     q36_session *session = NULL;
     TEST_ASSERT(q36_session_create(&session, engine, 4096) == 0);

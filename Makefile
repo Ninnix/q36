@@ -1095,7 +1095,15 @@ linenoise_cpu.o: linenoise.c linenoise.h
 rax_cpu.o: rax.c rax.h rax_malloc.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ rax.c
 
-test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwen4 test-ssd-prefetch test-download
+# Some glslang versions return success even when --spirv-val reports an
+# invalid specialization expression. Validate the shared prefill shaders directly.
+.PHONY: test-tensor-ops
+test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv
+	@if command -v spirv-val >/dev/null; then \
+		for shader in $^; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader" || exit 1; done; \
+	else echo "test-tensor-ops: SKIP (spirv-val not installed)"; fi
+
+test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwen4 test-ssd-prefetch test-download test-tensor-ops
 	$(MAKE) -C gguf-tools test
 	./q36-eval --self-test-extractors
 	./q36_agent_test
@@ -1232,7 +1240,7 @@ test-qwen4-llama-parity: q36_llama_test
 test-qwen27b-llama-parity: q36_llama_test
 	Q36_TEST_THREADS=16 ./q36_llama_test --llama-parity-seq --model $(QWEN27B_MODEL) --case short
 
-test-vulkan: q36_test
+test-vulkan: q36_test test-tensor-ops
 	./q36_test --vulkan-kernels
 
 test-streaming: q36_test
