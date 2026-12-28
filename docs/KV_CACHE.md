@@ -190,7 +190,9 @@ and server restarts.
 The default server has one live KV cache. With `--batched-session N`, each
 resident slot has one and active slots are never evicted. When an unrelated
 request reuses an idle slot, its old checkpoint can only be resumed without
-re-processing if it was written to the disk KV cache.
+re-processing if it was written to the disk KV cache. A request that matches
+no idle slot replaces the one with the fewest tokens, so short background
+requests do not evict a long conversation.
 
 For Muse, a short shared template can remain in memory after a session
 switch. The server checks for a longer disk prefix before reusing that
@@ -396,7 +398,10 @@ furthest position written. Restore checks the weights, steering, KV types,
 row layout and ring size. Old unrotated Q8/Q8 rows are incompatible.
 Keep `--prefill-chunk` unchanged across restarts.
 Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
-For those configurations, disk cached-token counts include replayed tokens.
+`q36-server` runs that replay as a normal prefill: the log shows
+`cache=disk-replay` with chunk progress, other slots keep decoding, and a
+retry resumes an interrupted replay. API cached-token counts exclude
+replayed tokens; `disk_cached_tokens` in a trace includes them.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

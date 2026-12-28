@@ -15996,6 +15996,51 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
     return 0;
 }
 
+/* Replaying a long token-only checkpoint takes minutes. Callers that schedule
+ * or report prefill need the tokens, not a load that blocks until it is done. */
+int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload_bytes,
+                                      q36_tokens *out, char *err, size_t errlen) {
+    if (!s || !fp || !out) {
+        q36_payload_set_err(err, errlen, "invalid payload load arguments");
+        return -1;
+    }
+    const off_t start = ftello(fp);
+    uint64_t remaining = payload_bytes;
+    q36_payload_header h;
+    if (start < 0 || q36_payload_read_bytes(fp, &h, sizeof(h), &remaining, err, errlen)) {
+        q36_payload_set_err(err, errlen, "failed to read session payload header");
+        return -1;
+    }
+    if (h.magic != Q36_PAYLOAD_MAGIC) {
+        q36_payload_set_err(err, errlen, "unsupported session payload format");
+        return -1;
+    }
+    if (h.version != Q36_PAYLOAD_VERSION_TOKEN_ONLY) {
+        if (fseeko(fp, start, SEEK_SET) == 0) return 0;
+        q36_payload_set_err(err, errlen, "failed to rewind session payload");
+        return -1;
+    }
+    if (!h.n_tokens || h.n_tokens >= (uint32_t)s->ctx_size) {
+        q36_payload_set_err(err, errlen, "token-only checkpoint does not fit current context");
+        return -1;
+    }
+    if (remaining != (uint64_t)h.n_tokens * sizeof(int32_t)) {
+        q36_payload_set_err(err, errlen, "mismatched token-only payload size");
+        return -1;
+    }
+    out->len = 0;
+    for (uint32_t i = 0; i < h.n_tokens; i++) {
+        int32_t tok = 0;
+        if (q36_payload_read_bytes(fp, &tok, sizeof(tok), &remaining, err, errlen)) return -1;
+        if (tok < 0 || (uint32_t)tok >= Q36_N_VOCAB) {
+            q36_payload_set_err(err, errlen, "invalid token in token-only checkpoint");
+            return -1;
+        }
+        q36_tokens_push(out, tok);
+    }
+    return 1;
+}
+
 int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
     if (!s || !fp) {
         if (err && errlen) snprintf(err, errlen, "invalid payload load arguments");

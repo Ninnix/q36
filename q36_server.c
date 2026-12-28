@@ -6445,6 +6445,7 @@ struct server {
     bool model_busy;
     bool model_stopping;
     int decode_pending;
+    int inference_waiting;
     int active_generations;
     int last_prefill_slot;
     pthread_mutex_t mu;
@@ -6459,8 +6460,17 @@ struct server {
     uint64_t trace_seq;
 };
 
+/* A prefilling slot drops this mutex between chunks but retakes it at once.
+ * Announce the wait so server_prefill_enter() lets this thread go first. */
 static void server_inference_lock(server *s) {
+    pthread_mutex_lock(&s->model_mu);
+    s->inference_waiting++;
+    pthread_mutex_unlock(&s->model_mu);
     pthread_mutex_lock(&s->inference_mu);
+    pthread_mutex_lock(&s->model_mu);
+    s->inference_waiting--;
+    pthread_cond_broadcast(&s->model_cv);
+    pthread_mutex_unlock(&s->model_mu);
 }
 
 static void server_inference_unlock(server *s) {
@@ -7999,17 +8009,18 @@ static void kv_cache_note_store(server_slot *slot, int tokens) {
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     kv_disk_cache *kc = &s->kv;
-    pthread_mutex_lock(&s->inference_mu);
-    pthread_mutex_lock(&s->kv_mu);
+    /* This runs before every generated token. The slot's worker owns its token
+     * list, so wait for the other slots only when a checkpoint is due. */
     const q36_tokens *tokens = q36_session_tokens(slot->session);
-    if (!tokens) goto done;
+    if (!tokens || !kv_cache_continued_store_target_for(
+            kc, slot->continued_last_store_tokens, tokens->len)) return;
+    server_inference_lock(s);
+    pthread_mutex_lock(&s->kv_mu);
     const int target = kv_cache_continued_store_target_for(
             kc, slot->continued_last_store_tokens, tokens->len);
-    if (target == 0) goto done;
     if (kv_cache_store_live_prefix(s, slot, tokens, target, "continued")) {
         kv_cache_note_store(slot, target);
     }
-done:
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
 }
@@ -8041,8 +8052,9 @@ static int kv_cache_find_text_prefix(kv_disk_cache *kc, const char *prompt_text,
 static int kv_cache_try_load_text(server *s, server_slot *slot,
                                   const char *prompt_text, int live_prefix,
                                   q36_tokens *effective_prompt,
-                                  char **loaded_path_out) {
+                                  char **loaded_path_out, bool *replay_out) {
     if (loaded_path_out) *loaded_path_out = NULL;
+    *replay_out = false;
     if (effective_prompt) effective_prompt->len = 0;
     kv_disk_cache *kc = &s->kv;
     if (!kc->enabled || !prompt_text) return 0;
@@ -8092,7 +8104,25 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     }
     char err[160] = {0};
     int loaded = 0;
-    if (header_ok && q36_session_load_payload(slot->session, fp, hdr.payload_bytes, err, sizeof(err)) == 0) {
+    /* This function holds the inference lock. A token-only checkpoint needs a
+     * full prefill, so hand its exact tokens to the caller's normal prefill,
+     * which reports progress, yields to other slots and can be resumed. */
+    q36_tokens saved = {0};
+    int replay = header_ok ? q36_session_payload_replay_tokens(slot->session, fp, hdr.payload_bytes,
+                                                               &saved, err, sizeof(err)) : 0;
+    if (replay > 0 && saved.len != (int)hdr.tokens) {
+        snprintf(err, sizeof(err), "checkpoint token count mismatch");
+        replay = -1;
+    }
+    if (replay > 0) {
+        loaded = saved.len;
+        *replay_out = true;
+        if (effective_prompt)
+            build_prompt_from_exact_prefix_and_text_suffix(
+                s->engine, &saved, prompt_text + text_bytes, effective_prompt);
+        if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
+    } else if (header_ok && replay == 0 &&
+               q36_session_load_payload(slot->session, fp, hdr.payload_bytes, err, sizeof(err)) == 0) {
         const q36_tokens *loaded_tokens = q36_session_tokens(slot->session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
             loaded = (int)hdr.tokens;
@@ -8112,7 +8142,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
             server_log(Q36_LOG_KVCACHE, "q36-server: kv cache discarded corrupt text-prefix payload %s", path);
         }
     } else {
-        if (header_ok) q36_session_invalidate(slot->session);
+        if (header_ok && replay == 0) q36_session_invalidate(slot->session);
         server_log(Q36_LOG_KVCACHE,
                    "q36-server: kv cache load failed %s: %s load=%.1f ms",
                    path,
@@ -8120,6 +8150,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                    (now_sec() - load_t0) * 1000.0);
     }
     fclose(fp);
+    q36_tokens_free(&saved);
 
     if (loaded > 0) {
         const double load_ms = (now_sec() - load_t0) * 1000.0;
@@ -8127,8 +8158,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
         slot->continued_last_store_tokens = loaded;
         kv_cache_touch_file(path, hdr.hits + 1);
         server_log(Q36_LOG_KVCACHE,
-                   "q36-server: kv cache hit text tokens=%d text=%u quant=%u load=%.1f ms file=%s",
-                   loaded, text_bytes, hdr.quant_bits, load_ms, path);
+                   "q36-server: kv cache hit text tokens=%d text=%u quant=%u load=%.1f ms%s file=%s",
+                   loaded, text_bytes, hdr.quant_bits, load_ms,
+                   replay > 0 ? " state=none (prefill follows)" : "", path);
     }
     free(cached_text);
     free(path);
@@ -8166,7 +8198,7 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
 static bool server_kv_store_live_prefix(server *s, server_slot *slot,
                                         const q36_tokens *tokens,
                                         int store_len, const char *reason) {
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
     bool ok = kv_cache_store_live_prefix(s, slot, tokens, store_len, reason);
     pthread_mutex_unlock(&s->kv_mu);
@@ -8176,7 +8208,7 @@ static bool server_kv_store_live_prefix(server *s, server_slot *slot,
 
 static void server_kv_store_current(server *s, server_slot *slot,
                                     const char *reason) {
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
     kv_cache_store_current(s, slot, reason);
     pthread_mutex_unlock(&s->kv_mu);
@@ -8186,11 +8218,11 @@ static void server_kv_store_current(server *s, server_slot *slot,
 static int server_kv_try_load(server *s, server_slot *slot,
                               const request *req, int live_prefix,
                               q36_tokens *effective_prompt,
-                              char **loaded_path_out) {
-    pthread_mutex_lock(&s->inference_mu);
+                              char **loaded_path_out, bool *replay) {
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
     int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, live_prefix,
-                                        effective_prompt, loaded_path_out);
+                                        effective_prompt, loaded_path_out, replay);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     return loaded;
@@ -8669,7 +8701,7 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     slot->prefill_waiting = true;
     pthread_cond_broadcast(&s->model_cv);
     while (!g_stop_requested &&
-           (s->model_busy || s->decode_pending > 0 ||
+           (s->model_busy || s->decode_pending > 0 || s->inference_waiting > 0 ||
             server_next_prefill_slot_locked(s) != slot->id)) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
@@ -8732,7 +8764,7 @@ static int server_session_sync(server *s, server_slot *slot,
         return rc;
     }
 
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     int done = q36_session_reusable_prefix(slot->session, prompt);
     pthread_mutex_unlock(&s->inference_mu);
     bool called = false;
@@ -8812,7 +8844,7 @@ static int server_eval_token(server *s, server_slot *slot, int token,
                              char *err, size_t errlen) {
     if (!s || !slot) return 1;
     if (!s->batched_mode) {
-        pthread_mutex_lock(&s->inference_mu);
+        server_inference_lock(s);
         int rc = q36_session_eval(slot->session, token, err, errlen);
         pthread_mutex_unlock(&s->inference_mu);
         return rc;
@@ -9310,6 +9342,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     bool discard = slot->partial_prefill &&
         (vision || j->req.prompt.len <= old_pos || common != old_pos);
     slot->partial_prefill = false;
+    /* A retry can tokenize differently from the disk checkpoint whose replay
+     * was interrupted. Compare with that checkpoint before dropping the work. */
+    const bool try_resume = discard && !replay && !vision && s->kv.enabled;
     if (discard || replay) {
         match = (q36_prefix_match){.common=common, .reason=discard ? "interrupted" : "seed",
                                    .window="none"};
@@ -9322,8 +9357,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (replay && !discard && !vision && s->kv.enabled &&
         old_pos >= s->kv.opt.min_tokens)
         server_kv_store_current(s, slot, "evict");
-    if (discard || replay || (vision && !multimodal && !match.reusable)) {
-        pthread_mutex_lock(&s->inference_mu);
+    if ((discard && !try_resume) || replay || (vision && !multimodal && !match.reusable)) {
+        server_inference_lock(s);
         q36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
     }
@@ -9332,6 +9367,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int cached = match.reusable == old_pos ? old_pos : 0;
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
+    bool disk_replay = false;
     char *disk_cache_path = NULL;
     if (!replay && !discard && cached == 0 &&
         q36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
@@ -9349,7 +9385,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     /* A short shared template can coexist with a much longer disk hit. */
     int rewind = cached ? 0 : match.reusable;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    if (!multimodal && !discard && s->kv.enabled && cached == 0 &&
         rewind < s->kv.opt.min_tokens && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the resident slot. Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
@@ -9358,18 +9394,33 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     if (!replay && !multimodal && cached == 0) {
         disk_cached = server_kv_try_load(s, slot, &j->req, rewind, &effective_prompt,
-                                        &disk_cache_path);
+                                        &disk_cache_path, &disk_replay);
         if (disk_cached > 0) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
         }
+        if (disk_replay) {
+            /* Count only state already in memory as cached. */
+            cached = q36_session_reusable_prefix(slot->session, &effective_prompt);
+            cache_source = "disk-replay";
+        }
+        /* An interrupted prefill is only safe to extend from its end. */
+        if (try_resume && (!disk_cached || (disk_replay &&
+            (cached != old_pos || effective_prompt.len <= old_pos)))) {
+            server_inference_lock(s);
+            q36_session_invalidate(slot->session);
+            pthread_mutex_unlock(&s->inference_mu);
+            cached = 0;
+        }
     }
-    if (!cached && rewind && q36_session_pos(slot->session) == old_pos) {
+    if (!cached && !disk_cached && rewind && q36_session_pos(slot->session) == old_pos) {
         cached = rewind;
         cache_source = "memory-rewind";
     }
-    if (slot->continued_last_store_tokens > cached) slot->continued_last_store_tokens = cached;
+    /* The replayed prefix is already on disk; do not store it again. */
+    const int stored = disk_replay ? disk_cached : cached;
+    if (slot->continued_last_store_tokens > stored) slot->continued_last_store_tokens = stored;
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
     const double t0 = now_sec();
@@ -9400,7 +9451,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!replay && !multimodal && cached < s->kv.opt.min_tokens &&
+    if (!replay && !multimodal && !disk_replay && cached < s->kv.opt.min_tokens &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -9430,7 +9481,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (!rc) rc = server_session_sync_multimodal(s, slot, &stable,
                                                  j->req.images, j->req.image_count, err, sizeof(err));
     if (!rc && j->req.kind == REQ_CHAT && (inkling || q36_engine_is_qwen4(s->engine))) {
-        pthread_mutex_lock(&s->inference_mu);
+        server_inference_lock(s);
         q36_session_preserve_prompt(slot->session);
         if (j->req.reminder_tokens)
             rc = q36_session_rewrite_from_common(slot->session, prompt_for_sync, stable.len,
@@ -9879,7 +9930,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 next_greedy != greedy_tool_syntax) break;
         }
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
-            pthread_mutex_lock(&s->inference_mu);
+            server_inference_lock(s);
             q36_session_rewind(slot->session, block_start + kept);
             bool ok = q36_session_pos(slot->session) == block_start + kept;
             pthread_mutex_unlock(&s->inference_mu);
@@ -10122,6 +10173,24 @@ static int job_slot_score_values(bool busy, bool assigned,
     return common;
 }
 
+/* With equal reuse, replace the session that is cheapest to rebuild. */
+static bool job_slot_better(int score, int live, int best_score, int best_live) {
+    return score > best_score || (score != INT_MIN && score == best_score && live < best_live);
+}
+
+/* Clients can resend sampled text with different token boundaries. The request
+ * will still extend this session, as in live_text_prefix_prompt(). */
+static bool slot_live_text_matches(server_slot *slot, const request *r) {
+    const q36_tokens *live = q36_session_tokens(slot->session);
+    if (!r->prompt_text || !live || live->len <= 0 ||
+        !q36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return false;
+    size_t len = 0;
+    char *text = render_tokens_text(slot->srv->engine, live, &len);
+    bool match = byte_prefix_match(r->prompt_text, strlen(r->prompt_text), text, len);
+    free(text);
+    return match;
+}
+
 static int job_slot_score(server_slot *slot, const job *j) {
     if (!slot || !j) return INT_MIN;
     if (slot->busy || slot->assigned) return INT_MIN;
@@ -10134,7 +10203,9 @@ static int job_slot_score(server_slot *slot, const job *j) {
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?
                  q36_session_common_prefix(slot->session, &r->prompt) : 0;
-    return job_slot_score_values(false, false, common, q36_session_pos(slot->session));
+    const int live = q36_session_pos(slot->session);
+    if (common < live && slot_live_text_matches(slot, r)) common = live;
+    return job_slot_score_values(false, false, common, live);
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -10144,12 +10215,15 @@ static void dispatch_jobs_locked(server *s) {
         server_slot *chosen_slot = NULL;
         job *prev = NULL;
         for (job *j = s->head; j; prev = j, j = j->next) {
-            int best_score = INT_MIN;
+            int best_score = INT_MIN, best_live = 0;
             server_slot *best = NULL;
             for (int i = 0; i < s->slot_count; i++) {
                 int score = job_slot_score(&s->slots[i], j);
-                if (score > best_score) {
+                /* A busy slot's session belongs to its worker. */
+                int live = score == INT_MIN ? 0 : q36_session_pos(s->slots[i].session);
+                if (job_slot_better(score, live, best_score, best_live)) {
                     best_score = score;
+                    best_live = live;
                     best = &s->slots[i];
                 }
             }
@@ -15030,6 +15104,14 @@ static void test_batched_slot_scoring(void) {
     TEST_ASSERT(job_slot_score_values(true, false, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, true, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, false, 0, 0) == 0);
+
+    /* A title request must not replace the long conversation in slot 0. */
+    TEST_ASSERT(job_slot_better(0, 86623, INT_MIN, 0));
+    TEST_ASSERT(job_slot_better(0, 506, 0, 86623));
+    TEST_ASSERT(!job_slot_better(0, 86623, 0, 506));
+    TEST_ASSERT(!job_slot_better(0, 506, 0, 506));
+    TEST_ASSERT(!job_slot_better(10, 0, 40, 86623));
+    TEST_ASSERT(!job_slot_better(INT_MIN, 0, INT_MIN, 10));
 }
 
 static void test_batched_decode_cancellation(void) {
