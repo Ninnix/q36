@@ -137,18 +137,21 @@ the worker. The coordinator also supports the [legacy IQ4_NL engram](MODELS.md#q
 On two BC-250s, use `0:20` on the coordinator and `21:output` on the worker.
 The stages have about 11.23 GiB and 10.25 GiB of resident target weights
 respectively, before runtime buffers. Each stage keeps five attention layers'
-KV caches. The example uses Q8_0 K and Q4_0 V with a 128K context limit.
-Run these commands from the repository root on each machine.
+KV caches. On resident Vulkan, omit `-ctk` and `-ctv` on both machines
+to use the [hybrid default](KV_CACHE.md#precision) with NVFP4 keys and
+values and an FP8 sparse index. Each stage chooses its layout independently.
+Setting either flag disables the hybrid layout on that stage.
+Run these commands from the repository root on each machine for a 128K context.
 
 ```sh
 model=gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 
 # Worker
-./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role worker --layers 21:output \
+./q36 -m "$model" --vulkan --role worker --layers 21:output \
   --coordinator 192.168.1.10 9911 --ctx 131072
 
 # Coordinator
-./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role coordinator --layers 0:20 \
+./q36 -m "$model" --vulkan --role coordinator --layers 0:20 \
   --listen 192.168.1.10 9911 --ctx 131072
 ```
 
@@ -162,7 +165,7 @@ the updated build. Load the [Q4_K_M vector](../dir-steering/qwen4-35b-q4-factual
 only on the coordinator.
 
 ```sh
-./q36 -m "$model" --vulkan -ctk q8_0 -ctv q4_0 --role coordinator --layers 0:20 \
+./q36 -m "$model" --vulkan --role coordinator --layers 0:20 \
   --listen 192.168.1.10 9911 --ctx 2048 --nothink --temp 0 \
   --dir-steering-file dir-steering/qwen4-35b-q4-factual.f32 \
   --dir-steering-ffn 2 --dir-steering-fade 32
@@ -192,8 +195,21 @@ rewrites Qwen4's first system message, so both boards process the prompt again.
   at the coordinator's HTTP port and select effort in the client. The
   [Hermes example](CLIENTS.md#hermes-agent) uses `--ctx 65536` on both boards.
 
+### Chat retries and rewritten replies
+
+With resident Vulkan on both boards, `q36-server` saves a checkpoint on
+each stage at the end of the last chat prompt. A retry reuses the
+coordinator's saved logits. If the client rewrites the reply, both stages
+restore their own state and process only the tokens after the prompt.
+The tokens and images through the prompt must still match. A replacement
+worker needs a fresh prefill.
+
+With quantized KV, processing a suffix separately can produce different
+logits from processing the entire conversation in one batch.
+
 ### Measurements
 
+The following measurements used uniform Q8_0 keys and Q4_0 values.
 The Q8_0 and IQ4_NL engrams were exercised with the `bc250-orange` worker
 over an SSH tunnel, using the split above and a 4,352-token allocation.
 Each format ran one warmed sweep with 96 greedy decode tokens per frontier.
@@ -266,11 +282,12 @@ ordinary sampling (32.10). All three greedy outputs matched across modes.
 Keep prefill chunk sizes equal when checking outputs. With quantized KV,
 changing the first chunk can change the prompt logits.
 
-To reproduce the adaptive column, start the worker above with `--mtp-worker`
-and run the coordinator with the same model and listen address as before.
+To benchmark adaptive MTP with the hybrid default, start the worker above
+with `--mtp-worker` and use the same model and listen address as before.
+To reproduce the table's cache layout, add `-ctk q8_0 -ctv q4_0` to both commands.
 
 ```sh
-Q36_BENCH_SPEC_TRACE=1 ./q36-bench -m "$model" --vulkan -ctk q8_0 -ctv q4_0 \
+Q36_BENCH_SPEC_TRACE=1 ./q36-bench -m "$model" --vulkan \
   --role coordinator --layers 0:20 --listen 192.168.1.10 9911 \
   --mtp-worker --mtp --mtp-draft 8 --mtp-margin 0 --threads 16 \
   --prompt-file tests/long_context_story_prompt.txt --warmup \
@@ -374,6 +391,20 @@ The transport tests need no model or GPU:
 ```sh
 make test-distributed
 ```
+
+To check Qwen4 chat retries and rewritten replies, start the Qwen4 worker
+above with at least 4,096 context slots. Run this on the coordinator
+with the same model and listen address as before.
+
+```sh
+Q36_TEST_REQUIRE_BACKEND=1 ./q36_test --session-sync-resume --model "$model" \
+  --role coordinator --layers 0:20 --listen 192.168.1.10 9911
+```
+
+The test compares full logits with a second session that never generated
+the discarded reply. To test MTP, set `Q36_TEST_MTP="$model"` on the
+coordinator. Add `--mtp-worker` on both machines to move the predictor
+to the worker.
 
 For model checks, [tests/test_distributed_model.c](../tests/test_distributed_model.c)
 compares full logits across prefill, decode, isolated sessions, divergent

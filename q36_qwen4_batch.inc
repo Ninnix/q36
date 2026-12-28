@@ -411,7 +411,8 @@ static bool q36_q4_gpu_prompt_state(q36_session *s,uint32_t pos,bool restore) {
     if (!restore && !q36_q4_gpu_verify_buffers(g,&g->prompt)) return false;
     if (!q36_q4_gpu_lookup_state(st,&g->prompt,pos,restore)) return false;
     q36_q4_mtp_gpu *d=g->mtp;
-    if (!d || s->vision_state) return true;
+    /* With --mtp-worker the coordinator only owns the draft logits. */
+    if (!d || !d->hidden || s->vision_state) return true;
 
     /* The predictor pairs each residual with the following token, so its
      * unfinished index group ends one row before the target's. */

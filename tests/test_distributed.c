@@ -11,6 +11,8 @@ struct q36_session {
     q36_engine *engine;
     uint32_t pos, ctx, width;
     float state, attn, ffn;
+    uint32_t prompt_pos;
+    float prompt_state;
     int progress, cancel_after;
     bool cancel, spec;
     uint32_t spec_pos, spec_n, mtp_pos;
@@ -51,10 +53,23 @@ void q36_session_free(q36_session *s) { free(s); }
 int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
     (void)err; (void)errlen;
     s->pos = 0;
+    s->prompt_pos = 0;
     s->state = 0;
     s->spec = false;
     s->mtp_pos = 0;
     return 0;
+}
+bool q36_session_layer_slice_prompt(q36_session *s, uint32_t pos, bool restore) {
+    if (s->spec || !pos || pos != (restore ? s->prompt_pos : s->pos)) return false;
+    if (restore) {
+        s->pos = pos;
+        s->state = s->prompt_state;
+        s->prompt_pos = 0;
+    } else {
+        s->prompt_pos = pos;
+        s->prompt_state = s->state;
+    }
+    return true;
 }
 int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
         uint32_t n, uint32_t pos, uint32_t first, uint32_t last,
@@ -240,6 +255,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32, .layer_start=2, .layer_end=3}};
     bool steer = width == 8;
     coord.peer.steering = worker.peer.steering = steer;
+    coord.info.prompt = coord.peer.prompt = worker.info.prompt = worker.peer.prompt = steer;
     engine.dist = &worker;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
@@ -255,11 +271,24 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     assert(!q36_dist_session_sync(a, &owner, &empty, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == (steer ? 91 : 84) && logits[1] == -logits[0] && owner.pos == 7 && owner.progress == 7);
     assert(owner.batches == 3 && owner.largest_batch == 3);
+    assert(q36_dist_session_prompt(a, &owner, 7, false) == steer);
     if (steer) assert(!q36_session_set_directional_steering(&owner,0,0.25f));
     assert(!q36_dist_session_eval(a, &owner, &prompt, 8, logits, err, sizeof(err)));
     assert(logits[0] == (steer ? 127.25f : 120) && owner.pos == 8 && owner.progress == 7);
     assert(!q36_dist_session_sync(b, &other, &empty, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 84);
+    if (steer) {
+        assert(!q36_dist_session_prompt(a, &owner, 6, true));
+        assert(q36_dist_session_prompt(a, &owner, 7, true));
+        assert(!q36_dist_session_prompt(a, &owner, 7, true));
+        assert(owner.pos == 7 && owner.state == 28);
+        assert(!q36_dist_session_eval(a, &owner, &prompt, 9, logits, err, sizeof(err)));
+        assert(logits[0] == 128.25f && owner.pos == 8);
+        /* A local copy alone must never count as a pipeline checkpoint. */
+        assert(q36_session_layer_slice_prompt(&owner, 8, false));
+        assert(!q36_dist_session_prompt(a, &owner, 8, true));
+        assert(q36_dist_session_prompt(b, &other, 7, false));
+    }
     assert(!q36_session_set_directional_steering(&owner,0,0));
     /* A divergent timeline must clear both stages' recurrent history. */
     prompt.len = 3;
@@ -282,6 +311,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     coord.generation++;
     worker.fd = fds[1];
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
+    assert(!q36_dist_session_prompt(b, &other, 7, true));
     assert(!q36_dist_session_eval(a, &owner, &prompt, 6, logits, err, sizeof(err)));
     assert(logits[0] == 56 && owner.pos == 6);
     assert(!q36_dist_session_sync(b, &other, &prompt, &prompt, logits, err, sizeof(err)));
@@ -470,7 +500,7 @@ static void *hello_main(void *opaque) {
 }
 
 static void test_hello(void) {
-    for (int variant = 0; variant < 16; variant++) {
+    for (int variant = 0; variant < 19; variant++) {
         int fds[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         q36_dist_engine coord = {.opt={.role=Q36_DISTRIBUTED_COORDINATOR},
@@ -500,7 +530,9 @@ static void test_hello(void) {
             coord.info.steering = true;
             coord.info.directions = bank;
         }
-        if (variant >= 14) worker.info.steering = true;
+        if (variant == 14 || variant == 15) worker.info.steering = true;
+        if (variant == 16 || variant == 18) coord.info.prompt = true;
+        if (variant == 17 || variant == 18) worker.info.prompt = true;
         hello_job job = {&worker, fds[1], -1};
         pthread_t thread;
         assert(!pthread_create(&thread, NULL, hello_main, &job));
@@ -514,6 +546,8 @@ static void test_hello(void) {
         assert(worker.peer.vision == (variant == 10 || variant == 11));
         assert(coord.peer.lookup==(variant==12) && worker.peer.lookup==(variant==12));
         assert(coord.peer.steering == (variant == 15) && worker.peer.steering == (variant == 15));
+        assert(coord.peer.prompt == (variant == 18));
+        assert(worker.peer.prompt == coord.info.prompt);
         if (variant == 15) assert(engine.dirs && !memcmp(engine.dirs,bank,sizeof(bank)));
         else assert(!engine.dirs);
         free(engine.dirs);

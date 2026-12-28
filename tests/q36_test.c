@@ -37,7 +37,7 @@ static bool test_is_cpu_only_build(void) {
 static q36_engine *test_engine;
 static const char *test_model_override;
 static const char *test_case_override;
-static q36_dist_options test_parity_distributed;
+static q36_dist_options test_distributed;
 
 static void test_skip(const char *name, const char *reason) {
     fprintf(stderr, "%s: SKIP (%s)\n", name, reason);
@@ -857,7 +857,7 @@ static q36_engine *test_open_backend_engine(const char *model_path,
         opt.directional_steering_ffn = scale;
     }
     if (backend == Q36_BACKEND_VULKAN)
-        opt.distributed = test_parity_distributed;
+        opt.distributed = test_distributed;
     /* Keep the streaming override for checking the same Vulkan path against
      * a captured CPU trajectory on machines that cannot use residency. */
     if (backend == Q36_BACKEND_VULKAN && stream && stream[0] && atoi(stream)) {
@@ -8221,7 +8221,13 @@ static void test_session_sync_resume_matches_cold_rebuild(void) {
         .backend = Q36_BACKEND_VULKAN,
         .mtp_path = getenv("Q36_TEST_MTP"),
         .mtp_draft_tokens = 4,
+        .distributed = test_distributed,
     };
+    if (q36_dist_enabled(&opt.distributed)) {
+        opt.context_size = 4096;
+        opt.session_count = 2;
+        opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_AUTO;
+    }
     if (q36_engine_open(&engine, &opt) != 0) {
         test_skip("session-sync-resume", "Vulkan backend unavailable");
         return;
@@ -9813,7 +9819,7 @@ static void test_print_help(const char *prog) {
     puts("  Q36_TEST_SSD_STREAM_CACHE_MB=N  Cap the streaming expert cache instead of the auto budget.");
     puts("  Q36_TEST_SSD_FULL_LAYERS=N  Keep a resident prefix when testing streaming kernels.");
     puts("  --hf-template             Use the official HF text-only chat template in special parity modes.");
-    puts("  Pipeline options apply to the GPU replay of --gpu-cpu-parity only.");
+    puts("  Pipeline options apply to --gpu-cpu-parity or --session-sync-resume.");
     q36_dist_usage(stdout);
 }
 
@@ -9850,7 +9856,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         char error[256];
-        int rc = q36_dist_parse_cli_arg(argv[i],&i,argc,argv,&test_parity_distributed,error,sizeof(error));
+        int rc = q36_dist_parse_cli_arg(argv[i],&i,argc,argv,&test_distributed,error,sizeof(error));
         if (rc < 0) { fprintf(stderr,"q36-test: %s\n",error); return 2; }
         if (rc > 0) continue;
         if (!strcmp(argv[i], "--all")) {
@@ -9878,13 +9884,15 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (q36_dist_enabled(&test_parity_distributed)) {
+    if (q36_dist_enabled(&test_distributed)) {
         const q36_test_entry *parity = test_find_entry("--gpu-cpu-parity");
-        bool only_parity = !run_all && test_parity_distributed.role == Q36_DISTRIBUTED_COORDINATOR;
+        const q36_test_entry *sync = test_find_entry("--session-sync-resume");
+        int count = 0;
         for (size_t i = 0; i < sizeof(test_entries)/sizeof(*test_entries); i++)
-            if (selected[i] && &test_entries[i] != parity) only_parity = false;
-        if (!only_parity || !selected[parity-test_entries]) {
-            fprintf(stderr,"q36-test: pipeline options require only --gpu-cpu-parity and a coordinator role\n");
+            if (selected[i]) count++;
+        if (run_all || test_distributed.role != Q36_DISTRIBUTED_COORDINATOR || count != 1 ||
+            !(selected[parity-test_entries] || selected[sync-test_entries])) {
+            fprintf(stderr,"q36-test: pipeline options require a coordinator and either --gpu-cpu-parity or --session-sync-resume\n");
             return 2;
         }
     }

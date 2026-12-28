@@ -152,13 +152,15 @@ full page costs 4.875 MiB with the default Glimmer F16 window. Saving
 the entire window costs about 83 MiB per live slot in F16 or 34 MiB
 with explicit `-ctk q8_0 -ctv q4_0`. The next prefill releases these pages.
 
-On a single Vulkan server, Qwen4 35B and Inkling keep a checkpoint at the
-end of the last chat prompt. If a client omits reasoning or reformats a
-tool call, the server can resume there and process just the returned reply
-and the new message (`memory-rewind`). Retrying that prompt can reuse its
-logits without any prefill. Both paths require the same tokens and images
-through the checkpoint. Earlier edits or a different conversation replacing
-the slot can still require a fresh prefill.
+On Vulkan, Qwen4 35B and Inkling keep a checkpoint at the end of the last
+chat prompt. [Distributed Qwen4](DISTRIBUTED.md#chat-retries-and-rewritten-replies)
+also supports this when both stages use resident Vulkan. Each stage saves
+its own layers and the coordinator keeps the logits. If a client omits
+reasoning or reformats a tool call, the server can resume there and process
+just the returned reply and the new message (`memory-rewind`). A retry can
+reuse the prompt logits without any prefill. Both paths require the same
+tokens and images through the checkpoint. Earlier edits or a different
+conversation replacing the slot can still require a fresh prefill.
 
 Qwen4 saves recurrent state and the unfinished attention index group, about
 64 MiB per slot including logits. Inkling saves the convolution history,

@@ -34,6 +34,8 @@
 #define DIST_COMMIT 7u
 #define DIST_DRAFT 8u
 #define DIST_BANK 9u
+#define DIST_SAVE_PROMPT 10u
+#define DIST_RESTORE_PROMPT 11u
 #define DIST_RESET 1u
 #define DIST_LOGITS 2u
 #define DIST_ROWS 4u
@@ -43,6 +45,7 @@
 #define DIST_HELLO_VISION 4u
 #define DIST_HELLO_LOOKUP 8u
 #define DIST_HELLO_STEERING 16u
+#define DIST_HELLO_PROMPT 32u
 #define DIST_VISION_BYTES 16u
 
 struct q36_dist_engine {
@@ -285,6 +288,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (coordinator && i->vision) words[10] |= DIST_HELLO_VISION;
     if (coordinator && i->lookup) words[10] |= DIST_HELLO_LOOKUP;
     if (coordinator && i->steering) words[10] |= DIST_HELLO_STEERING;
+    if (coordinator && i->prompt) words[10] |= DIST_HELLO_PROMPT;
     for (size_t k = 0; k < sizeof(words)/sizeof(*words); k++) dist_put(hello + 4*k, words[k]);
     if (coordinator && dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
         dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
@@ -317,6 +321,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         if (i->vision) words[10] |= peer[10] & DIST_HELLO_VISION;
         if (i->lookup) words[10] |= peer[10] & DIST_HELLO_LOOKUP;
         if (i->steering) words[10] |= peer[10] & DIST_HELLO_STEERING;
+        if (i->prompt) words[10] |= peer[10] & DIST_HELLO_PROMPT;
         dist_put(hello + 4*10, words[10]);
         if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), NULL)) {
             dist_error(err, errlen, "pipeline hello: %s", strerror(errno));
@@ -327,7 +332,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (peer[0] != DIST_VERSION || peer[1] != i->n_layers || peer[2] != i->n_embd ||
         peer[3] != i->n_vocab || peer[8] != words[8] || peer[9] != words[9] ||
         !peer[6] || peer[6] > Q36_CONTEXT_ALLOC_MAX || !peer[7] || peer[7] > 8192 ||
-        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP | DIST_HELLO_STEERING) ||
+        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP | DIST_HELLO_STEERING | DIST_HELLO_PROMPT) ||
         peer[11] > 1u || peer[12] != words[12]) {
         dist_error(err, errlen, "pipeline model, protocol, context or batch mismatch");
         goto done;
@@ -354,6 +359,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         .context_size=peer[6], .prefill_cap=peer[7], .speculation=(peer[10]&1u)!=0,
         .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12],
         .steering=(peer[10]&DIST_HELLO_STEERING)!=0,
+        .prompt=(peer[10]&DIST_HELLO_PROMPT)!=0,
         .vision=(peer[10]&DIST_HELLO_VISION)!=0, .lookup=(peer[10]&DIST_HELLO_LOOKUP)!=0};
     rc = d->peer.steering ? dist_bank(d, fd, owner, err, errlen) : 0;
 done:
@@ -495,6 +501,34 @@ int q36_dist_session_create(q36_dist_session **out, q36_dist_engine *engine, int
 
 void q36_dist_session_lock(q36_dist_session *s) { pthread_mutex_lock(&s->engine->mutex); }
 void q36_dist_session_unlock(q36_dist_session *s) { pthread_mutex_unlock(&s->engine->mutex); }
+
+/* Keep the tensors on their owning boards. A zero position in the reply
+ * declines the checkpoint without disturbing other sessions on the route. */
+bool q36_dist_session_prompt(q36_dist_session *s, q36_session *owner, uint32_t pos, bool restore) {
+    q36_dist_engine *d = s->engine;
+    uint8_t request[8], *data = NULL;
+    uint32_t type, bytes;
+    bool ok = false;
+    pthread_mutex_lock(&d->mutex);
+    if (!d->info.prompt || !d->peer.prompt || d->fd < 0 || s->generation != d->generation)
+        goto done;
+    dist_put(request, s->id);
+    dist_put(request + 4, pos);
+    if (dist_send(d->fd, restore ? DIST_RESTORE_PROMPT : DIST_SAVE_PROMPT,
+                  request, sizeof(request), owner)) goto failed;
+    bool local = q36_session_layer_slice_prompt(owner, pos, restore);
+    if (dist_recv(d->fd, &type, &data, &bytes, owner, NULL, 0) ||
+        type != DIST_RESULT || bytes != 8 || dist_get(data) != s->id ||
+        (dist_get(data + 4) && dist_get(data + 4) != pos)) goto failed;
+    ok = local && dist_get(data + 4) == pos;
+    goto done;
+failed:
+    dist_disconnect(d);
+done:
+    free(data);
+    pthread_mutex_unlock(&d->mutex);
+    return ok;
+}
 
 void q36_dist_session_clear_vision(q36_dist_session *s) {
     if (!s) return;
@@ -1075,6 +1109,12 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             q36_session_free(s->session);
             free(s);
             rc = dist_worker_result(fd, id, 0, NULL, 0);
+        } else if ((type == DIST_SAVE_PROMPT || type == DIST_RESTORE_PROMPT) &&
+                   bytes == 8 && s && !s->spec && d->info.prompt && d->peer.prompt) {
+            uint32_t pos = dist_get(data + 4);
+            bool ok = pos && pos < s->ctx &&
+                q36_session_layer_slice_prompt(s->session, pos, type == DIST_RESTORE_PROMPT);
+            rc = dist_worker_result(fd, id, ok ? pos : 0, NULL, 0);
         } else if (type == DIST_COMMIT && bytes == 8 && s && s->spec) {
             uint32_t count = dist_get(data + 4);
             rc = q36_session_pipeline_spec_commit(s->session, count, err, errlen);
