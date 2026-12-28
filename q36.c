@@ -12115,6 +12115,16 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     }
     e->variant = g_q36_shape.variant;
     e->display_name = g_q36_shape.name;
+    /* Native row batches do not update the draft state of each session.
+     * Resident Qwen4 steps its sessions in turn, so each can speculate. */
+    q36_engine_options plain;
+    if (opt->batched_sessions && opt->mtp_path &&
+        (e->variant != Q36_VARIANT_QWEN4_35B || e->ssd_streaming)) {
+        plain = *opt;
+        plain.mtp_path = NULL;
+        opt = &plain;
+        e->mtp_draft_tokens = 1;
+    }
     e->hybrid_kv = q36_resolve_kv(e->backend, &e->cache_type_k, &e->cache_type_v);
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
         (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {

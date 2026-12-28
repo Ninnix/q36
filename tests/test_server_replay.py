@@ -78,6 +78,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--server", default=str(ROOT / "q36-server"))
     p.add_argument("-m", "--model", default="gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf")
+    p.add_argument("--mtp", action="store_true", help="also enable speculative decoding")
     args = p.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="q36-server-replay."))
     with socket.socket() as sock:
@@ -88,6 +89,8 @@ def main():
     cmd = [args.server, "--vulkan", "-m", args.model, "--ctx", "32768", "--batched-session", "2",
            "-ctk", "q8_0", "-ctv", "q4_0", "--host", "127.0.0.1", "--port", str(port),
            "--kv-disk-dir", str(tmp / "kv"), "--kv-disk-space-mb", "256"]
+    if args.mtp:
+        cmd.append("--mtp")
     with log_path.open("wb") as out:
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
     log = Log(log_path)

@@ -6524,6 +6524,9 @@ static void server_release_images(request *r) {
     server_inference_unlock(s);
 }
 
+/* The longest MTP block is 16 tokens; keep room for one more. */
+enum { Q36_SERVER_BLOCK = 17 };
+
 struct server_slot {
     server *srv;
     int id;
@@ -6542,6 +6545,9 @@ struct server_slot {
     bool decode_in_flight;
     bool decode_done;
     int decode_token;
+    int decode_max;     /* One for plain decode; more lets MTP run. */
+    int decode_count;
+    int decode_out[Q36_SERVER_BLOCK];
     int decode_rc;
     char decode_err[160];
 };
@@ -8650,9 +8656,6 @@ static bool thinking_loop_boundary(const char *text, size_t len, bool tools, siz
            !raw_suffix_partial_lit(text, len, "</think>", 1);
 }
 
-static int server_eval_token(server *s, server_slot *slot, int token,
-                             char *err, size_t errlen);
-
 static bool should_canonicalize_thinking_checkpoint(const request *r,
                                                     const thinking_state *thinking,
                                                     const char *finish) {
@@ -8840,22 +8843,28 @@ static void server_generation_leave(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
-static int server_eval_token(server *s, server_slot *slot, int token,
-                             char *err, size_t errlen) {
-    if (!s || !slot) return 1;
+/* Evaluate token plus up to max-1 drafted tokens in batched mode. Returns the
+ * number of tokens stored in out, or -1. The worker writes to the slot, not to
+ * out: a shutdown can end this wait while the step still runs. */
+static int server_eval_tokens(server *s, server_slot *slot, int token, int max,
+                              int *out, char *err, size_t errlen) {
+    if (!s || !slot) return -1;
     if (!s->batched_mode) {
         server_inference_lock(s);
         int rc = q36_session_eval(slot->session, token, err, errlen);
         pthread_mutex_unlock(&s->inference_mu);
-        return rc;
+        out[0] = token;
+        return rc ? -1 : 1;
     }
     pthread_mutex_lock(&s->model_mu);
     if (slot->decode_pending || slot->decode_in_flight) {
         pthread_mutex_unlock(&s->model_mu);
         if (err && errlen) snprintf(err, errlen, "session already has a decode in flight");
-        return 1;
+        return -1;
     }
     slot->decode_token = token;
+    slot->decode_max = max;
+    slot->decode_count = 0;
     slot->decode_rc = 1;
     slot->decode_err[0] = '\0';
     slot->decode_done = false;
@@ -8870,9 +8879,50 @@ static int server_eval_token(server *s, server_slot *slot, int token,
         snprintf(err, errlen, "%s",
                  slot->decode_err[0] ? slot->decode_err : "decode interrupted");
     }
+    int count = rc == 0 ? slot->decode_count : -1;
+    if (count > 0) memcpy(out, slot->decode_out, (size_t)count * sizeof(*out));
     slot->decode_done = false;
     pthread_mutex_unlock(&s->model_mu);
-    return rc;
+    return count;
+}
+
+/* Keep EOS out of a drafted block. The slot then ends in the same state as
+ * plain decode, and no rewind can replay its context while others wait. */
+static bool server_mtp_boundary(void *ud, int token) {
+    return token == q36_token_eos(ud);
+}
+
+/* Run one turn for every member: an MTP block for each slot that allows it,
+ * then one shared step for the rest. Called with the inference lock held. */
+static void server_decode_turn(server *s, server_slot **members, int count,
+                               q36_decode_item *items) {
+    int plain = 0;
+    for (int i = 0; i < count; i++) {
+        server_slot *slot = members[i];
+        if (slot->decode_max <= 1) {
+            items[plain].session = slot->session;
+            items[plain++].token = slot->decode_token;
+            continue;
+        }
+        int n = q36_session_eval_speculative_argmax_with_boundary(
+            slot->session, slot->decode_token, slot->decode_max, q36_token_eos(s->engine),
+            slot->decode_out, Q36_SERVER_BLOCK, server_mtp_boundary, s->engine,
+            slot->decode_err, sizeof(slot->decode_err));
+        slot->decode_count = n > 0 ? n : 0;
+        slot->decode_rc = n > 0 ? 0 : 1;
+    }
+    if (!plain) return;
+    char err[160] = {0};
+    int rc = q36_sessions_eval_batch(items, plain, err, sizeof(err));
+    for (int i = 0; i < count; i++) {
+        server_slot *slot = members[i];
+        if (slot->decode_max > 1) continue;
+        slot->decode_out[0] = slot->decode_token;
+        slot->decode_count = 1;
+        slot->decode_rc = rc;
+        if (rc) snprintf(slot->decode_err, sizeof(slot->decode_err), "%s",
+                         err[0] ? err : "batched decode failed");
+    }
 }
 
 static long server_decode_coalesce_us(void) {
@@ -8936,33 +8986,30 @@ static void *decode_worker_main(void *arg) {
             slot->decode_pending = false;
             slot->decode_in_flight = true;
             s->decode_pending--;
-            members[count] = slot;
-            items[count].session = slot->session;
-            items[count].token = slot->decode_token;
-            count++;
+            members[count++] = slot;
         }
         if (count == 0) continue;
         s->model_busy = true;
         pthread_mutex_unlock(&s->model_mu);
-        char batch_err[160] = {0};
         double t0 = now_sec();
         pthread_mutex_lock(&s->inference_mu);
-        int rc = q36_sessions_eval_batch(items, count, batch_err, sizeof(batch_err));
+        server_decode_turn(s, members, count, items);
         pthread_mutex_unlock(&s->inference_mu);
         if (getenv("Q36_SERVER_BATCH_LOG")) {
+            int tokens = 0, failed = 0;
+            for (int i = 0; i < count; i++) {
+                tokens += members[i]->decode_count;
+                failed += members[i]->decode_rc != 0;
+            }
             server_log(Q36_LOG_DEFAULT,
-                       "q36-server: decode batch count=%d elapsed=%.3f ms status=%s",
-                       count, (now_sec() - t0) * 1000.0,
-                       rc == 0 ? "ok" : "error");
+                       "q36-server: decode batch count=%d tokens=%d elapsed=%.3f ms status=%s",
+                       count, tokens, (now_sec() - t0) * 1000.0, failed ? "error" : "ok");
         }
         pthread_mutex_lock(&s->model_mu);
         s->model_busy = false;
         for (int i = 0; i < count; i++) {
             server_slot *slot = members[i];
             slot->decode_in_flight = false;
-            slot->decode_rc = rc;
-            if (rc != 0) snprintf(slot->decode_err, sizeof(slot->decode_err),
-                                  "%s", batch_err[0] ? batch_err : "batched decode failed");
             slot->decode_done = true;
         }
         pthread_cond_broadcast(&s->model_cv);
@@ -9270,13 +9317,13 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     const q36_tokens *live = q36_session_tokens(slot->session);
     if (!live || !q36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return;
     bool ink = q36_engine_is_inkling(s->engine);
-    int eos = q36_token_eos(s->engine);
+    int eos = q36_token_eos(s->engine), closing;
     char err[160] = {0};
     if (q36_engine_is_muse(s->engine)) {
         /* This closes the generated reply. Starting a new prefill here
          * would discard the saved prompt window before the client replies. */
         if ((!live->len || live->v[live->len-1]!=eos) &&
-            server_eval_token(s, slot, eos, err, sizeof(err))) return;
+            server_eval_tokens(s, slot, eos, 1, &closing, err, sizeof(err)) < 0) return;
     } else {
         q36_tokens_copy(&closed, live);
         if (!ink || !live->len || live->v[live->len - 1] != eos) {
@@ -9679,19 +9726,19 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             break;
         }
 
-        int toks[17];
+        int toks[Q36_SERVER_BLOCK];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if ((!multimodal || (muse_image && !j->req.ignore_eos)) &&
-            !s->batched_mode && !period && excluded_token < 0 &&
+        const bool speculate =
+            (!multimodal || (muse_image && !j->req.ignore_eos)) && !period && excluded_token < 0 &&
             !j->req.has_tools &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
             frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("Q36_MTP_SPEC_DISABLE") == NULL)
-        {
+            getenv("Q36_MTP_SPEC_DISABLE") == NULL;
+        if (speculate && !s->batched_mode) {
             ntok = q36_session_eval_speculative_argmax(slot->session,
                                                        token,
                                                        max_tokens - completion,
@@ -9705,12 +9752,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 break;
             }
         } else {
-            if (server_eval_token(s, slot, token, err, sizeof(err)) != 0) {
+            ntok = server_eval_tokens(s, slot, token, speculate ? max_tokens - completion : 1,
+                                      toks, err, sizeof(err));
+            if (ntok < 0) {
                 finish = "error";
                 break;
             }
-            toks[0] = token;
-            ntok = 1;
         }
 
         if (!ntok) {
@@ -11054,10 +11101,10 @@ static server_config parse_options(int argc, char **argv) {
     }
     if (mtp_embedded) c.engine.mtp_path = c.engine.model_path;
     c.mtp_opportunistic = mtp_opportunistic < 0 ?
-        c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 && !c.batched_sessions : mtp_opportunistic;
-    if (c.mtp_opportunistic && (!c.engine.mtp_path || c.engine.mtp_draft_tokens <= 1 || c.batched_sessions > 0)) {
+        c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 : mtp_opportunistic;
+    if (c.mtp_opportunistic && (!c.engine.mtp_path || c.engine.mtp_draft_tokens <= 1)) {
         server_log(Q36_LOG_DEFAULT,
-                   "q36-server: --mtp-opportunistic requires non-batched --mtp [FILE] and --mtp-draft > 1");
+                   "q36-server: --mtp-opportunistic requires --mtp [FILE] and --mtp-draft > 1");
         exit(2);
     }
     if (c.kv_cache.cold_max_tokens > 0 &&
@@ -11101,10 +11148,7 @@ int main(int argc, char **argv) {
     server_config cfg = parse_options(argc, argv);
     g_enable_cors = cfg.enable_cors;
     bool mtp_requested = cfg.engine.mtp_path != NULL;
-    if (cfg.batched_sessions > 0) {
-        cfg.engine.mtp_path = NULL;
-        cfg.engine.mtp_draft_tokens = 1;
-    }
+    cfg.engine.batched_sessions = cfg.batched_sessions > 0;
 
     q36_engine *engine = NULL;
     cfg.engine.context_size = cfg.ctx_size;
@@ -11198,9 +11242,9 @@ int main(int argc, char **argv) {
                    "q36-server: batched mode resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
                    slot_count, server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true), server_decode_coalesce_us());
-        if (mtp_requested) {
+        if (mtp_requested && !q36_engine_has_mtp(engine)) {
             server_log(Q36_LOG_DEFAULT,
-                       "q36-server: MTP is disabled while multi-session batching is active");
+                       "q36-server: MTP is disabled: batched sessions support it only with resident Qwen4");
         }
     }
     if (cfg.trace_path) {
@@ -15063,7 +15107,7 @@ static void test_server_mtp_options(void) {
         {9, {"q36-server", "--mtp-draft", "3", "--mtp-margin", "2", "--no-mtp-opportunistic",
              "--mtp", "-m", "main.gguf"}, "main.gguf", 3, 2, false},
         {6, {"q36-server", "--mtp", "--mtp-draft", "1", "-m", "main.gguf"}, "main.gguf", 1, 0, false},
-        {6, {"q36-server", "--mtp", "--batched-session", "4", "-m", "main.gguf"}, "main.gguf", 8, 0, false},
+        {6, {"q36-server", "--mtp", "--batched-session", "4", "-m", "main.gguf"}, "main.gguf", 8, 0, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         server_config c = parse_options(cases[i].argc, cases[i].argv);

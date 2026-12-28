@@ -148,6 +148,9 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
+    /* Sessions decode through q36_sessions_eval_batch(). The engine then
+     * drops MTP unless the model runs those sessions one after another. */
+    bool batched_sessions;
 } q36_engine_options;
 
 typedef struct {
