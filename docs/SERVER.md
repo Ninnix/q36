@@ -21,6 +21,7 @@ any of the three hybrid models.
 
 - `GET /v1/models`
 - `GET /v1/models/<loaded-model-id>`
+- `GET /metrics` ([Prometheus metrics](#usage-and-metrics))
 - `POST /v1/chat/completions`
 - `POST /v1/responses`
 - `POST /v1/completions`
@@ -109,7 +110,8 @@ default.
 
 For fixed-length greedy generation, requests may set `ignore_eos: true`
 with an explicit `temperature: 0`. Context limits, stop strings, and client
-stops still apply. Cache usage is reported in each API's usage fields.
+stops still apply. Token counts are described in
+[Usage and metrics](#usage-and-metrics).
 
 Minimal OpenAI example:
 
@@ -121,6 +123,51 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "messages":[{"role":"user","content":"List three Redis design principles."}],
     "stream":true
   }'
+```
+
+## Usage and metrics
+
+Every reply reports its token counts in the API's own `usage` format:
+
+| API | Cached prompt tokens | Reasoning tokens |
+|---|---|---|
+| Chat, Completions | `prompt_tokens_details.cached_tokens` | `completion_tokens_details.reasoning_tokens` |
+| Responses | `input_tokens_details.cached_tokens` | `output_tokens_details.reasoning_tokens` |
+| Anthropic Messages | `cache_read_input_tokens` | not reported |
+
+Reasoning tokens are part of the output count and include the closing think
+marker. They are counted even when reasoning text is not returned.
+MTP drafts are not reported as `accepted_prediction_tokens`, which OpenAI
+reserves for its Predicted Outputs feature.
+
+Chat and Completions also return `timings`, a llama.cpp extension that is not
+part of the OpenAI API. `prompt_n` and `prompt_per_second` cover only the
+prompt tokens evaluated for this request; `cache_n` counts the reused ones.
+Streams send `usage` and `timings` in the last chunk when the request sets
+`stream_options.include_usage`.
+
+`GET /metrics` returns server totals since startup in Prometheus text format:
+
+- `q36_requests_total{endpoint,outcome}`: outcomes are `stop`, `length`,
+  `tool_calls`, `error`, `cancelled` (the client left) and `rejected`
+  (invalid or too long).
+- `q36_prompt_tokens_total`, `q36_prompt_tokens_cached_total`,
+  `q36_output_tokens_total`, `q36_reasoning_tokens_total`
+- `q36_decode_steps_total`: output tokens divided by steps shows the MTP gain.
+- `q36_requests_running`, `q36_requests_waiting`, `q36_sessions`,
+  `q36_context_tokens`, `q36_info{model}`
+- Histograms: `q36_request_queue_seconds`, `q36_time_to_first_token_seconds`,
+  `q36_time_per_output_token_seconds`, `q36_request_duration_seconds`
+
+Requests are added when they end. An interrupted prefill counts as a request
+but adds no prompt tokens. The endpoint has no authentication, like the rest
+of the server; it exposes totals and the model name, never prompts or replies.
+
+```yaml
+scrape_configs:
+  - job_name: q36
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
 ```
 
 ## Session scheduling

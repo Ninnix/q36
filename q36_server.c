@@ -497,6 +497,17 @@ typedef struct {
     size_t max_len;
 } stop_list;
 
+/* One request's measurements. Times come from now_sec(); zero means the
+ * request ended before reaching that point. */
+typedef struct {
+    double queued, started;     /* Accepted, then taken by a session. */
+    double prefill_start, prefill_end;
+    double first_token, decode_end;
+    int prompt, output, reasoning;
+    int steps;                  /* Model steps. MTP can emit several tokens in one. */
+    const char *outcome;        /* Final finish reason, or a server_outcome name. */
+} request_metrics;
+
 typedef struct {
     req_kind kind;
     api_style api;
@@ -519,6 +530,7 @@ typedef struct {
     tool_schema_orders tool_orders;
     int max_tokens;
     int cached_tokens;
+    request_metrics metrics;
     q36_sampling_options sampling;
     float frequency_penalty;
     uint64_t seed;
@@ -4339,6 +4351,27 @@ static bool sse_chunk(int fd, const request *r, const char *id, const char *text
     return ok;
 }
 
+/* Chat and Completions share this pair. OpenAI defines usage; timings uses
+ * llama.cpp's names and covers only the prompt tokens evaluated this time. */
+static void append_openai_usage(buf *b, const request *r, int prompt_tokens, int completion_tokens) {
+    const request_metrics *m = &r->metrics;
+    buf_printf(b,
+        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+        "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
+        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+        r->cached_tokens, m->reasoning);
+    if (!m->decode_end) return;
+    const int evaluated = prompt_tokens - r->cached_tokens;
+    const double prompt_s = m->prefill_end - m->prefill_start;
+    const double decode_s = m->decode_end - m->prefill_end;
+    buf_printf(b,
+        ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,"
+        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f}",
+        r->cached_tokens, evaluated, prompt_s * 1000.0, prompt_s > 0 ? evaluated / prompt_s : 0.0,
+        completion_tokens, decode_s * 1000.0, decode_s > 0 ? completion_tokens / decode_s : 0.0);
+}
+
 static bool sse_usage_chunk(int fd, const request *r, const char *id,
                             int prompt_tokens, int completion_tokens) {
     if (!r->stream_include_usage) return true;
@@ -4348,15 +4381,14 @@ static bool sse_usage_chunk(int fd, const request *r, const char *id,
     if (r->kind == REQ_CHAT) {
         buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
-        buf_puts(&b, ",\"choices\":[],\"usage\":");
+        buf_puts(&b, ",\"choices\":[],");
     } else {
         buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
-        buf_puts(&b, ",\"choices\":[],\"usage\":");
+        buf_puts(&b, ",\"choices\":[],");
     }
-    buf_printf(&b,
-               "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\n",
-               prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+    append_openai_usage(&b, r, prompt_tokens, completion_tokens);
+    buf_puts(&b, "}\n\n");
 
     bool ok = send_all(fd, b.ptr, b.len);
     buf_free(&b);
@@ -5492,7 +5524,7 @@ static bool final_response(int fd, const request *r, const char *id, const char 
         }
         buf_puts(&b, "},\"finish_reason\":");
         json_escape(&b, finish);
-        buf_puts(&b, "}],\"usage\":");
+        buf_puts(&b, "}],");
     } else {
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
@@ -5500,10 +5532,10 @@ static bool final_response(int fd, const request *r, const char *id, const char 
         json_escape(&b, text);
         buf_puts(&b, ",\"index\":0,\"finish_reason\":");
         json_escape(&b, finish);
-        buf_puts(&b, "}],\"usage\":");
+        buf_puts(&b, "}],");
     }
-    buf_printf(&b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n",
-               prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+    append_openai_usage(&b, r, prompt_tokens, completion_tokens);
+    buf_puts(&b, "}\n");
     bool ok = http_response(fd, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -5590,8 +5622,10 @@ static void append_responses_object(buf *b, const request *r, const char *id, lo
         buf_puts(b, ",\"incomplete_details\":null");
     }
     buf_printf(b,
-        ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d}}}",
-        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+        ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d},"
+        "\"output_tokens_details\":{\"reasoning_tokens\":%d}}}",
+        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens,
+        r->metrics.reasoning);
 }
 
 static bool responses_final_response(int fd, const request *r, const char *id,
@@ -6434,7 +6468,172 @@ static void server_image_cache_put(server_image_cache *cache,
 }
 
 
+/* =========================================================================
+ * Server Metrics.
+ * =========================================================================
+ *
+ * Requests are added once, when they end, so token totals match the usage
+ * clients received. Scrapes take only this mutex and never wait for the GPU.
+ */
+
+typedef enum {
+    ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_RESPONSES, ENDPOINT_MESSAGES, ENDPOINT_COUNT
+} server_endpoint;
+
+typedef enum {
+    OUTCOME_STOP, OUTCOME_LENGTH, OUTCOME_TOOL_CALLS,
+    OUTCOME_ERROR,      /* The server failed after accepting the request. */
+    OUTCOME_CANCELLED,  /* The client left first. */
+    OUTCOME_REJECTED,   /* Invalid, too long, or refused during shutdown. */
+    OUTCOME_COUNT
+} server_outcome;
+
+static const char *const endpoint_paths[ENDPOINT_COUNT] = {
+    "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"
+};
+static const char *const outcome_names[OUTCOME_COUNT] = {
+    "stop", "length", "tool_calls", "error", "cancelled", "rejected"
+};
+
+enum { METRIC_BUCKETS = 14 };
+static const double latency_buckets[METRIC_BUCKETS] = {
+    0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600
+};
+static const double token_buckets[METRIC_BUCKETS] = {
+    0.0025, 0.005, 0.0075, 0.01, 0.0125, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.25, 1
+};
+
+typedef struct {
+    uint64_t bucket[METRIC_BUCKETS], count;
+    double sum;
+} metric_histogram;
+
+typedef struct {
+    pthread_mutex_t mu;
+    uint64_t requests[ENDPOINT_COUNT][OUTCOME_COUNT];
+    uint64_t prompt, cached, output, reasoning, steps;
+    int waiting, running;
+    metric_histogram queue, first_token, per_token, total;
+} server_metrics;
+
+static void metric_observe(metric_histogram *h, const double *bounds, double seconds) {
+    if (seconds < 0) seconds = 0;
+    for (int i = 0; i < METRIC_BUCKETS; i++) if (seconds <= bounds[i]) {
+        h->bucket[i]++;
+        break;
+    }
+    h->count++;
+    h->sum += seconds;
+}
+
+static server_endpoint request_endpoint(const request *r) {
+    return r->api == API_RESPONSES ? ENDPOINT_RESPONSES :
+           r->api == API_ANTHROPIC ? ENDPOINT_MESSAGES :
+           r->kind == REQ_CHAT ? ENDPOINT_CHAT : ENDPOINT_COMPLETIONS;
+}
+
+static void metrics_reject(server_metrics *m, server_endpoint endpoint) {
+    pthread_mutex_lock(&m->mu);
+    m->requests[endpoint][OUTCOME_REJECTED]++;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_waiting(server_metrics *m, int change) {
+    pthread_mutex_lock(&m->mu);
+    m->waiting += change;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_start(server_metrics *m) {
+    pthread_mutex_lock(&m->mu);
+    m->waiting--;
+    m->running++;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_finish(server_metrics *m, const request *r, double now) {
+    const request_metrics *q = &r->metrics;
+    int outcome = OUTCOME_ERROR;
+    for (int i = 0; q->outcome && i < OUTCOME_COUNT; i++)
+        if (!strcmp(q->outcome, outcome_names[i])) outcome = i;
+    pthread_mutex_lock(&m->mu);
+    m->running--;
+    m->requests[request_endpoint(r)][outcome]++;
+    metric_observe(&m->queue, latency_buckets, q->started - q->queued);
+    metric_observe(&m->total, latency_buckets, now - q->queued);
+    /* An interrupted prefill has no reliable count of evaluated tokens. */
+    if (q->prefill_end) {
+        m->prompt += (uint64_t)q->prompt;
+        m->cached += (uint64_t)r->cached_tokens;
+    }
+    m->output += (uint64_t)q->output;
+    m->reasoning += (uint64_t)q->reasoning;
+    m->steps += (uint64_t)q->steps;
+    if (q->first_token) metric_observe(&m->first_token, latency_buckets, q->first_token - q->queued);
+    if (q->output && q->decode_end)
+        metric_observe(&m->per_token, token_buckets, (q->decode_end - q->prefill_end) / q->output);
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void append_metric_head(buf *b, const char *name, const char *type, const char *help) {
+    buf_printf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
+}
+
+static void append_metric(buf *b, const char *name, const char *type, const char *help, uint64_t value) {
+    append_metric_head(b, name, type, help);
+    buf_printf(b, "%s %llu\n", name, (unsigned long long)value);
+}
+
+static void append_histogram(buf *b, const char *name, const char *help,
+                             const metric_histogram *h, const double *bounds) {
+    append_metric_head(b, name, "histogram", help);
+    uint64_t total = 0;
+    for (int i = 0; i < METRIC_BUCKETS; i++) {
+        total += h->bucket[i];
+        buf_printf(b, "%s_bucket{le=\"%g\"} %llu\n", name, bounds[i], (unsigned long long)total);
+    }
+    buf_printf(b, "%s_bucket{le=\"+Inf\"} %llu\n%s_sum %.6f\n%s_count %llu\n",
+               name, (unsigned long long)h->count, name, h->sum, name, (unsigned long long)h->count);
+}
+
+static void append_metrics(buf *b, server_metrics *live, const char *model, int slots, int ctx) {
+    pthread_mutex_lock(&live->mu);
+    server_metrics m = *live;
+    pthread_mutex_unlock(&live->mu);
+
+    append_metric_head(b, "q36_info", "gauge", "Loaded model.");
+    buf_puts(b, "q36_info{model=\"");
+    for (const char *p = model; *p; p++) {
+        if (*p == '\n') { buf_puts(b, "\\n"); continue; }
+        if (*p == '"' || *p == '\\') buf_putc(b, '\\');
+        buf_putc(b, *p);
+    }
+    buf_puts(b, "\"} 1\n");
+    append_metric_head(b, "q36_requests_total", "counter", "Finished requests by endpoint and outcome.");
+    for (int e = 0; e < ENDPOINT_COUNT; e++) for (int o = 0; o < OUTCOME_COUNT; o++)
+        buf_printf(b, "q36_requests_total{endpoint=\"%s\",outcome=\"%s\"} %llu\n",
+                   endpoint_paths[e], outcome_names[o], (unsigned long long)m.requests[e][o]);
+    append_metric(b, "q36_requests_running", "gauge", "Requests using a session.", (uint64_t)m.running);
+    append_metric(b, "q36_requests_waiting", "gauge", "Requests waiting for a session.", (uint64_t)m.waiting);
+    append_metric(b, "q36_sessions", "gauge", "Resident sessions.", (uint64_t)slots);
+    append_metric(b, "q36_context_tokens", "gauge", "Context size of each session.", (uint64_t)ctx);
+    append_metric(b, "q36_prompt_tokens_total", "counter", "Prompt tokens, including cached ones.", m.prompt);
+    append_metric(b, "q36_prompt_tokens_cached_total", "counter", "Prompt tokens reused from a session.", m.cached);
+    append_metric(b, "q36_output_tokens_total", "counter", "Generated tokens, including reasoning.", m.output);
+    append_metric(b, "q36_reasoning_tokens_total", "counter", "Generated reasoning tokens.", m.reasoning);
+    append_metric(b, "q36_decode_steps_total", "counter",
+                  "Decode steps. Output tokens per step rise with MTP.", m.steps);
+    append_histogram(b, "q36_request_queue_seconds", "Time waiting for a session.", &m.queue, latency_buckets);
+    append_histogram(b, "q36_time_to_first_token_seconds", "Time from queueing to the first token.",
+                     &m.first_token, latency_buckets);
+    append_histogram(b, "q36_time_per_output_token_seconds", "Mean decode time per token in each request.",
+                     &m.per_token, token_buckets);
+    append_histogram(b, "q36_request_duration_seconds", "Time from queueing to the end of the request.",
+                     &m.total, latency_buckets);
+}
+
 struct server {
+    server_metrics metrics;
     server_image_cache image_cache;
     q36_engine *engine;
     /* slots[0] remains the legacy session when batching is disabled. */
@@ -9395,6 +9594,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (continued_vision && request_exceeds_context(&j->req, q36_session_ctx(slot->session))) {
         http_error_context_length_exceeded(j->fd, &j->req, j->req.prompt.len,
                                            q36_session_ctx(slot->session));
+        j->req.metrics.outcome = "rejected";
         return;
     }
     if (job_cancelled(j)) return;
@@ -9499,6 +9699,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
     const double t0 = now_sec();
+    request_metrics *metrics = &j->req.metrics;
+    metrics->prompt = prompt_tokens;
+    metrics->prefill_start = t0;
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
     free(disk_cache_path);
@@ -9675,6 +9878,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (max_tokens > room) max_tokens = room;
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
     const double decode_t0 = now_sec();
+    metrics->prefill_end = decode_t0;
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
@@ -9792,6 +9996,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             snprintf(err, sizeof(err), "decode returned no tokens");
             break;
         }
+        metrics->steps++;
+        if (!metrics->first_token) metrics->first_token = now_sec();
         bool stop_decode = false, text_stop = false;
         int kept = 0;
         for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
@@ -9827,7 +10033,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             kept++;
             q36_tokens_push(&generated_tokens, token);
             q36_session_note_output(slot->session, token);
+            /* Both think markers count: they belong to the reasoning block. */
+            bool reasoning = loop.thinking;
             q36_loop_note(&loop, s->engine, token, &native_tools.chat);
+            metrics->reasoning += reasoning || loop.thinking;
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
@@ -10018,6 +10227,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
 
     server_generation_leave(s);
+    metrics->decode_end = now_sec();
+    metrics->output = completion;
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
@@ -10103,6 +10314,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     log_tool_calls_summary(ctx_span, &parsed_calls);
+    metrics->outcome = final_finish;
 
     trace_finish(s, trace_id, &j->req, final_finish, completion,
                  saw_tool_start, saw_tool_end,
@@ -10325,6 +10537,8 @@ static bool enqueue(server *s, job *j) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
+    j->req.metrics.queued = now_sec();
+    metrics_waiting(&s->metrics, 1);
     if (s->tail) s->tail->next = j; else s->head = j;
     s->tail = j;
     if (s->batched_mode) {
@@ -10353,9 +10567,20 @@ static job *dequeue(server *s) {
 }
 
 static void run_job(server *s, server_slot *slot, job *j) {
+    request_metrics *m = &j->req.metrics;
+    m->started = now_sec();
+    metrics_start(&s->metrics);
     q36_session_set_cancel(slot->session, job_cancelled, j);
     generate_job(s, slot, j);
     q36_session_set_cancel(slot->session, NULL, NULL);
+    if (!m->outcome || !strcmp(m->outcome, "error")) {
+        /* A failed write can notice a closed socket before the cancel poll. */
+        struct pollfd p = {.fd = j->fd};
+        bool gone = j->disconnected ||
+            (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)));
+        m->outcome = gone && !g_stop_requested ? "cancelled" : "error";
+    }
+    metrics_finish(&s->metrics, &j->req, now_sec());
     pthread_mutex_lock(&j->mu);
     j->done = true;
     pthread_cond_signal(&j->cv);
@@ -10548,6 +10773,15 @@ static bool send_model(server *s, int fd) {
     return ok;
 }
 
+static bool send_metrics(server *s, int fd) {
+    buf b = {0};
+    append_metrics(&b, &s->metrics, q36_engine_model_name(s->engine), s->slot_count,
+                   q36_session_ctx(s->session));
+    bool ok = http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
@@ -10591,6 +10825,11 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/metrics")) {
+        send_metrics(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
     char model_path[320];
     snprintf(model_path, sizeof(model_path), "/v1/models/%s",
              q36_engine_model_name(s->engine));
@@ -10621,13 +10860,18 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    server_endpoint endpoint = ENDPOINT_CHAT;
+    for (int i = 0; i < ENDPOINT_COUNT; i++)
+        if (!strcmp(hr.path, endpoint_paths[i])) endpoint = (server_endpoint)i;
     if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
     if (!ok) {
+        metrics_reject(&s->metrics, endpoint);
         http_error(fd, 400, err);
         goto done;
     }
     if (request_exceeds_context(&req, ctx_size)) {
+        metrics_reject(&s->metrics, endpoint);
         http_error_context_length_exceeded(fd, &req, req.prompt.len, ctx_size);
         request_free(&req);
         goto done;
@@ -10644,6 +10888,7 @@ static void *client_main(void *arg) {
     pthread_mutex_lock(&j.mu);
     if (!enqueue(s, &j)) {
         pthread_mutex_unlock(&j.mu);
+        metrics_reject(&s->metrics, endpoint);
         http_error(fd, 503, "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
@@ -10809,6 +11054,7 @@ static void server_close_resources(server *s) {
     }
     free(s->slot_threads);
     free(s->slots);
+    pthread_mutex_destroy(&s->metrics.mu);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
     pthread_mutex_destroy(&s->inference_mu);
@@ -11218,6 +11464,7 @@ int main(int argc, char **argv) {
         server_log(Q36_LOG_DEFAULT,
                    "q36-server: exact tool replay disabled; tool history uses canonical JSON rendering");
     }
+    pthread_mutex_init(&s.metrics.mu, NULL);
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.cv, NULL);
     pthread_cond_init(&s.clients_cv, NULL);
@@ -14750,6 +14997,131 @@ static void test_responses_output_is_protocol_native(void) {
     close(sv[1]);
 }
 
+static char *metrics_response(request *r, bool stream) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return xstrdup("");
+    r->stream = stream;
+    if (r->api == API_RESPONSES) {
+        if (stream) {
+            responses_stream st = {0};
+            TEST_ASSERT(responses_sse_start(sv[0], &st, r, "id"));
+            TEST_ASSERT(responses_sse_finish(sv[0], r, "id", &st, "hi", NULL, NULL, "stop", 100, 20));
+            buf_free(&st.text);
+            buf_free(&st.reasoning);
+        } else TEST_ASSERT(responses_final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    } else if (r->api == API_ANTHROPIC) {
+        TEST_ASSERT(anthropic_final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    } else if (stream) {
+        TEST_ASSERT(sse_done(sv[0], r, "id", 100, 20));
+    } else TEST_ASSERT(final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    char *out = read_socket_text(sv[1]);
+    close(sv[0]);
+    close(sv[1]);
+    return out;
+}
+
+static void test_usage_reports_reasoning_and_timings(void) {
+    static const char usage[] =
+        "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":60},"
+        "\"completion_tokens_details\":{\"reasoning_tokens\":7}}";
+    static const char timings[] =
+        ",\"timings\":{\"cache_n\":60,\"prompt_n\":40,\"prompt_ms\":500.000,\"prompt_per_second\":80.000,"
+        "\"predicted_n\":20,\"predicted_ms\":250.000,\"predicted_per_second\":80.000}}\n";
+    for (int kind = 0; kind < 2; kind++) {
+        request r;
+        request_init(&r, kind ? REQ_CHAT : REQ_COMPLETION, 128);
+        r.cached_tokens = 60;
+        r.metrics = (request_metrics){.prefill_start=1, .prefill_end=1.5, .decode_end=1.75, .reasoning=7};
+        char want[512];
+        snprintf(want, sizeof(want), "%s%s", usage, timings);
+        char *out = metrics_response(&r, false);
+        TEST_ASSERT(strstr(out, want) != NULL);
+        free(out);
+        out = metrics_response(&r, true);
+        TEST_ASSERT(!strcmp(out, "data: [DONE]\n\n"));
+        free(out);
+        r.stream_include_usage = true;
+        out = metrics_response(&r, true);
+        TEST_ASSERT(strstr(out, want) != NULL && strstr(out, "\"choices\":[],\"usage\"") != NULL);
+        free(out);
+        /* No timing data must not produce infinities or NaN. */
+        r.metrics = (request_metrics){.prefill_start=1, .prefill_end=1, .decode_end=1};
+        out = metrics_response(&r, false);
+        TEST_ASSERT(strstr(out, "\"prompt_per_second\":0.000") && strstr(out, "\"predicted_per_second\":0.000"));
+        free(out);
+        request_free(&r);
+    }
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.cached_tokens = 60;
+    r.metrics.reasoning = 7;
+    r.api = API_RESPONSES;
+    for (int stream = 0; stream < 2; stream++) {
+        char *out = metrics_response(&r, stream);
+        TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120,"
+                                "\"input_tokens_details\":{\"cached_tokens\":60},"
+                                "\"output_tokens_details\":{\"reasoning_tokens\":7}}}") != NULL);
+        TEST_ASSERT(strstr(out, "timings") == NULL);
+        free(out);
+    }
+    r.api = API_ANTHROPIC;
+    char *out = metrics_response(&r, false);
+    TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":40,\"output_tokens\":20,"
+                            "\"cache_read_input_tokens\":60}}\n") != NULL);
+    free(out);
+    request_free(&r);
+}
+
+static void test_server_metrics_totals(void) {
+    server_metrics m = {0};
+    pthread_mutex_init(&m.mu, NULL);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    metrics_waiting(&m, 1);
+    metrics_waiting(&m, 1);
+    metrics_waiting(&m, 1);
+    metrics_start(&m);
+    r.cached_tokens = 60;
+    r.metrics = (request_metrics){.queued=10, .started=10.2, .prefill_start=10.2, .prefill_end=11,
+        .first_token=11.1, .decode_end=11.4, .prompt=100, .output=20, .reasoning=7, .steps=12,
+        .outcome="tool_calls"};
+    metrics_finish(&m, &r, 11.5);
+    /* A client that leaves during prefill adds a request but no tokens. */
+    metrics_start(&m);
+    r.api = API_RESPONSES;
+    r.metrics = (request_metrics){.queued=20, .started=20, .prefill_start=20, .prompt=500, .outcome="cancelled"};
+    metrics_finish(&m, &r, 720);
+    metrics_reject(&m, ENDPOINT_MESSAGES);
+    buf b = {0};
+    append_metrics(&b, &m, "a\"b\\c", 2, 4096);
+    static const char *const want[] = {
+        "q36_info{model=\"a\\\"b\\\\c\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/chat/completions\",outcome=\"tool_calls\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/responses\",outcome=\"cancelled\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/messages\",outcome=\"rejected\"} 1\n",
+        "\nq36_requests_running 0\n", "\nq36_requests_waiting 1\n", "\nq36_sessions 2\n",
+        "\nq36_context_tokens 4096\n", "\nq36_prompt_tokens_total 100\n",
+        "\nq36_prompt_tokens_cached_total 60\n", "\nq36_output_tokens_total 20\n",
+        "\nq36_reasoning_tokens_total 7\n", "\nq36_decode_steps_total 12\n",
+        "q36_time_to_first_token_seconds_bucket{le=\"1\"} 0\n",
+        "q36_time_to_first_token_seconds_bucket{le=\"2.5\"} 1\n",
+        "q36_time_per_output_token_seconds_bucket{le=\"0.015\"} 0\n",
+        "q36_time_per_output_token_seconds_bucket{le=\"0.025\"} 1\n",
+        "q36_request_duration_seconds_bucket{le=\"600\"} 1\n",
+        "q36_request_duration_seconds_bucket{le=\"+Inf\"} 2\n",
+        "q36_request_duration_seconds_sum 701.500000\nq36_request_duration_seconds_count 2\n",
+    };
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) {
+        bool found = strstr(b.ptr, want[i]) != NULL;
+        if (!found) fprintf(stderr, "missing metric: %s", want[i]);
+        TEST_ASSERT(found);
+    }
+    buf_free(&b);
+    request_free(&r);
+    pthread_mutex_destroy(&m.mu);
+}
+
 static void test_responses_terminal_status(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -15485,6 +15857,8 @@ static void q36_server_unit_tests_run(void) {
     test_responses_input_parses_qwen_tool_continuation();
     test_responses_output_is_protocol_native();
     test_responses_terminal_status();
+    test_usage_reports_reasoning_and_timings();
+    test_server_metrics_totals();
     test_responses_stream_uses_responses_events();
     test_responses_live_deltas();
     test_responses_native_arguments();
