@@ -608,7 +608,45 @@ static void test_layer_slices(const char *path) {
     puts("CPU HC layer slices, PLE and recurrent history: two bit-identical positions");
 }
 
+/* The server schedules token-only checkpoints itself, so reading one must not
+ * run the model, and any other payload must be left ready for a normal load. */
+static void test_replay_tokens(void) {
+    uint32_t vocab = g_q36_shape.n_vocab;
+    g_q36_shape.n_vocab = 100;
+    q36_session s = {.ctx_size = 8};
+    static const struct { uint32_t version, count, stored; int32_t token; int want; } cases[] = {
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 3, 3, 7, 1},
+        {Q36_PAYLOAD_VERSION_TYPED_KV, 3, 3, 7, 0},
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 8, 8, 7, -1},  /* no room to decode */
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 0, 0, 7, -1},
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 3, 2, 7, -1},  /* truncated */
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 3, 3, 100, -1},
+        {Q36_PAYLOAD_VERSION_TOKEN_ONLY, 3, 3, -1, -1},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        FILE *fp = tmpfile();
+        check(fp != NULL,"replay checkpoint file");
+        q36_payload_header h = {Q36_PAYLOAD_MAGIC, cases[i].version, cases[i].count};
+        fwrite("text",1,4,fp);  /* payloads follow the rendered text */
+        fwrite(&h,sizeof(h),1,fp);
+        for (uint32_t t = 0; t < cases[i].stored; t++) fwrite(&cases[i].token,sizeof(int32_t),1,fp);
+        fseeko(fp,4,SEEK_SET);
+        q36_tokens out = {0};
+        char err[160] = {0};
+        uint64_t bytes = sizeof(h) + cases[i].stored*sizeof(int32_t);
+        int rc = q36_session_payload_replay_tokens(&s,fp,bytes,&out,err,sizeof(err));
+        check(rc == cases[i].want,"replay checkpoint result");
+        if (rc == 1) check(out.len == 3 && out.v[2] == 7 && ftello(fp) == (off_t)(4+bytes),"replay tokens");
+        if (rc == 0) check(ftello(fp) == 4,"state payload rewound");
+        if (rc < 0) check(err[0] != 0,"replay error text");
+        q36_tokens_free(&out);
+        fclose(fp);
+    }
+    g_q36_shape.n_vocab = vocab;
+}
+
 int main(int argc, char **argv) {
+    test_replay_tokens();
     test_context_limits();
     test_cache_defaults();
     test_cache_layout();

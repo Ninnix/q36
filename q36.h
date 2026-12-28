@@ -475,6 +475,11 @@ int q36_session_write_staged_payload(const q36_session_payload_file *payload,
 void q36_session_payload_file_free(q36_session_payload_file *payload);
 int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen);
 int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+/* Read a token-only checkpoint without running the model. Returns 1 with the
+ * tokens in out, 0 if the payload holds runtime state (fp is rewound for
+ * q36_session_load_payload), or -1 on error. The session is not changed. */
+int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload_bytes,
+                                      q36_tokens *out, char *err, size_t errlen);
 int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *err, size_t errlen);
 int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, char *err, size_t errlen);
 void q36_session_snapshot_free(q36_session_snapshot *snap);
