@@ -128,6 +128,10 @@ static void usage(FILE *fp) {
         "      Select backend explicitly: metal, vulkan, or cpu.\n"
         "  -t, --threads N\n"
         "      CPU helper threads for host-side or reference work.\n"
+        "  --lora FILE\n"
+        "      Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
+        "  --lora-scale F\n"
+        "      Multiply the adapter's own strength. Default: 1\n"
         "  --dir-steering-file FILE\n"
         "      Load one hidden-width f32 direction per model layer.\n"
         "  --dir-steering-ffn F\n"
@@ -1598,6 +1602,7 @@ static cli_config parse_options(int argc, char **argv) {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_backend(),
             .mtp_draft_tokens = Q36_DEFAULT_MTP_DRAFT,
+            .lora_scale = 1.0f,
         },
         .gen = {
             .prompt = NULL,
@@ -1746,6 +1751,10 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.inject = *text ? text : NULL;
         } else if (!strcmp(arg, "--dir-steering-fade")) {
             c.gen.steering_fade = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--lora")) {
+            c.engine.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.engine.lora_scale = parse_float_range(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {

@@ -462,6 +462,9 @@ static void q36_q4_attention(const q36_model *m, const q36_layer_weights *l, uin
     q36_q4_matvec(m, l->attn_q, x, qg);
     q36_q4_matvec(m, l->attn_k, x, kc);
     q36_q4_matvec(m, l->attn_v, x, vc);
+    q36_q4_lora_apply(l,Q4_LORA_Q,x,qg);
+    q36_q4_lora_apply(l,Q4_LORA_K,x,kc);
+    q36_q4_lora_apply(l,Q4_LORA_V,x,vc);
     const float *gqn = q36_q4_f32(m, l->attn_q_norm);
     const float *gkn = q36_q4_f32(m, l->attn_k_norm);
     for (uint32_t h = 0; h < H; h++) {
@@ -481,6 +484,7 @@ static void q36_q4_attention(const q36_model *m, const q36_layer_weights *l, uin
     q36_full_attn_scores_ctx scores = {.out=o,.q=q,.qg=qg,.cache=&cache,.selected=selected,.pos0=cache.len-1};
     q36_parallel_for_rows(H,1,g_q36_q4_threads,q36_full_attn_scores_worker,&scores);
     q36_q4_matvec(m, l->attn_output, o, out);
+    q36_q4_lora_apply(l,Q4_LORA_OUT,o,out);
     free(selected); free(o); free(q); free(qg);
 }
 

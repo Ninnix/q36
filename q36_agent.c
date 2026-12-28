@@ -693,6 +693,7 @@ static agent_config parse_options(int argc, char **argv) {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_backend(),
             .mtp_draft_tokens = Q36_DEFAULT_MTP_DRAFT,
+            .lora_scale = 1.0f,
         },
         .gen = {
             .system = "You are a helpful coding assistant running inside q36-agent.",
@@ -863,6 +864,10 @@ static agent_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
+        } else if (!strcmp(arg, "--lora")) {
+            c.engine.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.engine.lora_scale = parse_float_range(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {

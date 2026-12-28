@@ -10856,6 +10856,10 @@ static void usage(FILE *fp) {
         "      CPU helper threads for lightweight host-side work.\n"
         "  --prefill-chunk N\n"
         "      GPU graph prefill chunk size. Default: auto (128 for resident Qwen4).\n"
+        "  --lora FILE\n"
+        "      Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
+        "  --lora-scale F\n"
+        "      Multiply the adapter's own strength. Default: 1\n"
         "  --dir-steering-file FILE\n"
         "      Load one hidden-width f32 direction per model layer.\n"
         "  --dir-steering-ffn F\n"
@@ -10973,6 +10977,7 @@ static server_config parse_options(int argc, char **argv) {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_server_backend(),
             .mtp_draft_tokens = Q36_DEFAULT_MTP_DRAFT,
+            .lora_scale = 1.0f,
         },
         .host = "127.0.0.1",
         .port = 8000,
@@ -11099,6 +11104,10 @@ static server_config parse_options(int argc, char **argv) {
                            "q36-server: --simulate-used-memory must be a positive GiB value, e.g. 8GB");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--lora")) {
+            c.engine.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.engine.lora_scale = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {

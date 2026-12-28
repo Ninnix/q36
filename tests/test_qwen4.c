@@ -530,6 +530,103 @@ static void test_steering_bank(void) {
     g_q36_shape = saved;
 }
 
+static void lora_str(FILE *fp, const char *s) {
+    uint64_t n = strlen(s);
+    fwrite(&n,8,1,fp); fwrite(s,1,n,fp);
+}
+
+typedef struct { const char *name; uint64_t in, out; uint32_t type; } lora_entry;
+
+/* Write a small adapter whose F16 values count upward from 1/64. */
+static bool lora_binds(const char *arch, float alpha, const lora_entry *t, uint64_t n, q36_q4_lora *lora) {
+    char path[] = "/tmp/q36-lora-XXXXXX";
+    int fd = mkstemp(path);
+    FILE *fp = fdopen(fd,"wb");
+    check(fp != NULL,"LoRA fixture");
+    uint32_t head[] = {0x46554747u,3}, str = 8, f32 = 6;
+    uint64_t counts[] = {n,4};
+    fwrite(head,4,2,fp); fwrite(counts,8,2,fp);
+    const char *kv[][2] = {{"general.type","adapter"},{"adapter.type","lora"},{"general.architecture",arch}};
+    for (unsigned i = 0; i < 3; i++) { lora_str(fp,kv[i][0]); fwrite(&str,4,1,fp); lora_str(fp,kv[i][1]); }
+    lora_str(fp,"adapter.lora.alpha"); fwrite(&f32,4,1,fp); fwrite(&alpha,4,1,fp);
+    uint64_t offset = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t dims = 2;
+        lora_str(fp,t[i].name); fwrite(&dims,4,1,fp);
+        fwrite(&t[i].in,8,1,fp); fwrite(&t[i].out,8,1,fp);
+        fwrite(&t[i].type,4,1,fp); fwrite(&offset,8,1,fp);
+        offset += (t[i].in*t[i].out*(t[i].type ? 2 : 4)+31)/32*32;
+    }
+    while (ftell(fp)%32) fputc(0,fp);
+    for (uint64_t i = 0; i < offset/2; i++) {
+        uint16_t h = q36_f32_to_f16((float)(i%16+1)/64);
+        fwrite(&h,2,1,fp);
+    }
+    fclose(fp);
+    q36_tensor q = {.ndim=2,.dim={8,6}}, o = {.ndim=2,.dim={6,8}};
+    q36_weights *w = xcalloc(1,sizeof(*w));
+    w->layer[3].attn_q = &q; w->layer[3].attn_output = &o;
+    *lora = (q36_q4_lora){0};
+    model_open(&lora->model,path,false);
+    unlink(path);
+    bool ok = q36_q4_lora_bind(lora,w,0.5f);
+    free(w);
+    return ok;
+}
+
+static void test_lora(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape = Q36_SHAPE_35B_A3B;
+    g_q36_shape.arch = "qwen4exp";
+    const lora_entry good[] = {
+        {"blk.3.attn_q.weight.lora_a",8,2,1}, {"blk.3.attn_q.weight.lora_b",2,6,1},
+        {"blk.3.attn_output.weight.lora_a",6,4,1}, {"blk.3.attn_output.weight.lora_b",4,8,1},
+    };
+    q36_q4_lora *lora = xcalloc(1,sizeof(*lora));
+    check(lora_binds("qwen4exp",8,good,4,lora),"valid LoRA");
+    const q36_q4_lora_pair *p = lora->layer[3];
+    check(lora->rank==4 && p[Q4_LORA_Q].scale==2 && p[Q4_LORA_OUT].scale==1 &&
+          !p[Q4_LORA_K].rank && !p[Q4_LORA_V].rank,"LoRA scale is strength*alpha/rank");
+    /* A rows are 1..8 and 9..16 over 64; B follows in the next aligned block. */
+    q36_layer_weights l = {.lora=p};
+    float x[8], y[6], want[6];
+    for (unsigned i = 0; i < 8; i++) x[i] = i ? 0 : 64;
+    for (unsigned i = 0; i < 6; i++) {
+        y[i] = 100;
+        want[i] = 100+2*(q36_f16_to_f32(p[Q4_LORA_Q].b[2*i])*1+q36_f16_to_f32(p[Q4_LORA_Q].b[2*i+1])*9);
+    }
+    q36_q4_lora_apply(&l,Q4_LORA_Q,x,y);
+    for (unsigned i = 0; i < 6; i++) check(y[i]==want[i] && y[i]>100,"LoRA adds scale*B*A*x");
+    q36_q4_lora_apply(&l,Q4_LORA_K,x,y);
+    check(y[0]==want[0],"projection without a pair is unchanged");
+    model_close(&lora->model);
+
+    static const struct { const char *what, *arch; float alpha; uint64_t n; unsigned at; lora_entry swap; } bad[] = {
+        {"architecture","qwen35moe",8,4,0,{"blk.3.attn_q.weight.lora_a",8,2,1}},
+        {"alpha","qwen4exp",0,4,0,{"blk.3.attn_q.weight.lora_a",8,2,1}},
+        {"missing pair","qwen4exp",8,3,0,{"blk.3.attn_q.weight.lora_a",8,2,1}},
+        {"input width","qwen4exp",8,4,0,{"blk.3.attn_q.weight.lora_a",10,2,1}},
+        {"rank mismatch","qwen4exp",8,4,1,{"blk.3.attn_q.weight.lora_b",4,6,1}},
+        {"output width","qwen4exp",8,4,1,{"blk.3.attn_q.weight.lora_b",2,8,1}},
+        {"tensor type","qwen4exp",8,4,0,{"blk.3.attn_q.weight.lora_a",8,2,0}},
+        {"layer without the projection","qwen4exp",8,4,0,{"blk.4.attn_q.weight.lora_a",8,2,1}},
+        {"unsupported target","qwen4exp",8,4,0,{"blk.3.ffn_gate_inp.weight.lora_a",8,2,1}},
+    };
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
+        lora_entry t[4];
+        memcpy(t,good,sizeof(t));
+        t[bad[i].at] = bad[i].swap;
+        check(!lora_binds(bad[i].arch,bad[i].alpha,t,bad[i].n,lora),bad[i].what);
+        model_close(&lora->model);
+    }
+    /* A complete pair for a target we do not apply must not be dropped. */
+    lora_entry extra[] = {good[0],good[1],{"blk.0.attn_qkv.weight.lora_a",8,2,1},{"blk.0.attn_qkv.weight.lora_b",2,6,1}};
+    check(!lora_binds("qwen4exp",8,extra,4,lora),"unapplied LoRA target");
+    model_close(&lora->model);
+    free(lora);
+    g_q36_shape = saved;
+}
+
 static void test_layer_slices(const char *path) {
     q36_engine e = {.backend=Q36_BACKEND_CPU};
     model_open(&e.model,path,false);
@@ -611,7 +708,7 @@ int main(int argc, char **argv) {
     test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
     test_sampling_defaults(); test_presence_penalty();
     test_delta_state(); test_dense_mixed_ffn();
-    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank();
+    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank(); test_lora();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
     if (argc == 2) test_layer_slices(argv[1]);
     return 0;

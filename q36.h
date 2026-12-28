@@ -126,6 +126,8 @@ typedef struct {
     const char *model_path;
     const char *mtp_path;
     const char *vision_path;
+    const char *lora_path;  /* Qwen4 attention adapter; fixed while the engine is open. */
+    float lora_scale;       /* Multiplies alpha/rank. Set 1 for the trained strength. */
     q36_backend backend;
     int n_threads;
     int context_size;   /* Planned context per session; zero uses 4096. */

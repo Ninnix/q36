@@ -584,6 +584,8 @@ typedef struct {
     q36_tensor *ffn_up_shexp_scale;
     q36_tensor *ffn_down_exps_scale;
     q36_tensor *ffn_down_shexp_scale;
+    /* One adapter pair per attention projection, or NULL. */
+    const struct q36_q4_lora_pair *lora;
 } q36_layer_weights;
 
 typedef struct {
@@ -623,6 +625,7 @@ struct q36_engine {
     struct ink_dspark_weights *dspark;
     struct muse_dflash *dflash;
     struct q36_q4_mtp_weights *q4_mtp;
+    struct q36_q4_lora *lora;
     q36_dist_options distributed;
     q36_dist_engine *dist;
     uint32_t layer_start, layer_end;
@@ -630,6 +633,7 @@ struct q36_engine {
     q36_model mtp_model;
     bool mtp_embedded;
     uint64_t mtp_embedded_bytes;
+    uint64_t lora_bytes;
     q36_model vision_model;
     struct muse_vision *muse_vision;
     uint32_t vision_ple_token;
@@ -5973,6 +5977,7 @@ static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
      * explicitly, plus a bounded staging margin independent of context size. */
     uint64_t budget = recommended / 5 * 4;
     uint64_t reserve = 256ull * 1024 * 1024;
+    if (e->lora) reserve += e->lora_bytes;
     if (e->mtp_ready) reserve += e->mtp_embedded ? e->mtp_embedded_bytes : e->mtp_model.size;
     if (contexts >= budget || reserve >= budget - contexts) return 0;
     return budget - contexts - reserve;
@@ -6618,6 +6623,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
 #endif
 
 #include "q36_qwen4_model.inc"
+#include "q36_qwen4_lora.inc"
 #include "q36_inkling_model.inc"
 #include "q36_muse_model.inc"
 
@@ -12113,6 +12119,17 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             return 1;
         }
     }
+    if (opt->lora_path && (g_q36_shape.variant != Q36_VARIANT_QWEN4_35B ||
+        e->backend == Q36_BACKEND_METAL || q36_dist_enabled(&e->distributed))) {
+        fprintf(stderr, "q36: --lora requires Qwen4-35B-A3B on one Vulkan or CPU machine\n");
+        q36_engine_close(e);
+        return 1;
+    }
+    if (opt->lora_path && !(fabsf(opt->lora_scale) <= 100.0f)) {
+        fprintf(stderr, "q36: --lora-scale must be between -100 and 100\n");
+        q36_engine_close(e);
+        return 1;
+    }
     e->variant = g_q36_shape.variant;
     e->display_name = g_q36_shape.name;
     /* Native row batches do not update the draft state of each session.
@@ -12297,6 +12314,10 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         e->cpu_prefill_cap = 1;
         vocab_load(&e->vocab, &e->model);
         q36_q4_bind(&e->weights, &e->model, e->q4_mtp);
+        if (!q36_q4_load_lora(e, opt->lora_path, opt->lora_scale)) {
+            q36_engine_close(e);
+            return 1;
+        }
         if (e->layer_start == 0) q36_q4_open_ngrams(&e->model, opt->model_path);
         e->routed_quant_bits = q36_quant_bits_from_type(e->weights.layer[0].ffn_gate_exps->type);
         e->expert_weights_scale = 1.0f;
@@ -12454,6 +12475,7 @@ void q36_engine_close(q36_engine *e) {
     e->route_reader = NULL;
     q36_dist_engine_close(e->dist);
     q36_engine_set_steering_bank(e,NULL);
+    q36_q4_lora_free(e->lora);
 #ifndef Q36_NO_GPU
     q36_gpu_tensor_free(e->activation_dump_gpu);
     q36_gpu_tensor_free(e->session_batch_logits);

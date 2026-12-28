@@ -67,6 +67,7 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     bool projected=(crop || Q4_MM(l->attn_q,Q4_QKV,Q4_X)) && Q4_MM(l->attn_k,Q4_K,Q4_X) &&
         Q4_MM(l->attn_v,Q4_Z,Q4_X) && Q4_MM(l->indexer_k_proj,Q4_TMP2,Q4_X);
     g->input_q8=false;
+    projected=projected && q36_q4_gpu_lora(g,l,(crop ? 0 : Q4_LORA_BIT(Q)) | Q4_LORA_BIT(K) | Q4_LORA_BIT(V));
     if (!projected ||
         !q36_q4_gpu_weight(g,m,l->attn_k_norm) ||
         !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1)) return false;
@@ -89,7 +90,7 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
         g->input_q8=prepared;
         bool query=Q4_MM(l->attn_q,Q4_QKV,Q4_X);
         g->input_q8=false;
-        if (!query) return false;
+        if (!query || !q36_q4_gpu_lora(g,l,Q4_LORA_BIT(Q))) return false;
     }
     if (!q36_q4_gpu_weight(g,m,l->attn_q_norm) ||
         !q36_q4_gpu_op(g,11,256,Q36_N_HEAD,g->v[Q4_Q],g->v[Q4_QKV],g->weight,NULL,NULL,NULL,0,pos,0,0)) return false;
@@ -144,7 +145,7 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
         q36_q4_gpu_op(g,12,256,Q36_N_HEAD,g->v[Q4_O],g->v[Q4_Q],g->prompt_k,g->prompt_v,
             g->v[Q4_QKV],g->v[Q4_SEL],count,1,g->cap,256|Q36_N_HEAD/Q36_N_HEAD_KV) :
         q36_q4_gpu_attend(g,il,count,!sparse);
-    return attended && Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
+    return attended && Q4_MM(l->attn_output,Q4_BLOCK,Q4_O) && q36_q4_gpu_lora(g,l,Q4_LORA_BIT(OUT));
 }
 
 static bool q36_q4_gpu_moe_batch(q36_q4_gpu *g, const q36_model *m,

@@ -30,6 +30,8 @@ typedef struct {
     q36_dist_options distributed;
     const char *model_path;
     const char *mtp_path;
+    const char *lora_path;
+    float lora_scale;
     const char *prompt_path;
     const char *chat_prompt_path;
     const char *system;
@@ -99,6 +101,8 @@ static void usage(FILE *fp) {
         "                         Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
+        "  --lora FILE            Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
+        "  --lora-scale F         Multiply the adapter's own strength. Default: 1\n"
         "  --mtp [FILE]           Use the embedded head or a separate DFlash2, DSpark or MTP GGUF.\n"
         "                         Greedy decode speculates when --mtp-draft > 1.\n"
         "  --mtp-draft N          Max MTP draft tokens per speculative step. Default: 1\n"
@@ -240,6 +244,7 @@ static bench_config parse_options(int argc, char **argv) {
         .gen_tokens = 128,
         .step_mul = 1.0,
         .mtp_draft_tokens = 1,
+        .lora_scale = 1.0f,
         .mtp_margin = 3.0f,
         .seed = 1,
     };
@@ -314,6 +319,10 @@ static bench_config parse_options(int argc, char **argv) {
             cache_type_v_set = true;
         } else if (!strcmp(arg, "--warm-weights")) {
             c.warm_weights = true;
+        } else if (!strcmp(arg, "--lora")) {
+            c.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.lora_scale = (float)parse_double_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mtp")) {
             mtp_embedded = i + 1 >= argc || argv[i + 1][0] == '-';
             c.mtp_path = mtp_embedded ? NULL : argv[++i];
@@ -566,6 +575,8 @@ int main(int argc, char **argv) {
         .context_size = cfg.ctx_alloc,
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
+        .lora_path = cfg.lora_path,
+        .lora_scale = cfg.lora_scale,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .prefill_chunk = cfg.prefill_chunk,

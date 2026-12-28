@@ -170,6 +170,27 @@ The original [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree
 and [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
 directories contain the legacy IQ4_NL shards.
 
+### LoRA adapters
+
+Qwen4-35B-A3B can apply one llama.cpp-format LoRA GGUF at startup, without
+merging it into the base weights:
+
+```sh
+./q36 --lora Qwen4-35B-A3B-hermes-adapted-lora-F16.gguf
+```
+
+`--lora-scale F` multiplies the adapter's own `alpha / rank` strength.
+The default is 1, and 0 runs the base model. The CLI, server, agent and
+benchmark accept both options.
+
+- The adapter must hold F16 pairs for `attn_q`, `attn_k`, `attn_v` or
+  `attn_output` on the full-attention layers. Any other target is an error.
+- It works with `--mtp`. The draft head stays unadapted, so fewer drafts may be
+  accepted; the adapted model verifies each one.
+- Disk KV checkpoints store tokens and replay them through the active adapter.
+- One adapter per process, on one Vulkan or CPU machine. Layer pipelines and
+  Metal reject `--lora`.
+
 ## Vision
 
 For Qwen4-35B-A3B, download its F16 projector and pass it with the first model

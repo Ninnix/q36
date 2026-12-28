@@ -28,6 +28,8 @@ typedef struct {
     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
     q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
     q36_gpu_tensor *prompt_k, *prompt_v;
+    q36_gpu_tensor *lora_lo;
+    uint32_t lora_rank;
     const q36_tensor *final_hc_ffn_up;
     struct q36_q4_ple_prefetch *ple_prefetch;
     struct q36_q4_ple_reader *ple_reader;
@@ -208,6 +210,28 @@ static bool q36_q4_gpu_mm(q36_q4_gpu *g, const q36_model *m, const q36_tensor *t
 }
 #define Q4_MM(t,out,in) q36_q4_gpu_mm(g,m,(t),0,(t)->ndim > 1 ? (t)->dim[1] : 1,g->v[out],g->v[in])
 #define Q4_OP(op,n,groups,a,b,c,d,e,f) q36_q4_gpu_op(g,op,n,groups,g->v[a],g->v[b],g->v[c],g->v[d],g->v[e],g->v[f],0,0,0,0)
+
+/* Run every A before any B. The A passes only read the projection input, so
+ * they overlap the base matmuls and the group needs one barrier, not three. */
+static bool q36_q4_gpu_lora(q36_q4_gpu *g, const q36_layer_weights *l, unsigned slots) {
+    static const uint8_t out[]={[Q4_LORA_Q]=Q4_QKV,[Q4_LORA_K]=Q4_K,[Q4_LORA_V]=Q4_Z,[Q4_LORA_OUT]=Q4_BLOCK};
+    if (!l->lora) return true;
+    if (!g->lora_lo) return false;
+    q36_gpu_tensor **v=g->batch ? g->base : g->v;
+    uint32_t tokens=g->batch ? g->tokens : 1;
+    for (unsigned up=0;up<2;up++) for (unsigned i=0;i<Q4_LORA_COUNT;i++) {
+        const q36_q4_lora_pair *p=l->lora+i;
+        if (!(slots & 1u<<i) || !p->rank) continue;
+        unsigned in=i==Q4_LORA_OUT ? Q4_O : Q4_X;
+        uint32_t lo=i*g->batch_cap*g->lora_rank;
+        if (!(up ? q36_gpu_qwen4_lora_up(v[out[i]],g->lora_lo,lo,p->gpu,p->in,p->out,p->rank,
+                    tokens,q36_q4_gpu_stride(out[i])/sizeof(float),p->scale) :
+                   q36_gpu_qwen4_lora_down(g->lora_lo,lo,v[in],p->gpu,p->in,p->rank,
+                    tokens,q36_q4_gpu_stride(in)/sizeof(float)))) return false;
+    }
+    return true;
+}
+#define Q4_LORA_BIT(slot) (1u<<Q4_LORA_##slot)
 
 /* Q is dead until normalization. Share one packed input across independent
  * projections, just as the routed and shared experts do. */
@@ -621,6 +645,7 @@ static bool q36_q4_gpu_attention(q36_q4_gpu *g, const q36_model *m, const q36_la
     bool projected=(cache_only || Q4_MM(l->attn_q,Q4_QKV,Q4_X)) &&
         Q4_MM(l->attn_k,Q4_K,Q4_X) && Q4_MM(l->attn_v,Q4_Z,Q4_X);
     g->input_q8=false;
+    projected=projected && q36_q4_gpu_lora(g,l,(cache_only ? 0 : Q4_LORA_BIT(Q)) | Q4_LORA_BIT(K) | Q4_LORA_BIT(V));
     if (!projected || (!cache_only && (!q36_q4_gpu_weight(g,m,l->attn_q_norm) ||
         !q36_q4_gpu_op(g,11,256,Q36_N_HEAD,g->v[Q4_Q],g->v[Q4_QKV],g->weight,NULL,NULL,NULL,0,pos,0,0))) ||
         !q36_q4_gpu_attention_cache(g,m,l,il,pos)) return false;
@@ -650,7 +675,7 @@ static bool q36_q4_gpu_attention(q36_q4_gpu *g, const q36_model *m, const q36_la
         }
     }
     return q36_q4_gpu_attend(g,il,count,blocks<=512) &&
-        Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
+        Q4_MM(l->attn_output,Q4_BLOCK,Q4_O) && q36_q4_gpu_lora(g,l,Q4_LORA_BIT(OUT));
 }
 
 static void q36_q4_gpu_route(float *logits, uint32_t *ids, float *weights) {
@@ -837,6 +862,7 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
     }
     q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
     q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
+    q36_gpu_tensor_free(g->lora_lo);
     q36_gpu_tensor_free(g->rope_positions);
     q36_q4_free_checkpoint(&g->verify);
     q36_q4_free_checkpoint(&g->prompt);
@@ -882,6 +908,11 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
     g->radix_select=!radix || strcmp(radix,"0");
     g->row_cap=g->tokens=1;
     g->batch_cap=q36_q4_gpu_prefill_cap(e);
+    if (e->lora) {
+        g->lora_rank=e->lora->rank;
+        g->lora_lo=q36_gpu_tensor_alloc_uninitialized((uint64_t)Q4_LORA_COUNT*g->batch_cap*g->lora_rank*sizeof(float));
+        if (!g->lora_lo) return false;
+    }
     for (uint32_t i = 0; i < Q4_NBUF; i++) {
         uint64_t bytes = i == Q4_LOGITS ? 248320u * 4 : i == Q4_W ? 262144 : i == Q4_BLOCK ? 131072 : 65536;
         if (!(g->v[i] = q36_gpu_tensor_alloc(bytes))) return false;

@@ -197,6 +197,7 @@ typedef struct {
     q36_vk_kernel flash_bf16_pair, flash_hc_down_pair, qwen4_router, qwen4_qsa_coarse;
     q36_vk_kernel flash_iq4_nl_tile, stream_q8_tile[2];
     q36_vk_kernel qwen4_k_pair_i16[3], qwen4_k_tile_pair[3], qwen4_k_tile_q6[2], qwen4_k_verify[5], qwen4_mtp_down;
+    q36_vk_kernel qwen4_lora[2];
     q36_vk_kernel qwen4_hc_precise_quant, qwen4_hc_precise_up, hc_batch_quant, hc_batch_projection;
     q36_vk_kernel qwen4_hc_q8_quant, qwen4_hc_q8_up[4];
     q36_vk_kernel qwen4_iq_raw[2][4], qwen4_iq_tile[2][4][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
@@ -3379,6 +3380,10 @@ int q36_gpu_init(void) {
         q36_vk.qwen4_hc_q8_up[i]=Q36_VK_KERNEL("vulkan/qwen4_hc_q8_up.spv",5,16,4);
         q36_vk.qwen4_hc_q8_up[i].tokens=1u<<i;
     }
+    for (unsigned i=0;i<2;i++) {
+        q36_vk.qwen4_lora[i]=Q36_VK_KERNEL("vulkan/qwen4_lora.spv",3,24,4);
+        q36_vk.qwen4_lora[i].tokens=i;
+    }
     q36_vk.hc_batch_quant=Q36_VK_KERNEL("vulkan/hc_batch_quant.spv",2,0,2);
     q36_vk.hc_batch_projection=Q36_VK_KERNEL("vulkan/hc_batch_projection.spv",3,8,4);
     q36_vk.qwen4_expert_pack=Q36_VK_KERNEL("vulkan/qwen4_expert_pack.spv",3,12,1u<<2);
@@ -4653,6 +4658,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.qwen4_hc_precise_quant);
     q36_vk_kernel_destroy(&q36_vk.qwen4_hc_q8_quant);
     for (unsigned i=0;i<4;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_hc_q8_up[i]);
+    for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_lora[i]);
     q36_vk_kernel_destroy(&q36_vk.hc_batch_quant);
     q36_vk_kernel_destroy(&q36_vk.hc_batch_projection);
     q36_vk_kernel_destroy(&q36_vk.qwen4_expert_pack);
@@ -8149,6 +8155,41 @@ int q36_gpu_qwen4_hc_batch_up(q36_gpu_tensor *out,const q36_gpu_tensor *x,
            q36_vk_run_unlocked("hc_batch_quant",&q36_vk.hc_batch_quant,quant,NULL,0,1,tokens,1) &&
            q36_vk_run_unlocked("hc_batch_projection",&q36_vk.hc_batch_projection,project,p,8,1024,(tokens+7)/8,1);
     pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+
+static int q36_vk_qwen4_lora(unsigned up, q36_gpu_tensor *out, const q36_gpu_tensor *in,
+    const q36_gpu_tensor *weights, uint64_t weight_end, uint32_t width, uint32_t rows,
+    uint32_t first, uint32_t tokens, uint32_t in_stride, uint32_t out_stride, float scale) {
+    if (!out || !in || !weights || !tokens || tokens>Q36_GPU_QWEN4_BATCH_MAX || !width || width%2 || !rows ||
+        !q36_gpu_tensor_range_ok(weights,0,weight_end) ||
+        !q36_gpu_tensor_range_ok(in,(uint64_t)(tokens-1)*in_stride*4,(uint64_t)width*4) ||
+        !q36_gpu_tensor_range_ok(out,(uint64_t)(tokens-1)*out_stride*4,(uint64_t)rows*4)) return 0;
+    struct { uint32_t width, rows, first, in_stride, out_stride; float scale; } push=
+        {width,rows,first,in_stride,out_stride,scale};
+    const q36_gpu_tensor *b[]={weights,in,out};
+    pthread_mutex_lock(&q36_vk_mu);
+    int ok=q36_vk_run_unlocked(up ? "q4_lora_up" : "q4_lora_down",&q36_vk.qwen4_lora[up],b,&push,sizeof(push),
+        up ? (rows+63)/64 : rows,tokens,1);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+
+int q36_gpu_qwen4_lora_down(q36_gpu_tensor *lo, uint32_t lo_first, const q36_gpu_tensor *x,
+    const q36_gpu_tensor *weights, uint32_t width, uint32_t rank, uint32_t tokens, uint32_t in_stride) {
+    q36_gpu_tensor *view=q36_gpu_tensor_view(lo,(uint64_t)lo_first*4,(uint64_t)tokens*rank*4);
+    int ok=q36_vk_qwen4_lora(0,view,x,weights,(uint64_t)width*rank*2,width,rank,0,tokens,in_stride,rank,1);
+    q36_gpu_tensor_free(view);
+    return ok;
+}
+
+int q36_gpu_qwen4_lora_up(q36_gpu_tensor *out, const q36_gpu_tensor *lo, uint32_t lo_first,
+    const q36_gpu_tensor *weights, uint32_t width, uint32_t rows, uint32_t rank,
+    uint32_t tokens, uint32_t out_stride, float scale) {
+    q36_gpu_tensor *view=q36_gpu_tensor_view(lo,(uint64_t)lo_first*4,(uint64_t)tokens*rank*4);
+    int ok=q36_vk_qwen4_lora(1,out,view,weights,((uint64_t)width+rows)*rank*2,rank,rows,
+        width*rank/2,tokens,rank,out_stride,scale);
+    q36_gpu_tensor_free(view);
     return ok;
 }
 

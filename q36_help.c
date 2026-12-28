@@ -183,6 +183,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "--mtp-opportunistic", "Default with --mtp: sample block starts, accept greedy tails; biases sampling.");
         opt(fp, c, "--no-mtp-opportunistic", "Sample every token at positive temperature; keep greedy MTP.");
     }
+    if (tool != Q36_HELP_EVAL) {
+        opt(fp, c, "--lora FILE", "Apply a Qwen4-35B-A3B attention LoRA GGUF.");
+        opt(fp, c, "--lora-scale F", "Multiply the adapter's own strength. Default: 1");
+    }
     if (full) {
         if (tool == Q36_HELP_EVAL)
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");
