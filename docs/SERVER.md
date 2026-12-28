@@ -199,8 +199,8 @@ One coordinator owns model execution. Decode-ready slots coalesce for up to
 quanta: 2048 tokens while no generation is active and 128 while any generation
 is active. This prevents one large prompt from blocking every active decoder.
 With resident Qwen4, `--mtp` also works here: the coordinator gives each
-decode-ready slot its own draft and verify step in turn, and requests with
-tools use ordinary decoding as usual. Other models disable MTP in batched mode.
+decode-ready slot its own draft and verify step in turn. Other models disable
+MTP in batched mode.
 
 Resident context memory is multiplied by `N`; startup prints both the
 per-session estimate and the total. Choose `N` and `--ctx` so all session KV,

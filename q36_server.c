@@ -4775,6 +4775,20 @@ static void qwen_tool_decode_tracker_init(qwen_tool_decode_tracker *dt) {
     dt->decode = QWEN_TOOL_DECODE_OUTSIDE;
 }
 
+/* Names and split tags belong to the protocol: the next token can change
+ * sampling without containing an angle bracket. Draft only in plain text,
+ * reasoning and argument values. */
+static bool qwen_tool_allows_draft(const qwen_tool_decode_tracker *dt,
+                                   const char *text, size_t len) {
+    if (qwen_tool_decode_state_is_tool(dt->decode))
+        return qwen_tool_decode_state_uses_payload_sampling(dt->decode) &&
+               !raw_suffix_partial_lit(text, len, dt->syn->param_end, 1);
+    for (size_t i = 0; i < sizeof(qwen_tool_syntaxes) / sizeof(qwen_tool_syntaxes[0]); i++)
+        if (raw_suffix_partial_lit(text, len, qwen_tool_syntaxes[i].tool_calls_start, 1)) return false;
+    return !raw_suffix_partial_lit(text, len, "<think>", 1) &&
+           !raw_suffix_partial_lit(text, len, "</think>", 1);
+}
+
 /* Track where generation is inside a QWEN_TOOL tool call.  This is intentionally a
  * forgiving recognizer, not a validator: malformed QWEN_TOOL still gets parsed later
  * by the normal tool-call parser.  Here we only need enough state to decide
@@ -6546,6 +6560,7 @@ struct server_slot {
     bool decode_done;
     int decode_token;
     int decode_max;     /* One for plain decode; more lets MTP run. */
+    bool decode_tools;
     int decode_count;
     int decode_out[Q36_SERVER_BLOCK];
     int decode_rc;
@@ -8847,7 +8862,7 @@ static void server_generation_leave(server *s) {
  * number of tokens stored in out, or -1. The worker writes to the slot, not to
  * out: a shutdown can end this wait while the step still runs. */
 static int server_eval_tokens(server *s, server_slot *slot, int token, int max,
-                              int *out, char *err, size_t errlen) {
+                              bool tools, int *out, char *err, size_t errlen) {
     if (!s || !slot) return -1;
     if (!s->batched_mode) {
         server_inference_lock(s);
@@ -8864,6 +8879,7 @@ static int server_eval_tokens(server *s, server_slot *slot, int token, int max,
     }
     slot->decode_token = token;
     slot->decode_max = max;
+    slot->decode_tools = tools;
     slot->decode_count = 0;
     slot->decode_rc = 1;
     slot->decode_err[0] = '\0';
@@ -8892,6 +8908,17 @@ static bool server_mtp_boundary(void *ud, int token) {
     return token == q36_token_eos(ud);
 }
 
+/* Tags start, end and switch the sampling of a tool call. Evaluate every
+ * token that can open or close one alone, so a block never spans a switch. */
+static bool server_mtp_tool_boundary(void *ud, int token) {
+    if (server_mtp_boundary(ud, token)) return true;
+    size_t len = 0;
+    char *text = q36_token_text(ud, token, &len);
+    bool boundary = memchr(text, '<', len) || memchr(text, '>', len);
+    free(text);
+    return boundary;
+}
+
 /* Run one turn for every member: an MTP block for each slot that allows it,
  * then one shared step for the rest. Called with the inference lock held. */
 static void server_decode_turn(server *s, server_slot **members, int count,
@@ -8906,7 +8933,8 @@ static void server_decode_turn(server *s, server_slot **members, int count,
         }
         int n = q36_session_eval_speculative_argmax_with_boundary(
             slot->session, slot->decode_token, slot->decode_max, q36_token_eos(s->engine),
-            slot->decode_out, Q36_SERVER_BLOCK, server_mtp_boundary, s->engine,
+            slot->decode_out, Q36_SERVER_BLOCK,
+            slot->decode_tools ? server_mtp_tool_boundary : server_mtp_boundary, s->engine,
             slot->decode_err, sizeof(slot->decode_err));
         slot->decode_count = n > 0 ? n : 0;
         slot->decode_rc = n > 0 ? 0 : 1;
@@ -9323,7 +9351,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
         /* This closes the generated reply. Starting a new prefill here
          * would discard the saved prompt window before the client replies. */
         if ((!live->len || live->v[live->len-1]!=eos) &&
-            server_eval_tokens(s, slot, eos, 1, &closing, err, sizeof(err)) < 0) return;
+            server_eval_tokens(s, slot, eos, 1, false, &closing, err, sizeof(err)) < 0) return;
     } else {
         q36_tokens_copy(&closed, live);
         if (!ink || !live->len || live->v[live->len - 1] != eos) {
@@ -9730,30 +9758,29 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
         /* Tool parsing can stop or change sampling inside a draft block.
-         * Rewinding that block otherwise rebuilds the entire recurrent state. */
+         * Rewinding that block otherwise rebuilds the entire recurrent state,
+         * so Qwen4 blocks stop before any token that can cause it. */
+        const bool tools = j->req.has_tools;
         const bool speculate =
             (!multimodal || (muse_image && !j->req.ignore_eos)) && !period && excluded_token < 0 &&
-            !j->req.has_tools &&
+            (!tools || (q36_engine_is_qwen4(s->engine) &&
+                        qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len))) &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
             frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL;
         if (speculate && !s->batched_mode) {
-            ntok = q36_session_eval_speculative_argmax(slot->session,
-                                                       token,
-                                                       max_tokens - completion,
-                                                       q36_token_eos(s->engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
+            ntok = q36_session_eval_speculative_argmax_with_boundary(
+                slot->session, token, max_tokens - completion, q36_token_eos(s->engine),
+                toks, Q36_SERVER_BLOCK, tools ? server_mtp_tool_boundary : NULL, s->engine,
+                err, sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;
             }
         } else {
             ntok = server_eval_tokens(s, slot, token, speculate ? max_tokens - completion : 1,
-                                      toks, err, sizeof(err));
+                                      tools, toks, err, sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -15158,6 +15185,33 @@ static void test_batched_slot_scoring(void) {
     TEST_ASSERT(!job_slot_better(INT_MIN, 0, INT_MIN, 10));
 }
 
+static void test_tool_draft_limits(void) {
+    static const struct { const char *text; bool draft; } cases[] = {
+        {"", true},
+        {"Let me look at the file", true},
+        {"a <", false},
+        {"done</thi", false},
+        {"<tool_c", false},
+        {"<tool_call>", false},
+        {"<tool_call>\n<function=write", false},
+        {"<tool_call>\n<function=write>\n<parameter=path", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nif a < b", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx<", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</par", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</parent", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</parameter>", false},
+        {"<tool_call>\n<function=write>\n</function>\n</tool_call>", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        qwen_tool_decode_tracker dt;
+        qwen_tool_decode_tracker_init(&dt);
+        size_t len = strlen(cases[i].text);
+        qwen_tool_decode_tracker_update(&dt, cases[i].text, len);
+        TEST_ASSERT(qwen_tool_allows_draft(&dt, cases[i].text, len) == cases[i].draft);
+    }
+}
+
 static void test_batched_decode_cancellation(void) {
     server s = {0};
     server_slot slots[2] = {0};
@@ -15403,6 +15457,7 @@ static void q36_server_unit_tests_run(void) {
     test_batched_prefill_round_robin();
     test_batched_slot_scoring();
     test_batched_decode_cancellation();
+    test_tool_draft_limits();
     test_request_defaults_match_qwen_api();
     test_explicit_sampling_wins();
     test_reasoning_effort_mapping();
