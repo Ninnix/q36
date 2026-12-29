@@ -43,6 +43,31 @@ run it at a decent speed.
 Changes in this branch compared with [upstream QuarkStar](https://github.com/Ninnix/q36).
 They target Qwen4-35B-A3B on the BC-250.
 
+### Benchmarks
+
+`q36-server` output in tokens/s with `--mtp --batched-session 2`, including
+the time to read the short prompt. Each row adds one branch to the one above.
+
+| Build | Chat, code | Chat, prose | Two chats, total | Tool call |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream `a18f173` | 63 | 66 | 67 | 66 |
+| `fix-silent-replay-stalls` | 66 | 65 | 66 | 64 |
+| `batched-mtp` | 83 | 76 | 80 | 63 |
+| `tool-mtp` | 83 | 75 | 80 | 78 |
+| `qwen4-lora` | 83 | 76 | 79 | 77 |
+| `server-metrics` | 82 | 77 | 80 | 76 |
+| `qwen4-loop` | 81 | 76 | 80 | 76 |
+| `server-api-key` | 83 | 77 | 81 | 76 |
+
+Measured on 2026-12-28 on one BC-250 with greedy
+sampling, up to 350 tokens per chat and 900 per tool call, two prompts of each
+kind and two rounds. Differences of 2-3 tokens/s are noise. Upstream turns MTP
+off when several sessions are enabled. Single chats and tool calls gave the same
+replies in every build.
+
+Reading a 16K prompt stays at 503 tokens/s, and decode with `q36-bench` at 68,
+or 134-135 with MTP on its repeated story, which favors MTP.
+
 ### Disk checkpoints no longer stall the server
 
 Qwen4 disk checkpoints hold only tokens, so using one means reading the
@@ -55,7 +80,13 @@ for up to three minutes at 90,000 tokens.
 - Short background requests, such as chat titles, no longer evict a long
   conversation from memory.
 
-See [KV caches](docs/KV_CACHE.md).
+| 6,500-token chat, two sessions | Upstream | This branch |
+| --- | ---: | ---: |
+| Longest pause in another stream during a replay | 12.3 s | 0.3 s |
+| Next turn after a short background request | 12.3 s | 0.2 s |
+| The replay itself, sharing the GPU with that stream | 12.5 s | 16.2 s |
+
+`tests/test_server_replay.py` measured each once. See [KV caches](docs/KV_CACHE.md).
 
 ### MTP with several sessions
 
@@ -74,8 +105,14 @@ See [speculative decoding](docs/SPECULATIVE_DECODING.md).
 
 `--lora FILE` applies a llama.cpp-format attention LoRA to Qwen4-35B-A3B at
 startup, without merging it into the model. `--lora-scale` changes its
-strength. The CLI, agent, server and benchmark accept both options. With a
-rank 32 adapter, decode drops from 69.5 to 68.3 tokens/s.
+strength. The CLI, agent, server and benchmark accept both options. Cost of a
+rank 32 adapter in tokens/s at 8K context, mean of two rounds:
+
+| | Prefill | Decode | Decode with MTP |
+| --- | ---: | ---: | ---: |
+| Without LoRA | 504 | 68.7 | 134.5 |
+| With LoRA | 494 | 67.4 | 133.2 |
+
 See [LoRA adapters](docs/MODELS.md#lora-adapters).
 
 ### Usage, timings and metrics
@@ -94,7 +131,13 @@ Old, often-used entries no longer push out new conversations.
 ### Exact sampling with MTP
 
 Set `Q36_MTP_EXACT=1` for `q36-server` to keep MTP without changing the sampling
-distribution. Fewer drafts are accepted than in the default mode.
+distribution. Fewer drafts are accepted than in the default mode. Four code and
+prose replies at temperature 0.7, with one session, ran at:
+
+| No MTP | Exact MTP | Default MTP |
+| ---: | ---: | ---: |
+| 66.6 t/s | 79.8 t/s | 81.4 t/s |
+
 See [speculative decoding](docs/SPECULATIVE_DECODING.md).
 
 ### Looped layers
@@ -106,7 +149,15 @@ user message and loops only for bug fixing and multi-step work. Requests can set
 
 It is off by default because it was slower in our tests: 14 planning and
 bug-fixing tasks took 752 s with three passes and 450 s with one, without less
-thinking overall. See [looped layers](docs/MODELS.md#looped-layers).
+thinking overall. Speed in tokens/s at 8K context, mean of two rounds:
+
+| Passes | Prefill | Decode | Decode with MTP |
+| ---: | ---: | ---: | ---: |
+| 1 | 503 | 68.9 | 134.4 |
+| 2 | 327 | 49.3 | 97.1 |
+| 3 | 243 | 38.5 | 76.9 |
+
+See [looped layers](docs/MODELS.md#looped-layers).
 
 ### API keys and a request queue
 
@@ -116,6 +167,8 @@ thinking overall. See [looped layers](docs/MODELS.md#looped-layers).
   `--queue-max N` changes the limit.
 - Streamed chats can report prompt progress with `return_progress`.
 - Slow uploads, open connections and upload memory are limited.
+- Checking a key has no measurable cost: small requests take under 0.6 ms, and
+  a refusal with a full queue 1.4 ms.
 
 See [API keys](docs/SERVER.md#api-keys) and
 [request queue](docs/SERVER.md#request-queue).
