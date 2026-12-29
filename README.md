@@ -38,6 +38,76 @@ run it at a decent speed.
 * You can run the same CLI, agent, evaluation harness, benchmark, and server on
   Apple Silicon through the native Metal graph runtime.
 
+## Improvements in this fork
+
+Changes in this branch compared with [upstream QuarkStar](https://github.com/Ninnix/q36).
+They target Qwen4-35B-A3B on the BC-250.
+
+### Disk checkpoints no longer stall the server
+
+Qwen4 disk checkpoints hold only tokens, so using one means reading the
+prompt again. The server used to do this silently while other requests waited,
+for up to three minutes at 90,000 tokens.
+
+- Replays now show progress in the log, let other sessions keep generating,
+  and resume if the client disconnects and retries.
+- API usage counts replayed tokens as uncached.
+- Short background requests, such as chat titles, no longer evict a long
+  conversation from memory.
+
+See [KV caches](docs/KV_CACHE.md).
+
+### MTP with several sessions
+
+`--mtp` now works together with `--batched-session` for resident Qwen4. Each
+session drafts and verifies its own tokens in turn. Other models still turn MTP
+off in batched mode. See [session scheduling](docs/SERVER.md#session-scheduling).
+
+### MTP with tools
+
+Qwen4 requests that include tools now use MTP too. The server drafts plain text,
+reasoning and argument values, and decodes the tool-call markup one token at a
+time, so a call never forces the context to be read again.
+See [speculative decoding](docs/SPECULATIVE_DECODING.md).
+
+### LoRA adapters
+
+`--lora FILE` applies a llama.cpp-format attention LoRA to Qwen4-35B-A3B at
+startup, without merging it into the model. `--lora-scale` changes its
+strength. The CLI, agent, server and benchmark accept both options. With a
+rank 32 adapter, decode drops from 69.5 to 68.3 tokens/s.
+See [LoRA adapters](docs/MODELS.md#lora-adapters).
+
+### Usage, timings and metrics
+
+- Replies report reasoning tokens in the OpenAI `usage` format, and Chat and
+  Completions add llama.cpp-style `timings`.
+- `GET /metrics` serves request, token and latency totals for Prometheus.
+
+See [usage and metrics](docs/SERVER.md#usage-and-metrics).
+
+### Fairer disk cache cleanup
+
+When the disk cache is full, checkpoints idle for two hours are removed first.
+Old, often-used entries no longer push out new conversations.
+
+### Exact sampling with MTP
+
+Set `Q36_MTP_EXACT=1` for `q36-server` to keep MTP without changing the sampling
+distribution. Fewer drafts are accepted than in the default mode.
+See [speculative decoding](docs/SPECULATIVE_DECODING.md).
+
+### Looped layers
+
+`--loop-file FILE` loads the looped-qwen4 add-on, which runs the middle layers of
+Qwen4-35B-A3B two or three times. With `--loop auto` the model judges each new
+user message and loops only for bug fixing and multi-step work. Requests can set
+`loop_passes`, and the CLI and agent have `/loop`.
+
+It is off by default because it was slower in our tests: 14 planning and
+bug-fixing tasks took 752 s with three passes and 450 s with one, without less
+thinking overall. See [looped layers](docs/MODELS.md#looped-layers).
+
 ## Requirements
 
 QuarkStar has two native GPU backends:
