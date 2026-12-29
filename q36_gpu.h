@@ -63,6 +63,13 @@ int q36_gpu_qwen4_lora_down(q36_gpu_tensor *lo, uint32_t lo_first, const q36_gpu
 int q36_gpu_qwen4_lora_up(q36_gpu_tensor *out, const q36_gpu_tensor *lo, uint32_t lo_first,
     const q36_gpu_tensor *weights, uint32_t width, uint32_t rows, uint32_t rank,
     uint32_t tokens, uint32_t out_stride, float scale);
+/* Store B*(lo) without adding, then the loop bridge's vector steps:
+ * 0 copies, 1 normalizes, 2 builds a pass input, 3 mixes in the last pass. */
+int q36_gpu_qwen4_loop_up(q36_gpu_tensor *out, const q36_gpu_tensor *lo,
+    const q36_gpu_tensor *weights, uint32_t width, uint32_t rows, uint32_t rank,
+    uint32_t tokens, uint32_t out_stride);
+int q36_gpu_qwen4_loop(uint32_t mode, const q36_gpu_tensor *const t[5], const uint32_t gate[2],
+    const uint32_t stride[4], uint32_t width, uint32_t tokens);
 int q36_gpu_muse_op(q36_gpu_tensor *out, q36_gpu_tensor *q,
     q36_gpu_tensor *k, q36_gpu_tensor *v, q36_gpu_tensor *gate,
     const uint32_t params[8], uint32_t gx, uint32_t gy, uint32_t gz);

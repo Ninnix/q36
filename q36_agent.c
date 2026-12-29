@@ -89,6 +89,7 @@ typedef struct {
     bool non_interactive;
     bool edit_upto;
     bool loop_escaping;
+    int loop_passes, loop_switch_max;
 } agent_config;
 
 typedef enum {
@@ -169,6 +170,7 @@ typedef struct {
     char *cache_dir;
     char *sysprompt_path;
     char session_sha[41];
+    char *loop_task;        /* Latest user message, for the automatic pass choice. */
     char *session_title;
     uint64_t session_created_at;
     char *legacy_session_path_to_delete;
@@ -621,6 +623,7 @@ static bool agent_slash_command_known(const char *cmd) {
            !strcmp(cmd, "/new") ||
            agent_slash_command_with_args(cmd, "/power") ||
            agent_slash_command_with_args(cmd, "/steer") ||
+           agent_slash_command_with_args(cmd, "/loop") ||
            agent_slash_command_with_args(cmd, "/loop-escaping") ||
            agent_slash_command_with_args(cmd, "/hints") ||
            agent_slash_command_with_args(cmd, "/switch") ||
@@ -689,6 +692,8 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 static agent_config parse_options(int argc, char **argv) {
     agent_config c = {
         .loop_escaping = true,
+        .loop_passes = 1,
+        .loop_switch_max = Q36_LOOP_SWITCH_MAX,
         .engine = {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_backend(),
@@ -864,6 +869,15 @@ static agent_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
+        } else if (!strcmp(arg, "--loop-file")) {
+            c.engine.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            if (!q36_parse_loop(need_arg(&i, argc, argv, arg), &c.loop_passes)) {
+                fprintf(stderr, "q36-agent: --loop must be auto, 1, 2 or 3\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--loop-switch-max")) {
+            c.loop_switch_max = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--lora")) {
             c.engine.lora_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--lora-scale")) {
@@ -5157,6 +5171,11 @@ static int agent_session_sync(agent_worker *w, const q36_tokens *tokens,
             q36_session_sync(w->session, tokens, err, err_len);
     }
     return rc;
+}
+
+static int agent_loop_sync(void *ud, const q36_tokens *tokens, char *err, size_t err_len) {
+    agent_worker *w = ud;
+    return agent_session_sync(w, tokens, w->images, w->image_count, true, err, err_len);
 }
 
 static int agent_session_cached_tokens(agent_worker *w, const q36_tokens *tokens) {
@@ -10653,7 +10672,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_session_identity_sha(w->session_title, w->session_created_at,
                                    w->session_sha);
     }
-    free(user_content);
+    free(w->loop_task);
+    w->loop_task = user_content;
 
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
@@ -10710,6 +10730,21 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         const q36_tokens *prompt_for_sync = &w->transcript;
         int cached = agent_session_cached_tokens(w, &w->transcript);
 
+        char err[160] = "";
+        pthread_mutex_lock(&w->mu);
+        const q36_loop_request loop_request = {
+            .requested = cfg->loop_passes, .switch_max = cfg->loop_switch_max,
+            .thinking = q36_think_mode_enabled(think_mode), .new_message = tool_round == 0,
+            .task = w->image_count ? NULL : w->loop_task,
+        };
+        pthread_mutex_unlock(&w->mu);
+        const q36_loop_host loop_host = {.sync = agent_loop_sync, .ud = w};
+        q36_loop_choice loop;
+        q36_session_set_cancel(w->session, worker_cancel_session_cb, w);
+        int sync_rc = q36_session_start_loop(w->session, &loop_host, &loop_request, cached, &loop, err, sizeof(err));
+        q36_session_set_cancel(w->session, NULL, NULL);
+        if (loop.switched) cached = 0;
+
         int suffix = prompt_for_sync->len - cached;
         agent_trace(w, "prefill tool_round=%d transcript=%d prompt=%d cached=%d suffix=%d think=%s",
                     tool_round, w->transcript.len, prompt_for_sync->len,
@@ -10718,12 +10753,15 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         worker_begin_prefill(w, AGENT_WORKER_PREFILL, cached, prompt_for_sync->len);
 
-        char err[160];
         q36_session_set_progress(w->session, worker_progress_cb, w);
         q36_session_set_display_progress(w->session, worker_progress_cb, w);
         q36_session_set_cancel(w->session, worker_cancel_session_cb, w);
-        int sync_rc = agent_session_sync(w, prompt_for_sync, w->images, w->image_count,
-                                        true, err, sizeof(err));
+        if (!sync_rc) sync_rc = agent_session_sync(w, prompt_for_sync, w->images, w->image_count,
+                                                  true, err, sizeof(err));
+        if (!sync_rc) sync_rc = q36_session_finish_loop(w->session, &loop_host, &loop_request,
+                                                       prompt_for_sync, &loop, err, sizeof(err));
+        if (loop.reason) agent_trace(w, "loop passes=%d reason=\"%s\" score=%.2f assess=%.3fs",
+                                     loop.passes, loop.reason, loop.score, loop.seconds);
         q36_session_set_cancel(w->session, NULL, NULL);
         q36_session_set_progress(w->session, NULL, NULL);
         q36_session_set_display_progress(w->session, NULL, NULL);
@@ -12771,6 +12809,7 @@ static void runtime_help(void) {
     puts("  /strip SHA   Strip KV payload; /switch rebuilds it by prefill.");
     puts("  /history [N] Show N recent user turns from the current session.");
     puts("  /power N     Set GPU duty cycle percentage, 1..100.");
+    puts("  /loop [auto|1|2|3] Show or choose passes through the looped layers (needs --loop-file).");
     puts("  /loop-escaping [on|off] Show or change automatic thinking loop recovery.");
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
@@ -12884,6 +12923,7 @@ static void agent_worker_free(agent_worker *w) {
     free(w->cache_dir);
     free(w->sysprompt_path);
     free(w->session_title);
+    free(w->loop_task);
     free(w->legacy_session_path_to_delete);
     free(w->queued_user_drain_text);
     if (w->wake_fd[0] >= 0) close(w->wake_fd[0]);
@@ -13570,6 +13610,26 @@ resume_editor:
                             worker_request_power(&worker, power);
                         }
                     }
+                } else if (agent_slash_command_with_args(cmd, "/loop")) {
+                    char *arg = cmd + strlen("/loop");
+                    while (*arg == ' ' || *arg == '\t') arg++;
+                    if (busy || had_output_line_open) putchar('\n');
+                    int passes = 0;
+                    if (!q36_engine_has_loop(worker.engine)) {
+                        printf("/loop needs --loop-file\n");
+                    } else if (*arg && !q36_parse_loop(arg, &passes)) {
+                        printf("usage: /loop [auto|1|2|3]\n");
+                    } else {
+                        pthread_mutex_lock(&worker.mu);
+                        if (*arg) worker.cfg->loop_passes = passes;
+                        passes = worker.cfg->loop_passes;
+                        pthread_mutex_unlock(&worker.mu);
+                        if (passes) printf("loop passes %d from the next reply\n", passes);
+                        else printf("loop passes auto\n");
+                    }
+                    fflush(stdout);
+                    editor_save_output_cursor(&editor);
+                    was_below_output = false;
                 } else if (agent_slash_command_with_args(cmd, "/loop-escaping")) {
                     char *arg = cmd + strlen("/loop-escaping");
                     while (*arg == ' ' || *arg == '\t') arg++;

@@ -186,6 +186,12 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     if (tool != Q36_HELP_EVAL) {
         opt(fp, c, "--lora FILE", "Apply a Qwen4-35B-A3B attention LoRA GGUF.");
         opt(fp, c, "--lora-scale F", "Multiply the adapter's own strength. Default: 1");
+        opt(fp, c, "--loop-file FILE", "Load looped-qwen4 weights that repeat Qwen4-35B-A3B's middle layers.");
+        opt(fp, c, tool == Q36_HELP_BENCH ? "--loop N" : "--loop MODE", tool == Q36_HELP_BENCH ?
+            "Passes through the looped layers: 1, 2 or 3. Default: 1" :
+            "auto lets the model choose 1 or 3 passes per task; 1, 2 or 3 fixes them. Default: 1");
+        if (tool != Q36_HELP_BENCH)
+            opt(fp, c, "--loop-switch-max N", "Longest prompt auto may read again to change passes. Default: 16000");
     }
     if (full) {
         if (tool == Q36_HELP_EVAL)

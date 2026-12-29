@@ -1,6 +1,7 @@
 #version 460
 /* Low-rank adapter: DOWN computes lo = A*x, UP adds scale*(B*lo) to a finished
- * projection. Each output depends only on its own token row, so prefill,
+ * projection.
+ * SET stores B*lo without adding. Each output depends only on its own token row, so prefill,
  * verification and single-token decode produce identical bits. */
 layout(local_size_x=64) in;
 layout(constant_id=0) const uint UP=0;
@@ -25,7 +26,8 @@ void main() {
             sum+=v.y*x[in_row+2*i+1];
         }
         precise float delta=p.scale*sum;
-        y[token*p.out_stride+row]+=delta;
+        if (UP==2) y[token*p.out_stride+row]=delta;
+        else y[token*p.out_stride+row]+=delta;
         return;
     }
     /* Inputs are wide: one workgroup owns a rank row and sums its lanes. */

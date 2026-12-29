@@ -33,6 +33,7 @@ typedef struct {
     const char *system;
     const char *inject;
     int steering_fade;
+    int loop_passes, loop_switch_max;
     q36_prompt_prefix prefix;
     int n_predict;
     int ctx_size;
@@ -132,6 +133,12 @@ static void usage(FILE *fp) {
         "      Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
         "  --lora-scale F\n"
         "      Multiply the adapter's own strength. Default: 1\n"
+        "  --loop-file FILE\n"
+        "      Load looped-qwen4 weights that repeat Qwen4-35B-A3B's middle layers.\n"
+        "  --loop auto|1|2|3\n"
+        "      Let the model choose 1 or 3 passes per task, or fix them. Default: 1\n"
+        "  --loop-switch-max N\n"
+        "      Longest prompt auto may read again to change passes. Default: 16000\n"
         "  --dir-steering-file FILE\n"
         "      Load one hidden-width f32 direction per model layer.\n"
         "  --dir-steering-ffn F\n"
@@ -705,6 +712,22 @@ static int decode_reply(q36_engine *engine, const cli_config *cfg, q36_session *
     return generated;
 }
 
+static int cli_loop_sync(void *session, const q36_tokens *prompt, char *err, size_t errlen) {
+    return q36_session_sync(session, prompt, err, errlen);
+}
+
+static q36_loop_request cli_loop_request(const cli_generation_options *g, q36_think_mode mode, const char *task) {
+    return (q36_loop_request){.requested = g->loop_passes, .switch_max = g->loop_switch_max,
+        .thinking = q36_think_mode_enabled(mode), .new_message = true, .task = task};
+}
+
+static void cli_log_loop(const q36_loop_choice *c) {
+    if (!c->reason) return;
+    char score[64] = "";
+    if (c->assessed) snprintf(score, sizeof(score), ", score %.2f in %.2fs", c->score, c->seconds);
+    q36_log(stderr, Q36_LOG_TIMING, "q36: loop passes: %d (%s%s)\n", c->passes, c->reason, score);
+}
+
 static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, const q36_tokens *prompt) {
     q36_session *session = NULL;
     if (q36_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
@@ -729,13 +752,18 @@ static int run_sampled_generation(q36_engine *engine, const cli_config *cfg, con
     };
 
     const double t_prefill0 = cli_now_sec();
+    const q36_loop_host host = {.sync = cli_loop_sync, .ud = session};
+    const q36_loop_request request = cli_loop_request(&cfg->gen, think_mode, cfg->gen.prompt);
+    q36_loop_choice choice;
+    int start_rc = q36_session_start_loop(session, &host, &request, 0, &choice, err, sizeof(err));
     q36_session_set_progress(session, cli_prefill_progress_cb, &progress);
-    if (q36_session_sync(session, prompt, err, sizeof(err)) != 0) {
+    if (start_rc || q36_session_sync(session, prompt, err, sizeof(err)) != 0) {
         q36_session_set_progress(session, NULL, NULL);
         fprintf(stderr, "q36: prompt processing failed: %s\n", err);
         q36_session_free(session);
         return 1;
     }
+    cli_log_loop(&choice);
     q36_session_set_progress(session, NULL, NULL);
     const double t_prefill1 = cli_now_sec();
 
@@ -1073,6 +1101,7 @@ static void print_repl_help(void) {
     puts("  /nothink       Disable thinking mode.");
     puts("  /clear         Clear the current chat history.");
     puts("  /ctx N         Set context size for following prompts.");
+    puts("  /loop MODE     Choose loop passes for following prompts: auto, 1, 2 or 3 (needs --loop-file).");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
     puts("  /read FILE [PROMPT]  Run a prompt file, or send an image with --vision.");
     puts("  /quit, /exit   Leave the prompt.");
@@ -1301,7 +1330,13 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
 
     const int old_pos = q36_session_pos(chat->session);
     const int common = q36_session_common_prefix(chat->session, &chat->transcript);
-    const int cached = common == old_pos && chat->transcript.len >= old_pos ? common : 0;
+    int cached = common == old_pos && chat->transcript.len >= old_pos ? common : 0;
+    const double t_prefill0 = cli_now_sec();
+    const q36_loop_host host = {.sync = cli_loop_sync, .ud = chat->session};
+    const q36_loop_request request = cli_loop_request(&cfg->gen, think_mode, chat->image_count ? NULL : user_text);
+    q36_loop_choice choice;
+    int sync_rc = q36_session_start_loop(chat->session, &host, &request, cached, &choice, err, sizeof(err));
+    if (choice.switched) cached = 0;
     const int suffix = chat->transcript.len - cached;
 
     cli_prefill_progress progress = {
@@ -1309,14 +1344,15 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         .input_tokens = suffix,
         .use_color = q36_log_is_tty(stderr),
     };
-    const double t_prefill0 = cli_now_sec();
     q36_session_set_progress(chat->session, cli_prefill_progress_cb, &progress);
-    int sync_rc = chat->image_count ? q36_session_sync_vision(
+    if (!sync_rc) sync_rc = chat->image_count ? q36_session_sync_vision(
         chat->session, &chat->transcript, chat->images, chat->image_count,
         err, sizeof(err)) : q36_session_sync(
         chat->session, &chat->transcript, err, sizeof(err));
+    q36_session_set_progress(chat->session, NULL, NULL);
+    if (!sync_rc)
+        sync_rc = q36_session_finish_loop(chat->session, &host, &request, &chat->transcript, &choice, err, sizeof(err));
     if (sync_rc != 0) {
-        q36_session_set_progress(chat->session, NULL, NULL);
         chat->transcript.len = rollback_len;
         repl_chat_trim_images(chat, rollback_images);
         chat->thinking_enabled = old_thinking;
@@ -1325,7 +1361,7 @@ static int run_chat_turn(q36_engine *engine, cli_config *cfg, repl_chat *chat,
         fprintf(stderr, "q36: prompt processing failed: %s\n", err);
         return 1;
     }
-    q36_session_set_progress(chat->session, NULL, NULL);
+    cli_log_loop(&choice);
     const double t_prefill1 = cli_now_sec();
 
     token_printer printer = {
@@ -1448,6 +1484,13 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                     printf("Steering FFN: %g.\n", (double)scale);
                 }
             }
+        } else if (!strncmp(cmd, "/loop", 5) && (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
+            char *arg = trim_inplace(cmd + 5);
+            if (!q36_engine_has_loop(engine)) fprintf(stderr, "q36: /loop needs --loop-file\n");
+            else if (arg[0] && !q36_parse_loop(arg, &cfg->gen.loop_passes))
+                fprintf(stderr, "q36: /loop needs auto, 1, 2 or 3\n");
+            else if (cfg->gen.loop_passes) printf("Loop passes: %d.\n", cfg->gen.loop_passes);
+            else printf("Loop passes: auto, now %d.\n", q36_session_loop(chat.session));
         } else if (!strncmp(cmd, "/ctx", 4) && (cmd[4] == '\0' || isspace((unsigned char)cmd[4]))) {
             char *arg = trim_inplace(cmd + 4);
             if (!arg[0]) {
@@ -1610,6 +1653,8 @@ static cli_config parse_options(int argc, char **argv) {
             .ctx_size = 32768,
             .dump_logprobs_top_k = 20,
             .think_mode = Q36_THINK_HIGH,
+            .loop_passes = 1,
+            .loop_switch_max = Q36_LOOP_SWITCH_MAX,
         },
     };
 
@@ -1751,6 +1796,15 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.inject = *text ? text : NULL;
         } else if (!strcmp(arg, "--dir-steering-fade")) {
             c.gen.steering_fade = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--loop-file")) {
+            c.engine.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            if (!q36_parse_loop(need_arg(&i, argc, argv, arg), &c.gen.loop_passes)) {
+                fprintf(stderr, "q36: --loop must be auto, 1, 2 or 3\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--loop-switch-max")) {
+            c.gen.loop_switch_max = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--lora")) {
             c.engine.lora_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--lora-scale")) {

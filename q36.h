@@ -132,6 +132,7 @@ typedef struct {
     const char *mtp_path;
     const char *vision_path;
     const char *lora_path;  /* Qwen4 attention adapter; fixed while the engine is open. */
+    const char *loop_path;  /* Qwen4 recurrent-depth weights; sessions choose their passes. */
     float lora_scale;       /* Multiplies alpha/rank. Set 1 for the trained strength. */
     q36_backend backend;
     int n_threads;
@@ -417,6 +418,56 @@ int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
 bool q36_session_token_logprob(q36_session *s, int token, double *logprob);
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k);
+/* Recurrent depth for Qwen4 with a loop file. A session runs its middle layers
+ * 1-3 times. Changing the count drops the session's tokens: each count has its
+ * own caches. Fails without side effects on the count when memory is short. */
+enum { Q36_LOOP_AUTO = 0, Q36_LOOP_MAX = 3, Q36_LOOP_AUTO_PASSES = 3, Q36_LOOP_SWITCH_MAX = 16000 };
+bool q36_engine_has_loop(const q36_engine *e);
+uint64_t q36_session_loop_bytes(const q36_session *s, int passes);
+int q36_session_loop(const q36_session *s);
+int q36_session_set_loop(q36_session *s, int passes, char *err, size_t errlen);
+
+/* How a frontend syncs a prompt. lock, when set, guards direct model access
+ * against other sessions; sync takes that lock itself. */
+typedef struct {
+    int (*sync)(void *ud, const q36_tokens *prompt, char *err, size_t errlen);
+    void (*lock)(void *ud, bool on);
+    void *ud;
+} q36_loop_host;
+
+typedef struct {
+    int requested;          /* Q36_LOOP_AUTO or an explicit pass count. */
+    int switch_max;         /* Longest prompt auto reads again to change passes. */
+    bool thinking;          /* Looping only shortens thinking. */
+    bool new_message;       /* False when the turn only adds tool results. */
+    const char *task;       /* Latest user text, or NULL when auto cannot judge. */
+} q36_loop_request;
+
+typedef struct {
+    int passes;
+    const char *reason;     /* NULL without a loop file. */
+    bool assessed, switched;
+    bool pending;           /* q36_session_finish_loop() must ask after prefill. */
+    float score;            /* Positive scores favour looping. */
+    double seconds;         /* Spent asking, and reading a prompt again. */
+} q36_loop_choice;
+
+/* Choose the passes for one turn. Call start before prefill with the tokens
+ * the session can reuse, and finish once the whole prompt is synced. Either may
+ * drop the session's tokens to change its passes; finish then syncs again. */
+int q36_session_start_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                           int cached, q36_loop_choice *c, char *err, size_t errlen);
+int q36_session_finish_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                            const q36_tokens *prompt, q36_loop_choice *c, char *err, size_t errlen);
+/* Ask the model whether a task is of the kinds that looping shortens: planning,
+ * multi-step tool work and bug fixing. With a synced prompt the question
+ * follows it and the session is restored afterwards. Without one the model
+ * reads only the task, and the session ends up empty. */
+int q36_session_assess_loop(q36_session *s, const q36_loop_host *host, const char *task,
+                            const q36_tokens *prompt, float *score, char *err, size_t errlen);
+/* Parse auto, 1, 2 or 3. */
+bool q36_parse_loop(const char *text, int *passes);
+
 int q36_session_eval(q36_session *s, int token, char *err, size_t errlen);
 int q36_sessions_eval_batch(q36_decode_item *items, int count,
                             char *err, size_t errlen);

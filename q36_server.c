@@ -505,6 +505,7 @@ typedef struct {
     double first_token, decode_end;
     int prompt, output, reasoning;
     int steps;                  /* Model steps. MTP can emit several tokens in one. */
+    q36_loop_choice loop;
     const char *outcome;        /* Final finish reason, or a server_outcome name. */
 } request_metrics;
 
@@ -539,6 +540,9 @@ typedef struct {
     bool ignore_eos;
     q36_think_mode think_mode;
     int thinking_budget;
+    int loop_passes;            /* -1 follows the server's --loop. */
+    char *loop_task;            /* Latest user text, for the automatic choice. */
+    bool loop_new_message;
     bool has_tools;
     bool qwen38;
     bool preserve_thinking;
@@ -668,6 +672,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->max_tokens = max_tokens;
     r->think_mode = Q36_THINK_HIGH;
     r->preserve_thinking = true;
+    r->loop_passes = -1;
 }
 
 static void request_set_model_profile(request *r, q36_engine *e) {
@@ -695,6 +700,7 @@ static void request_free(request *r) {
     for (size_t i = 0; i < r->continuation_count; i++) free(r->continuation_ids[i]);
     free(r->continuation_ids);
     free(r->tool_schema_key);
+    free(r->loop_task);
     free(r->repeated_inkling_call);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
@@ -787,6 +793,14 @@ static bool parse_sampling_option(const char **p, const char *name, request *r) 
     } else if (!strcmp(name, "frequency_penalty")) {
         if (!json_number(p, &v)) return false;
         r->frequency_penalty = (float)v;
+    } else if (!strcmp(name, "loop_passes")) {
+        json_ws(p);
+        if (json_lit(p, "null")) return true;
+        if (**p != '"') return json_int(p, &r->loop_passes) && r->loop_passes >= 1 && r->loop_passes <= Q36_LOOP_MAX;
+        char *text = NULL;
+        bool ok = json_string(p, &text) && q36_parse_loop(text, &r->loop_passes);
+        free(text);
+        return ok;
     } else {
         return json_skip_value(p);
     }
@@ -2936,6 +2950,16 @@ static char *render_request_chat(q36_engine *e, request *r,
     return text;
 }
 
+/* Find the task the model is working on. Tool results do not start a new one. */
+static void request_note_loop_task(request *r, const chat_msgs *msgs) {
+    int user = last_chat_query(msgs);
+    while (user >= 0 && (strcmp(msgs->v[user].role, "user") ||
+           (msgs->v[user].result_count && !msgs->v[user].other_content))) user--;
+    if (user < 0 || msgs->v[user].images.len || !msgs->v[user].content) return;
+    r->loop_task = xstrdup(msgs->v[user].content);
+    r->loop_new_message = user == msgs->len - 1;
+}
+
 static bool request_render_chat(q36_engine *e, server *s, request *r,
                                 const chat_msgs *msgs, const char *tools,
                                 char *err, size_t errlen) {
@@ -2951,6 +2975,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
         count += m->images.len;
     }
     if (count == 0) {
+        if (msgs && q36_engine_has_loop(e)) request_note_loop_task(r, msgs);
         r->prompt_text = render_request_chat(e,r,msgs,tools,NULL);
         if (!r->prompt_text) {
             snprintf(err,errlen,"invalid tool call in message history");
@@ -4367,9 +4392,15 @@ static void append_openai_usage(buf *b, const request *r, int prompt_tokens, int
     const double decode_s = m->decode_end - m->prefill_end;
     buf_printf(b,
         ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,"
-        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f}",
+        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f",
         r->cached_tokens, evaluated, prompt_s * 1000.0, prompt_s > 0 ? evaluated / prompt_s : 0.0,
         completion_tokens, decode_s * 1000.0, decode_s > 0 ? completion_tokens / decode_s : 0.0);
+    if (m->loop.reason) {
+        buf_printf(b, ",\"loop_passes\":%d,\"loop_reason\":\"%s\"", m->loop.passes, m->loop.reason);
+        if (m->loop.assessed)
+            buf_printf(b, ",\"loop_score\":%.2f,\"loop_ms\":%.1f", m->loop.score, m->loop.seconds * 1000.0);
+    }
+    buf_putc(b, '}');
 }
 
 static bool sse_usage_chunk(int fd, const request *r, const char *id,
@@ -6514,6 +6545,11 @@ typedef struct {
     uint64_t prompt, cached, output, reasoning, steps;
     int waiting, running;
     metric_histogram queue, first_token, per_token, total;
+    bool has_loop;
+    struct {
+        uint64_t requests, assessed, evaluated, output, reasoning;
+        double prefill, decode, choosing;
+    } loop[Q36_LOOP_MAX + 1];   /* By pass count. */
 } server_metrics;
 
 static void metric_observe(metric_histogram *h, const double *bounds, double seconds) {
@@ -6572,6 +6608,17 @@ static void metrics_finish(server_metrics *m, const request *r, double now) {
     if (q->first_token) metric_observe(&m->first_token, latency_buckets, q->first_token - q->queued);
     if (q->output && q->decode_end)
         metric_observe(&m->per_token, token_buckets, (q->decode_end - q->prefill_end) / q->output);
+    if (q->loop.reason && q->prefill_end) {
+        const int p = q->loop.passes;
+        m->loop[p].requests++;
+        m->loop[p].assessed += q->loop.assessed;
+        m->loop[p].evaluated += (uint64_t)(q->prompt - r->cached_tokens);
+        m->loop[p].output += (uint64_t)q->output;
+        m->loop[p].reasoning += (uint64_t)q->reasoning;
+        m->loop[p].prefill += q->prefill_end - q->prefill_start;
+        m->loop[p].choosing += q->loop.seconds;
+        if (q->decode_end) m->loop[p].decode += q->decode_end - q->prefill_end;
+    }
     pthread_mutex_unlock(&m->mu);
 }
 
@@ -6594,6 +6641,28 @@ static void append_histogram(buf *b, const char *name, const char *help,
     }
     buf_printf(b, "%s_bucket{le=\"+Inf\"} %llu\n%s_sum %.6f\n%s_count %llu\n",
                name, (unsigned long long)h->count, name, h->sum, name, (unsigned long long)h->count);
+}
+
+static void append_loop_metrics(buf *b, const server_metrics *m) {
+    static const char *const name[] = {"requests_total", "assessed_total", "prompt_tokens_evaluated_total",
+        "output_tokens_total", "reasoning_tokens_total", "prefill_seconds_total", "decode_seconds_total",
+        "choosing_seconds_total"};
+    static const char *const help[] = {"Requests that finished prefill, by loop passes.",
+        "Requests whose passes the model chose.", "Prompt tokens evaluated.",
+        "Generated tokens, including reasoning.", "Generated reasoning tokens.",
+        "Prefill time, including the choice.", "Decode time.",
+        "Time spent choosing passes and reading prompts again."};
+    for (int i = 0; i < 8; i++) {
+        char metric[64];
+        snprintf(metric, sizeof(metric), "q36_loop_%s", name[i]);
+        append_metric_head(b, metric, "counter", help[i]);
+        for (int p = 1; p <= Q36_LOOP_MAX; p++) {
+            const double value[] = {(double)m->loop[p].requests, (double)m->loop[p].assessed,
+                (double)m->loop[p].evaluated, (double)m->loop[p].output, (double)m->loop[p].reasoning,
+                m->loop[p].prefill, m->loop[p].decode, m->loop[p].choosing};
+            buf_printf(b, "%s{passes=\"%d\"} %.*f\n", metric, p, i < 5 ? 0 : 6, value[i]);
+        }
+    }
 }
 
 static void append_metrics(buf *b, server_metrics *live, const char *model, int slots, int ctx) {
@@ -6630,6 +6699,7 @@ static void append_metrics(buf *b, server_metrics *live, const char *model, int 
                      &m.per_token, token_buckets);
     append_histogram(b, "q36_request_duration_seconds", "Time from queueing to the end of the request.",
                      &m.total, latency_buckets);
+    if (m.has_loop) append_loop_metrics(b, &m);
 }
 
 struct server {
@@ -6651,6 +6721,7 @@ struct server {
     bool disable_exact_tool_replay;
     bool mtp_exact;
     bool mtp_opportunistic;
+    int loop_passes, loop_switch_max;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -9598,6 +9669,27 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
  * handled before generation: if the stable checkpoint is shorter than the full
  * prompt, we prefill to that boundary, store it, and immediately continue to the
  * real prompt. */
+typedef struct {
+    server *s;
+    server_slot *slot;
+    const q36_tokens *prompt;
+    server_prefill_progress *progress;
+} loop_sync_context;
+
+static int loop_sync(void *ud, const q36_tokens *prompt, char *err, size_t errlen) {
+    loop_sync_context *c = ud;
+    /* Progress also saves disk checkpoints. The question must never reach them. */
+    const bool real = prompt == c->prompt;
+    q36_session_set_progress(c->slot->session, real ? server_progress_cb : NULL, real ? c->progress : NULL);
+    return server_session_sync(c->s, c->slot, prompt, err, errlen);
+}
+
+static void loop_lock(void *ud, bool on) {
+    loop_sync_context *c = ud;
+    if (on) server_inference_lock(c->s);
+    else server_inference_unlock(c->s);
+}
+
 static void generate_job(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -9705,12 +9797,28 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         cached = rewind;
         cache_source = "memory-rewind";
     }
+    const double t0 = now_sec();
+    loop_sync_context loop_context = {.s = s, .slot = slot};
+    const q36_loop_host loop_host = {loop_sync, loop_lock, &loop_context};
+    const q36_loop_request loop_request = {
+        .requested = j->req.loop_passes < 0 ? s->loop_passes : j->req.loop_passes,
+        .switch_max = s->loop_switch_max,
+        .thinking = q36_think_mode_enabled(j->req.think_mode),
+        .new_message = j->req.loop_new_message,
+        .task = j->req.loop_task,
+    };
+    q36_loop_choice *passes = &j->req.metrics.loop;
+    int rc = q36_session_start_loop(slot->session, &loop_host, &loop_request, cached, passes, err, sizeof(err));
+    /* Each pass count has its own caches, so a change starts from nothing. */
+    if (cached && passes->switched) {
+        cached = 0;
+        cache_source = "none";
+    }
     /* The replayed prefix is already on disk; do not store it again. */
     const int stored = disk_replay ? disk_cached : cached;
     if (slot->continued_last_store_tokens > stored) slot->continued_last_store_tokens = stored;
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
-    const double t0 = now_sec();
     request_metrics *metrics = &j->req.metrics;
     metrics->prompt = prompt_tokens;
     metrics->prefill_start = t0;
@@ -9750,8 +9858,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         cold_store_len = kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
 
-    int rc = 0;
-    if (s->kv.enabled &&
+    if (!rc && s->kv.enabled &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
@@ -9773,7 +9880,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (!rc && j->req.kind == REQ_CHAT && (inkling || q36_engine_is_qwen4(s->engine))) {
         server_inference_lock(s);
         q36_session_preserve_prompt(slot->session);
-        if (j->req.reminder_tokens)
+        pthread_mutex_unlock(&s->inference_mu);
+        loop_context.prompt = &stable;
+        loop_context.progress = &progress;
+        rc = q36_session_finish_loop(slot->session, &loop_host, &loop_request, &stable, passes, err, sizeof(err));
+        if (passes->switched && cached) j->req.cached_tokens = 0;
+        server_inference_lock(s);
+        if (!rc && j->req.reminder_tokens)
             rc = q36_session_rewrite_from_common(slot->session, prompt_for_sync, stable.len,
                                                  err, sizeof(err)) != Q36_SESSION_REWRITE_OK;
         pthread_mutex_unlock(&s->inference_mu);
@@ -9794,7 +9907,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         trace_event(s, trace_id, "prefill failed: %s", err);
         if (j->req.stream) sse_error(j->fd, &j->req, err);
-        else http_error(j->fd, 500, err);
+        else http_error(j->fd, loop_request.requested > 1 && !q36_engine_has_loop(s->engine) ? 400 : 500, err);
         return;
     }
     server_log(Q36_LOG_PREFILL,
@@ -9804,6 +9917,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                req_flags[0] ? " " : "",
                req_flags,
                now_sec() - t0);
+    if (passes->reason) {
+        char score[48] = "";
+        if (passes->assessed) snprintf(score, sizeof(score), " score=%.2f assess=%.3fs", passes->score, passes->seconds);
+        server_log(Q36_LOG_PREFILL, "q36-server: chat ctx=%s loop passes=%d reason=\"%s\"%s",
+                   ctx_span, passes->passes, passes->reason, score);
+    }
     if (vision) {
         const request *r = &j->req;
         server_log(Q36_LOG_KVCACHE, "q36-server: vision previous_images=%zu images=%zu "
@@ -11013,6 +11132,7 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    int loop_passes, loop_switch_max;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -11267,6 +11387,8 @@ static server_config parse_options(int argc, char **argv) {
         .default_tokens = Q36_CONTEXT_MAX,
         .tool_memory_max_ids = Q36_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = server_prefill_quantum_default(true),
+        .loop_passes = 1,
+        .loop_switch_max = Q36_LOOP_SWITCH_MAX,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -11386,6 +11508,15 @@ static server_config parse_options(int argc, char **argv) {
                            "q36-server: --simulate-used-memory must be a positive GiB value, e.g. 8GB");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--loop-file")) {
+            c.engine.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            if (!q36_parse_loop(need_arg(&i, argc, argv, arg), &c.loop_passes)) {
+                server_log(Q36_LOG_DEFAULT, "q36-server: --loop must be auto, 1, 2 or 3");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--loop-switch-max")) {
+            c.loop_switch_max = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--lora")) {
             c.engine.lora_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--lora-scale")) {
@@ -11495,6 +11626,13 @@ int main(int argc, char **argv) {
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
     s.mtp_opportunistic = cfg.mtp_opportunistic;
+    s.loop_passes = cfg.loop_passes;
+    s.loop_switch_max = cfg.loop_switch_max;
+    s.metrics.has_loop = q36_engine_has_loop(engine);
+    if (cfg.loop_passes > 1 && !s.metrics.has_loop) {
+        server_log(Q36_LOG_DEFAULT, "q36-server: --loop needs --loop-file");
+        return 2;
+    }
     s.mtp_exact = getenv("Q36_MTP_EXACT") != NULL;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     if (s.disable_exact_tool_replay) {
@@ -11528,6 +11666,10 @@ int main(int argc, char **argv) {
         }
     }
     s.session = s.slots[0].session;
+    if (s.metrics.has_loop)
+        server_log(Q36_LOG_DEFAULT, "q36-server: looping %s; a session at %d passes uses up to %.0f MiB more",
+                   cfg.loop_passes ? "fixed" : "auto", Q36_LOOP_AUTO_PASSES,
+                   q36_session_loop_bytes(s.session, Q36_LOOP_AUTO_PASSES) / 1048576.0);
     if (cfg.kv_disk_dir) {
         char name[40];
         uint64_t key = q36_session_directional_steering_key(s.session);
@@ -15122,6 +15264,68 @@ static void test_usage_reports_reasoning_and_timings(void) {
     request_free(&r);
 }
 
+static void test_loop_request(void) {
+    request r;
+    thinking_switch sw = {0};
+    request_init(&r, REQ_CHAT, 128);
+    TEST_ASSERT(r.loop_passes == -1);
+    static const struct { const char *json; bool ok; int passes; } cases[] = {
+        {"\"auto\"", true, Q36_LOOP_AUTO}, {"3", true, 3}, {"\"2\"", true, 2}, {"1", true, 1},
+        {"0", false, 0}, {"4", false, 0}, {"\"always\"", false, 0}, {"true", false, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        const char *p = cases[i].json;
+        TEST_ASSERT(parse_generation_option(&p, "loop_passes", &r, &sw) == cases[i].ok);
+        TEST_ASSERT(!cases[i].ok || (r.loop_passes == cases[i].passes && !*p));
+    }
+    const char *p = "null";
+    r.loop_passes = -1;
+    TEST_ASSERT(parse_generation_option(&p, "loop_passes", &r, &sw) && r.loop_passes == -1);
+
+    /* Tool results continue the task of the last real user message. */
+    chat_msg v[4] = {{.role="system", .content="s"}, {.role="user", .content="fix it"},
+                     {.role="assistant", .content=""}, {.role="tool", .content="done"}};
+    chat_msgs msgs = {.v = v, .len = 2};
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    msgs.len = 4;
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && !r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    /* Anthropic sends tool results inside user messages. */
+    v[3] = (chat_msg){.role="user", .content="output", .result_count=1};
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && !r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    msgs.len = 1;
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(!r.loop_task);
+
+    r.metrics = (request_metrics){.queued=1, .started=1, .prefill_start=1, .prefill_end=3, .decode_end=7,
+        .prompt=100, .output=20, .reasoning=8, .steps=20, .outcome="stop",
+        .loop={.passes=3, .reason="suits looping", .assessed=true, .score=2.5f, .seconds=.5}};
+    r.cached_tokens = 40;
+    buf b = {0};
+    append_openai_usage(&b, &r, 100, 20);
+    TEST_ASSERT(strstr(b.ptr, "\"loop_passes\":3,\"loop_reason\":\"suits looping\",\"loop_score\":2.50,\"loop_ms\":500.0}"));
+    buf_free(&b);
+    server_metrics m = {.has_loop = true};
+    pthread_mutex_init(&m.mu, NULL);
+    metrics_finish(&m, &r, 7);
+    append_metrics(&b, &m, "q", 1, 4096);
+    static const char *const want[] = {
+        "q36_loop_requests_total{passes=\"3\"} 1\n", "q36_loop_requests_total{passes=\"1\"} 0\n",
+        "q36_loop_assessed_total{passes=\"3\"} 1\n", "q36_loop_prompt_tokens_evaluated_total{passes=\"3\"} 60\n",
+        "q36_loop_reasoning_tokens_total{passes=\"3\"} 8\n", "q36_loop_decode_seconds_total{passes=\"3\"} 4.000000\n",
+        "q36_loop_choosing_seconds_total{passes=\"3\"} 0.500000\n",
+    };
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) TEST_ASSERT(strstr(b.ptr, want[i]));
+    buf_free(&b);
+    pthread_mutex_destroy(&m.mu);
+    request_free(&r);
+}
+
 static void test_server_metrics_totals(void) {
     server_metrics m = {0};
     pthread_mutex_init(&m.mu, NULL);
@@ -15908,6 +16112,7 @@ static void q36_server_unit_tests_run(void) {
     test_responses_terminal_status();
     test_usage_reports_reasoning_and_timings();
     test_server_metrics_totals();
+    test_loop_request();
     test_responses_stream_uses_responses_events();
     test_responses_live_deltas();
     test_responses_native_arguments();

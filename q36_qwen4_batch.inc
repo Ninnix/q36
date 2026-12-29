@@ -253,7 +253,10 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         g->batch=false;
     }
     uint32_t il=first;
-    for (; il<=last; il++) {
+    for (uint32_t step=first; step<q36_q4_steps(last,g->passes); step++) {
+        q36_q4_step q=q36_q4_step_at(step,g->passes);
+        il=q.il;
+        if (!q36_q4_gpu_loop_step(g,q)) goto failed_layer;
         const q36_layer_weights *l=w->layer+il;
         /* Following tokens only read this layer's caches. Its final residual
          * is needed once, for the row that supplies the prompt logits. */
@@ -263,8 +266,8 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
         if (il==1 && !q36_q4_gpu_ple_batch(g,m,l,st,tokens,gathered)) return false;
         q36_q4_gpu_row(g,0); g->batch=true;
         if (!q36_q4_gpu_layer_input(s,g,il) ||
-            !(attention ? q36_q4_gpu_attention_batch(g,m,l,il,pos,crop,logits) :
-              q36_q4_gpu_linear_batch(g,m,l,il))) goto failed_layer;
+            !(attention ? q36_q4_gpu_attention_batch(g,m,l,q.slot,pos,crop,logits) :
+              q36_q4_gpu_linear_batch(g,m,l,q.slot))) goto failed_layer;
         if (crop && !logits) break;
         if (!q36_q4_gpu_ffn_input(s,g,il) ||
             !(crop ? q36_q4_gpu_moe(g,m,l,s,il,true) : q36_q4_gpu_moe_batch(g,m,l,s,il)) ||
@@ -303,7 +306,7 @@ failed_layer:
 }
 
 static bool q36_q4_gpu_verify_buffers(q36_q4_gpu *g,q36_q4_verify_gpu *d) {
-    for (uint32_t il=0; il<Q36_N_LAYER; il++) if (g->state[il]) {
+    for (uint32_t il=0; il<Q4_SLOTS; il++) if (g->state[il]) {
         if (!d->state[il]) d->state[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->state[il]));
         if (!d->hist[il]) d->hist[il]=q36_gpu_tensor_alloc_uninitialized(q36_gpu_tensor_bytes(g->hist[il]));
         if (!d->state[il] || !d->hist[il]) return false;
@@ -358,7 +361,7 @@ static void q36_q4_gpu_verify_commit(q36_q4_state *st,uint32_t keep) {
     q36_q4_verify_gpu *d=&g->verify;
     /* Each GDN dispatch leaves the seed in place. Adopt the second state
      * only on acceptance. Convolution and PLE save their smaller seed histories. */
-    for (uint32_t il=0; il<Q36_N_LAYER; il++) if (g->state[il]) {
+    for (uint32_t il=0; il<Q4_SLOTS; il++) if (g->state[il]) {
         q36_gpu_tensor **a=keep==2 ? &g->state[il] : &g->hist[il];
         q36_gpu_tensor **b=keep==2 ? &d->state[il] : &d->hist[il];
         q36_q4_gpu_swap(a,b);
@@ -378,10 +381,10 @@ static bool q36_q4_gpu_lookup_state(q36_q4_state *st, q36_q4_verify_gpu *d, uint
     q36_q4_gpu *g=st->gpu;
     uint32_t tail=g->cache_index ? (pos%4)*128*sizeof(float) : 0;
     if (tail && !d->index) {
-        d->index=q36_gpu_tensor_alloc_uninitialized(Q36_N_LAYER/4*3*128*sizeof(float));
+        d->index=q36_gpu_tensor_alloc_uninitialized(Q4_SLOTS/4*3*128*sizeof(float));
         if (!d->index) return false;
     }
-    for (uint32_t il=g->first;il<=g->last;il++) {
+    for (uint32_t il=0;il<Q4_SLOTS;il++) if (q36_q4_slot_used(g,il)) {
         if (g->state[il]) {
             if (restore) {
                 q36_q4_gpu_swap(&g->state[il],&d->state[il]);

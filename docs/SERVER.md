@@ -146,6 +146,10 @@ prompt tokens evaluated for this request; `cache_n` counts the reused ones.
 Streams send `usage` and `timings` in the last chunk when the request sets
 `stream_options.include_usage`.
 
+With `--loop-file`, `timings` also holds `loop_passes` and `loop_reason`, plus
+`loop_score` and `loop_ms` when the model judged the prompt. Requests can set
+`loop_passes` to `"auto"`, 1, 2 or 3; see [Looped layers](MODELS.md#looped-layers).
+
 `GET /metrics` returns server totals since startup in Prometheus text format:
 
 - `q36_requests_total{endpoint,outcome}`: outcomes are `stop`, `length`,
@@ -158,6 +162,9 @@ Streams send `usage` and `timings` in the last chunk when the request sets
   `q36_context_tokens`, `q36_info{model}`
 - Histograms: `q36_request_queue_seconds`, `q36_time_to_first_token_seconds`,
   `q36_time_per_output_token_seconds`, `q36_request_duration_seconds`
+- With `--loop-file`, `q36_loop_*_total{passes}`: requests, automatic choices,
+  tokens, and the seconds spent on prefill, decode and choosing. Compare
+  reasoning tokens and decode time per request between pass counts.
 
 Requests are added when they end. An interrupted prefill counts as a request
 but adds no prompt tokens. The endpoint has no authentication, like the rest

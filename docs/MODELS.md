@@ -191,6 +191,71 @@ benchmark accept both options.
 - One adapter per process, on one Vulkan or CPU machine. Layer pipelines and
   Metal reject `--lora`.
 
+### Looped layers
+
+[Looped-Qwen4](https://github.com/internet-projects/looped-qwen4) v2.2 is a
+94 MB add-on for Qwen4-35B-A3B. It runs layers 12-27 two or three times, with a
+small trained bridge between passes. The base GGUF stays as it is. Its author
+reports similar accuracy and about half the thinking tokens on planning and
+bug fixing, but almost no saving on hard math and competition programming.
+
+```sh
+./q36-server --loop-file gguf/looped-qwen4-loop.gguf --loop auto
+```
+
+`--loop auto` lets the model decide per task. `--loop 1`, `2` or `3` fixes the
+passes. The default is 1, the plain model, because looping was slower in our
+measurements below. `q36-bench` accepts only a number.
+
+In `auto` the model first answers a one-token question about each new user
+message: is this bug fixing or a task with several dependent steps, or is it
+math, competition code, or anything else? Only the first group runs with three
+passes.
+
+- A new conversation is judged from the message alone, before the prompt is
+  read. This takes about 0.35 s on a BC-250.
+- A follow-up is judged at the end of the cached conversation, which is then
+  restored. This takes about 0.5 s.
+- Changing passes means reading the prompt again, because each pass has its
+  own caches. Auto does this only up to `--loop-switch-max` tokens (16000).
+  `q36-agent` reads its system prompt at startup, so its first switch reads
+  that again too, about 14 s.
+- Tool results keep the current setting. Requests without thinking are not
+  judged and never start looping. Messages with images are not judged either.
+
+An explicit choice always wins: the `loop_passes` request field on the server
+(`"auto"`, 1, 2 or 3), or `/loop` in `q36` and `q36-agent`.
+
+Measured with UD-IQ2_XXS on a BC-250:
+
+| Passes | Decode | With MTP | Long prefill |
+|---|---|---|---|
+| 1 | 69 t/s | 80 t/s | 470 t/s |
+| 2 | 50 t/s | not measured | 312 t/s |
+| 3 | 40 t/s | 49 t/s | 234 t/s |
+
+Fourteen planning and bug-fixing tasks, one sample each with MTP, took 450 s
+with one pass and 752 s with three. Thinking was not shorter overall (21,426
+and 22,698 tokens): tasks that needed little thinking gained nothing, and of the
+five longest, three did think less. Break-even needs about 40% fewer output tokens.
+Seven of these tasks with the Hermes LoRA gave the same picture: 108 s and 175 s.
+The automatic question separated 60 labelled English and Spanish prompts
+without error, but we wrote those prompts, and very short bug reports can
+score as ordinary requests.
+
+Each looped session needs extra memory for its caches, released when it goes
+back to one pass. The server prints the amount at startup. If it does not fit,
+auto answers with the plain model and logs why, and an explicit request fails.
+At 131072 tokens three passes reserve 759 MiB. With two sessions and vision on a
+BC-250, only one of them can loop at a time.
+
+Looping works with `--mtp`, quantized KV and disk checkpoints. `--lora` is
+allowed with a warning, since the loop was trained on the plain model. Layer
+pipelines, SSD streaming, steering and Metal reject `--loop-file`.
+
+`make tests/test_loop` builds the live comparison of looped sessions; pass the
+model and the loop file.
+
 ## Vision
 
 For Qwen4-35B-A3B, download its F16 projector and pass it with the first model

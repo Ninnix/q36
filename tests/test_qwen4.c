@@ -472,12 +472,12 @@ static void test_sparse_tail(void) {
     g_q36_shape.n_ssm_dt_rank = 48;
     q36_q4_state st;
     q36_engine e = {.backend=Q36_BACKEND_VULKAN};
-    q36_q4_state_init(&st,2054,&e);
+    q36_q4_state_init(&st,2054,&e,1);
     check(!st.lin_state && !st.lin_hist && !st.attn_k && !st.attn_v && !st.idx_k,
           "Vulkan owns recurrent state and KV storage");
     q36_q4_state_free(&st);
     e.backend=Q36_BACKEND_CPU;
-    q36_q4_state_init(&st,2054,&e);
+    q36_q4_state_init(&st,2054,&e,1);
     size_t bytes = 2560u * 512 * 4 + 512 * 4;
     float *map = xcalloc(1,bytes);
     q36_model m = {.map = (const uint8_t *)map,.size = bytes};
@@ -627,6 +627,81 @@ static void test_lora(void) {
     g_q36_shape = saved;
 }
 
+/* A complete loop file, except for the tensor and metadata changes a case asks for. */
+static bool loop_binds(uint32_t end, const char *drop, const char *add, const char *narrow, q36_q4_loop *loop) {
+    char path[] = "/tmp/q36-loop-XXXXXX";
+    FILE *fp = fdopen(mkstemp(path),"wb");
+    check(fp != NULL,"loop fixture");
+    struct { char name[64]; uint64_t dim[3]; } t[64];
+    uint64_t n = 0, zero = 0, bytes = 0;
+    const uint64_t E = Q36_N_EMBD, H = 4*E;
+    for (unsigned p = 2; p <= 3; p++) for (int il = 11; il < 28; il += 4) {
+        static const char *const part[2][6] = {{"norm_s","norm_a","a","b","gs","gm"},{"norm","","mix","mix","gamma","opd"}};
+        for (unsigned i = 0; i < 6; i++) {
+            bool entry = il == 11;
+            if (!entry && i == 1) continue;
+            if (entry) snprintf(t[n].name,64,"loop%u.entry_%s.weight",p,part[0][i]);
+            else snprintf(t[n].name,64,"blk.%d.loop%u_mix_%s.weight",il,p,i == 2 ? "a" : i == 3 ? "b" : part[1][i]);
+            uint64_t *d = t[n].dim;
+            d[0] = i == 2 ? (entry ? 2*H : H) : i == 3 ? 2 : E;
+            d[1] = i == 2 ? 2 : i == 3 ? H : 4;
+            d[2] = i > 3 ? p-1 : 1;
+            if (drop && !strcmp(drop,t[n].name)) continue;
+            if (narrow && !strcmp(narrow,t[n].name)) d[1]--;
+            n++;
+        }
+    }
+    if (add) { snprintf(t[n].name,64,"%s",add); t[n].dim[0] = 2; t[n].dim[1] = t[n].dim[2] = 1; n++; }
+    uint32_t head[] = {0x46554747u,3}, str = 8, u32 = 4, start = 12, dims, f32 = 0;
+    uint64_t counts[] = {n,4};
+    fwrite(head,4,2,fp); fwrite(counts,8,2,fp);
+    lora_str(fp,"general.type"); fwrite(&str,4,1,fp); lora_str(fp,"looped-qwen4-loop");
+    lora_str(fp,"general.architecture"); fwrite(&str,4,1,fp); lora_str(fp,"qwen4exp");
+    lora_str(fp,"qwen4exp.loop.start"); fwrite(&u32,4,1,fp); fwrite(&start,4,1,fp);
+    lora_str(fp,"qwen4exp.loop.end"); fwrite(&u32,4,1,fp); fwrite(&end,4,1,fp);
+    for (uint64_t i = 0; i < n; i++) {
+        dims = t[i].dim[2] > 1 ? 3 : 2;
+        lora_str(fp,t[i].name); fwrite(&dims,4,1,fp); fwrite(t[i].dim,8,dims,fp);
+        fwrite(&f32,4,1,fp); fwrite(&bytes,8,1,fp);
+        bytes += (t[i].dim[0]*t[i].dim[1]*t[i].dim[2]*4+31)/32*32;
+    }
+    while (ftell(fp)%32) fputc(0,fp);
+    fseek(fp,(long)bytes-1,SEEK_CUR); fwrite(&zero,1,1,fp);
+    fclose(fp);
+    *loop = (q36_q4_loop){0};
+    model_open(&loop->model,path,false);
+    unlink(path);
+    return q36_q4_loop_bind(loop);
+}
+
+static void test_loop(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape = Q36_SHAPE_35B_A3B;
+    g_q36_shape.arch = "qwen4exp";
+    for (uint32_t passes = 1; passes <= 3; passes++) {
+        bool seen[Q4_SLOTS] = {0};
+        uint32_t runs[64] = {0}, last = 0;
+        check(q36_q4_steps(39,passes) == 40+16*(passes-1),"loop step count");
+        for (uint32_t i = 0; i < q36_q4_steps(39,passes); i++) {
+            q36_q4_step q = q36_q4_step_at(i,passes);
+            check(q.slot < Q4_SLOTS && !seen[q.slot] && q.slot != 40 && q.slot%4 == q.il%4,"loop cache slots");
+            check(!i || q.il == last+1 || (last == 27 && q.il == 12),"loop layer order");
+            check(q.pass || q.slot == q.il,"first pass keeps the plain slots");
+            seen[q.slot] = true; runs[q.il]++; last = q.il;
+        }
+        for (uint32_t il = 0; il < 40; il++) check(runs[il] == (il >= 12 && il < 28 ? passes : 1),"loop pass count");
+        check(passes == 1 || q36_q4_loop_gate(passes,3,3,passes-1)+1 == q36_q4_loop_gate(passes,4,0,0),"loop gate rows");
+    }
+    q36_q4_loop *loop = xcalloc(1,sizeof(*loop));
+    check(loop_binds(28,NULL,NULL,NULL,loop),"valid loop file"); model_close(&loop->model);
+    check(!loop_binds(24,NULL,NULL,NULL,loop),"other loop range"); model_close(&loop->model);
+    check(!loop_binds(28,"blk.19.loop3_mix_b.weight",NULL,NULL,loop),"missing mixer"); model_close(&loop->model);
+    check(!loop_binds(28,NULL,"blk.13.loop3_lora.weight",NULL,loop),"unapplied loop tensor"); model_close(&loop->model);
+    check(!loop_binds(28,NULL,NULL,"loop2.entry_gs.weight",loop),"loop tensor shape"); model_close(&loop->model);
+    free(loop);
+    g_q36_shape = saved;
+}
+
 static void test_layer_slices(const char *path) {
     q36_engine e = {.backend=Q36_BACKEND_CPU};
     model_open(&e.model,path,false);
@@ -638,9 +713,9 @@ static void test_layer_slices(const char *path) {
     g_q36_q4_streaming = true;
     q36_q4_state full, prefix, suffix;
     q36_session s = {.engine=&e};
-    q36_q4_state_init(&full,2,&e);
-    q36_q4_state_init(&prefix,2,&e);
-    q36_q4_state_init(&suffix,2,&e);
+    q36_q4_state_init(&full,2,&e,1);
+    q36_q4_state_init(&prefix,2,&e,1);
+    q36_q4_state_init(&suffix,2,&e,1);
     float residual[10240];
     float *want = xmalloc(Q36_N_VOCAB*sizeof(float));
     float *got = xmalloc(Q36_N_VOCAB*sizeof(float));
@@ -708,7 +783,7 @@ int main(int argc, char **argv) {
     test_vector_exp(); test_f32_dot(); test_softmax(); test_token_logprob();
     test_sampling_defaults(); test_presence_penalty();
     test_delta_state(); test_dense_mixed_ffn();
-    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank(); test_lora();
+    test_attention_head(); test_packed_projections(); test_ngram(); test_sparse_tail(); test_steering_bank(); test_lora(); test_loop();
     puts("Quantization, GDN/RMS norms, n-grams and sparse attention: OK");
     if (argc == 2) test_layer_slices(argv[1]);
     return 0;
