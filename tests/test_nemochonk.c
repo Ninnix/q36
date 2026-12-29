@@ -250,10 +250,74 @@ static void test_expert_signs(void) {
     q36_gpu_tensor_free(q);
 }
 
+/* The first lane has an odd Q6_K sum above 2^24. Rounding it before
+ * subtracting the zero point changes the exactly representable result. */
+static void test_q6_sum(void) {
+    if (!q36_gpu_nc_packed()) return;
+    static q36_block_q6_k rows[8][3];
+    for (unsigned i=0;i<8;i++) {
+        q36_block_q6_k *b=rows[i];
+        memset(b->ql,255,sizeof(b->ql));
+        memset(b->qh,255,sizeof(b->qh));
+        memset(b->scales,127,sizeof(b->scales));
+        b->d=q36_f32_to_f16(1);
+    }
+    float src[4][768]={{0}},got[4][8];
+    for (unsigned t=0;t<4;t++) {
+        for (unsigned i=0;i<18;i++) src[t][32*(i/4)+i%4]=127;
+        src[t][0]-=2*t+1;
+    }
+    check(q36_gpu_inkling_cache(rows,sizeof(rows),0,sizeof(rows),Q36_TENSOR_Q6_K,768),"Q6_K cache");
+    q36_gpu_tensor *w=q36_gpu_cached_tensor(rows,sizeof(rows),0,sizeof(rows));
+    q36_gpu_tensor *x=q36_gpu_tensor_alloc(sizeof(src)),*out=q36_gpu_tensor_alloc(sizeof(got));
+    q36_gpu_tensor *q=q36_gpu_tensor_alloc(4*3*Q36_VK_Q8_K_BYTES);
+    check(w && x && out && q && q36_gpu_tensor_write(x,0,src,sizeof(src)) &&
+          q36_gpu_quantize_q8_k_tensor(q,x,768,4),"Q6_K inputs");
+    for (unsigned n=1;n<=4;n*=4) {
+        check(q36_gpu_nc_k(out,q,w,Q36_TENSOR_Q6_K,768,8,n,8) &&
+              q36_gpu_tensor_read(out,0,got,n*sizeof(got[0])),"Q6_K projection");
+        for (unsigned t=0;t<n;t++) for (unsigned i=0;i<8;i++)
+            check(got[t][i]==31*127*(18*127-2*t-1),"Q6_K exact partial sums");
+    }
+    q36_gpu_tensor_free(q);
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(x);
+}
+
+/* Select a different column from the last Q8_0 block in every token.
+ * The output stride leaves a gap between consecutive rows. */
+static void test_q8_batch(void) {
+    if (!q36_gpu_nc_packed()) return;
+    enum { n=16, d=NC_LATENT, stride=d+8 };
+    static q36_block_q8_0 rows[d][d/32];
+    for (int i=0;i<d;i++) {
+        q36_block_q8_0 *b=&rows[i][d/32-1];
+        b->d=q36_f32_to_f16(1);
+        for (int j=0;j<n;j++) b->qs[j]=(i+j)%127-63;
+    }
+    float src[n][d]={{0}},got[n][stride];
+    for (int t=0;t<n;t++) src[t][d-32+t]=127;
+    check(q36_gpu_inkling_cache(rows,sizeof(rows),0,sizeof(rows),Q36_TENSOR_Q8_0,d),"Q8_0 cache");
+    q36_gpu_tensor *w=q36_gpu_cached_tensor(rows,sizeof(rows),0,sizeof(rows));
+    q36_gpu_tensor *x=q36_gpu_tensor_alloc(sizeof(src)),*out=q36_gpu_tensor_alloc(sizeof(got));
+    q36_gpu_tensor *q=q36_gpu_tensor_alloc(n*(d/32)*36);
+    check(w && x && out && q && q36_gpu_tensor_write(x,0,src,sizeof(src)) &&
+          q36_gpu_nc_op(NC_Q8,n*d/128,1,0,0,q,x,NULL,NULL,NULL) &&
+          q36_gpu_nc_k(out,q,w,Q36_TENSOR_Q8_0,d,d,n,stride) &&
+          q36_gpu_tensor_read(out,0,got,sizeof(got)),"Q8_0 batch");
+    for (int t=0;t<n;t++) for (int i=0;i<d;i++)
+        check(got[t][i]==127*((i+t)%127-63),"Q8_0 batch column");
+    q36_gpu_tensor_free(q);
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(x);
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
     test_gpu_route();
     test_expert_signs();
+    test_q6_sum();
+    test_q8_batch();
     unsigned n=4099;
     q36_gpu_tensor *kv=q36_gpu_tensor_alloc(n*NC_FP8_ROW);
     q36_gpu_tensor *x=q36_gpu_tensor_alloc(NC_TILE*NC_Q*4);

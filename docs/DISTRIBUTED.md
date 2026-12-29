@@ -181,6 +181,12 @@ leaves the FP8 cache unchanged. Update `vulkan/nemochonk_pair.spv` and
 the executable together on both boards. They must agree on the row
 count per workgroup and the layout of the sums.
 
+For Q8_0 projections with at least 768 outputs, the BC-250 reuses
+each weight across four tokens when the batch has at least 16 tokens
+and is divisible by four. The latent projections use this path.
+Update `vulkan/nemochonk_mm.spv` and the executable together on both
+boards so the number of tokens per dispatch agrees.
+
 Each resident stage groups the ten routes per token by expert across
 the whole chunk. Up to six tokens share one expert weight decode.
 The default 64-token chunk leaves room for 190 routes per UP,

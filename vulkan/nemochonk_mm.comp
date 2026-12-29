@@ -11,8 +11,8 @@ layout(binding=1) readonly buffer Input { uint x[]; };
 layout(binding=2) writeonly buffer Output { float y[]; };
 layout(constant_id=0) const uint KEY=12+64*3072;
 const uint type=KEY%64, width=(KEY/64)%16384;
-const bool narrow=type==8 && KEY>=(1u<<20);
-const uint TILE=type!=8 && KEY>=(1u<<20) ? 4 : 1;
+const bool narrow=type==8 && (KEY&(1u<<20))!=0;
+const uint TILE=KEY>=(1u<<20) && !narrow ? 4 : 1;
 layout(push_constant) uniform Params { uint stride; };
 
 // Each panel of eight rows shares its packed weights across up to four
@@ -48,9 +48,11 @@ void main() {
             [[unroll]] for(uint j=0;j<4;j++) {
                 uint b=i+j,p=(G*blocks+b)*words;
                 float s=unpackHalf2x16(w[p+64+R/2])[R%2];
-                uint a=(T*blocks+b)*9;
-                float m=s*unpackHalf2x16(x[a]).x;
-                acc[0]+=m*float(dot4(w[p+L],x[a+1+J]));
+                [[unroll]] for(uint t=0;t<TILE;t++) {
+                    uint a=((T+t)*blocks+b)*9;
+                    float m=s*unpackHalf2x16(x[a]).x;
+                    acc[t]+=m*float(dot4(w[p+L],x[a+1+J]));
+                }
             }
         }
     } else {
@@ -62,8 +64,11 @@ void main() {
             uint sc0=lo&0x3f3f3f3fu,sc1=(mid&0x0f0f0f0fu)|((lo>>2)&0x30303030u);
             uint mn0=hi&0x3f3f3f3fu,mn1=((mid>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
             uint high=type==13 ? w[base+32+8*J]:0;
-            int total[TILE];
-            [[unroll]] for(uint t=0;t<TILE;t++) total[t]=0;
+            // FP32 multiply-add is exact up to 2^24. Q4/Q5 need at most
+            // 32*31*63*128 per lane. Split Q6 into 16*63*128*128 halves
+            // and combine them with the zero-point correction in int32.
+            vec2 part[TILE];
+            [[unroll]] for(uint t=0;t<TILE;t++) part[t]=vec2(0);
             [[unroll]] for(uint g=0;g<8;g++) {
                 int s;
                 uint v;
@@ -78,34 +83,40 @@ void main() {
                     v=(l>>(4*(g%2)))&0x0f0f0f0fu;
                     if(type==13) v|=((high>>g)&0x01010101u)<<4;
                 }
-                [[unroll]] for(uint t=0;t<TILE;t++)
-                    total[t]+=s*dot4(v,x[((T+t)*blocks+b)*74+2+8*g+J]);
+                uint k=type==14 ? g/4 : 0;
+                [[unroll]] for(uint t=0;t<TILE;t++) {
+                    int d=dot4(v,x[((T+t)*blocks+b)*74+2+8*g+J]);
+                    part[t][k]=fma(float(s),float(d),part[t][k]);
+                }
             }
             [[unroll]] for(uint t=0;t<TILE;t++) {
                 uint a=((T+t)*blocks+b)*74;
                 float xd=uintBitsToFloat(x[a]);
+                float total=part[t].x;
                 if(type==14) {
                     uint sl=w[base+384+8*(J/2)],xs=x[a+66+J];
-                    total[t]-=32*(bitfieldExtract(int(sl),int(16*(J%2)),8)*bitfieldExtract(int(xs),0,16)
-                                +bitfieldExtract(int(sl),int(16*(J%2)+8),8)*(int(xs)>>16));
+                    float m=float(bitfieldExtract(int(sl),int(16*(J%2)),8))*float(bitfieldExtract(int(xs),0,16))
+                           +float(bitfieldExtract(int(sl),int(16*(J%2)+8),8))*float(int(xs)>>16);
+                    total=float(int(part[t].x)+int(part[t].y)-32*int(m));
                 } else {
                     // Q4_K accumulates four lane pairs. Q5_K scales one
                     // integer sum. Keep each floating-point reduction intact.
-                    int m;
+                    float m;
                     if(type==12) {
                         uint pair=J%4;
                         uint mins=(pair<2 ? mn0:mn1)>>(16*(pair%2));
-                        m=int(mins&63)*sum16(x[a+66+2*pair])+int((mins>>8)&63)*sum16(x[a+67+2*pair]);
+                        m=float(mins&63)*float(sum16(x[a+66+2*pair]))
+                         +float((mins>>8)&63)*float(sum16(x[a+67+2*pair]));
                     } else {
                         uint mn=(J<4 ? mn0:mn1)>>(8*(J%4));
-                        m=int(mn&63)*sum16(x[a+66+J]);
+                        m=float(mn&63)*float(sum16(x[a+66+J]));
                         m+=subgroupShuffleXor(m,4);
                         m+=subgroupShuffleXor(m,2);
                         m+=subgroupShuffleXor(m,1);
                     }
-                    off[t]=fused(-scale.y*xd,float(m),off[t]);
+                    off[t]=fused(-scale.y*xd,m,off[t]);
                 }
-                acc[t]=fused(scale.x*xd,float(total[t]),acc[t]);
+                acc[t]=fused(scale.x*xd,total,acc[t]);
             }
         }
     }

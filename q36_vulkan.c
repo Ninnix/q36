@@ -326,7 +326,7 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_k[7][5],nc_pair[2][5],nc_narrow;
+    q36_vk_kernel nc[NC_OPS],nc_k[2][4][5],nc_pair[2][5],nc_narrow;
     q36_vk_kernel nc_expert[NC_GROUP+1][2][4];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
     q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
@@ -4285,19 +4285,20 @@ int q36_gpu_init(void) {
     }
     if (ink_fma && q36_vk_shader_has_capability("vulkan/nemochonk_mm.spv",6030)) {
         const unsigned widths[]={768,1536,3072,4096,12288};
-        for (unsigned i=0;i<7;i++) for (unsigned j=0;j<5;j++) {
-            q36_vk_kernel *k=&q36_vk.nc_k[i][j];
+        for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++) {
+            q36_vk_kernel *k=&q36_vk.nc_k[0][i][j];
             *k=Q36_VK_KERNEL("vulkan/nemochonk_mm.spv",3,4,4);
-            unsigned type=i ? 12+(i-1)%3 : 8;
-            k->tokens=type+64*widths[j]+(i>=4 ? 1u<<20 : 0);
+            k->tokens=(i ? 11+i : 8)+64*widths[j];
+            q36_vk.nc_k[1][i][j]=*k;
+            q36_vk.nc_k[1][i][j].tokens|=1u<<(i ? 20 : 21);
         }
         if (q36_vk.bc250 && q36_vk.subgroup_size==64) {
-            q36_vk.nc_narrow=q36_vk.nc_k[0][2];
+            q36_vk.nc_narrow=q36_vk.nc_k[0][0][2];
             q36_vk.nc_narrow.tokens|=1u<<20;
             const char *path="vulkan/nemochonk_pair.spv";
             if (q36_vk.have_int16 && q36_vk_shader_has_capability(path,22)) {
                 for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) {
-                    q36_vk.nc_pair[i][j]=q36_vk.nc_k[1+i][j];
+                    q36_vk.nc_pair[i][j]=q36_vk.nc_k[0][1+i][j];
                     q36_vk.nc_pair[i][j].path=path;
                 }
             }
@@ -4541,7 +4542,8 @@ void q36_gpu_cleanup(void) {
     for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_pair[i][j]);
     for (unsigned i=0;i<=NC_GROUP;i++) for (unsigned d=0;d<2;d++)
         for (unsigned j=0;j<4;j++) q36_vk_kernel_destroy(&q36_vk.nc_expert[i][d][j]);
-    for (unsigned i=0;i<7;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_k[i][j]);
+    for (unsigned b=0;b<2;b++) for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++)
+        q36_vk_kernel_destroy(&q36_vk.nc_k[b][i][j]);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.dflash[i]);
     for (unsigned i=0;i<7;i++) {
         q36_vk_kernel_destroy(&q36_vk.muse_q4k_verify[i]);
@@ -10710,7 +10712,7 @@ int q36_gpu_nc_act_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,const
 }
 
 bool q36_gpu_nc_packed(void) {
-    return q36_vk.nc_k[0][0].path!=NULL;
+    return q36_vk.nc_k[0][0][0].path!=NULL;
 }
 
 /* Q4_K and Q5_K share a panel of eight Q8_K rows. Pack two adjacent
@@ -10754,12 +10756,14 @@ int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
     } else if (paired && weight->interleaved_rows) {
         ok=q36_vk_run_unlocked("nc_pair",&q36_vk.nc_pair[type-12][wi],b,&out_stride,4,rows/16,1,1);
     } else if (q8 ? weight->qwen4_q8_packed : weight->interleaved_rows) {
-        unsigned tile=q8 || tokens==1 ? 1 : 4;
-        q36_vk_kernel *k=&q36_vk.nc_k[q8 ? 0 : type-11+(tile==4 ? 3 : 0)][wi];
+        bool batch=q8 ? q36_vk.bc250 && rows>=768 && tokens>=16 && tokens%4==0 : tokens!=1;
+        unsigned tile=batch ? 4 : 1;
+        q36_vk_kernel *k=&q36_vk.nc_k[batch][q8 ? 0 : type-11][wi];
         bool narrow=q8 && width==3072 && q36_vk.nc_narrow.path &&
                     (rows<=72 || (tokens==1 && rows<=768));
         if (narrow) k=&q36_vk.nc_narrow;
-        ok=k->path && q36_vk_run_unlocked("nc_mm",k,b,&out_stride,4,rows/(narrow ? 2 : 8),1,tokens/tile);
+        const char *op=q36_vk_prof_matmul_shape(type,tokens,width,rows,"nc_mm",0);
+        ok=k->path && q36_vk_run_unlocked(op,k,b,&out_stride,4,rows/(narrow ? 2 : 8),1,tokens/tile);
     } else if (tokens!=1) ok=0;
     else if (q8) {
         struct { unsigned rows,tokens,blocks,stride; float scale; } p={rows,1,blocks,stride,1};
