@@ -81,6 +81,7 @@ void q36_gpu_nc_cache_stats(unsigned used,unsigned size,uint64_t hits,uint64_t m
 bool q36_gpu_nc_packed(void);
 int q36_gpu_nc_latent_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned n,unsigned stride);
 int q36_gpu_nc_act_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,const q36_gpu_nc_batch *batch);
+q36_gpu_tensor *q36_gpu_nc_panel(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,unsigned tokens);
 int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
                  unsigned type,unsigned width,unsigned rows,unsigned tokens,unsigned out_stride);
 int q36_gpu_submit(void);

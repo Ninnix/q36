@@ -173,6 +173,12 @@ states and negotiate the smaller prefill width. NemoChonk defaults to
 `--prefill-chunk` on both boards and `--dist-prefill-window` on the
 coordinator.
 
+During prefill the BC-250 projects eight tokens at once through Q4_K
+and Q5_K weights. The recurrent Q, K and V projections share the same
+packed activations. The kernel uses the attention score buffer before
+or after attention, with no change to the FP8 cache. Install
+`vulkan/nemochonk_pair.spv` on both boards to use this kernel.
+
 Each resident stage groups the ten routes per token by expert across
 the whole chunk. The BC-250 handles up to 64 routes per UP, activation
 and DOWN pass. After the mixer, UP reuses the attention score buffer

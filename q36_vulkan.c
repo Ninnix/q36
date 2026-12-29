@@ -326,7 +326,7 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_k[7][5],nc_narrow,nc_expert[7][4];
+    q36_vk_kernel nc[NC_OPS],nc_k[7][5],nc_pair[2][5],nc_narrow,nc_expert[7][4];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
     q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
     q36_vk_kernel inkling_matvec[Q36_VK_INK_MAT_TYPES][5], inkling_tile[Q36_VK_INK_MAT_TYPES][5];
@@ -4292,6 +4292,13 @@ int q36_gpu_init(void) {
         if (q36_vk.bc250 && q36_vk.subgroup_size==64) {
             q36_vk.nc_narrow=q36_vk.nc_k[0][2];
             q36_vk.nc_narrow.tokens|=1u<<20;
+            const char *path="vulkan/nemochonk_pair.spv";
+            if (q36_vk.have_int16 && q36_vk_shader_has_capability(path,22)) {
+                for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) {
+                    q36_vk.nc_pair[i][j]=q36_vk.nc_k[1+i][j];
+                    q36_vk.nc_pair[i][j].path=path;
+                }
+            }
         }
     }
     const char *iq3_tile_i16="vulkan/quant_matvec_i16_tile.spv";
@@ -4529,6 +4536,7 @@ void q36_gpu_cleanup(void) {
     for (unsigned i=0;i<24;i++) q36_vk_kernel_destroy(&q36_vk.muse_gqa[i]);
     for (unsigned i=1;i<NC_OPS;i++) q36_vk_kernel_destroy(&q36_vk.nc[i]);
     q36_vk_kernel_destroy(&q36_vk.nc_narrow);
+    for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_pair[i][j]);
     for (unsigned i=0;i<7;i++) for (unsigned j=0;j<4;j++) q36_vk_kernel_destroy(&q36_vk.nc_expert[i][j]);
     for (unsigned i=0;i<7;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_k[i][j]);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.dflash[i]);
@@ -10702,17 +10710,37 @@ bool q36_gpu_nc_packed(void) {
     return q36_vk.nc_k[0][0].path!=NULL;
 }
 
+/* Q4_K and Q5_K share a panel of eight Q8_K rows. Sign extension
+ * changes only the layout. Keep the original scales and block sums. */
+static bool nc_pairs(unsigned tokens) {
+    return tokens==8 && q36_vk.nc_pair[0][0].path;
+}
+
+q36_gpu_tensor *q36_gpu_nc_panel(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,unsigned tokens) {
+    if (!nc_pairs(tokens)) return x;
+    unsigned blocks=width/256;
+    if (!blocks || width%256 || q36_gpu_tensor_bytes(out)<(uint64_t)blocks*1096*4 ||
+        q36_gpu_tensor_bytes(x)<(uint64_t)blocks*8*sizeof(q36_vk_block_q8_K)) return NULL;
+    const q36_gpu_tensor *buf[]={out,x,x,x,x,x};
+    uint32_t p[]={35,width,2,0,1,1,8,0};
+    pthread_mutex_lock(&q36_vk_mu);
+    int ok=q36_vk_run_unlocked("nc_panel",&q36_vk.tensor_ops[0][35],buf,p,sizeof(p),width/32,1,1);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok ? out : NULL;
+}
+
 int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
                  unsigned type,unsigned width,unsigned rows,unsigned tokens,unsigned out_stride) {
     unsigned wi=width==768 ? 0 : width==1536 ? 1 : width==3072 ? 2 : width==4096 ? 3 : width==12288 ? 4 : 5;
     bool q8=type==Q36_VK_TENSOR_Q8_0;
     unsigned blocks=width/(q8 ? 32 : 256);
     bool iq4=type==Q36_VK_TENSOR_IQ4_XS && tokens==8 && out_stride==rows;
+    bool paired=(type==12 || type==13) && nc_pairs(tokens);
     unsigned stride=blocks*(iq4 ? 136 : q36_vk_ink_block_bytes(type));
     if (wi>=5 || (!q8 && !iq4 && (type<12 || type>14)) || !weight || rows%8 ||
         q36_gpu_tensor_bytes(weight)!=(uint64_t)rows*stride ||
         !tokens || out_stride<rows || (tokens!=1 && !q8 && tokens%4) ||
-        q36_gpu_tensor_bytes(x)<tokens*blocks*(q8 ? 36 : sizeof(q36_vk_block_q8_K)) ||
+        q36_gpu_tensor_bytes(x)<(paired ? blocks*1096*4 : tokens*blocks*(q8 ? 36 : sizeof(q36_vk_block_q8_K))) ||
         q36_gpu_tensor_bytes(out)<((uint64_t)(tokens-1)*out_stride+rows)*4) return 0;
     const q36_gpu_tensor *b[]={weight,x,out};
     pthread_mutex_lock(&q36_vk_mu);
@@ -10720,6 +10748,8 @@ int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
     if (iq4) {
         struct { unsigned rows,blocks,stride; float scale; unsigned n; } p={rows,blocks,stride,1,tokens};
         ok=q36_vk_run_unlocked("nc_iq4",&q36_vk.dense_iq4_xs_decode_batch[tokens-2],b,&p,sizeof(p),rows/4,1,1);
+    } else if (paired && weight->interleaved_rows) {
+        ok=q36_vk_run_unlocked("nc_pair",&q36_vk.nc_pair[type-12][wi],b,&out_stride,4,rows/8,1,1);
     } else if (q8 ? weight->qwen4_q8_packed : weight->interleaved_rows) {
         unsigned tile=q8 || tokens==1 ? 1 : 4;
         q36_vk_kernel *k=&q36_vk.nc_k[q8 ? 0 : type-11+(tile==4 ? 3 : 0)][wi];

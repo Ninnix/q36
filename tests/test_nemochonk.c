@@ -356,6 +356,37 @@ static void test_packed(q36_session *s) {
               "packed projection vs GGUF");
         q36_gpu_tensor_free(raw);
     }
+    /* Check every output of a shared Q/K/V panel against eight separate
+     * projections. Include zero blocks and adjacent rows with opposite signs. */
+    float *tile=xmalloc(NC_TILE*NC_D*sizeof(float));
+    for (unsigned t=0;t<NC_TILE;t++) for (unsigned i=0;i<NC_D;i++)
+        tile[t*NC_D+i]=t==0 ? 0 : t==1 ? (i%2 ? 1 : -1) :
+                       sinf((i+t*NC_D)*0.319f)*(t%2 ? t+1.0f : -0.5f);
+    check(q36_gpu_tensor_write(g->x,0,tile,NC_TILE*NC_D*4) &&
+          q36_gpu_quantize_q8_k_tensor(g->packed,g->x,NC_D,NC_TILE),"projection tile");
+    q36_gpu_tensor *panel=q36_gpu_nc_panel(g->scores,g->packed,NC_D,NC_TILE);
+    check(panel!=NULL,"projection panel");
+    if (panel==g->packed) {
+        free(tile);
+        return;
+    }
+    const q36_tensor *qkv[]={l->attn_q,l->attn_k,l->attn_v};
+    for (unsigned i=0;i<3;i++) {
+        const q36_tensor *t=qkv[i];
+        unsigned rows=t->dim[1];
+        float *one=xmalloc(rows*4);
+        check(q36_gpu_nc_k(g->qkv,panel,nc_weight(e,t),t->type,NC_D,rows,NC_TILE,NC_CONV),
+              "batched projection");
+        const float *all=q36_gpu_tensor_contents(g->qkv);
+        check(all!=NULL,"batched projection output");
+        for (unsigned j=0;j<NC_TILE;j++) {
+            check(q36_gpu_tensor_write(g->x,0,tile+j*NC_D,NC_D*4) &&
+                  nc_gpu_mm(e,g,t,g->x,g->mid,1) && q36_gpu_tensor_read(g->mid,0,one,rows*4) &&
+                  !memcmp(one,all+j*NC_CONV,rows*4),"batched vs single projection");
+        }
+        free(one);
+    }
+    free(tile);
 }
 
 /* FP8 can exchange nearly tied logits. Compare the entire distribution at

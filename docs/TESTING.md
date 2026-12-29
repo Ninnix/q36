@@ -87,7 +87,9 @@ queries into groups of five and three with alternating index weights.
 It checks the selected keys and values for each row. The radix selector
 is compared with CPU top-k with signed scores and ties. When the packed kernels
 are available, it compares Q4_K, Q5_K, Q6_K and Q8_0 projections against
-the same rows in GGUF layout. It replays six fixed
+the same rows in GGUF layout. On the BC-250 it also checks every Q, K
+and V output of an eight-token recurrent projection against eight
+single-token projections, including a zero row. It replays six fixed
 tokens with the minimum ten-slot expert cache, then checks that both a
 short batch and a full eight-token tile match incremental Vulkan logits
 bit for bit. The test requires KL divergence
@@ -178,19 +180,30 @@ chunks with three in flight. The faster board always runs layers
 | SSD before grouping | 81.53 | 11.63 | 12.27 |
 | SSD with grouped experts and parallel Q8_0 blocks | 81.24 | 12.21 | 12.27 |
 | SSD with batched sparse attention and recent route weighting | 81.41 | 12.98 | 12.27 |
+| SSD with paired Q4_K and Q5_K projections | 82.55 | 13.42 | 12.27 |
 | Resident 19/21 before grouping | 151.11 | 38.60 | 12.82 and 13.00 |
 | Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
 | Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
 | Resident 19/21 with batched sparse attention | 185.62 | 41.88 | 12.82 and 13.00 |
 | Resident 19/21 with shared IQ2_XS and IQ2_S decoding and GPU routing | 194.48 | 46.44 | 12.82 and 13.00 |
 | Same resident pair with 64 routes per dispatch | 188.33 | 46.24 | 12.82 and 13.00 |
+| Same resident pair with paired Q4_K and Q5_K projections | 223.39 | 45.45 | 12.82 and 13.00 |
 
 Separate capture runs compared all 262,144 prompt logits, 64 generated
 IDs and 16,777,216 decode logits against the original Vulkan output.
 Both the resident pair and the single-board SSD path matched bit for bit.
 The timing runs above exclude the extra writes for recording decode logits.
-With capture enabled, the 64-route pair measured 195.27 prefill and
-44.79 decode tok/s. The single-board run measured 80.38 and 13.18.
+Before the paired projections, capture measured 195.27 prefill and
+44.79 decode tok/s on the pair, and 80.38 and 13.18 on one board.
+With the paired projections, capture measured 233.28 and 44.14 on the
+pair, and 84.93 and 11.97 on one board.
+
+Six consecutive runs in one resident session with the paired projections
+gave a median of 242.05 prefill and 45.86 decode tok/s. Prefill ranged
+from 230.36 to 251.97 and decode from 44.60 to 46.80. Each run started
+at position zero, processed all 2,049 prompt tokens and matched the
+saved prompt logits. The first run included pipeline setup. The five
+repeats reused the connection and the resident weights.
 
 The grouped kernels reuse IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S grids for up
 to four tokens. In a separate profile of 2,048 prompt tokens, the
@@ -208,6 +221,23 @@ The four 24-route runs measured 187.87, 191.60, 181.15 and 178.49.
 The variation between runs exceeds the isolated kernel gain. In the
 profile with shared IQ2 grids, projections took 56.4% of worker GPU
 time and routed expert products took 30.6%.
+
+The paired projection kernel sign-extends Q8_K activations into pairs
+of 16-bit integers. It keeps the original scales, block sums and
+floating-point reduction order. With the worker's GGUF weights, all
+eight Q4_K and Q5_K matrix shapes matched the previous kernel bit for
+bit on both boards. Including packing, the worker's median time per
+token fell from 51.57 to 27.10 microseconds for the 3,072 by 12,288
+Q4_K projection and from 20.15 to 11.85 for the 3,072 by 4,608 Q5_K
+projection. The smaller Q6_K matrices did not consistently benefit.
+
+On the same 2,048-token prefill, the worker issued 24,064 Q4_K and
+Q5_K projections in both profiles. GPU time for these projections
+fell from 4,394 to 2,422 ms, plus 26 ms to pack the activations.
+That saves 44.3% including packing. The paired kernel took 34.0% of
+worker GPU time, the remaining K-quant and Q8_0 projections took
+10.8%, and routed expert products took 38.4%. Single-token decode
+uses the original projections and skips packing.
 
 The narrow Q8_0 kernel computes four blocks in parallel and adds the
 products in the same order as the single-row reference. In isolated
@@ -295,20 +325,23 @@ and three chunks in flight. The table shows the rate for each new
 interval of the same session, excluding weight loading. The first
 interval includes pipeline startup and uses dense attention only.
 
-| Tokens added | Before | Batched | Wider top-k | Shared IQ2 grids and GPU routing | 64 routes per dispatch |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 0–2,048 | 185.76 | 177.65 | 188.40 | 182.88 | 187.47 |
-| 2,048–4,096 | 154.92 | 187.91 | 188.15 | 193.22 | 193.57 |
-| 4,096–8,192 | 143.19 | 175.91 | 174.65 | 191.59 | 190.46 |
-| 8,192–16,384 | 123.44 | 156.21 | 157.08 | 170.23 | 168.07 |
-| 16,384–32,768 | 107.98 | 141.70 | 144.62 | 154.66 | 153.58 |
-| All 32,768 | 120.94 | 153.28 | 155.56 | 166.14 | 165.13 |
+| Tokens added | Before | Batched | Wider top-k | Shared IQ2 grids and GPU routing | 64 routes | Paired projections |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–2,048 | 185.76 | 177.65 | 188.40 | 182.88 | 187.47 | 235.72 |
+| 2,048–4,096 | 154.92 | 187.91 | 188.15 | 193.22 | 193.57 | 237.28 |
+| 4,096–8,192 | 143.19 | 175.91 | 174.65 | 191.59 | 190.46 | 233.92 |
+| 8,192–16,384 | 123.44 | 156.21 | 157.08 | 170.23 | 168.07 | 207.90 |
+| 16,384–32,768 | 107.98 | 141.70 | 144.62 | 154.66 | 153.58 | 186.42 |
+| All 32,768 | 120.94 | 153.28 | 155.56 | 166.14 | 165.13 | 202.12 |
+| Decode next 64 | — | — | 33.91 | 39.21 | 37.73 | 35.24 |
 
 Rates are in tokens per second. Each column includes the preceding
-changes. The last three runs took 210.65, 197.24 and 198.43 seconds
-to prefill. Decoding the next 64 tokens measured 33.91, 39.21 and
-37.73 tok/s respectively. These are individual runs. All 262,144 FP32
-logits matched the original Vulkan run at each of the five boundaries.
+changes. Paired projections cut prefill time from 198.43 to 162.12
+seconds. These are individual runs. All 262,144 FP32 logits
+matched the original Vulkan run at each of the five boundaries.
+With one continuous 32,768-token prompt, the release benchmark
+measured 202.51 prefill and 38.22 decode tok/s. All final prompt
+logits matched again.
 
 The BC-250 selector uses 1,024 threads per query and eight histograms
 to spread out atomic updates for ties. Reusing attention scores for

@@ -142,8 +142,12 @@ static bool nc_gpu_mm(const q36_engine *e,nc_gpu *g,const q36_tensor *t,
     if (t->type==Q36_TENSOR_F32)
         return q36_gpu_tensor_matmul_scaled(&e->model,t,x,out,w,h,n,1);
     if (!q36_gpu_quantize_q8_k_tensor(g->packed,x,w,n)) return false;
-    if ((t->type>=Q36_TENSOR_Q4_K && t->type<=Q36_TENSOR_Q6_K) ||
-        (n==NC_TILE && t->type==Q36_TENSOR_IQ4_XS))
+    if (t->type==Q36_TENSOR_Q4_K || t->type==Q36_TENSOR_Q5_K) {
+        /* Scores are live only between the attention projections. */
+        q36_gpu_tensor *p=q36_gpu_nc_panel(g->scores,g->packed,w,n);
+        return p && q36_gpu_nc_k(out,p,nc_weight(e,t),t->type,w,h,n,h);
+    }
+    if (t->type==Q36_TENSOR_Q6_K || (n==NC_TILE && t->type==Q36_TENSOR_IQ4_XS))
         return q36_gpu_nc_k(out,g->packed,nc_weight(e,t),t->type,w,h,n,h);
     return q36_gpu_tensor_matmul_q8_scaled(&e->model,t,g->packed,out,w,h,n,1);
 }
@@ -165,9 +169,14 @@ static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     TRY(q36_gpu_quantize_q8_k_tensor(g->packed,g->x,NC_D,n));
     const q36_tensor *w[]={l->attn_q,l->attn_k,l->attn_v,l->attn_gate};
     q36_gpu_tensor *out[]={g->qkv,g->k,g->v,g->gate};
-    for (unsigned j=0;j<4;j++)
-        TRY(q36_gpu_nc_k(out[j],g->packed,W(w[j]),w[j]->type,NC_D,w[j]->dim[1],n,
+    q36_gpu_tensor *panel=q36_gpu_nc_panel(g->scores,g->packed,NC_D,n);
+    TRY(panel);
+    for (unsigned j=0;j<4;j++) {
+        unsigned type=w[j]->type;
+        bool pair=type==Q36_TENSOR_Q4_K || type==Q36_TENSOR_Q5_K;
+        TRY(q36_gpu_nc_k(out[j],pair ? panel : g->packed,W(w[j]),type,NC_D,w[j]->dim[1],n,
                          j==3 ? NC_INNER : NC_CONV));
+    }
     OP(NC_Q8,n*NC_D/128,0,g->packed,g->x,NULL,NULL,NULL);
     TRY(q36_gpu_nc_k(g->ab,g->packed,W(l->ssm_alpha),Q36_TENSOR_Q8_0,NC_D,NC_G,n,4*NC_G));
     TRY(q36_gpu_nc_k(g->beta,g->packed,W(l->ssm_beta),Q36_TENSOR_Q8_0,NC_D,3*NC_G,n,4*NC_G));

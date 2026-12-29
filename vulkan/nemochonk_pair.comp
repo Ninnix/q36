@@ -1,0 +1,79 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+float fused(float a,float b,float c);
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Weight { uint w[]; };
+layout(binding=1) readonly buffer Words { uvec4 xv[]; };
+layout(binding=1) readonly buffer Input { uint x[]; };
+layout(binding=2) writeonly buffer Output { float y[]; };
+layout(constant_id=0) const uint KEY=12+64*3072;
+layout(push_constant) uniform Params { uint stride; };
+
+// Eight rows by eight tokens. Each pair of signed Q8 activations
+// occupies one word in the same panel used by tensor_ops operation 35.
+int sum16(uint v) { return bitfieldExtract(int(v),0,16)+(int(v)>>16); }
+void main() {
+    const uint blocks=KEY/64/256;
+    const bool q5=KEY%64==13;
+    uint j=gl_LocalInvocationIndex%8,r=gl_LocalInvocationIndex/8;
+    uint tile=gl_WorkGroupID.x;
+    precise float acc[8],off[8];
+    [[unroll]] for(uint t=0;t<8;t++) acc[t]=off[t]=0;
+    for(uint b=0;b<blocks;b++) {
+        uint base=(tile*blocks+b)*(q5 ? 352 : 288)+r;
+        vec2 scale=unpackHalf2x16(w[base]);
+        uint lo=w[base+8],hi=w[base+16],mid=w[base+24];
+        uint sc0=lo&0x3f3f3f3fu,sc1=(mid&0x0f0f0f0fu)|((lo>>2)&0x30303030u);
+        uint mn0=hi&0x3f3f3f3fu,mn1=((mid>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
+        uint high=q5 ? w[base+32+8*j] : 0;
+        uint panel=b*1096;
+        vec2 total[4];
+        [[unroll]] for(uint t=0;t<4;t++) total[t]=vec2(0);
+        [[unroll]] for(uint g=0;g<8;g++) {
+            uint s=((g<4 ? sc0 : sc1)>>(8*(g%4)))&63u;
+            uint l=w[base+8*j+(q5 ? 96 : 32)+64*(g/2)];
+            uint v=(l>>(4*(g%2)))&0x0f0f0f0fu;
+            if(q5) v|=((high>>g)&0x01010101u)<<4;
+            // Four products fit int16. The scaled integer sum is exact in
+            // binary32 even for Q5_K (32 * 128 * 31 * 63 < 2^24).
+            [[unroll]] for(uint t=0;t<4;t++) {
+                uvec4 a=xv[panel/4+2+32*g+8*t+j];
+                i16vec2 d=i16vec2(0);
+                [[unroll]] for(uint k=0;k<4;k++)
+                    d+=int16_t((v>>(8*k))&255)*unpackInt2x16(int(a[k]));
+                total[t]=fma(vec2(s),vec2(d),total[t]);
+            }
+        }
+        // Match the single-row kernel's separate reductions for the
+        // minimum correction and the dot product, including their order.
+        [[unroll]] for(uint t=0;t<8;t++) {
+            uint a=panel+1032+t;
+            float xd=uintBitsToFloat(x[panel+t]),m;
+            if(q5) {
+                uint mn=(j<4 ? mn0:mn1)>>(8*(j%4));
+                m=float(mn&63)*sum16(x[a+8*j]);
+                m+=subgroupShuffleXor(m,4);
+                m+=subgroupShuffleXor(m,2);
+                m+=subgroupShuffleXor(m,1);
+            } else {
+                uint pair=j%4;
+                uint mins=(pair<2 ? mn0:mn1)>>(16*(pair%2));
+                m=float(mins&63)*sum16(x[a+16*pair])+float((mins>>8)&63)*sum16(x[a+8+16*pair]);
+            }
+            off[t]=fused(-scale.y*xd,m,off[t]);
+            acc[t]=fused(scale.x*xd,total[t/2][t%2],acc[t]);
+        }
+    }
+    [[unroll]] for(uint t=0;t<8;t++) {
+        precise float v=acc[t],m=off[t];
+        v+=subgroupShuffleXor(v,4);
+        v+=subgroupShuffleXor(v,2);
+        v+=subgroupShuffleXor(v,1);
+        if(!q5){m+=subgroupShuffleXor(m,2);m+=subgroupShuffleXor(m,1);}
+        if(j==0) y[t*stride+tile*8+r]=v+m;
+    }
+}

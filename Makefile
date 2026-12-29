@@ -122,7 +122,7 @@ VULKAN_SHADERS := \
 	vulkan/delta_qkv.spv \
 	vulkan/delta_gates.spv \
 	vulkan/quantize_q8_0.spv \
-	vulkan/quantize_q8_k.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv \
+	vulkan/quantize_q8_k.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_pair.spv vulkan/nemochonk_expert.spv \
 	vulkan/predequant_b16.spv vulkan/predequant_pairs.spv \
 	vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv \
 	vulkan/dense_pack_q4k_kv_mmq.spv vulkan/dense_pack_iq3_xxs_bm64_mmq.spv \
@@ -993,6 +993,9 @@ vulkan/nemochonk_route.spv: vulkan/nemochonk_route.comp vulkan/expf.glsl
 vulkan/nemochonk_mm.spv: vulkan/nemochonk_mm.comp vulkan/quant_matvec_dot.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $< || cp vulkan/quant_matvec_dot.spv $@
 
+vulkan/nemochonk_pair.spv: vulkan/nemochonk_pair.comp vulkan/nemochonk_mm.spv
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $< || cp vulkan/nemochonk_mm.spv $@
+
 vulkan/nemochonk_act_q8.spv: vulkan/quantize_q8_k.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_NC_ACT=1 -o $@ $<
 
@@ -1114,7 +1117,7 @@ rax_cpu.o: rax.c rax.h rax_malloc.h
 # Some glslang versions return success even when --spirv-val reports an
 # invalid specialization expression. Validate the shared prefill shaders directly.
 .PHONY: test-tensor-ops
-test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv
+test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_pair.spv vulkan/nemochonk_expert.spv
 	@if command -v spirv-val >/dev/null; then \
 		for shader in $^; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader" || exit 1; done; \
 	else echo "test-tensor-ops: SKIP (spirv-val not installed)"; fi
