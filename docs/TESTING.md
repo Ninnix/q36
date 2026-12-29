@@ -212,8 +212,64 @@ Replay plans Vulkan allocations using the draft's tensor sizes. The
 peaks include the vocabulary projection, scratch buffers and full draft
 cache. The 500M and smaller heads were timed and measured together.
 The larger heads retain the original timings with peak allocations
-remeasured on 80 rows. Additional memory for a live target plus draft
-remains unmeasured.
+remeasured on 80 rows.
+
+### NemoChonk live MTP
+
+The Vulkan test first generates 48 ordinary greedy tokens, then resets
+the session and repeats with speculation. It compares all token IDs and
+all 262,144 FP32 logits byte for byte at each committed position. Both
+acceptance and rollback must occur. The SSD test uses a low confidence
+threshold to exercise rejections.
+
+```sh
+make tests/test_nemochonk_vk q36-bench
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+target=$base-UD-IQ2_XXS.gguf
+head=$base-MTP-IQ2_XXS-350M.gguf
+Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head"
+# With a resident worker already running, use the coordinator's address.
+Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head" 192.168.1.10 9911
+```
+
+For throughput comparisons, use the same arguments with and without the
+last line. For the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b),
+replace `--ssd-streaming` with
+`--role coordinator --layers 0:18 --listen 192.168.1.10 9911`
+and use `--mtp-draft 8` on the coordinator.
+
+```sh
+Q36_VK_MEMORY_REPORT=1 Q36_MTP_PROFILE=1 ./q36-bench --vulkan -t 12 \
+  -m "$target" --ssd-streaming --prompt-file tests/long_context_story_prompt.txt \
+  --ctx-start 2049 --ctx-max 2049 --ctx-alloc 262144 --gen-tokens 128 \
+  --mtp "$head" --mtp-draft 2 --mtp-margin 3
+```
+
+These BC-250 runs used the 342 MB head and native E4M3FN caches.
+All configurations matched the 128 generated IDs and full-logit checksums
+at shared positions. Peak Vulkan allocations exclude host memory and
+mapped files. The coordinator is listed first. Timings include token
+and logit tracing and exclude startup. SSD rates span two runs per
+configuration. The resident figures use one run per configuration.
+
+| Setup | Prefill tok/s | Decode tok/s | Accepted / verified guesses | Peak GiB |
+|---|---:|---:|---:|---:|
+| SSD plain | 85.09–85.97 | 10.96–11.18 | — | 12.27 |
+| SSD MTP | 83.26–85.18 | 12.09–12.47 | 52/54 | 12.27 |
+| Resident 19/21 plain | 272.90 | 45.27 | — | 12.82 / 13.00 |
+| Resident 19/21 MTP | 264.07 | 70.62 | 99/117 | 13.32 / 13.00 |
+
+SSD skipped 21 low-confidence guesses on this prompt. The 52/54
+acceptance rate counts only verified guesses. The dual run attempted
+one guess per worker step until a rejection or the block limit.
+These prompt-specific rates differ from the 28-prompt replay average.
+On the shorter 65-token prefix with 96 generated tokens, SSD decode
+went from 10.48 to 10.91 tok/s. Only 20 of 23 verified guesses were
+accepted and 53 were skipped. Treat small differences as indicative.
+
+The coordinator had about 200 MiB of available system memory at the
+low point of the dual MTP run. Check available memory before starting
+other workloads at this context size.
 
 ### NemoChonk SSD comparisons
 

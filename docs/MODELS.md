@@ -81,7 +81,8 @@ change this, up to 4,096 rows or the context size.
 The GGUF already stores several projection matrices in Q8_0. The BC-250
 kernel processes blocks of those matrices in parallel while preserving
 the sum order. K, V and index keys still use the FP8 format above.
-Vision and MTP are unavailable for this model.
+Both Vulkan modes support a separate [Nano MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
+Vision is unavailable for this model.
 
 The [SSD cache](SSD_STREAMING.md#nemochonk-nano) grows in occupancy as
 the router requests experts. Its automatic capacity depends on the

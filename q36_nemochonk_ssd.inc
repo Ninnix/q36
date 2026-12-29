@@ -30,6 +30,8 @@ typedef struct {
 
 typedef struct nc_cache {
     nc_pool pool[NC_L];
+    nc_pool spare;
+    q36_gpu_tensor *arena;
     nc_slot *map[NC_L*NC_E+1];
     uint16_t freq[NC_L*NC_E+1];
     unsigned size,used,stride,steps;
@@ -259,6 +261,10 @@ static bool nc_gpu_open(q36_engine *e) {
     q36_gpu_set_ssd_streaming(e->ssd_streaming);
     if (!q36_vulkan_set_model_spans(e) || !q36_vulkan_prewarm_weights(e) ||
         !q36_gpu_finish_model_cache()) return false;
+    if (e->nc_draft) {
+        if (!nc_head_stage(e->nc_draft)) return false;
+        e->mtp_ready=true;
+    }
     /* Read the router bias from the resident weights. Only token embeddings
      * need file-backed lookup after staging a pipeline. */
     for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
@@ -419,18 +425,21 @@ static void nc_cold_first(unsigned *ids,unsigned n,const uint16_t *freq) {
     }
 }
 
-static nc_slot *nc_victim(nc_cache *p,nc_pool *b) {
-    nc_slot *best=NULL;
+static nc_slot *nc_cold_slot(nc_cache *p,nc_pool *b,nc_slot *best) {
     for (unsigned i=0;i<b->size;i++) {
         nc_slot *s=b->slot+i;
         if (s->age==p->tick) continue;
-        if (!s->key) {
-            best=s;
-            break;
-        }
+        if (!s->key) return s;
         if (!best || p->freq[s->key]<p->freq[best->key] ||
             (p->freq[s->key]==p->freq[best->key] && s->age<best->age)) best=s;
     }
+    return best;
+}
+
+static nc_slot *nc_victim(nc_cache *p,nc_pool *b) {
+    nc_slot *best=nc_cold_slot(p,b,NULL);
+    if (p->spare.size && (!best || best->key))
+        best=nc_cold_slot(p,&p->spare,best);
     if (!best) return NULL;
     if (best->key) {
         p->map[best->key]=NULL;

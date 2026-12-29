@@ -10679,7 +10679,7 @@ static void usage(FILE *fp) {
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
+        "      Use a Nano MTP, Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --mtp-draft N\n"
         "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"

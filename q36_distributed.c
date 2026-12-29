@@ -81,7 +81,7 @@ static uint32_t dist_hidden_width(const q36_dist_model_info *info) {
 
 static uint32_t dist_result_width(const q36_dist_model_info *info) {
     /* The Qwen4 predictor needs the raw residual before the output mixer. */
-    return info->mtp && !info->mtp_worker ? dist_hidden_width(info) : info->n_embd;
+    return info->mtp && !info->mtp_worker && !info->nano ? dist_hidden_width(info) : info->n_embd;
 }
 
 static int dist_error(char *err, size_t len, const char *fmt, ...) {
@@ -632,6 +632,8 @@ typedef struct {
     const int *tokens;
     const q36_dist_vision *vision;
     float *input, *target;
+    q36_dist_overlap_fn next;
+    void *arg;
     uint32_t count, pos;
     bool final, done;
     int result;
@@ -744,6 +746,10 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 writing = receive = true;
             } else if (dist_send(d->fd, DIST_WORK, data, bytes, owner)) {
                 rc = dist_error(err, errlen, "pipeline send: %s", strerror(errno));
+                break;
+            }
+            if (prepared && prepared->next && !prepared->next(owner,hidden,prepared->arg)) {
+                rc = dist_error(err,errlen,"pipeline lookahead failed");
                 break;
             }
             uint32_t slot = tail++ % 64;
@@ -995,6 +1001,21 @@ int q36_dist_session_eval(q36_dist_session *s, q36_session *owner,
     return rc;
 }
 
+/* The caller holds the route lock. Only confirmed tokens cross the wire.
+ * The prefix buffer can be reused as soon as its frame has been sent. */
+int q36_dist_session_overlap(q36_dist_session *s, q36_session *owner,
+        int token, uint32_t pos, float *prefix, float *target, float *logits,
+        q36_dist_overlap_fn next, void *arg, char *err, size_t errlen) {
+    q36_dist_engine *d=s->engine;
+    if (d->fd<0 || s->generation!=d->generation) return 0;
+    dist_prefill job={.input=prefix,.target=target,.final=true,.next=next,.arg=arg};
+    if (dist_eval_span_body(s,owner,&token,1,pos,0,logits,NULL,&job,NULL,err,errlen)) {
+        dist_disconnect(d);
+        return -1;
+    }
+    return 1;
+}
+
 int q36_dist_session_verify_cap(q36_dist_session *s) {
     q36_dist_engine *d=s->engine;
     if (!d->info.lookup || !d->peer.lookup) return 2;
@@ -1170,7 +1191,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 vision.rope_delta = (int32_t)dist_get(data + 28);
             }
             uint64_t image_end = vision.image_start + (uint64_t)vision.grid_width * vision.grid_height;
-            bool raw = !d->info.mtp_worker && (flags & DIST_ROWS) &&
+            bool raw = !d->info.nano && !d->info.mtp_worker && (flags & DIST_ROWS) &&
                 dist_hidden_width(&d->info) > d->info.n_embd;
             bool block = raw || d->info.mtp_worker;
             uint32_t limit=d->info.lookup && d->peer.lookup ? Q36_DIST_VERIFY_MAX : 2u;
@@ -1187,7 +1208,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 ((flags & DIST_RESET) && pos) ||
                 ((flags & DIST_ROWS) && !d->peer.mtp) ||
                 ((flags & DIST_BEGIN) && (!(flags & DIST_SPEC) || s->spec || !pos)) ||
-                ((flags & DIST_SPEC) && (!d->peer.mtp || !d->info.speculation ||
+                ((flags & DIST_SPEC) && (d->info.nano || !d->peer.mtp || !d->info.speculation ||
                     (block ? n<2 || n>limit : n!=1) ||
                     !(flags & DIST_ROWS) || (flags & DIST_RESET) || (!(flags & DIST_BEGIN) && !s->spec))) ||
                 (block && (flags & DIST_SPEC) && !(flags & DIST_BEGIN)) ||

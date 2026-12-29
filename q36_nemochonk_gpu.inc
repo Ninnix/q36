@@ -1,4 +1,5 @@
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+static bool nc_head_stage(q36_engine *e);
 #include "q36_nemochonk_ssd.inc"
 
 typedef struct {
@@ -7,8 +8,13 @@ typedef struct {
     int next[NC_USED];
 } nc_row;
 
-typedef struct {
+typedef struct nc_gpu {
     q36_gpu_tensor *streams,*x,*y,*qkv,*k,*v,*gate,*ab,*beta,*att,*packed;
+    struct nc_gpu *draft;
+    nc_cache *cache;
+    q36_gpu_tensor *saved[NC_L];
+    float *last;
+    unsigned frontier,trial,proposed,accepted,skipped;
     q36_gpu_tensor *state[NC_L],*history[NC_L],*kv[NC_L];
     q36_gpu_tensor *key,*query,*weights,*selected,*scores;
     q36_gpu_tensor *shortcut,*latent,*mid,*sum,*logits,*arena,*expert;
@@ -18,9 +24,53 @@ typedef struct {
     bool reset;
 } nc_gpu;
 
+/* During verification only rows zero and one of each arena field are live.
+ * Offer the remaining whole expert pairs to the eviction policy. Drop their
+ * directory entries before a longer forward pass or a session switch. */
+static void nc_release_spare(nc_cache *p) {
+    for (unsigned i=0;i<p->spare.size;i++) {
+        unsigned key=p->spare.slot[i].key;
+        if (key) {
+            p->map[key]=NULL;
+            p->used--;
+        }
+    }
+    p->size-=p->spare.size;
+    free(p->spare.slot);
+    p->spare=(nc_pool){0};
+    p->arena=NULL;
+}
+
+static void nc_spare(nc_gpu *g,unsigned n) {
+    nc_cache *p=g->cache;
+    if (p->arena && (n>2 || p->arena!=g->arena)) nc_release_spare(p);
+    if (n>2 || p->arena || g->cap<64) return;
+    unsigned char *ptr=q36_gpu_tensor_contents(g->arena);
+    if (!ptr) return;
+    unsigned width[]={3*NC_D*4,NC_D*4,NC_E*4,NC_E*4,NC_LATENT_Q,NC_USED*NC_UP_Q,NC_USED*NC_LATENT*4};
+    unsigned start=0;
+    p->arena=g->arena;
+    p->spare.slot=xcalloc((uint64_t)g->cap*NC_BATCH_BYTES/p->stride,sizeof(nc_slot));
+    for (unsigned i=0;i<sizeof(width)/sizeof(*width);i++) {
+        unsigned end=start+g->cap*width[i];
+        for (unsigned off=start+2*width[i];off+p->stride<=end;off+=p->stride)
+            p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->arena,.ptr=ptr+off,.offset=off};
+        start=end;
+    }
+    p->size+=p->spare.size;
+    if (p->profile) fprintf(stderr,"q36: NemoChonk decode cache %u experts (%u in prefill arena)\n",
+                            p->size,p->spare.size);
+}
+
 static void nc_gpu_free(nc_gpu *g) {
     if (!g) return;
+    if (g->cache && g->cache->arena==g->arena) nc_release_spare(g->cache);
+    if (g->draft && getenv("Q36_MTP_PROFILE"))
+        fprintf(stderr,"q36: NemoChonk MTP accepted=%u proposed=%u skipped=%u\n",g->accepted,g->proposed,g->skipped);
+    nc_gpu_free(g->draft);
+    free(g->last);
     for (int i=0;i<NC_L;i++) {
+        q36_gpu_tensor_free(g->saved[i]);
         q36_gpu_tensor_free(g->state[i]);
         q36_gpu_tensor_free(g->history[i]);
         q36_gpu_tensor_free(g->kv[i]);
@@ -114,12 +164,23 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
             ALLOC(state[i],NC_INNER*NC_K);
             ALLOC(history[i],3*NC_CONV);
             g->bytes+=NC_REC*4;
+            if (e->nc_draft) ALLOC(saved[i],NC_REC);
         } else {
             ALLOC(kv[i],ctx*NC_FP8_ROW/4);
             g->bytes+=(uint64_t)ctx*NC_FP8_ROW;
         }
     }
 #undef ALLOC
+    if (e->nc_draft) {
+        if (e->nc->cache && !e->nc->cache->shared && !e->ssd_streaming_cache_bytes &&
+            !e->ssd_streaming_cache_experts && nc_flag("Q36_NC_SPARE",true))
+            g->cache=e->nc->cache;
+        g->draft=nc_gpu_create(e->nc_draft,ctx);
+        if (!g->draft) goto fail;
+        g->draft->y=g->draft->row->y;
+        g->last=xcalloc(NC_D,sizeof(float));
+        g->bytes+=g->draft->bytes;
+    }
     return g;
 fail:
     nc_gpu_free(g);
@@ -127,6 +188,7 @@ fail:
 }
 
 static bool nc_gpu_reset(nc_gpu *g) {
+    g->frontier=g->trial=0;
     for (int i=0;i<NC_L;i++)
         if (g->state[i] && (!q36_gpu_tensor_zero(g->state[i]) || !q36_gpu_tensor_zero(g->history[i])))
             return false;
@@ -168,6 +230,18 @@ static bool nc_gpu_read(const q36_engine *e,nc_gpu *g,q36_gpu_tensor *x,
     return q36_gpu_rms_norm_weight_rows_tensor(x,x,e->model.map,e->model.size,norm->abs_offset,NC_D,n,NC_EPS);
 }
 
+/* Attention appends past the committed prefix. Only the recurrent state
+ * and convolution ring overwrite data needed after a rejected token. */
+static bool nc_checkpoint_layer(nc_gpu *g,unsigned il,bool restore) {
+    q36_gpu_tensor *p=g->saved[il];
+    unsigned bytes=NC_INNER*NC_K*4;
+    if (restore)
+        return q36_gpu_tensor_copy(g->state[il],0,p,0,bytes) &&
+               q36_gpu_tensor_copy(g->history[il],0,p,bytes,NC_CONV*3*4);
+    return q36_gpu_tensor_copy(p,0,g->state[il],0,bytes) &&
+           q36_gpu_tensor_copy(p,bytes,g->history[il],0,NC_CONV*3*4);
+}
+
 static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,unsigned n) {
     const q36_layer_weights *l=&e->weights.layer[il];
     TRY(q36_gpu_quantize_q8_k_tensor(g->packed,g->x,NC_D,n));
@@ -184,6 +258,7 @@ static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     OP(NC_Q8,n*NC_D/128,0,g->packed,g->x,NULL,NULL,NULL);
     TRY(q36_gpu_nc_k(g->ab,g->packed,W(l->ssm_alpha),Q36_TENSOR_Q8_0,NC_D,NC_G,n,4*NC_G));
     TRY(q36_gpu_nc_k(g->beta,g->packed,W(l->ssm_beta),Q36_TENSOR_Q8_0,NC_D,3*NC_G,n,4*NC_G));
+    if (g->trial && pos==g->trial) TRY(nc_checkpoint_layer(g,il,false));
     TRY(q36_gpu_nc_op(NC_CONVOLVE,NC_CONV/128,1,pos,n,g->qkv,g->history[il],W(l->ssm_conv1d),NULL,NULL));
     OP(NC_L2,n*4*NC_G,0,g->qkv,NULL,NULL,NULL,NULL);
     OP(NC_DELTA,NC_INNER,n,g->state[il],g->qkv,W(l->ssm_a),g->ab,W(l->ssm_dt));
@@ -192,12 +267,10 @@ static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     return true;
 }
 
-static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,unsigned rows) {
+static bool nc_gpu_kv(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,unsigned rows) {
     const q36_layer_weights *l=&e->weights.layer[il];
     const nc_layer *a=&e->nc->layer[il];
     q36_gpu_tensor *kv=g->kv[il];
-    unsigned n=pos+1;
-    TRY(nc_gpu_mm(e,g,l->attn_q,g->x,g->att,rows));
     TRY(nc_gpu_mm(e,g,l->attn_k,g->x,g->k,rows));
     if (l->attn_k->type==Q36_TENSOR_BF16) {
         TRY(nc_gpu_mm(e,g,l->attn_v,g->x,g->v,rows));
@@ -208,6 +281,16 @@ static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     }
     OP(NC_NORM,rows,NC_ID,g->key,g->key,W(l->indexer_k_norm),W(a->index_k_bias),NULL);
     TRY(q36_gpu_nc_op(NC_PACK,5,rows,pos,0,kv,g->k,g->v,g->key,NULL));
+    return true;
+}
+
+static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,unsigned rows) {
+    const q36_layer_weights *l=&e->weights.layer[il];
+    const nc_layer *a=&e->nc->layer[il];
+    q36_gpu_tensor *kv=g->kv[il];
+    unsigned n=pos+1;
+    TRY(nc_gpu_mm(e,g,l->attn_q,g->x,g->att,rows));
+    TRY(nc_gpu_kv(e,g,il,pos,rows));
     if (n>NC_TOP) {
         OP(NC_NORM,rows,NC_D,g->mid,g->x,W(l->indexer_q_norm),W(a->index_q_bias),NULL);
         TRY(nc_gpu_mm(e,g,l->indexer_q_proj,g->mid,g->query,rows));
@@ -468,7 +551,7 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
     p->reuse+=d->n*NC_USED-nh-nm;
     nc_pool *b=p->pool+(p->shared ? 0 : il);
     if (!p->early) TRY(nc_mix_rows(s,d) && q36_gpu_synchronize());
-    unsigned start=0,room=b->size-nh;
+    unsigned start=0,room=b->size+p->spare.size-nh;
     if (nm>room && p->frequency) nc_cold_first(miss,nm,p->freq+il*NC_E+1);
     /* A cold prompt can exceed one layer's pool. Borrow empty slots from
      * later layers for the coldest experts. The next route fences this
@@ -544,7 +627,7 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
             TRY(q36_gpu_synchronize());
             p->tick++;
             first=false;
-            room=b->size;
+            room=b->size+p->spare.size;
             nh=0;
         }
     } while (start<nm);
@@ -578,11 +661,14 @@ static bool nc_gpu_final(q36_session *s) {
     return q36_dump_activation_gpu(s,Q36_DUMP_OUTPUT_NORM,NC_L-1,g->x);
 }
 
+static bool nc_mtp_observe(q36_session *s,const int *tokens,unsigned n,unsigned pos);
+
 static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned pos,
                            const float *input,float *output,float *logits) {
     q36_engine *e=s->engine;
     nc_gpu *g=s->runtime;
     if (!n || n>g->cap || pos+n>(unsigned)s->ctx_size) return false;
+    if (g->cache) nc_spare(g,n);
     if (g->reset) {
         TRY(nc_gpu_reset(g));
         g->reset=false;
@@ -652,6 +738,7 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
                                  p->reads,p->reads+p->useful,p->evictions);
     s->logits_host_valid=false;
     if (logits) TRY(nc_gpu_final(s) && nc_gpu_project(s,logits));
+    if (g->draft && !output && !g->trial) TRY(nc_mtp_observe(s,tokens,n,pos));
     return !s->dump_active || q36_dump_activations_gpu(s);
 }
 #undef RMS
@@ -659,4 +746,5 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
 #undef MM
 #undef W
 #undef TRY
+#include "q36_nemochonk_mtp.inc"
 #endif

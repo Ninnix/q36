@@ -258,6 +258,12 @@ static void test_options(void) {
     }
 }
 
+static bool next_prefix(q36_session *s,float *prefix,void *arg) {
+    int *token=arg;
+    char err[128];
+    return !q36_session_eval_layer_slice(s,token,1,s->pos,0,1,NULL,prefix,false,NULL,NULL,err,sizeof(err));
+}
+
 static void test_pipeline(uint32_t window, uint32_t width) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
@@ -269,6 +275,10 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_dist_engine worker = {.fd=fds[1], .engine=&engine,
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32, .layer_start=2, .layer_end=3}};
     bool steer = width == 8;
+    if (width==6) {
+        coord.info.nano=worker.info.nano=true;
+        coord.info.mtp=worker.peer.mtp=true;
+    }
     coord.peer.steering = worker.peer.steering = steer;
     coord.info.prompt = coord.peer.prompt = worker.info.prompt = worker.peer.prompt = steer;
     engine.dist = &worker;
@@ -313,6 +323,17 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_tokens prefix = {.v=tokens, .len=3};
     assert(!q36_dist_session_sync(a, &owner, &prefix, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 35);
+    if (coord.info.nano) {
+        float frame[6],hidden[2];
+        assert(owner.mtp_pos==5 && next_prefix(&owner,frame,tokens+5));
+        q36_dist_session_lock(a);
+        assert(q36_dist_session_overlap(a,&owner,6,5,frame,hidden,logits,next_prefix,tokens+6,err,sizeof(err))==1);
+        assert(logits[0]==56 && hidden[1]==-56 && frame[0]==28);
+        assert(q36_dist_session_overlap(a,&owner,7,6,frame,hidden,logits,NULL,NULL,err,sizeof(err))==1);
+        assert(logits[0]==84 && hidden[1]==-84);
+        q36_dist_session_unlock(a);
+        assert(!q36_dist_session_sync(a,&owner,&empty,&prompt,logits,err,sizeof(err)));
+    }
     /* Invalid work tears down the route; a partial local stage is never committed. */
     if (steer) owner.ffn = NAN;
     assert(q36_dist_session_eval(a, &owner, &prompt, steer ? 6 : -1, logits, err, sizeof(err)));
@@ -667,6 +688,7 @@ int main(void) {
     test_legacy_peer();
     test_pipeline(1,2);
     test_pipeline(3,2);
+    test_pipeline(2,6);
     test_pipeline(1,8);
     test_pipeline(3,8);
     test_vision(false);

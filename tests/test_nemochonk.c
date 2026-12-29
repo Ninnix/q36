@@ -133,6 +133,18 @@ static void test_eviction(void) {
     check(nc_victim(p,&b)==slot+1 && !p->map[2],"evict colder expert");
     check(nc_victim(p,&b)==slot && !p->map[1],"pin pending reads");
     check(!nc_victim(p,&b) && p->map[3]==slot+2 && p->used==1,"pin route hits");
+    p->spare.slot=xcalloc(1,sizeof(nc_slot));
+    p->spare.size=1;
+    p->size=2;
+    p->tick++;
+    nc_pool full={.slot=slot+2,.size=1};
+    nc_slot *extra=nc_victim(p,&full);
+    check(extra==p->spare.slot && p->map[3]==slot+2,"use spare before eviction");
+    extra->key=4;
+    p->map[4]=extra;
+    p->used++;
+    nc_release_spare(p);
+    check(!p->map[4] && p->used==1 && p->size==1 && p->map[3]==slot+2,"return prefill arena");
     free(p);
 }
 
@@ -754,6 +766,48 @@ static void test_logits(const char *path,const char *listen,int port) {
     }
     free(ref);
 }
+/* Replay the prompt with the same target, then compare every byte of the
+ * committed frontier. A wrong rollback can leave the greedy IDs unchanged. */
+static void test_mtp(const char *path,const char *head,const char *listen,int port) {
+    enum { N=48 };
+    q36_engine_options opt={.model_path=path,.n_threads=12,.backend=Q36_BACKEND_VULKAN,
+        .ssd_streaming=!listen,.context_size=Q36_CONTEXT_MAX,.mtp_path=head,.mtp_draft_tokens=8,
+        .mtp_margin=0.001f};
+    if (listen) opt.distributed=(q36_distributed_options){
+        .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=18,.set=true},
+        .listen_host=listen,.listen_port=port};
+    q36_engine *e;
+    q36_session *s;
+    check(!q36_engine_open(&e,&opt) && e->nc_draft && !q36_session_create(&s,e,opt.context_size),"MTP session");
+    q36_tokens t={0};
+    q36_encode_chat_prompt(e,"","Write a Python function to merge two sorted lists without importing anything.",
+                            Q36_THINK_NONE,&t);
+    char err[256];
+    int ids[N],out[8],eos=q36_token_eos(e);
+    size_t bytes=NC_VOCAB*sizeof(float);
+    float *ref=xmalloc(N*bytes);
+    check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP prompt");
+    for (int i=0;i<N;i++) {
+        ids[i]=q36_session_argmax_excluding(s,eos);
+        check(!q36_session_eval(s,ids[i],err,sizeof(err)),"ordinary decode");
+        memcpy(ref+i*NC_VOCAB,s->logits,bytes);
+    }
+    q36_session_invalidate(s);
+    check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP replay");
+    for (int i=0;i<N;) {
+        int first=q36_session_argmax_excluding(s,eos);
+        int n=q36_session_eval_speculative_argmax_excluding(s,first,N-i,eos,out,8,err,sizeof(err));
+        check(n>0 && n<=N-i && n<=8 && !memcmp(ids+i,out,n*sizeof(int)),"MTP tokens");
+        i+=n;
+        check(q36_session_pos(s)==t.len+i && !memcmp(ref+(i-1)*NC_VOCAB,s->logits,bytes),"MTP logits");
+    }
+    nc_gpu *g=s->runtime;
+    check(g->accepted && g->proposed>g->accepted,"exercise acceptance and rollback");
+    free(ref);
+    q36_tokens_free(&t);
+    q36_session_free(s);
+    q36_engine_close(e);
+}
 #endif
 
 static bool cancel(void *arg) {
@@ -820,7 +874,12 @@ int main(int argc,char **argv) {
     test_pools();
     test_eviction();
     test_fp8();
-    check(argc==1 || argc==2 || argc==4,"usage: test_nemochonk_vk [model [listen_host port]]");
+    check(argc<=5,"usage: test_nemochonk_vk [model [head] [listen_host port]]");
+    if (argc==3 || argc==5) {
+        test_mtp(argv[1],argv[2],argc==5 ? argv[3] : NULL,argc==5 ? atoi(argv[4]) : 0);
+        puts("NemoChonk MTP: OK");
+        return 0;
+    }
     if (argc>1) test_logits(argv[1],argc==4 ? argv[2] : NULL,argc==4 ? atoi(argv[3]) : 0);
 #endif
     if (argc>1) test_session(argv[1]);

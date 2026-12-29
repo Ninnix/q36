@@ -635,6 +635,7 @@ static const char *q36_dump_names[Q36_DUMP_COUNT] = {
 
 struct q36_engine {
     struct nc_weights *nc;
+    q36_engine *nc_draft;
     struct ink_weights *ink;
     struct ink_dspark_weights *dspark;
     struct muse_dflash *dflash;
@@ -929,6 +930,7 @@ static void q36_session_reset_runtime(q36_session *s);
 static int sample_argmax(const float *logits, uint32_t n_vocab);
 #ifndef Q36_NO_GPU
 static int sample_argmax_margin(const float *logits, uint32_t n_vocab, int excluded_id, float *margin);
+static float *session_sampling_logits(q36_session *s,float *raw,const int *pending,int n);
 
 static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
                                  int count, int eos, int excluded,
@@ -1904,6 +1906,11 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
     for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
         if (e->weights.layer[i].kind==Q36_LAYER_RECURRENT) m.compressed_bytes+=NC_REC*4;
         else m.raw_bytes+=(uint64_t)ctx_size*NC_FP8_ROW;
+    }
+    if (e->nc_draft) {
+        q36_context_memory draft=q36_engine_context_memory(e->nc_draft,ctx_size,NC_TILE);
+        m.scratch_bytes+=draft.scratch_bytes+m.compressed_bytes+NC_D*4;
+        m.raw_bytes+=draft.raw_bytes;
     }
     m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
     return m;
@@ -12241,7 +12248,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             q36_engine_close(e);
             return 1;
         }
-        if (e->backend==Q36_BACKEND_METAL || opt->mtp_path || opt->vision_path ||
+        if (e->distributed.mtp_worker || (opt->mtp_path && (!vk || e->activation_dump_prefix ||
+            e->distributed.role==Q36_DISTRIBUTED_WORKER || !strcmp(opt->mtp_path,opt->model_path)))) {
+            fprintf(stderr,"q36: NemoChonk MTP needs a separate head on the Vulkan coordinator or SSD engine without activation dumps\n");
+            q36_engine_close(e);
+            return 1;
+        }
+        if (e->backend==Q36_BACKEND_METAL || opt->vision_path ||
             (e->ssd_streaming || q36_dist_enabled(&e->distributed))!=vk || opt->directional_steering_file ||
             e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts ||
             (!vk && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16))) {
@@ -12252,6 +12265,20 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         nc_bind(e);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (vk) {
+            if (opt->mtp_path && e->mtp_draft_tokens>1) {
+                model_open(&e->mtp_model,opt->mtp_path,true);
+                q36_engine *draft=e->nc_draft=xcalloc(1,sizeof(*draft));
+                if (!nc_head_bind(draft,&e->mtp_model) || draft->model.n_tensors!=27) {
+                    fprintf(stderr,"q36: expected a shared-table Nano IQ2_XXS MTP head\n");
+                    q36_engine_close(e);
+                    return 1;
+                }
+                if (e->ssd_streaming) {
+                    e->mtp_draft_tokens=2;
+                    if (!e->mtp_margin) e->mtp_margin=3;
+                }
+                fprintf(stderr,"q36: NemoChonk MTP %s, one-token lookahead\n",opt->mtp_path);
+            }
             /* A resident pair can start the suffix while the prefix board
              * works on the next chunk. SSD batches favor expert reuse. */
             if (!e->ssd_streaming && !e->prefill_cap_override)
@@ -12609,6 +12636,10 @@ void q36_engine_close(q36_engine *e) {
 #endif
     free(e->dspark);
     free(e->dflash);
+    if (e->nc_draft) {
+        free(e->nc_draft->nc);
+        free(e->nc_draft);
+    }
     free(e->nc);
     free(e->ink);
     free(e->q4_mtp);
@@ -14743,6 +14774,31 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e && e->nc && e->mtp_ready) {
+        nc_gpu *g=s->runtime;
+        accepted[0]=first_token;
+        int cap=e->mtp_draft_tokens;
+        if (cap>accepted_cap) cap=accepted_cap;
+        if (cap>max_tokens) cap=max_tokens;
+        if (cap>s->ctx_size-s->checkpoint.len) cap=s->ctx_size-s->checkpoint.len;
+        if (cap<2 || !s->checkpoint_valid || !s->checkpoint.len || g->frontier!=(unsigned)s->checkpoint.len ||
+            first_token==eos_token || (!s->dist && (g->cap<2 || (boundary && boundary(ud,first_token)))))
+            return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
+        unsigned before=g->proposed;
+        int keep=s->dist ? nc_verify_dual(s,accepted,cap,eos_token,excluded_id,boundary,ud,err,errlen)
+                         : nc_verify_ssd(s,accepted,excluded_id);
+        if (!keep) return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
+        if (keep<1) {
+            if (err && errlen) snprintf(err,errlen,"NemoChonk MTP verification failed at %d",s->checkpoint.len);
+            s->checkpoint_valid=false;
+            return -1;
+        }
+        int tried=g->proposed-before;
+        if (tried) q36_mtp_stats_add(tried,keep-1,keep==tried+1,tried+1,0);
+        for (int i=0;i<keep;i++) q36_tokens_push(&s->checkpoint,accepted[i]);
+        s->checkpoint_valid=true;
+        return keep;
+    }
     if (e && (e->q4_mtp || e->distributed.mtp_worker) && !s->vision_state) {
         uint32_t previous=q36_gpu_submit_limit(128);
         int n=q36_q4_mtp_step(s,first_token,max_tokens,eos_token,excluded_id,
@@ -14985,7 +15041,11 @@ static void q36_session_reset_runtime(q36_session *s) {
     s->gpu_top2_valid = false;
     if (s->engine->nc) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-        if (s->engine->backend==Q36_BACKEND_VULKAN) ((nc_gpu *)s->runtime)->reset=true;
+        if (s->engine->backend==Q36_BACKEND_VULKAN) {
+            nc_gpu *g=s->runtime;
+            g->reset=true;
+            g->frontier=g->trial=0;
+        }
         else
 #endif
         nc_reset(s->runtime);
@@ -16564,7 +16624,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     info->vision = !e->nc && e->backend == Q36_BACKEND_VULKAN &&
         (e->distributed.role == Q36_DISTRIBUTED_WORKER ?
             e->variant != Q36_VARIANT_FLASH_NEXT : e->vision_ready);
-    info->speculation = q36_engine_uses_vulkan_runtime(e) &&
+    info->nano = e->nc != NULL;
+    info->speculation = (info->nano || q36_engine_uses_vulkan_runtime(e)) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
     if (q36_variant_is_qwen4(e->variant)) {
         info->prefill_cap=1;
@@ -16861,6 +16922,7 @@ fail:
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->nc) return nc_final_rows(s,count,hidden) ? 0 : 1;
     if (s && s->engine->distributed.mtp_worker && s->slice_spec_active &&
         count && count==s->slice_spec_n && hidden) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
@@ -16899,6 +16961,7 @@ int q36_session_read_final_rows(q36_session *s, uint32_t count,
 int q36_session_pipeline_mtp_catchup(q36_session *s, const int *tokens,
         uint32_t count, uint32_t pos, const float *hidden, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->nc) return nc_catchup(s,tokens,count,pos,hidden) ? 0 : 1;
     if (s && s->engine->q4_mtp && tokens && count) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
         if (count>g->batch_cap) goto fail;

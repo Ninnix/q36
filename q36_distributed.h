@@ -19,7 +19,7 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup, steering, prompt;
+    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup, steering, prompt, nano;
     const float *directions;
     uint64_t fingerprint;
 } q36_dist_model_info;
@@ -53,6 +53,10 @@ int q36_dist_session_sync(q36_dist_session *d, q36_session *owner,
         char *err, size_t errlen);
 int q36_dist_session_eval(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, int token, float *logits, char *err, size_t errlen);
+typedef bool (*q36_dist_overlap_fn)(q36_session *, float *, void *);
+int q36_dist_session_overlap(q36_dist_session *s, q36_session *owner,
+        int token, uint32_t pos, float *prefix, float *target, float *logits,
+        q36_dist_overlap_fn next, void *arg, char *err, size_t errlen);
 int q36_dist_session_verify_cap(q36_dist_session *s);
 int q36_dist_session_speculate(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, const int *tokens, uint32_t count,

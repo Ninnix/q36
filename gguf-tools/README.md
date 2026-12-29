@@ -265,7 +265,9 @@ use Q8_0. The router and norms stay in FP32.
 Run `make -C gguf-tools test-nemochonk-mtp` for the weight-free tests.
 
 Use the [Vulkan replay tool](../docs/TESTING.md#nemochonk-mtp-replay)
-to compare heads. The current Nano CLI does not implement `--mtp` decoding.
+to compare heads. For [live Vulkan decoding](../docs/SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
+pass the shared-table GGUF to `--mtp`. The 342 MB file has the suffix
+`-MTP-IQ2_XXS-350M.gguf`.
 
 ## Muse Glimmer 1.5 DFlash2
 

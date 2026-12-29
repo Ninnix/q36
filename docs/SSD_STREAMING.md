@@ -68,6 +68,14 @@ the slot limit still apply. A cache too small to hold ten experts per
 layer shares slots across layers. The [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
 keeps all layers and experts resident and reads embeddings from the GGUF.
 
+With the [342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
+and a 262,144-token context, automatic sizing leaves 4,711 permanent
+slots. Pair verification uses just two rows of the 4,096-row prefill
+arena. The unused ranges hold 282 more experts during decode. A longer
+batch or session switch releases those slots before reusing the arena.
+Set `Q36_NC_SPARE=0` to measure without borrowing. Explicit cache limits
+also disable it.
+
 The scheduler follows the [ds4 Mistral 5 streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
 The shortcut determines ten exact experts per token before the mixer.
 Workers read UP and DOWN in parallel while Vulkan runs the mixer, shared

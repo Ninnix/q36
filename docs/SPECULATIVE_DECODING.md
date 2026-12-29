@@ -165,6 +165,42 @@ It commits the accepted prefix on both boards.
   --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
 ```
 
+## NemoChonk Nano on the BC-250
+
+Build the [shared-table draft](../gguf-tools/README.md#nemochonk-nano-mtp)
+and use the Unsloth UD-IQ2_XXS target. The 350M file is 341,986,656 bytes.
+The draft shares the target's disk-backed embedding and resident output
+matrix. Its extra attention layer stores K, V and index keys in E4M3FN
+with the same scales as the target.
+
+```sh
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+head=$base-MTP-IQ2_XXS-350M.gguf
+./q36 --vulkan --ssd-streaming -t 12 -m "$base-UD-IQ2_XXS.gguf" \
+  --ctx 262144 --mtp "$head" --mtp-draft 2 --mtp-margin 3 \
+  --temp 0 -n 128 -p "Write a Python function to merge two sorted lists."
+```
+
+On one board the target verifies the seed and one guess together to
+share expert reads. The SSD confidence gate compares the two highest
+draft logits. A zero margin selects the default gap of 3. Raising the
+gap skips more reads for uncertain guesses. The automatic cache can
+borrow unused prefill rows for decode. An explicit expert cache limit
+disables borrowing. Short or unpredictable requests can run faster
+with plain decode.
+
+On the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
+`--mtp "$head" --mtp-draft 8` only to the 19-layer coordinator. While
+the worker finishes the current token, the coordinator drafts and runs
+the next prefix. The worker always sees confirmed tokens. A mismatch
+restores the coordinator's recurrent state and convolution history.
+An accepted guess allows another one-token lookahead, up to the block
+limit. The SSD confidence gate is unused in this mode.
+
+Use `Q36_MTP_PROFILE=1` for counts at session close. See
+[live tests](TESTING.md#nemochonk-live-mtp) for acceptance, memory and
+throughput. Use temperature zero for greedy parity.
+
 ## Sampling
 
 Opportunistic sampling is the default with `--mtp` at a positive temperature:
@@ -197,7 +233,8 @@ block-length decisions. Target acceptance still checks every proposed token.
 ## Backend limits
 
 The row-batched verifier described above is the resident Vulkan path.
-SSD streaming and other MoE tensor mixes use scalar verification. The server
+Nano uses the two schedules described above. Other SSD and MoE tensor
+mixes use scalar verification. The server
 disables MTP with `--batched-session`; choose speculation for one session or
 batched serving for several.
 

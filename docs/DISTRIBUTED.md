@@ -141,6 +141,11 @@ model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ```
 
 Both boards keep all their transformer layers and experts resident.
+To enable [Nano MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
+add `--mtp "$head" --mtp-draft 8` on the coordinator alone and use the
+updated worker binary. Both boards keep the same layer ranges. Only a
+confirmed token's activations reach the worker.
+
 Omit `--ssd-streaming` on both boards. The coordinator holds layers 0
 through 18 and the vocabulary projection. The worker holds layers 19
 through 39 and final normalization. The coordinator reads token rows
