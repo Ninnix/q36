@@ -7838,13 +7838,20 @@ static double kv_entry_eviction_score(const kv_entry *e) {
     return ((double)e->hits + 1.0) * (double)e->tokens / (double)e->file_size;
 }
 
+/* A checkpoint has no hits until its conversation comes back. While old hits
+ * never expire, a full cache would drop each new conversation at the next
+ * store. Spend everything idle for this long first. */
+#define KV_CACHE_IDLE_SECONDS (2ull * 60ull * 60ull)
+
 static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
     if (!kc->enabled || kc->budget_bytes == 0) return;
     kv_cache_refresh(kc);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
+    const uint64_t now = (uint64_t)time(NULL);
     while (total > kc->budget_bytes && kc->len > 0) {
         int victim = -1;
+        bool victim_idle = false;
         double victim_score = 0;
         for (int i = 0; i < kc->len; i++) {
             const kv_entry *e = &kc->entry[i];
@@ -7854,11 +7861,14 @@ static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
             }
             /* Give the new checkpoint a chance even if every other entry has hits. */
             if (saved_sha && !strcmp(e->sha, saved_sha)) continue;
+            const bool idle = now > e->last_used + KV_CACHE_IDLE_SECONDS;
             double score = kv_entry_eviction_score(e);
-            if (victim < 0 || score < victim_score ||
-                (score == victim_score && e->last_used < kc->entry[victim].last_used))
+            if (victim < 0 || (idle && !victim_idle) || (idle == victim_idle &&
+                (score < victim_score ||
+                 (score == victim_score && e->last_used < kc->entry[victim].last_used))))
             {
                 victim = i;
+                victim_idle = idle;
                 victim_score = score;
             }
         }
@@ -14387,6 +14397,18 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
     TEST_ASSERT(access(new_path, F_OK) == 0);
     TEST_ASSERT(kc.len == 2);
     char *reply_path = kv_path_for_sha(&kc, reply_sha);
+    unlink(reply_path);
+
+    /* A conversation saved minutes ago outlives one with hits from yesterday,
+     * also when a third one is stored right after it. */
+    const uint64_t now = (uint64_t)time(NULL);
+    test_kv_stub_file(dir, old_sha, KV_REASON_COLD, 8192, 3, now - 86400, 2048);
+    test_kv_stub_file(dir, new_sha, KV_REASON_COLD, 512, 0, now - 60, 2048);
+    test_kv_stub_file(dir, reply_sha, KV_REASON_EVICT, 544, 0, now, 2048);
+    kv_cache_evict(&kc, reply_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+    TEST_ASSERT(access(reply_path, F_OK) == 0);
     unlink(reply_path);
     free(reply_path);
 
