@@ -279,6 +279,10 @@ static bool nc_gpu_route(q36_engine *e,nc_gpu *g,nc_plan *d,bool predict) {
         TRY(nc_gpu_mm(e,g,a->down,g->shortcut,g->latent,n));
         TRY(q36_gpu_nc_latent_q8(r->latentq,g->latent,n,NC_LATENT_Q));
     }
+    /* With one resident token there are no repeated experts to group.
+     * Leave the ten routes on the GPU until the ordered sum. */
+    if (!p && d->n==1 && q36_gpu_nc_grouped())
+        return q36_gpu_nc_op(NC_ROUTE,1,1,0,NC_SCALE,g->row->router,g->row->predict,W(a->bias),NULL,NULL);
     if (d->predict) {
         const nc_layer *b=e->nc->layer+next;
         if (step>1) tile=1;
@@ -404,19 +408,24 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
     if (!p && q36_gpu_nc_grouped()) {
         const q36_tensor *u=l->ffn_up_exps,*v=l->ffn_down_exps;
         nc_row *r=g->row;
-        uint32_t *order=q36_gpu_tensor_contents(r->predict);
-        TRY(order);
-        unsigned count=d->n*NC_USED,four,two;
-        nc_order_routes(d,r,order,&four,&two);
+        unsigned count=d->n*NC_USED,four=0,two=0;
+        if (d->n>1) {
+            uint32_t *order=q36_gpu_tensor_contents(r->predict);
+            TRY(order);
+            nc_order_routes(d,r,order,&four,&two);
+        }
         TRY(nc_mix_rows(s,d));
+        /* Attention is done. Its scores hold 64 UP rows and the dense
+         * intermediate holds those rows after activation and Q8 packing. */
+        enum { batch=NC_TILE*NC_H*NC_TOP/NC_F };
         for (unsigned i=0;i<count;) {
             unsigned group=i<four ? 4 : i<two ? 2 : 1;
             unsigned n=(i<four ? four : i<two ? two : count)-i;
-            if (n>NC_MID/NC_F) n=NC_MID/NC_F;
+            if (n>batch) n=batch;
             q36_gpu_nc_batch b={.n=n,.first=i,.group=group};
-            TRY(q36_gpu_nc_expert(g->mid,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
-            TRY(q36_gpu_nc_act_q8(g->packed,g->mid,n*NC_F,NULL));
-            TRY(q36_gpu_nc_expert(r->outputs,g->packed,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_expert(g->scores,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_act_q8(g->mid,g->scores,n*NC_F,NULL));
+            TRY(q36_gpu_nc_expert(r->outputs,g->mid,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
             i+=n;
         }
         return true;

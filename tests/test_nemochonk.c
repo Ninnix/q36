@@ -130,6 +130,40 @@ static void test_eviction(void) {
     free(p);
 }
 
+static void test_gpu_route(void) {
+    if (!q36_gpu_nc_grouped()) return;
+    enum { ROWS=1024 };
+    float *x=xmalloc(ROWS*NC_E*sizeof(float)),bias[NC_E];
+    q36_gpu_tensor *logits=q36_gpu_tensor_alloc(ROWS*sizeof(bias));
+    q36_gpu_tensor *order=q36_gpu_tensor_alloc(ROWS*sizeof(bias));
+    q36_gpu_tensor *offset=q36_gpu_tensor_alloc(sizeof(bias));
+    for (unsigned i=0;i<NC_E;i++) bias[i]=(int)(i%17)*0.000125f;
+    for (unsigned r=0;r<ROWS;r++) for (unsigned i=0;i<NC_E;i++) {
+        /* Include ties across subgroups, underflow and nearly equal logits. */
+        float z=sinf((r*NC_E+i)*0.379f);
+        x[r*NC_E+i]=r==0 ? 0 : r==1 ? -200 : z*(r%2 ? 0.0001f : 7);
+    }
+    check(q36_gpu_tensor_write(logits,0,x,ROWS*sizeof(bias)) &&
+          q36_gpu_tensor_write(offset,0,bias,sizeof(bias)) &&
+          q36_gpu_nc_op(NC_ROUTE,ROWS,1,0,NC_SCALE,logits,order,offset,NULL,NULL),
+          "resident router");
+    const uint32_t *items=q36_gpu_tensor_contents(order);
+    const float *weights=q36_gpu_tensor_contents(logits);
+    check(items && weights,"resident route buffers");
+    for (unsigned r=0;r<ROWS;r++) {
+        uint32_t ids[NC_USED];
+        float w[NC_USED];
+        nc_route(x+r*NC_E,bias,ids,w);
+        for (unsigned i=0;i<NC_USED;i++)
+            check(items[r*NC_E+i]==((ids[i]<<16)|i),"resident route rank");
+        check(!memcmp(w,weights+r*NC_E,sizeof(w)),"resident route weights");
+    }
+    q36_gpu_tensor_free(logits);
+    q36_gpu_tensor_free(order);
+    q36_gpu_tensor_free(offset);
+    free(x);
+}
+
 static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor *w,
                              q36_gpu_tensor *rank,q36_gpu_tensor *ids,
                              q36_gpu_tensor *scores,q36_gpu_tensor *y) {
@@ -172,6 +206,7 @@ static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor
 
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
+    test_gpu_route();
     unsigned n=4099;
     q36_gpu_tensor *kv=q36_gpu_tensor_alloc(n*NC_FP8_ROW);
     q36_gpu_tensor *x=q36_gpu_tensor_alloc(NC_TILE*NC_Q*4);

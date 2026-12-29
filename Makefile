@@ -79,7 +79,7 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
-	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv \
+	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv \
 	vulkan/muse_q4k_verify.spv vulkan/muse_iq2_s_verify.spv vulkan/muse_iq3_s_verify.spv \
 	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \
@@ -987,6 +987,9 @@ vulkan/quant_matvec_dot.spv: vulkan/quant_matvec.comp
 vulkan/nemochonk.spv: vulkan/nemochonk.comp vulkan/reference_math.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
+vulkan/nemochonk_route.spv: vulkan/nemochonk_route.comp vulkan/expf.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
 vulkan/nemochonk_mm.spv: vulkan/nemochonk_mm.comp vulkan/quant_matvec_dot.spv
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $< || cp vulkan/quant_matvec_dot.spv $@
 
@@ -1111,7 +1114,7 @@ rax_cpu.o: rax.c rax.h rax_malloc.h
 # Some glslang versions return success even when --spirv-val reports an
 # invalid specialization expression. Validate the shared prefill shaders directly.
 .PHONY: test-tensor-ops
-test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv
+test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv
 	@if command -v spirv-val >/dev/null; then \
 		for shader in $^; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader" || exit 1; done; \
 	else echo "test-tensor-ops: SKIP (spirv-val not installed)"; fi

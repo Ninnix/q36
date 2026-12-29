@@ -77,8 +77,8 @@ direct reads fall back to buffered reads if needed.
 
 Prefill groups all rows for the same expert and loads it once per batch.
 The BC-250 issues up to ten rows per expert dispatch. For even batches,
-two or four rows per workgroup share the IQ2_XXS and IQ1_S weight
-decoding. Row offsets point
+two or four rows per workgroup share weight decoding for IQ2_XXS,
+IQ1_S, IQ2_XS and IQ2_S. Row offsets point
 into the session arena, so an early UP result stays with its token until
 DOWN arrives. On a cold prompt, the scheduler borrows empty space in
 later layers for the least frequent experts. It can pack a larger

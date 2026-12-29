@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "expf.glsl"
+
+// Keep the router's precise operations separate. Sharing its buffers
+// with the mixer can disable multiply-add contraction in other kernels.
+layout(local_size_x=128) in;
+layout(binding=0) buffer Logits { float logits[]; };
+layout(binding=1) writeonly buffer Routes { uint order[]; };
+layout(binding=2) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform Params { uint n; float weight; };
+shared float tmp[128];
+shared uint bits[128];
+
+// A resident decode step has one token and ten distinct experts. Resolve
+// ties by expert ID and normalize the unbiased probabilities in rank order.
+shared float prob[512];
+void main() {
+    uint j=gl_LocalInvocationIndex,base=gl_WorkGroupID.x*512;
+    float scores[4];
+    [[unroll]] for(uint k=0;k<4;k++) {
+        uint id=j+128*k;
+        float logit=logits[base+id];
+        float offset=bias[id];
+        if (isinf(logit) || isnan(logit) || isinf(offset) || isnan(offset)) {
+            // Propagate invalid input to the final finite-logit check.
+            scores[k]=1.0/0.0;
+            prob[id]=uintBitsToFloat(0x7fc00000u);
+        } else {
+            precise float den=1+q36_router_exp(-logit);
+            prob[id]=float(1.0LF/double(den));
+            scores[k]=prob[id]+offset;
+        }
+    }
+    precise double total=0;
+    for(uint r=0;r<10;r++) {
+        float best=-1.0/0.0;
+        uint id=512;
+        [[unroll]] for(uint k=0;k<4;k++) {
+            if (scores[k]>best) { best=scores[k]; id=j+128*k; }
+        }
+        float peak=subgroupMax(best);
+        uint first=subgroupMin(best==peak ? id : 512);
+        barrier();
+        if (subgroupElect()) { tmp[gl_SubgroupID]=peak; bits[gl_SubgroupID]=first; }
+        barrier();
+        best=tmp[0];
+        id=bits[0];
+        for(uint k=1;k<gl_NumSubgroups;k++) {
+            if (tmp[k]>best || (tmp[k]==best && bits[k]<id)) { best=tmp[k]; id=bits[k]; }
+        }
+        if (j==0) {
+            logits[base+r]=prob[id];
+            order[base+r]=(id<<16)|r;
+            total+=double(prob[id]);
+        }
+        [[unroll]] for(uint k=0;k<4;k++) if (id==j+128*k) scores[k]=-1.0/0.0;
+    }
+    if (j==0) {
+        double den=double(max(float(total),0.00006103515625));
+        for(uint r=0;r<10;r++) logits[base+r]=float(double(logits[base+r])/den)*weight;
+    }
+}

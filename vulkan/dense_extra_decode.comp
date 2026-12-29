@@ -409,6 +409,33 @@ float block_dot(uint row, uint qb, uint group, int qv[8]) {
 }
 
 #ifdef Q36_NC
+// IQ2_XS and IQ2_S have two scales per group. Share the signed grids
+// across tokens but apply each scale in the single-token dot order.
+void nc_iq2_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
+    const bool xs=QTYPE==IQ2_XS;
+    uint base=(row*BLOCKS+b)*(xs ? 74 : 82);
+    uint packed=load_u32(base+2+group*(xs ? 8 : 4));
+    uint more=load_u32(base+(xs ? 6+group*8 : 34+group*4));
+    uint high=xs ? 0 : load_u8(base+66+group);
+    uint sc=load_u8(base+(xs ? 66 : 74)+group);
+    float wd=unpackHalf2x16(load_u16(base)).x*0.25;
+    UNROLL for(uint t=0;t<N_TOKENS;t++) sums[t]=0;
+    UNROLL for(uint l=0;l<4;l++) {
+        uint qs=((l<2 ? packed : more)>>(16*(l%2)))&65535;
+        uint entry=xs ? TAB_IQ2XS+2*(qs&511) :
+            TAB_IQ2S+2*(((packed>>(8*l))&255)|(((high>>(2*l))&3)<<8));
+        uint signs=xs ? table_u8(TAB_KSIGNS_BYTES+(qs>>9)) : (more>>(8*l))&255;
+        float d=wd*(0.5+float(l<2 ? sc&15 : sc>>4));
+        UNROLL for(uint k=0;k<2;k++) {
+            int code=signed_bytes(tables[entry+k],signs>>(4*k));
+            UNROLL for(uint t=0;t<N_TOKENS;t++) {
+                uint q=src[t]+b*Q8K_WORDS+2+group*8+l*2+k;
+                sums[t]+=d*float(dotPacked4x8EXT(code,int(q8[q])));
+            }
+        }
+    }
+}
+
 // IQ2_XXS and IQ1_S have one scale per 32 codes. Decode each grid once
 // and take up to four exact integer dots before applying that scale.
 void nc_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
@@ -650,24 +677,18 @@ void main(void) {
 
     for (uint b = lid >> 3u; b < BLOCKS; b += 8u) {
 #ifdef Q36_NC
-        if(QTYPE==IQ2_XXS || QTYPE==IQ1_S) {
-            UNROLL for(uint r=0;r<ROWS;r++) {
-                float sums[N_TOKENS];
-                nc_dot(first_row+r,b,lane8,sums);
-                UNROLL for(uint t=0;t<N_TOKENS;t++) {
-                    float yd=uintBitsToFloat(q8[src[t]+b*Q8K_WORDS]);
-                    acc[t][r]=fma(yd,sums[t],acc[t][r]);
-                }
+        UNROLL for(uint r=0;r<ROWS;r++) {
+            float sums[N_TOKENS];
+            if(QTYPE==IQ2_XXS || QTYPE==IQ1_S) nc_dot(first_row+r,b,lane8,sums);
+            else nc_iq2_dot(first_row+r,b,lane8,sums);
+            UNROLL for(uint t=0;t<N_TOKENS;t++) {
+                float yd=uintBitsToFloat(q8[src[t]+b*Q8K_WORDS]);
+                acc[t][r]=fma(yd,sums[t],acc[t][r]);
             }
-            continue;
         }
-#endif
-        UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
-#ifdef Q36_NC
-            uint token_offset=src[t];
 #else
+        UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
             uint token_offset = t * pc.blocks * Q8K_WORDS;
-#endif
             uint qbase = b * Q8K_WORDS + 2u + 8u * lane8;
             float yd = uintBitsToFloat(input_word(token_offset + b * Q8K_WORDS));
             int qv[8];
@@ -679,6 +700,7 @@ void main(void) {
                 acc[t][r] = fma(yd, sum, acc[t][r]);
             }
         }
+#endif
     }
 
     UNROLL for (uint t = 0u; t < N_TOKENS; t++) {

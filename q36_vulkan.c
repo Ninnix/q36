@@ -4094,6 +4094,10 @@ int q36_gpu_init(void) {
         q36_vk.muse_verify[i].tokens=i ? 18 : 5;
     }
     for (unsigned i=1;i<NC_OPS;i++) {
+        if (i==NC_ROUTE) {
+            q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk_route.spv",3,8,3);
+            continue;
+        }
         unsigned writes=i==NC_CONVOLVE || i==NC_DELTA ? 3 : 1;
         q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk.spv",5,8,writes);
         q36_vk.nc[i].tokens=i;
@@ -10631,7 +10635,7 @@ int q36_gpu_submit(void) {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e) {
-    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3};
+    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3};
     if (!op || op>=NC_OPS || !gx || !gy || !a) return 0;
     unsigned gz=1;
     if (op==NC_INDEX) {

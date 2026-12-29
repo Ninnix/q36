@@ -75,7 +75,9 @@ context measured 1.30 prefill and 1.32 decode tokens per second. Peak
 process RSS was 5.97 GiB, including mapped weight pages.
 
 The Vulkan test checks that grouping routes preserves each expert,
-token and rank exactly once for batches up to 4,096 tokens. It also
+token and rank exactly once for batches up to 4,096 tokens. On the
+BC-250 it compares all ten GPU router IDs and FP32 weights against
+the CPU for 1,024 rows, including ties and underflow. It also
 checks Q8_0 activation rounding, E4M3 storage, sparse
 selection and attention over 4,099 synthetic rows. A 262,144-row test
 places the only positive key in the final row, checks the selected
@@ -180,12 +182,33 @@ chunks with three in flight. The faster board always runs layers
 | Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
 | Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
 | Resident 19/21 with batched sparse attention | 185.62 | 41.88 | 12.82 and 13.00 |
+| Resident 19/21 with shared IQ2_XS and IQ2_S decoding and GPU routing | 194.48 | 46.44 | 12.82 and 13.00 |
+| Same resident pair with 64 routes per dispatch | 188.33 | 46.24 | 12.82 and 13.00 |
 
 Separate capture runs compared all 262,144 prompt logits, 64 generated
 IDs and 16,777,216 decode logits against the original Vulkan output.
 Both the resident pair and the single-board SSD path matched bit for bit.
 The timing runs above exclude the extra writes for recording decode logits.
-The grouped kernels reuse IQ2_XXS and IQ1_S grids for up to four tokens.
+With capture enabled, the 64-route pair measured 195.27 prefill and
+44.79 decode tok/s. The single-board run measured 80.38 and 13.18.
+
+The grouped kernels reuse IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S grids for up
+to four tokens. In a separate profile of 2,048 prompt tokens, the
+worker spent 421 ms in IQ2_S DOWN, compared with 684 ms before sharing.
+The worker has five such layers. Its other ten routed layers use IQ1_S
+for DOWN. All 15 use IQ2_XXS for UP.
+
+On the worker, a test with 640 routes and fixed activations compared
+24 and 64 routes per dispatch using the same GGUF weights. Median
+time for UP, activation and DOWN fell from 6.515 to 6.417 ms with
+IQ1_S DOWN and from 6.428 to 6.324 ms with IQ2_S DOWN. All outputs
+matched bit for bit. In eight alternating end-to-end trials, the four
+64-route runs measured 203.72, 201.33, 185.37 and 177.43 prefill tok/s.
+The four 24-route runs measured 187.87, 191.60, 181.15 and 178.49.
+The variation between runs exceeds the isolated kernel gain. In the
+profile with shared IQ2 grids, projections took 56.4% of worker GPU
+time and routed expert products took 30.6%.
+
 The narrow Q8_0 kernel computes four blocks in parallel and adds the
 products in the same order as the single-row reference. In isolated
 single-token tests on the coordinator, the 3,072-column alpha and beta
@@ -272,20 +295,20 @@ and three chunks in flight. The table shows the rate for each new
 interval of the same session, excluding weight loading. The first
 interval includes pipeline startup and uses dense attention only.
 
-| Tokens added | Before (tok/s) | Batched (tok/s) | Batched with wider top-k (tok/s) |
-| --- | ---: | ---: | ---: |
-| 0–2,048 | 185.76 | 177.65 | 188.40 |
-| 2,048–4,096 | 154.92 | 187.91 | 188.15 |
-| 4,096–8,192 | 143.19 | 175.91 | 174.65 |
-| 8,192–16,384 | 123.44 | 156.21 | 157.08 |
-| 16,384–32,768 | 107.98 | 141.70 | 144.62 |
-| All 32,768 | 120.94 | 153.28 | 155.56 |
+| Tokens added | Before | Batched | Wider top-k | Shared IQ2 grids and GPU routing | 64 routes per dispatch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0–2,048 | 185.76 | 177.65 | 188.40 | 182.88 | 187.47 |
+| 2,048–4,096 | 154.92 | 187.91 | 188.15 | 193.22 | 193.57 |
+| 4,096–8,192 | 143.19 | 175.91 | 174.65 | 191.59 | 190.46 |
+| 8,192–16,384 | 123.44 | 156.21 | 157.08 | 170.23 | 168.07 |
+| 16,384–32,768 | 107.98 | 141.70 | 144.62 | 154.66 | 153.58 |
+| All 32,768 | 120.94 | 153.28 | 155.56 | 166.14 | 165.13 |
 
-Across all 32,768 tokens, prefill time fell from 270.95 to 210.65
-seconds. The final build decoded 64 tokens at 33.91 tok/s after 32K.
-These are individual runs. The gain from batching is much larger than
-the difference between the two selectors. All 262,144 FP32 logits
-matched the original Vulkan run at each of the five boundaries.
+Rates are in tokens per second. Each column includes the preceding
+changes. The last three runs took 210.65, 197.24 and 198.43 seconds
+to prefill. Decoding the next 64 tokens measured 33.91, 39.21 and
+37.73 tok/s respectively. These are individual runs. All 262,144 FP32
+logits matched the original Vulkan run at each of the five boundaries.
 
 The BC-250 selector uses 1,024 threads per query and eight histograms
 to spread out atomic updates for ties. Reusing attention scores for

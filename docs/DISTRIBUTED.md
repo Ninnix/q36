@@ -174,12 +174,21 @@ states and negotiate the smaller prefill width. NemoChonk defaults to
 coordinator.
 
 Each resident stage groups the ten routes per token by expert across
-the whole chunk. The BC-250 handles up to 24 routes per UP, activation
-and DOWN pass. Groups of four or two tokens share the same expert
-weights. Single routes use the remaining slots in a separate pass.
+the whole chunk. The BC-250 handles up to 64 routes per UP, activation
+and DOWN pass. After the mixer, UP reuses the attention score buffer
+and the packed activations reuse the dense intermediate buffer. Groups
+of four or two tokens share the same expert weights. Single routes run
+in a separate pass.
 DOWN writes each result back to its original token and rank so the
 final sum follows the same order as single-board inference. The route
 list reuses the space reserved for SSD predictions.
+
+For a single token the ten experts are distinct. The BC-250 computes
+their IDs and weights on the GPU, avoiding a host read at each of the
+28 routed layers. It breaks ties by lower expert ID, normalizes the
+unbiased probabilities in rank order and writes the same route list
+used by the batched kernels. Install `vulkan/nemochonk_route.spv` on
+both boards with the other shaders.
 
 ## Qwen3.8 Flash Next
 
