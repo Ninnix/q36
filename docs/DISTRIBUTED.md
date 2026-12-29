@@ -190,10 +190,12 @@ rows for DOWN. Small arenas can use the scores buffer for UP and
 the dense intermediate for packed rows. Each pass ends on a group
 boundary, so a group size of six allows 186 routes at the default.
 
-On the BC-250, grouped UP uses eight lanes per row. Each set of
-lanes reduces three blocks of 256 inputs in sequence. Single routes
-keep the 32-lane reduction. Update `vulkan/nemochonk_expert.spv`
-together with the executable on both boards.
+On the BC-250, UP uses eight lanes per row for both single and grouped
+routes. Each set of lanes reduces three blocks of 256 inputs in sequence.
+For IQ2 weights, the workgroup expands the sign patterns once and reuses
+them across rows. The weights keep their GGUF layout. Update
+`vulkan/nemochonk_expert.spv` together with the executable on both boards
+so the number of rows per dispatch matches the kernel.
 
 DOWN writes each result back to its original token and rank so the
 final sum follows the same order as single-board inference. The route

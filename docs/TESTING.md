@@ -77,9 +77,11 @@ process RSS was 5.97 GiB, including mapped weight pages.
 The Vulkan test checks that grouping routes preserves each expert,
 token and rank exactly once for batches up to 4,096 tokens. On the
 BC-250 it compares all ten GPU router IDs and FP32 weights against
-the CPU for 1,024 rows, including ties and underflow. It also
-checks Q8_0 activation rounding, E4M3 storage, sparse
-selection and attention over 4,099 synthetic rows. A 262,144-row test
+the CPU for 1,024 rows, including ties and underflow. A synthetic
+expert checks every IQ2_XXS, IQ2_XS and IQ2_S sign pattern against the
+CPU dequantizer. The test also checks Q8_0 activation rounding, E4M3
+storage, sparse selection and attention over 4,099 synthetic rows.
+A 262,144-row test
 places the only positive key in the final row, checks the selected
 positions and reads the corresponding value. An eight-row test
 checks each causal prefix against its expected mean. Another splits eight
@@ -189,6 +191,7 @@ chunks with three in flight. The faster board always runs layers
 | SSD with up to six routes per expert group | 83.66 | 12.19 | 12.27 |
 | SSD with eight-lane grouped UP | 83.15 | 11.84 | 12.27 |
 | SSD with 16 output rows per Q4_K and Q5_K workgroup | 83.37 | 12.38 | 12.27 |
+| SSD with shared IQ2 sign masks and eight-lane UP for all routes | 86.15 | 12.36 | 12.27 |
 | Resident 19/21 before grouping | 151.11 | 38.60 | 12.82 and 13.00 |
 | Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
 | Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
@@ -199,6 +202,7 @@ chunks with three in flight. The faster board always runs layers
 | Same resident pair with up to six routes per expert group | 239.53 | 46.82 | 12.82 and 13.00 |
 | Same resident pair with eight-lane grouped UP and up to 190 routes per dispatch | 254.35 | 47.04 | 12.82 and 13.00 |
 | Same resident pair with 16 output rows per Q4_K and Q5_K workgroup | 262.96 | 46.90 | 12.82 and 13.00 |
+| Same resident pair with shared IQ2 sign masks and eight-lane UP for all routes | 263.41 | 47.94 | 12.82 and 13.00 |
 
 Separate capture runs compared all 262,144 prompt logits, 64 generated
 IDs and 16,777,216 decode logits against the original Vulkan output.
@@ -212,8 +216,9 @@ groups, capture measured 217.00 and 45.32 on the pair, and 84.62
 and 12.03 on one board. With eight-lane grouped UP, capture measured
 233.21 and 45.85 on the pair, and 82.95 and 12.53 on one board.
 With 16-row projections, capture measured 261.90 and 45.19 on the
-pair, and 83.01 and 12.55 on one board. Both captures again matched
-bit for bit.
+pair, and 83.01 and 12.55 on one board. With shared IQ2 sign masks,
+capture measured 258.55 and 47.57 on the pair, and 85.06 and 12.14
+on one board. Both captures again matched bit for bit.
 
 Six consecutive runs in one resident session with the paired projections
 gave a median of 242.05 prefill and 45.86 decode tok/s. Prefill ranged
@@ -242,6 +247,25 @@ The six runs ranged from 257.48 to 288.67 prefill and 45.47 to
 47.21 decode tok/s. All six prompt distributions matched. The lowest
 available memory samples were 636 MiB and 1,510 MiB respectively on
 the coordinator and worker.
+
+With shared IQ2 sign masks and eight-lane UP for all routes, the
+six-run median was 278.31 prefill and 46.97 decode tok/s. All six
+prompt distributions matched. Prefill ranged from 264.84 to 296.18
+and decode from 44.86 to 49.05. The prefill median fell 1.8% across
+sessions despite the lower expert GPU time.
+
+To compare the kernels under the same conditions, both boards kept
+their weights loaded and switched expert kernels together. Each
+kernel ran one warm-up followed by six measured 2,049-token prompts
+with 64 decode steps each. The previous kernel ran first in three
+pairs and second in three. All 14 prompt distributions matched.
+The new kernel was faster in five of six pairs for both phases.
+Rates below divide total tokens by total time, excluding warm-ups.
+
+| Phase | Previous tok/s | New tok/s | Change |
+| --- | ---: | ---: | ---: |
+| Prefill | 240.82 | 246.42 | +2.3% |
+| Decode | 42.79 | 44.26 | +3.4% |
 
 The grouped kernels reuse IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S grids.
 In a separate profile of 2,048 prompt tokens, the
@@ -307,10 +331,10 @@ for UP, activation and DOWN. All 491,520 outputs matched bit for bit.
 | IQ1_S | 6.100 | 5.394 | 5.357 |
 | IQ2_S | 5.997 | 5.287 | 5.239 |
 
-With one route, the original 32-lane UP was faster in the single-board
-SSD test. It remains in use for single routes. With two to six routes
-per group, the new kernel reduces each block with eight lanes and
-adds the three results in the same order as the BC-250's 32-lane sum.
+With one route, the original 32-lane UP was faster in that single-board
+SSD test. With two to six routes per group, the eight-lane kernel
+reduces each block separately and adds the three results in the
+same order as the BC-250's 32-lane sum.
 It preserves the positive zero contributed by the empty fourth block.
 
 On the worker's 2,048-token prefill, the eight-lane kernel and larger
@@ -348,6 +372,27 @@ in both runs, giving a 17.1% saving including packing. Total worker
 GPU time fell from 6,600 to 6,168 ms. Paired projections took 33.2%
 of that time and expert products took 34.5%.
 
+The next expert kernel reads IQ2 codes as halfwords and builds the
+sign masks for both halves of each eight-weight grid together. It uses
+eight lanes per UP row even for single routes. For batches of distinct
+experts, each IQ1_S DOWN workgroup now computes three rows. The same
+640-route test on the worker gave the following median times for UP,
+activation and DOWN over eight trials per build. All 491,520 outputs
+matched bit for bit in each trial.
+
+| DOWN format | Previous ms | New ms | Time saved |
+| --- | ---: | ---: | ---: |
+| IQ1_S | 5.358 | 4.855 | 9.4% |
+| IQ2_S | 5.239 | 4.600 | 12.2% |
+
+On the worker's 2,048-token prefill, the same 7,168 expert launches
+used 46,957,312 workgroups, down from 49,136,640. Expert GPU time fell
+5.6%, from 2,127 to 2,007 ms. Total worker GPU time fell from 6,168
+to 6,122 ms. Paired projections took 34.1% and expert products took
+32.8%. During decode the 1,920 expert launches took 126 ms, down
+13.7% from 146 ms. Total worker GPU time for decode went from 590
+to 587 ms, with 47.8% spent in `nemochonk_mm.spv`.
+
 Three SSD timing runs with eight-lane grouped UP measured 83.15,
 83.38 and 84.42 prefill tok/s and 11.84, 12.33 and 11.53 decode
 tok/s. The previous build's three-run medians were 83.45 prefill
@@ -361,6 +406,12 @@ tok/s. The prefill median rose 0.8% to 84.06, within the previous
 range. The decode median was 12.48. Single-token decode skips this
 kernel. All three prompt distributions matched and each run again
 had 1,484 decode misses.
+
+With the expert sign masks and eight-lane UP on every route, the
+three SSD runs measured 86.15, 84.62 and 87.22 prefill tok/s and
+12.36, 13.11 and 12.67 decode tok/s. The medians rose to 86.15
+and 12.67. Each run matched the prompt logits and had 1,484 decode
+misses with the same 5,051 slots.
 
 The narrow Q8_0 kernel computes four blocks in parallel and adds the
 products in the same order as the single-row reference. In isolated
@@ -461,17 +512,32 @@ All timings exclude weight loading.
 | Larger expert groups | 235.21 | 245.02 | 244.15 | 221.40 | 194.02 | 211.01 | 37.23 |
 | 8-lane UP and 190 routes | 246.27 | 257.10 | 256.88 | 228.72 | 199.56 | 218.24 | 38.03 |
 | 16-row paired projections | 253.80 | 269.54 | 269.00 | 240.98 | 211.63 | 230.26 | 39.37 |
+| Shared IQ2 sign masks and eight-lane UP for all routes | 247.29 | 276.06 | 261.41 | 231.91 | 205.32 | 223.69 | 39.63 |
 
 Paired projections cut prefill time from 198.43 to 162.12
 seconds. Larger expert groups cut it to 155.29 seconds and eight-lane
 UP with larger dispatches brought it to 150.14 seconds. The 16-row
 kernel cut prefill to 142.31 seconds, a 5.5% increase in throughput.
+The run with shared IQ2 sign masks took 146.49 seconds. During the
+last 16K, local computation fell from 50.33 to 45.05 seconds and
+worker wait rose from 26.79 to 34.43 seconds.
 These are individual runs. All 262,144 FP32 logits matched the
 original Vulkan run at each of the five boundaries.
 With paired projections and the earlier group sizes, one continuous
 32,768-token prompt in the release benchmark
 measured 202.51 prefill and 38.22 decode tok/s. All final prompt
 logits matched again.
+
+After the short alternating trials, the same resident session processed
+the 32K prompt twice in 2,048-token intervals. Both stages switched
+expert kernels together using the sequence `ABBA BAAB BAAB ABBA`,
+where A used the previous kernel and B used the new sign masks and
+eight-lane UP. The second pass swapped A and B. Each kernel saw every
+interval once at the same context length. The new kernel was faster
+in all 16 intervals. Summing times by kernel gave 161.37 seconds for
+A and 157.71 for B, or 203.06 and 207.77 tok/s (+2.3%). All prompt
+logits matched between the two passes at all 16 boundaries. Both
+passes also matched the original five saved distributions.
 
 The BC-250 selector uses 1,024 threads per query and eight histograms
 to spread out atomic updates for ties. Reusing attention scores for

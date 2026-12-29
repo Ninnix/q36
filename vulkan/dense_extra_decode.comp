@@ -9,7 +9,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #ifdef Q36_NC
 #extension GL_KHR_shader_subgroup_clustered : require
-#define ROW_SUM(v) (UP8 ? v : UP ? subgroupClusteredAdd(v,32) : subgroupAdd(v))
+#define ROW_SUM(v) (UP ? v : subgroupAdd(v))
 #elif defined(Q36_ROUTED_DOWN)
 #extension GL_KHR_shader_subgroup_clustered : require
 #define ROW_SUM(v) subgroupClusteredAdd(v,16)
@@ -19,6 +19,8 @@
 
 #ifdef Q36_NC
 layout(set=0,binding=0) readonly buffer Weights { uint w[]; };
+layout(set=0,binding=0) readonly buffer Halves { uint16_t wh[]; };
+layout(set=0,binding=0) readonly buffer Bytes { uint8_t wb[]; };
 layout(set=0,binding=4) readonly buffer Routes { uint route[]; };
 layout(constant_id=0) const uint KEY=16+128;
 const bool UP=(KEY&64u)==0;
@@ -45,7 +47,6 @@ layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
 
 #ifdef Q36_NC
 const uint N_TOKENS=1+KEY/1024;
-const bool UP8=UP && N_TOKENS>1;
 uint src[N_TOKENS],dst[N_TOKENS];
 #elif Q36_TOKENS > 1
 layout(constant_id = 0) const uint N_TOKENS = Q36_TOKENS;
@@ -97,6 +98,7 @@ const uint IQ2_S = 22u;
 #endif
 #ifdef Q36_NC
 const uint ROWS=KEY%1024/128;
+const uint BLOCK_BYTES=QTYPE==IQ2_XXS ? 66 : QTYPE==IQ1_S ? 50 : QTYPE==IQ2_XS ? 74 : 82;
 #else
 const uint ROWS = Q36_ROWS;
 #endif
@@ -107,7 +109,26 @@ const uint TAB_IQ2S = 544u;
 const uint TAB_IQ1S = 3360u;
 const uint TAB_IQ2XS = 7456u;
 
-#if !defined(Q36_TYPE) || Q36_TYPE == 16 || Q36_TYPE == 17 || Q36_TYPE == 22
+#ifdef Q36_NC
+// Expand each sign pattern once per workgroup. The first two words
+// flip the bytes and the other two complete the two's complement.
+const uint N_SIGNS=QTYPE==IQ2_S ? 256 : 128;
+shared uvec4 masks[N_SIGNS];
+
+void init_signs() {
+    for(uint i=gl_LocalInvocationIndex;i<N_SIGNS;i+=64) {
+        uint signs=QTYPE==IQ2_S ? i : i|((bitCount(i)&1u)<<7);
+        uvec2 bits=(uvec2(signs&15u,signs>>4)*0x00204081u)&0x01010101u;
+        masks[i]=uvec4(bits*255u,bits);
+    }
+    barrier();
+}
+
+int nc_signed(uint grid,uint signs,uint k) {
+    uvec4 m=masks[signs];
+    return int((grid^m[k])+m[k+2]);
+}
+#elif !defined(Q36_TYPE) || Q36_TYPE == 16 || Q36_TYPE == 17 || Q36_TYPE == 22
 #define Q36_SIGN_LUT
 shared uvec2 sign_lut[16];
 
@@ -131,7 +152,7 @@ void init_route() {
         uint i=first+t;
         if(pc.type==0) {
             uint item=route[pc.src[0]+i],rank=item&65535;
-            base_offset=(item>>16)*pc.out_dim*pc.row_bytes;
+            base_offset=(item>>16)*(UP ? 4096 : 768)*BLOCKS*BLOCK_BYTES;
             src[t]=UP ? rank/10*256 : i*16*Q8K_WORDS;
             dst[t]=UP ? i*4096 : rank*768;
         } else {
@@ -190,14 +211,29 @@ uint pair_word(uint i) { return w[i]; }
 uint pair_word(uint i) { return read_up ? uw[i] : gw[i]; }
 #endif
 uint load_u8(uint off) {
+#ifdef Q36_NC
+    return uint(wb[weight_offset(off)]);
+#else
     uint i=weight_offset(off);
     return (pair_word(i/4)>>(8*(i%4)))&255u;
+#endif
 }
 uint load_u16(uint off) {
+#ifdef Q36_NC
+    if (QTYPE!=IQ1_S) return uint(wh[weight_offset(off)/2]);
+#endif
     uint i=weight_offset(off);
     return (pair_word(i/4)>>(8*(i%4)))&65535u;
 }
 uint load_u32(uint off) {
+#ifdef Q36_NC
+    // IQ2 blocks start on alternating halfwords. Read both halves
+    // directly so adjacent lanes can follow the same instruction path.
+    if (QTYPE!=IQ1_S) {
+        uint h=weight_offset(off)/2;
+        return uint(wh[h])|(uint(wh[h+1])<<16);
+    }
+#endif
     uint i=weight_offset(off), lo=pair_word(i/4);
     return i%4==0 ? lo : (lo>>16)|(pair_word(i/4+1)<<16);
 }
@@ -414,7 +450,7 @@ float block_dot(uint row, uint qb, uint group, int qv[8]) {
 // across tokens but apply each scale in the single-token dot order.
 void nc_iq2_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
     const bool xs=QTYPE==IQ2_XS;
-    uint base=(row*BLOCKS+b)*(xs ? 74 : 82);
+    uint base=(row*BLOCKS+b)*BLOCK_BYTES;
     uint packed=load_u32(base+2+group*(xs ? 8 : 4));
     uint more=load_u32(base+(xs ? 6+group*8 : 34+group*4));
     uint high=xs ? 0 : load_u8(base+66+group);
@@ -425,10 +461,10 @@ void nc_iq2_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
         uint qs=((l<2 ? packed : more)>>(16*(l%2)))&65535;
         uint entry=xs ? TAB_IQ2XS+2*(qs&511) :
             TAB_IQ2S+2*(((packed>>(8*l))&255)|(((high>>(2*l))&3)<<8));
-        uint signs=xs ? table_u8(TAB_KSIGNS_BYTES+(qs>>9)) : (more>>(8*l))&255;
+        uint signs=xs ? qs>>9 : (more>>(8*l))&255;
         float d=wd*(0.5+float(l<2 ? sc&15 : sc>>4));
         UNROLL for(uint k=0;k<2;k++) {
-            int code=signed_bytes(tables[entry+k],signs>>(4*k));
+            int code=nc_signed(tables[entry+k],signs,k);
             UNROLL for(uint t=0;t<N_TOKENS;t++) {
                 uint q=src[t]+b*Q8K_WORDS+2+group*8+l*2+k;
                 sums[t]+=d*float(dotPacked4x8EXT(code,int(q8[q])));
@@ -441,7 +477,7 @@ void nc_iq2_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
 // and take one exact integer dot per token before applying that scale.
 void nc_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
     const bool iq2=QTYPE==IQ2_XXS;
-    uint base=(row*BLOCKS+b)*(iq2 ? 66 : 50);
+    uint base=(row*BLOCKS+b)*BLOCK_BYTES;
     uint entries=load_u32(base+2+group*(iq2 ? 8 : 4));
     uint bits=iq2 ? load_u32(base+6+group*8) : load_u16(base+34+2*group);
     float d=unpackHalf2x16(load_u16(base)).x;
@@ -450,12 +486,12 @@ void nc_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
     UNROLL for(uint t=0;t<N_TOKENS;t++) dots[t]=0;
     UNROLL for(uint l=0;l<4;l++) {
         uint entry=(entries>>(l*8))&255;
-        uint signs=table_u8(TAB_KSIGNS_BYTES+((bits>>(7*l))&127));
+        uint signs=(bits>>(7*l))&127;
         if(!iq2) entry+=TAB_IQ1S/2+(((bits>>(3*l))&7)<<8);
         UNROLL for(uint k=0;k<2;k++) {
             uint grid=tables[entry*2+k];
             int code;
-            if(iq2) code=signed_bytes(grid,signs>>(4*k));
+            if(iq2) code=nc_signed(grid,signs,k);
             else {
                 // Multiply the ternary grid and its +/-1/8 shift by
                 // eight. Guard bits keep the subtraction byte-local.
@@ -655,18 +691,19 @@ void main(void) {
         return;
     }
 #endif
-#ifdef Q36_SIGN_LUT
+#ifdef Q36_NC
+    if (QTYPE!=IQ1_S) init_signs();
+#elif defined(Q36_SIGN_LUT)
     init_signs();
 #endif
     uint lid = gl_LocalInvocationID.x;
     uint first_row = gl_WorkGroupID.x * ROWS;
 #ifdef Q36_NC
-    // A single route uses 24 of 32 lanes. With shared weights, use
-    // eight lanes per row and visit the three blocks in order.
+    // Eight lanes cover one UP block. Accumulate the three blocks
+    // in the same order as the original 32-lane reduction.
     if (UP) {
-        const uint lanes=UP8 ? 8 : 32;
-        first_row=(64/lanes*gl_WorkGroupID.x+lid/lanes)*ROWS;
-        lid%=lanes;
+        first_row=(8*gl_WorkGroupID.x+lid/8)*ROWS;
+        lid%=8;
     }
 #elif defined(Q36_ROUTED_DOWN)
     /* Two input blocks occupy sixteen lanes per row. */
@@ -679,14 +716,14 @@ void main(void) {
         UNROLL for (uint r = 0u; r < ROWS; r++) acc[t][r] = 0.0;
 
 #ifdef Q36_NC
-    for (uint b=lid/8; b<BLOCKS; b+=UP8 ? 1 : 8) {
+    for (uint b=lid/8; b<BLOCKS; b+=UP ? 1 : 8) {
         UNROLL for(uint r=0;r<ROWS;r++) {
             float sums[N_TOKENS];
             if(QTYPE==IQ2_XXS || QTYPE==IQ1_S) nc_dot(first_row+r,b,lane8,sums);
             else nc_iq2_dot(first_row+r,b,lane8,sums);
             UNROLL for(uint t=0;t<N_TOKENS;t++) {
                 float yd=uintBitsToFloat(q8[src[t]+b*Q8K_WORDS]);
-                if(UP8) acc[t][r]+=subgroupClusteredAdd(yd*sums[t],8);
+                if(UP) acc[t][r]+=subgroupClusteredAdd(yd*sums[t],8);
                 else acc[t][r]=fma(yd,sums[t],acc[t][r]);
             }
         }
@@ -711,12 +748,14 @@ void main(void) {
     UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
         UNROLL for (uint r = 0u; r < ROWS; r++) {
             float total = ROW_SUM(acc[t][r]);
+            uint row = first_row + r;
 #ifdef Q36_NC
             // The fourth, empty block in the 32-lane sum adds +0.
-            if (UP8 && floatBitsToUint(total)==0x80000000u) total=0;
-#endif
-            uint row = first_row + r;
+            if (UP && floatBitsToUint(total)==0x80000000u) total=0;
+            if (lid==0) store_output(t,row,total);
+#else
             if (lid == 0u && row < pc.out_dim) store_output(t,row,total * pc.scale);
+#endif
         }
     }
 }

@@ -210,9 +210,50 @@ static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor
     }
 }
 
+/* One active grid per row makes every sign pattern exactly comparable
+ * with the CPU dequantizer, including the implied eighth sign. */
+static void test_expert_signs(void) {
+    if (!q36_gpu_nc_grouped()) return;
+    const unsigned types[]={Q36_TENSOR_IQ2_XXS,Q36_TENSOR_IQ2_XS,Q36_TENSOR_IQ2_S};
+    const unsigned sizes[]={sizeof(q36_block_iq2_xxs),sizeof(q36_block_iq2_xs),sizeof(q36_block_iq2_s)};
+    const int8_t codes[]={1,-2,4,-8,16,-32,64,-128};
+    q36_gpu_tensor *q=q36_gpu_tensor_alloc(NC_UP_Q),*out=q36_gpu_tensor_alloc(NC_F*4);
+    check(q && out && q36_gpu_tensor_zero(q),"expert sign buffers");
+    float scale=1;
+    check(q36_gpu_tensor_write(q,0,&scale,4) && q36_gpu_tensor_write(q,8,codes,8),"expert sign input");
+    for (unsigned i=0;i<3;i++) {
+        unsigned width=i==2 ? NC_F : NC_LATENT,rows=i==2 ? NC_LATENT : NC_F;
+        unsigned stride=width/256*sizes[i];
+        q36_gpu_tensor *w=q36_gpu_tensor_alloc(rows*stride);
+        check(w && q36_gpu_tensor_zero(w),"expert sign weights");
+        uint8_t *p=q36_gpu_tensor_contents(w);
+        check(p!=NULL,"mapped expert sign weights");
+        float expected[256],grid[256];
+        for (unsigned j=0;j<256;j++) {
+            uint8_t *b=p+j*stride;
+            uint16_t d=q36_f32_to_f16(1);
+            memcpy(b,&d,sizeof(d));
+            if (i==0) b[6]=j&127;
+            else if (i==1) b[3]=(j&127)<<1;
+            else b[34]=j;
+            check(q36_dequantize_row_from_ptr(types[i],b,grid,256),"CPU expert signs");
+            expected[j]=0;
+            for (unsigned k=0;k<8;k++) expected[j]+=grid[k]*codes[k];
+        }
+        q36_gpu_nc_batch one={.n=1};
+        check(q36_gpu_nc_expert(out,q,w,0,types[i],width,rows,NULL,1,&one),"expert sign projection");
+        const float *got=q36_gpu_tensor_contents(out);
+        check(got && !memcmp(got,expected,sizeof(expected)),"GPU vs CPU expert signs");
+        q36_gpu_tensor_free(w);
+    }
+    q36_gpu_tensor_free(out);
+    q36_gpu_tensor_free(q);
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
     test_gpu_route();
+    test_expert_signs();
     unsigned n=4099;
     q36_gpu_tensor *kv=q36_gpu_tensor_alloc(n*NC_FP8_ROW);
     q36_gpu_tensor *x=q36_gpu_tensor_alloc(NC_TILE*NC_Q*4);
