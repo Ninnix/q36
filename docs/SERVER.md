@@ -127,10 +127,24 @@ processing the prompt. During long waits it sends SSE comments about every
 10 seconds. These keep the connection active without adding output tokens.
 An absolute client deadline still needs to cover the full request.
 
-While reading request headers or the body, the server allows 60 seconds
-of inactivity between reads. A stalled upload receives HTTP 408 with
-error type `request_timeout` before it enters the inference queue. Malformed
-requests and premature EOF still receive HTTP 400.
+The server allows 60 seconds for request headers and 60 seconds of
+inactivity between reads. A body has 60 seconds plus one second per
+64 KiB to arrive. A timeout returns HTTP 408 with error type
+`request_timeout`. Malformed requests and premature EOF return HTTP 400.
+
+Each request body can use up to 64 MiB. The server reserves up to 128 MiB
+across concurrent uploads and parsing, including raw bodies kept for tracing.
+It accepts up to 64 connections beyond the session and queue limits.
+
+`--queue-max N` allows up to N extra requests in addition to the session
+count. The default is 20 and the range is 0 to 512. Set it to 0 to reject
+new work when every session is busy. A request takes its place after upload,
+before parsing or image encoding. Keep the connection open until the reply
+arrives. Closing the write side signals cancellation and frees a queued place.
+
+When the queue or upload budget is full, the server returns HTTP 503,
+or HTTP 529 on `/v1/messages`, with `Retry-After: 5`. Model listings and
+CORS preflight requests bypass the inference queue.
 
 Pass `--cors` to add `Access-Control-Allow-Origin`, methods, and headers and
 to answer browser `OPTIONS` preflight requests. CORS headers are disabled by
@@ -217,11 +231,11 @@ session runs per scheduling turn while another session is generating. The
 default is 128; smaller values favor decode latency, larger values favor
 prefill throughput.
 
-Each active request owns one slot until it finishes; excess requests wait for
-an idle slot. Assignment prefers the resident live/token prefix with the
-longest match. When disk KV caching is enabled, an unmatched idle slot is
-persisted before reuse. Thinking state, tool continuations, RNG, logits,
-recurrent state, and full-attention KV remain session-local.
+Each active request owns one slot until it finishes. The server prefers
+the idle slot with the longest reusable prefix. Ties go to the shortest
+idle session. With disk KV caching enabled, the server saves an unmatched
+idle session before reuse. Thinking state, tool continuations, RNG, logits,
+recurrent state and full-attention KV remain local to each session.
 
 One coordinator owns model execution. Decode-ready slots coalesce for up to
 2 ms and advance in one model step. Prefills run round-robin in bounded

@@ -161,6 +161,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         "Use f16, q8_0 or q4_0 values across all layers. Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.");
     if (tool == Q36_HELP_SERVER) {
         opt(fp, c, "-n, --tokens N", "Default max output tokens when clients omit a limit.");
+        opt(fp, c, "--queue-max N", "Allow up to N waiting requests (0 to 512, default 20).");
         opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
         opt(fp, c, "--mixed-prefill-quantum N", "Prefill tokens per scheduling turn during active generation (default: 128).");
     }

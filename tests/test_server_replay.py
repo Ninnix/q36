@@ -174,7 +174,6 @@ def run(url, model, log):
     # The client gives up during a replay and sends the same request again.
     chat(url, model, title(3))
     mark = log.size()
-    # Keep-alive writes every 10 s are what reveal a closed stream.
     r = request(url, model, a + [ask], 16, stream=True)
     time.sleep(4)
     r.close()
