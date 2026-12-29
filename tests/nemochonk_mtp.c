@@ -125,7 +125,7 @@ static draft *load_draft(const char *path,const char *target) {
     q36_tensor *u=required_tensor(m,"blk.40.ffn_up_exps.weight");
     bool ref=u->type==Q36_TENSOR_MXFP4;
     unsigned w=u->dim[1];
-    require((w==NC_F || (!ref && (w==3584 || w==2048))) &&
+    require((w==NC_F || (!ref && (w==3584 || w==2048 || w==1536 || w==1280 || w==1024))) &&
             m->n_tensors==(ref ? 29u : 27u),"unexpected draft layout");
     int q=ref ? Q36_TENSOR_BF16 : Q36_TENSOR_Q8_0;
     int big=w==3584 ? Q36_TENSOR_Q4_K : q;
@@ -172,9 +172,20 @@ static draft *load_draft(const char *path,const char *target) {
     d->g=nc_gpu_create(e,Q36_CONTEXT_MAX);
     require(d->g!=NULL,"allocate draft cache");
     nc_select_row(d->g,0);
+    /* Plan the actual upload sizes. A default 512 MiB arena hides most
+     * of the memory saved by pruning an already compact draft. */
+    q36_tensor *block[29];
+    uint64_t sizes[29];
+    unsigned count=0;
     for (unsigned i=0;i<m->n_tensors;i++) {
         q36_tensor *t=m->tensors+i;
         if (t->name.len<7 || strncmp(t->name.ptr,"blk.40.",7)) continue;
+        block[count]=t;
+        sizes[count++]=t->bytes;
+    }
+    require(count==27 && q36_gpu_plan_extra_weights(sizes,count),"plan draft weights");
+    for (unsigned i=0;i<count;i++) {
+        q36_tensor *t=block[i];
         stage(m,t,t!=d->eh && (t->type==Q36_TENSOR_Q8_0 || t->type==Q36_TENSOR_Q4_K));
     }
     if (!ref) {

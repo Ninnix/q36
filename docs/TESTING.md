@@ -156,7 +156,7 @@ dir=$(mktemp -d)
 { cat "$dir/dev"; tail -c +9 "$dir/validation"; } > "$dir/states"
 "$tool" bench "$src" - "$dir/states" > "$dir/original"
 "$tool" bench "$src" "$target" "$dir/states" > "$dir/shared"
-for size in 920 800 500; do
+for size in 920 800 500 400 350 300; do
     "$tool" bench "$base-MTP-IQ2_XXS-${size}M.gguf" "$target" "$dir/states" > "$dir/$size"
 done
 ```
@@ -186,26 +186,34 @@ shows combined results with validation acceptance reported separately.
 The source row uses the original BF16 tables and MXFP4 experts. The
 shared row uses the same block with the target's Q4_K and Q5_K tables.
 
-| Draft | GGUF MB | Greedy | Accepted | Validation accepted | ms/row |
-|---|---:|---:|---:|---:|---:|
-| Unsloth original | 5113.1 | 71.10% | 1233/1785 (69.08%) | 411/553 (74.32%) | 5.589 |
-| Unsloth shared | 5113.1 | 71.40% | 1237/1782 (69.42%) | 409/556 (73.56%) | 2.769 |
-| IQ2_XXS 920M | 919.2 | 70.67% | 1224/1794 (68.23%) | 406/557 (72.89%) | 2.279 |
-| IQ2_XXS 800M | 796.5 | 71.20% | 1234/1784 (69.17%) | 412/551 (74.77%) | 2.251 |
-| IQ2_XXS 500M | 497.7 | 69.47% | 1219/1798 (67.80%) | 408/555 (73.51%) | 2.349 |
+| Draft | GGUF MB | Greedy | Accepted | Validation accepted | ms/row | Peak Vulkan GB |
+|---|---:|---:|---:|---:|---:|---:|
+| Unsloth original | 5113.1 | 71.10% | 1233/1785 (69.08%) | 411/553 (74.32%) | 5.589 | 4.198 |
+| Unsloth shared | 5113.1 | 71.40% | 1237/1782 (69.42%) | 409/556 (73.56%) | 2.769 | 2.604 |
+| IQ2_XXS 920M | 919.2 | 70.67% | 1224/1794 (68.23%) | 406/557 (72.89%) | 2.279 | 1.651 |
+| IQ2_XXS 800M | 796.5 | 71.20% | 1234/1784 (69.17%) | 412/551 (74.77%) | 2.251 | 1.528 |
+| IQ2_XXS 500M | 497.7 | 69.47% | 1219/1798 (67.80%) | 408/555 (73.51%) | 2.309 | 1.230 |
+| IQ2_XXS 400M | 393.9 | 68.47% | 1208/1808 (66.81%) | 397/564 (70.39%) | 2.259 | 1.126 |
+| IQ2_XXS 350M | 342.0 | 67.71% | 1203/1814 (66.32%) | 401/561 (71.48%) | 2.261 | 1.074 |
+| IQ2_XXS 300M | 290.1 | 66.71% | 1185/1831 (64.72%) | 397/565 (70.27%) | 2.249 | 1.022 |
 
 These are short, greedy sequences with native E4M3FN K/V and index
 storage. The sample does not establish a quality advantage for differences
 of a few accepted tokens. Timing is one run per file. The reference MXFP4
-kernel prioritizes matching the source values. All three IQ2 runs use
+kernel prioritizes matching the source values. All IQ2 runs use
 the BC-250 integer dot kernels with quantized activations.
 
-An 80-row replay with the same cache capacity peaked at 4.574 GB of
-Vulkan allocations for the source, 2.980 GB for shared tables, 1.806 GB
-for both 920M and 800M, and 1.269 GB for 500M. The Vulkan allocator
-reserves whole arenas. The two middle sizes fit the same number of
-arenas. These figures include the vocabulary projection and scratch
-buffers. Additional memory for a live target plus draft remains unmeasured.
+Refitting DOWN after pruning raised development acceptance from 63.98%
+to 65.19% at 400M and from 61.15% to 62.24% at 300M. Switching the
+refitted 300M shared UP projection to Q8_0 added 6.3 MB with no change
+in accepted proposal count, so it remains Q4_K.
+
+Replay plans Vulkan allocations using the draft's tensor sizes. The
+peaks include the vocabulary projection, scratch buffers and full draft
+cache. The 500M and smaller heads were timed and measured together.
+The larger heads retain the original timings with peak allocations
+remeasured on 80 rows. Additional memory for a live target plus draft
+remains unmeasured.
 
 ### NemoChonk SSD comparisons
 

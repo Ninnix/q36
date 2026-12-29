@@ -81,6 +81,9 @@ static const struct {
 };
 enum { Q36_VK_IQ_DECODE_TILES = sizeof(q36_vk_iq_decode_tiles) / sizeof(q36_vk_iq_decode_tiles[0]) };
 
+static const unsigned nc_mtp_width[]={1024,1280,1536,2048,3584};
+enum { NC_MTP_WIDTHS=sizeof(nc_mtp_width)/sizeof(nc_mtp_width[0]) };
+
 typedef struct q36_vk_kernel {
     const char *path;
     uint32_t bindings;
@@ -328,7 +331,7 @@ typedef struct {
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
     q36_vk_kernel nc[NC_OPS],nc_k[2][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
     q36_vk_kernel nc_expert[NC_GROUP+1][2][4];
-    q36_vk_kernel nc_mtp[2][2];
+    q36_vk_kernel nc_mtp[NC_MTP_WIDTHS][2];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
     q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
     q36_vk_kernel inkling_matvec[Q36_VK_INK_MAT_TYPES][5], inkling_tile[Q36_VK_INK_MAT_TYPES][5];
@@ -4285,9 +4288,9 @@ int q36_gpu_init(void) {
         }
         /* The compact IQ2 heads specialize bits 13+ with the number
          * of hidden blocks. A zero field keeps the trunk's 4096. */
-        for (unsigned i=0;i<2;i++) for (unsigned d=0;d<2;d++) {
+        for (unsigned i=0;i<NC_MTP_WIDTHS;i++) for (unsigned d=0;d<2;d++) {
             q36_vk.nc_mtp[i][d]=q36_vk.nc_expert[1][d][0];
-            q36_vk.nc_mtp[i][d].tokens|=(i ? 14u : 8u)<<13;
+            q36_vk.nc_mtp[i][d].tokens|=(nc_mtp_width[i]/256)<<13;
         }
     }
     if (ink_fma && q36_vk_shader_has_capability("vulkan/nemochonk_mm.spv",6030)) {
@@ -4552,7 +4555,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.nc_pair32);
     for (unsigned i=0;i<=NC_GROUP;i++) for (unsigned d=0;d<2;d++)
         for (unsigned j=0;j<4;j++) q36_vk_kernel_destroy(&q36_vk.nc_expert[i][d][j]);
-    for (unsigned i=0;i<2;i++) for (unsigned d=0;d<2;d++)
+    for (unsigned i=0;i<NC_MTP_WIDTHS;i++) for (unsigned d=0;d<2;d++)
         q36_vk_kernel_destroy(&q36_vk.nc_mtp[i][d]);
     for (unsigned b=0;b<2;b++) for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++)
         q36_vk_kernel_destroy(&q36_vk.nc_k[b][i][j]);
@@ -10802,14 +10805,18 @@ int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *ban
     unsigned idx=type==16 ? 0 : type==17 ? 1 : type==19 ? 2 : type==22 ? 3 : 4;
     unsigned n=batch->n,group=routes ? batch->group : NC_GROUP;
     unsigned hidden=up ? rows : width;
-    bool mtp=routes && tokens==1 && n==10 && group==1 && type==16 &&
-             (hidden==2048 || hidden==3584);
+    unsigned mtp=0;
+    if (hidden!=4096) {
+        if (!routes || tokens!=1 || n!=10 || group!=1 || type!=16) return 0;
+        while (mtp<NC_MTP_WIDTHS && hidden!=nc_mtp_width[mtp]) mtp++;
+        if (mtp==NC_MTP_WIDTHS) return 0;
+    }
     if (!routes) while (n%group) group--;
     unsigned blocks=width/256,stride=blocks*q36_vk_iq_block_bytes(type);
     uint64_t bytes=(uint64_t)rows*stride*(routes ? 512 : 1);
     unsigned act=blocks*sizeof(q36_vk_block_q8_K);
     if (!n || (!routes && n>10) || ((n>1 || routes) && !fast) || idx==4 || !stride ||
-        (hidden!=4096 && !mtp) || (!up && rows!=768) ||
+        (!up && rows!=768) ||
         !group || group>NC_GROUP || n%group ||
         (routes && (batch->first>tokens*10 || n>tokens*10-batch->first ||
                     q36_gpu_tensor_bytes(routes)<(batch->first+n)*4 ||
@@ -10836,7 +10843,7 @@ int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *ban
     const q36_gpu_tensor *buf[]={&weights,q8,out,q36_vk_iq_tables_unlocked(),routes ? routes : q8};
     q36_vk_kernel *kernel=fast ? &q36_vk.nc_expert[n==1 ? 0 : group][!up][idx] :
         type==Q36_VK_TENSOR_IQ2_S ? &q36_vk.dense_iq2_s_decode : &q36_vk.dense_extra_decode;
-    if (mtp) kernel=&q36_vk.nc_mtp[hidden==3584][!up];
+    if (hidden!=4096) kernel=&q36_vk.nc_mtp[mtp][!up];
     unsigned tile=fast ? kernel->tokens%1024/128*(up ? 8 : 1) : 4;
     unsigned push=fast ? sizeof(p) : offsetof(q36_vk_nc_expert_push,src);
     int ok=buf[3] && q36_vk_run_unlocked("nc_expert",kernel,buf,&p,push,rows/tile,n/group,1);

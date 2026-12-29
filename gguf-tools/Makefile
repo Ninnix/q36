@@ -15,7 +15,7 @@ test-dflash:
 test-nemochonk-mtp:
 	python3 tests/test_nemochonk_mtp.py
 
-qwen36-quantize: qwen36-quantize.c quants.c quants.h
+qwen36-quantize: qwen36-quantize.c quants.c quants.h ../q36_iq_tables.h ../q36_iq3s_grid_values.inc
 	$(CC) $(CFLAGS) -o $@ qwen36-quantize.c quants.c $(LDFLAGS) $(LDLIBS)
 
 clean:

@@ -2537,10 +2537,6 @@ static void q36_dequantize_row_iq3_s(const q36_block_iq3_s *x, float *y, uint64_
 static void q36_dequantize_row_iq4_xs(const q36_block_iq4_xs *x, float *y, uint64_t k);
 static void q36_dequantize_row_iq1_m(const q36_block_iq1_m *x, float *y, uint64_t k);
 
-static const uint8_t *q36_iq2xxs_grid_at(uint32_t idx) {
-    return q36_iq2xxs_grid + (size_t)idx * 8u;
-}
-
 static const uint8_t *q36_iq2xs_grid_at(uint32_t idx) {
     return (const uint8_t *)&q36_iq2xs_grid[idx];
 }
@@ -2875,29 +2871,9 @@ static void q36_dequantize_row_q6_k(const q36_block_q6_k *x, float *y, uint64_t 
 }
 
 static void q36_dequantize_row_iq2_xxs(const q36_block_iq2_xxs *x, float *y, uint64_t k) {
-    uint64_t nb;
     if ((k % Q36_QK_K) != 0) q36_die("iq2_xxs row size mismatch");
-    nb = k / Q36_QK_K;
-    for (uint64_t i = 0; i < nb; i++) {
-        const float d = q36_f16_to_f32(x[i].d);
-        for (uint32_t ib32 = 0; ib32 < Q36_QK_K / 32; ++ib32) {
-            uint32_t aux32[2];
-            const uint8_t *aux8;
-            memcpy(aux32, x[i].qs + 4 * ib32, 2 * sizeof(uint32_t));
-            aux8 = (const uint8_t *)aux32;
-            {
-                const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
-                for (int l = 0; l < 4; ++l) {
-                    const uint8_t *grid = q36_iq2xxs_grid_at(aux8[l]);
-                    const uint8_t signs = q36_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
-                    for (int j = 0; j < 8; ++j) {
-                        y[j] = db * (float)grid[j] * ((signs & q36_kmask_iq2xs[j]) ? -1.0f : 1.0f);
-                    }
-                    y += 8;
-                }
-            }
-        }
-    }
+    for (uint64_t i=0;i<k/Q36_QK_K;i++)
+        q36_iq2xxs_unpack(y+i*Q36_QK_K,(const uint8_t *)x[i].qs,q36_f16_to_f32(x[i].d));
 }
 
 static void q36_dequantize_row_iq2_xs(const q36_block_iq2_xs *x, float *y, uint64_t k) {

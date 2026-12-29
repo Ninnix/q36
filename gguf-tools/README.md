@@ -235,23 +235,30 @@ dir=$(mktemp -d)
 OPENBLAS_NUM_THREADS=1 python3 gguf-tools/nemochonk_mtp.py "$src" gguf --jobs 12 --calibration "$dir/cal"
 ```
 
-By default this writes all three GGUFs. Use `--size 500` for one budget
-in decimal MB. Existing outputs are never overwritten. Each file contains
+By default this writes all six GGUFs. Add `--size 400 350 300` to build
+only the heads smaller than 500 MB. Budgets use decimal MB.
+Existing outputs are never overwritten. Each file contains
 only the 27 tensors of block 40. It needs the tokenizer, Q4_K embedding
 and Q5_K output from the matching Unsloth UD-IQ2_XXS target.
 
 The original expert banks are MXFP4. Both banks become IQ2_XXS. All 512
-experts and the ten-way router remain. The 920, 800 and 500 MB budgets
-retain 4096, 3584 and 2048 channels per expert respectively. The smaller
-heads remove matching UP rows and DOWN columns independently per expert.
+experts and the ten-way router remain. The 920, 800, 500, 400, 350 and
+300 MB budgets retain 4096, 3584, 2048, 1536, 1280 and 1024 channels per
+expert respectively. Pruning removes matching UP rows and DOWN columns
+independently per expert.
 Each channel's score multiplies the sum of squared activations by the
 squared norm of the matching DOWN column.
+At 400 MB and below, the converter also fits a correction to each DOWN
+matrix by ridge regression. It predicts the original expert's output
+from the activations of the retained, quantized UP rows. This corrects
+part of the loss from pruning and quantization without adding tensors
+or work at inference time. The fit uses up to 1024 trace rows.
 Omitting `--calibration` estimates activation energy from the UP weights
-alone. This costs acceptance, especially at 500 MB. The full-width head
-is independent of the calibration trace.
+alone and skips the correction. The full-width head is independent of
+the calibration trace.
 
 The 800 MB variant uses Q4_K for attention output and the two shared
-expert projections. At 500 MB the narrower experts leave enough space
+expert projections. At 500 MB and below the narrower experts leave enough space
 to use Q4_K only for the shared UP projection. Other BF16 projections
 use Q8_0. The router and norms stay in FP32.
 

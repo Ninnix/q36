@@ -19,8 +19,9 @@ from embed_mtp import GGUF, string, u32, write_gguf
 SOURCE = 'fd94a3c4b2356cc464654dba3e5be4dce522ee69fc35f9d073be4e8e92fc0869'
 PREFIX = 'blk.40.'
 UP, DOWN = (PREFIX + 'ffn_' + op + '_exps.weight' for op in ('up', 'down'))
-Q4 = {920: (), 800: ('attn_output', 'ffn_up_shexp', 'ffn_down_shexp'), 500: ('ffn_up_shexp',)}
-WIDTHS = {920: 4096, 800: 3584, 500: 2048}
+Q4 = {PREFIX + name + '.weight' for name in ('attn_output', 'ffn_down_shexp')}
+SHARED_UP = PREFIX + 'ffn_up_shexp.weight'
+WIDTHS = {920: 4096, 800: 3584, 500: 2048, 400: 1536, 350: 1280, 300: 1024}
 STEM = 'NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS'
 FP4 = np.array([0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12], dtype=np.float32)
 
@@ -74,13 +75,25 @@ def calibrate(g, path):
     return np.ascontiguousarray((x @ weight(PREFIX + 'ffn_latent_down').T).T)
 
 
-def activation_energy(up, latent):
+def activations(up, latent):
     x = up @ latent
     np.maximum(x, 0, out=x)
     x *= 1/16
     np.tanh(x, out=x)
     x *= x
-    return np.einsum('ij,ij->i', x, x)
+    return x
+
+
+def refit_down(weight, x, target):
+    # Fit the missing contribution after both channel removal and IQ2
+    # rounding. Solve in sample space, which is at most 1024 by 1024.
+    gram = x.T @ x
+    penalty = 0.2 * np.mean(np.diag(gram))
+    if penalty == 0:
+        return weight
+    gram.ravel()[::len(gram)+1] += penalty
+    residual = target - weight @ x
+    return weight + np.linalg.solve(gram, residual.T).T @ x.T
 
 
 def quantizer(tmp):
@@ -90,7 +103,10 @@ def quantizer(tmp):
     subprocess.run([os.environ.get('CC', 'cc'), '-O3', '-std=c11', '-fPIC', '-shared',
                     Path(__file__).with_name('quants.c'), '-lm', '-pthread', '-o', so], check=True)
     lib = ct.CDLL(str(so))
+    lib.q36q_quantize_init.restype = None
     lib.q36q_quantize_init(16)
+    lib.q36q_unpack_iq2_xxs.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t]
+    lib.q36q_unpack_iq2_xxs.restype = None
     pack = lib.q36q_quantize_chunk
     pack.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int64, ct.c_int64,
                      ct.c_int64, ct.c_void_p]
@@ -112,15 +128,27 @@ def quantizer(tmp):
         if written != out.nbytes:
             raise ValueError('short quantization')
         return out
-    return quant
+    def unpack(data):
+        data = np.ascontiguousarray(data, dtype=np.uint8)
+        if data.ndim != 2 or data.shape[1] % 66:
+            raise ValueError('bad IQ2 row')
+        out = np.empty((len(data), data.shape[1] // 66 * 256), np.float32)
+        lib.q36q_unpack_iq2_xxs(data.ctypes.data, out.ctypes.data, data.size // 66)
+        return out
+    return quant, unpack
 
 
-def pack_expert(up, down, latent, sizes, quant):
+def pack_expert(up, down, latent, sizes, quant, unpack=None):
     # Squared ReLU energy scales with the fourth power of the
     # input row norm under isotropic inputs. For pruning, use
     # observed energy when a calibration trace is available.
     prior = np.einsum('ij,ij->i', up, up)**2
-    energy = activation_energy(up, latent) if latent is not None else prior
+    energy, target = prior, None
+    if latent is not None:
+        x = activations(up, latent)
+        energy = np.einsum('ij,ij->i', x, x)
+        if min(sizes) <= 400 and unpack is not None:
+            target = down @ x
     score = energy * np.einsum('ij,ij->j', down, down)
     rank = np.argsort(-score, kind='stable')
     selected = np.sort(rank[:WIDTHS[max(sizes)]])
@@ -128,7 +156,10 @@ def pack_expert(up, down, latent, sizes, quant):
     for size in sizes:
         keep = np.sort(rank[:WIDTHS[size]])
         inputs = packed[np.searchsorted(selected, keep)]
-        outputs = quant(down[:, keep], 16, (prior if size == 920 else energy)[keep])
+        weight = down[:, keep]
+        if size <= 400 and target is not None:
+            weight = refit_down(weight.copy(), activations(unpack(inputs), latent), target)
+        outputs = quant(weight, 16, (prior if size == 920 else energy)[keep])
         yield size, inputs, outputs
 
 
@@ -163,7 +194,7 @@ def convert(source, dest, sizes, jobs, calibration):
     latent = calibrate(g, calibration) if calibration and min(sizes) < 920 else None
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         tmp = Path(tmp).resolve()
-        quant = quantizer(tmp)
+        quant, unpack = quantizer(tmp)
         banks = {}
         for size in sizes:
             for name in (UP, DOWN):
@@ -171,7 +202,7 @@ def convert(source, dest, sizes, jobs, calibration):
 
         def work(i):
             up, down = expert(tensors[UP], i), expert(tensors[DOWN], i)
-            for size, inputs, outputs in pack_expert(up, down, latent, sizes, quant):
+            for size, inputs, outputs in pack_expert(up, down, latent, sizes, quant, unpack):
                 for name, a in [(UP, inputs), (DOWN, outputs)]:
                     f = banks[size, name]
                     if os.pwrite(f.fileno(), a, i*a.nbytes) != a.nbytes:
@@ -195,7 +226,8 @@ def convert(source, dest, sizes, jobs, calibration):
                     t.update(dims=dims, kind=16, path=banks[size, name].name,
                              absolute=0, span=width*3*66*512)
                 elif t['kind'] == 30:
-                    kind = 12 if name[len(PREFIX):-len('.weight')] in Q4[size] else 8
+                    q4 = (size < 920 and name == SHARED_UP) or (size == 800 and name in Q4)
+                    kind = 12 if q4 else 8
                     f = tmp / f'{kind}-{name}'
                     if not f.exists():
                         raw = np.memmap(source, mode='r', dtype='<u2',
