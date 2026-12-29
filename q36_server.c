@@ -549,6 +549,7 @@ typedef struct {
     bool ignore_eos;
     q36_think_mode think_mode;
     int thinking_budget;
+    bool return_progress;       /* Send llama.cpp's prompt_progress chunks. */
     int loop_passes;            /* -1 follows the server's --loop. */
     char *loop_task;            /* Latest user text, for the automatic choice. */
     bool loop_new_message;
@@ -802,6 +803,9 @@ static bool parse_sampling_option(const char **p, const char *name, request *r) 
     } else if (!strcmp(name, "frequency_penalty")) {
         if (!json_number(p, &v)) return false;
         r->frequency_penalty = (float)v;
+    } else if (!strcmp(name, "return_progress")) {
+        json_ws(p);
+        return json_lit(p, "null") || json_bool(p, &r->return_progress);
     } else if (!strcmp(name, "loop_passes")) {
         json_ws(p);
         if (json_lit(p, "null")) return true;
@@ -6915,6 +6919,8 @@ struct job {
     bool responding;
     bool disconnected;
     double next_ping;
+    char id[96];                /* Chunks sent before and after prefill share it. */
+    struct { int total, cache, processed; double start, sent; } progress;
     bool done;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -6933,6 +6939,44 @@ static bool job_disconnected_locked(job *j) {
     return j->disconnected;
 }
 
+/* Clients count these empty chunks as signs of life and can show them. They
+ * ignore SSE comments. While queued, nothing has been processed yet. */
+static bool job_reports_progress(const job *j) {
+    return j->req.return_progress && j->req.stream && j->req.kind == REQ_CHAT &&
+           j->req.api == API_OPENAI && !j->responding;
+}
+
+static bool job_send_progress_locked(job *j) {
+    const double now = now_sec();
+    if (!j->id[0]) responses_random_id(j->id, sizeof(j->id), "chatcmpl-");
+    buf b = {0};
+    buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":",
+               j->id, (long)time(NULL));
+    json_escape(&b, j->req.model);
+    buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],"
+               "\"prompt_progress\":{\"total\":%d,\"cache\":%d,\"processed\":%d,\"time_ms\":%.0f}}\n\n",
+               j->progress.total ? j->progress.total : j->req.prompt.len, j->progress.cache, j->progress.processed,
+               j->progress.start ? (now - j->progress.start) * 1000.0 : 0.0);
+    bool ok = send_all(j->fd, b.ptr, b.len);
+    buf_free(&b);
+    j->progress.sent = now;
+    j->next_ping = now + Q36_SERVER_PING_SEC;
+    j->disconnected = !ok;
+    return ok;
+}
+
+/* Called by the session as it reads the prompt, at most one chunk a second. */
+static void job_note_progress(job *j, int processed) {
+    pthread_mutex_lock(&j->mu);
+    if (processed > j->progress.total) processed = j->progress.total;
+    j->progress.processed = processed;
+    /* Until the headers are out, the request can still fail with a plain error. */
+    if (job_reports_progress(j) && j->next_ping && !j->disconnected &&
+        (processed == j->progress.total || now_sec() - j->progress.sent >= 1))
+        job_send_progress_locked(j);
+    pthread_mutex_unlock(&j->mu);
+}
+
 /* The client thread can ping even during a single slow GPU submission.
  * Serialize with the worker's cancellation checks until it takes the socket. */
 static bool job_cancelled_locked(job *j) {
@@ -6941,7 +6985,9 @@ static bool job_cancelled_locked(job *j) {
     double now = now_sec();
     if (now < j->next_ping) return false;
     static const char ping[] = ": keep-alive\n\n";
-    bool ok = j->next_ping ? send_all(j->fd, ping, sizeof(ping)-1) : sse_headers(j->fd);
+    const bool progress = job_reports_progress(j);
+    bool ok = !j->next_ping ? sse_headers(j->fd) : progress || send_all(j->fd, ping, sizeof(ping)-1);
+    if (ok && progress) return !job_send_progress_locked(j);
     j->next_ping = now + Q36_SERVER_PING_SEC;
     j->disconnected = !ok;
     return !ok;
@@ -8895,6 +8941,7 @@ typedef struct {
     double last_t;
     int last_current;
     bool seen;
+    job *job;
 } server_prefill_progress;
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
@@ -9382,6 +9429,7 @@ static void *decode_worker_main(void *arg) {
 static void server_progress_cb(void *ud, const char *event, int current, int total) {
     server_prefill_progress *p = ud;
     if (!p || !event || strcmp(event, "prefill_chunk")) return;
+    if (p->job) job_note_progress(p->job, current);
 
     double now = now_sec();
     double elapsed = now - p->t0;
@@ -9884,7 +9932,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         .cached_tokens = cached,
         .has_tools = j->req.has_tools,
         .t0 = t0,
+        .job = j,
     };
+    pthread_mutex_lock(&j->mu);
+    j->progress.total = prompt_tokens;
+    j->progress.cache = cached;
+    j->progress.start = t0;
+    j->progress.sent = 0;
+    pthread_mutex_unlock(&j->mu);
+    job_note_progress(j, cached);
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
@@ -9998,7 +10054,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     char id[96];
-    if (j->req.api == API_RESPONSES) {
+    if (j->id[0]) {
+        snprintf(id, sizeof(id), "%s", j->id);
+    } else if (j->req.api == API_RESPONSES) {
         responses_random_id(id, sizeof(id), "resp_");
     } else {
         responses_random_id(id, sizeof(id),
@@ -14730,6 +14788,54 @@ static void test_request_queue(void) {
     pthread_mutex_destroy(&s.mu);
 }
 
+static void test_prompt_progress(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { TEST_ASSERT(false); return; }
+    job j;
+    memset(&j, 0, sizeof(j));
+    j.fd = sv[0];
+    pthread_mutex_init(&j.mu, NULL);
+    request_init(&j.req, REQ_CHAT, 8);
+    thinking_switch sw = {0};
+    const char *p = "true", *bad = "3";
+    TEST_ASSERT(parse_generation_option(&p, "return_progress", &j.req, &sw) && j.req.return_progress);
+    TEST_ASSERT(!parse_generation_option(&bad, "return_progress", &j.req, &sw));
+    j.req.stream = true;
+    for (int i = 0; i < 200; i++) q36_tokens_push(&j.req.prompt, 1);
+
+    TEST_ASSERT(!job_cancelled(&j));            /* Queued. */
+    j.progress.total = 200;
+    j.progress.cache = 50;
+    j.progress.start = now_sec();
+    j.progress.sent = 0;
+    job_note_progress(&j, 50);
+    job_note_progress(&j, 100);                 /* Too soon. */
+    job_note_progress(&j, 200);                 /* The last one always goes out. */
+    j.responding = true;
+    j.next_ping = 1;
+    TEST_ASSERT(!job_cancelled(&j));            /* A plain ping once the answer has started. */
+    job_note_progress(&j, 200);
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    static const char *const want[] = {
+        "text/event-stream", "{\"total\":200,\"cache\":0,\"processed\":0,\"time_ms\":0}",
+        "{\"total\":200,\"cache\":50,\"processed\":50,", "{\"total\":200,\"cache\":50,\"processed\":200,",
+        ": keep-alive\n\n"};
+    const char *at = out;
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) {
+        at = at ? strstr(at, want[i]) : NULL;
+        TEST_ASSERT(at);
+    }
+    int chunks = 0;
+    for (const char *q = out; (q = strstr(q, "\"prompt_progress\"")); q++) chunks++;
+    TEST_ASSERT(chunks == 3 && at && at[strlen(want[4])] == 0);
+    free(out);
+    request_free(&j.req);
+    pthread_mutex_destroy(&j.mu);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void test_client_socket_nonblocking_flag(void) {
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -16735,6 +16841,7 @@ static void q36_server_unit_tests_run(void) {
     test_api_keys();
     test_connection_limits();
     test_request_queue();
+    test_prompt_progress();
     test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
