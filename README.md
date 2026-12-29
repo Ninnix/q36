@@ -4,7 +4,7 @@
 
 **QuarkStar** is a small native inference engine for **Qwen4-35B-A3B**.
 It also runs **Qwen3.8-27B**, **Qwen3.8 Flash Next**, **Qwen3.6-35B-A3B**,
-and **Inkling 2 Mini**.
+**Inkling 2 Mini**, and [**NemoChonk Nano 95B-A7B**](docs/MODELS.md#nemochonk-nano-95b-a7b).
 It is self-contained and deliberately narrow, not a general GGUF runner.
 Use the GGUF files the project provides; they are part of the project itself.
 The main paths are model-specific Vulkan and Metal graph executors with

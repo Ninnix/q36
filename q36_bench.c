@@ -542,9 +542,7 @@ static int next_frontier(const bench_config *c, int cur) {
 static void log_context_memory(const bench_config *c, q36_engine *engine) {
     q36_dist_model_info info;
     q36_engine_distributed_info(engine, &info);
-    q36_context_memory m = q36_context_memory_estimate_configured(
-            c->backend, c->ctx_alloc, info.prefill_cap,
-            c->cache_type_k, c->cache_type_v);
+    q36_context_memory m = q36_engine_context_memory(engine, c->ctx_alloc, info.prefill_cap);
     fprintf(stderr,
             "q36-bench: context buffers %.2f MiB (scratch=%.2f MiB, raw=%.2f MiB, compressed=%.2f MiB, ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)\n",
             (double)m.total_bytes / (1024.0 * 1024.0),

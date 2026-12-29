@@ -228,6 +228,21 @@ static void test_options(void) {
     char *worker[] = {"q36", "--role", "worker", "--layers", "20:output", "--coordinator", "::1", "9911"};
     memset(&opt, 0, sizeof(opt));
     assert(!parse(8, worker, &opt) && opt.layers.has_output);
+    worker[5] = "--listen";
+    memset(&opt, 0, sizeof(opt));
+    assert(!parse(8, worker, &opt) && opt.listen_port == 9911);
+    good[5] = "--worker";
+    memset(&opt, 0, sizeof(opt));
+    assert(!parse(12, good, &opt) && opt.worker_port == 9911);
+    opt.listen_host = "127.0.0.1";
+    opt.listen_port = 9911;
+    assert(q36_dist_prepare_engine_options(&opt, NULL, NULL, 0));
+    worker[5] = "--worker";
+    memset(&opt, 0, sizeof(opt));
+    assert(parse(8, worker, &opt));
+    good[5] = "--coordinator";
+    memset(&opt, 0, sizeof(opt));
+    assert(parse(12, good, &opt));
     const char *bad[][4] = {
         {"q36", "--layers", "-1:20", NULL}, {"q36", "--layers", "3:2", NULL},
         {"q36", "--layers", "0:", NULL}, {"q36", "--layers", "0:4294967296", NULL},
@@ -587,11 +602,12 @@ static void test_tcp_endpoint(const char *bind_host, const char *connect_host) {
     int port = address.ss_family == AF_INET6 ?
         ntohs(((struct sockaddr_in6 *)&address)->sin6_port) :
         ntohs(((struct sockaddr_in *)&address)->sin_port);
-    int client = dist_endpoint(connect_host, port, false);
+    q36_dist_engine coord = {.opt={.worker_host=connect_host, .worker_port=port}};
+    q36_dist_engine worker = {.listener=listener, .opt={.listen_host=bind_host, .listen_port=port}};
+    int client = dist_peer(&coord);
     assert(client >= 0 && (fcntl(client, F_GETFD) & FD_CLOEXEC));
-    int peer = accept(listener, NULL, NULL);
+    int peer = dist_peer(&worker);
     assert(peer >= 0);
-    dist_socket_options(peer);
     assert(fcntl(peer, F_GETFD) & FD_CLOEXEC);
 
     char payload[] = "TCP pipeline";

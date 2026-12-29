@@ -50,6 +50,305 @@ server, agent, long-context, and hardware checks. Distributed inference is
 outside that release scope; see its [validation guide](DISTRIBUTED.md#validation).
 For Apple Silicon checks, see [Metal](METAL.md#regression-checks).
 
+## NemoChonk Nano 95B-A7B
+
+`make test-nemochonk` exercises the router, recurrent updates and sparse
+selection without weights. After [downloading the model](MODELS.md#nemochonk-nano-95b-a7b),
+run the following checks separately. The optional llama.cpp comparison
+needs a static CPU build with NemoChonk support. The reference run used
+commit `075e6c75d97b12089026c8cfa78256ae3ba183da`.
+
+```sh
+make test-nemochonk-session
+make test-nemochonk-llama-parity LLAMA_CPP_DIR=/path/to/llama.cpp LLAMA_BUILD_DIR=/path/to/llama.cpp/build
+make test-nemochonk-vulkan
+```
+
+The CPU comparison loads the Unsloth UD-IQ2_XXS GGUF in both engines.
+It checks tokenization, then compares the full vocabulary at each step.
+The fixed token IDs are
+`1 12345 12345 4321 1024 32768`. Three short prompts test Italian, code
+and arithmetic. With 12 threads and sequential llama.cpp evaluation,
+all 15 comparisons had zero RMS and maximum absolute error. A separate
+CPU run with eight prompt tokens, four greedy decode tokens and a 128-token
+context measured 1.30 prefill and 1.32 decode tokens per second. Peak
+process RSS was 5.97 GiB, including mapped weight pages.
+
+The Vulkan test checks that grouping routes preserves each expert,
+token and rank exactly once for batches up to 4,096 tokens. It also
+checks Q8_0 activation rounding, E4M3 storage, sparse
+selection and attention over 4,099 synthetic rows. A 262,144-row test
+places the only positive key in the final row, checks the selected
+positions and reads the corresponding value. An eight-row test
+checks each causal prefix against its expected mean. Another splits eight
+queries into groups of five and three with alternating index weights.
+It checks the selected keys and values for each row. The radix selector
+is compared with CPU top-k with signed scores and ties. When the packed kernels
+are available, it compares Q4_K, Q5_K, Q6_K and Q8_0 projections against
+the same rows in GGUF layout. It replays six fixed
+tokens with the minimum ten-slot expert cache, then checks that both a
+short batch and a full eight-token tile match incremental Vulkan logits
+bit for bit. The test requires KL divergence
+below 0.05 nats and the GPU choice within 0.1 of the best CPU logit.
+The session tests also cover interruption, independent caches, prompt
+edits, snapshot replay and prefill followed by decode.
+
+For the full three-way check, use a [resident worker](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
+with layers `19:output`. This test listens on the coordinator, so start
+the worker with `--coordinator 192.168.1.10 9911`. Replace the example
+address on both boards with the coordinator's address. The test runs CPU,
+single-board Vulkan and the two-board pipeline sequentially. The worker
+waits for the first two runs to finish. Both boards need the same build.
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+make tests/test_nemochonk_vk
+Q36_NC_TEST_PROMPTS=1 Q36_VK_MEMORY_REPORT=1 \
+  ./tests/test_nemochonk_vk "$model" 192.168.1.10 9911
+```
+
+Omit the address and port for the CPU and single-board check. With
+`Q36_NC_TEST_PROMPTS=1` the three extra prompts follow the CPU's token
+choices even if the GPU would choose a different token. The pair must
+match every single-board Vulkan logit at each position. The coordinator
+also checks the residency of all its weights except the mapped embedding
+table.
+
+On the BC-250, the 19/21 pair and single-board Vulkan produced identical
+logits at all 15 positions. CPU and FP8 Vulkan agreed on all 15 top
+choices. The largest CPU-to-Vulkan KL was 0.021979 nats. The ten-slot
+run accounted for all 35,000 routes, including the batch replays, and
+evicted 16,836 experts.
+
+### NemoChonk SSD comparisons
+
+Run the switches sequentially on one BC-250 with the Unsloth UD-IQ2_XXS GGUF.
+
+```sh
+python3 tests/test_nemochonk_ssd.py "$model"
+```
+
+These runs used 12 threads, 128 input tokens from
+`tests/long_context_story_prompt.txt`, a 256-token context and 16 greedy
+decode steps. All 262,144 prompt logits matched across configurations.
+The scheduler accounted for all 40,320 expert routes in each run.
+The table counts logical expert bytes, including speculation. All rows
+use the same executable and weights. Filesystem cache state can affect
+timings. The rates exclude startup.
+
+| Change from automatic settings | Prefill tok/s | Decode tok/s | Expert GB |
+| --- | ---: | ---: | ---: |
+| Automatic, 6,217 slots | 8.74 | 12.59 | 11.100 |
+| Limit the cache to 1,024 slots | 9.02 | 3.25 | 13.960 |
+| Delay reads until after mixer, `Q36_NC_EARLY=0` | 8.62 | 14.56 | 11.102 |
+| Disable prediction, `Q36_SSD_ROUTE_PREFETCH=0` | 8.61 | 15.15 | 11.091 |
+| Serial reads without prediction, `Q36_NC_ASYNC=0` | 5.32 | 11.88 | 11.091 |
+| Defer resident experts, `Q36_NC_RESIDENT=0` | 8.90 | 14.02 | 11.101 |
+| Wait for DOWN before UP, `Q36_NC_UP=0` | 8.82 | 15.19 | 11.100 |
+| Buffered reads, `Q36_NC_DIRECT=0` | 6.71 | 11.61 | 11.098 |
+| Evict by age, `Q36_NC_FREQ=0` | 8.84 | 9.64 | 11.347 |
+| Single-row prefill, `--prefill-chunk 1` | 6.35 | 14.08 | 11.196 |
+| Repeat automatic | 8.81 | 12.82 | 11.100 |
+
+Peak Vulkan allocation rose from 4.40 GiB with 1,024 slots to 12.27 GiB
+with automatic sizing. Evictions fell from 2,540 to 271. The first
+automatic run ended with 6,059 occupied slots and used 602 of 607
+predictions. All 13,696 matrix reads used direct I/O. Compare serial
+reads with the no-prediction run to isolate concurrency. The effects of
+early resident execution and UP overlap were small on this short prompt.
+
+### NemoChonk long prefill
+
+The same story with 2,049 input tokens and 64 greedy decode steps
+crosses the 2,048-key sparse selection threshold. Peak allocations
+below are Vulkan device allocations on each board, coordinator first.
+They exclude host buffers and file-backed pages. Rates exclude model
+loading. Each SSD run starts with an empty expert cache.
+
+The full-context comparison allocates 262,144 tokens on every board.
+Both resident stages keep their weights in memory and use 64-token
+chunks with three in flight. The faster board always runs layers
+0 through 18. The single board uses a 4,096-token prefill limit and
+5,051 expert slots.
+
+| BC-250 setup | Prefill tok/s | Decode tok/s | Peak GiB |
+| --- | ---: | ---: | ---: |
+| SSD before grouping | 81.53 | 11.63 | 12.27 |
+| SSD with grouped experts and parallel Q8_0 blocks | 81.24 | 12.21 | 12.27 |
+| SSD with batched sparse attention and recent route weighting | 81.41 | 12.98 | 12.27 |
+| Resident 19/21 before grouping | 151.11 | 38.60 | 12.82 and 13.00 |
+| Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
+| Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
+| Resident 19/21 with batched sparse attention | 185.62 | 41.88 | 12.82 and 13.00 |
+
+Separate capture runs compared all 262,144 prompt logits, 64 generated
+IDs and 16,777,216 decode logits against the original Vulkan output.
+Both the resident pair and the single-board SSD path matched bit for bit.
+The timing runs above exclude the extra writes for recording decode logits.
+The grouped kernels reuse IQ2_XXS and IQ1_S grids for up to four tokens.
+The narrow Q8_0 kernel computes four blocks in parallel and adds the
+products in the same order as the single-row reference. In isolated
+single-token tests on the coordinator, the 3,072-column alpha and beta
+projections took 9.83 and 9.71 microseconds, down from 20.97 and 18.96.
+The Q8_0 tensors in the GGUF and the FP8 cache format are unchanged.
+
+The [19/21 split](DISTRIBUTED.md#nemochonk-nano-95b-a7b) minimizes
+peak stage memory across all 39 layer boundaries. The faster board
+used an ACE compute queue and ran the shorter prefix. The worker used
+the graphics queue fallback. Across the two grouped timing runs, the
+lowest samples of available system memory were 462 MiB on the coordinator
+and 1,525 MiB on the worker. Both ran the same 2,049-token prompt.
+This tests allocation and short-prompt inference. The time to process
+a full 262,144-token prompt was not measured.
+
+Before grouping, 48, 64 and 96 tokens per chunk gave 149.34,
+151.11 and 150.54 prefill tokens/s respectively, with three chunks
+in flight. Each run matched the 2,304-slot reference prompt logits.
+The default remains 64.
+
+After grouping, a second sweep tested larger chunks, four chunks in
+flight, overlapping the mixer with routing on the CPU, and alternating
+shared buffers for recurrent reductions. With 128-token local chunks
+and 64-token transfers, prefill reached 163.53 tok/s. The unchanged
+64-token configuration measured 190.38 at the start of this sweep
+and 164.80 at the end. The fastest variant reached 194.27, a gain
+smaller than the variation between baseline runs. All nine runs
+matched the reference logits. Separate
+Q4_K and Q5_K kernel tests tried different reduction groups, loop
+orders and tile sizes. None consistently improved both boards.
+
+On the single board with 5,051 expert slots, giving the last 256
+rows of this prompt five times the weight in cache retention reduced
+decode misses from 1,596 to 1,484 out of 17,920 requests. The change
+affects cache priority. The exact router still chooses all ten experts.
+The three timing runs with the new weights gave 81.05–82.23 prefill
+and 11.86–12.03 decode tok/s including logit capture. Submitting DOWN
+in groups of 32 gave 81.54–84.99 prefill tok/s but covered fewer
+distinct loads with prediction. Adaptive prediction depth paired with
+either sampled blocks of 32 rows or every row gave 79.13 and 79.41
+prefill tok/s. The default retains the fixed prediction limit,
+evenly spaced samples and the existing UP and DOWN schedule.
+
+The 81.41 tok/s run used 1,756 of 1,767 speculative reads. That
+is 99.38% precision and 16.64% coverage of the 10,552 distinct
+loads. The predicted experts served 59.96% of routes. Including
+563,168 repeated uses gives a 98.47% hit rate. The SSD served 24,094
+direct reads with zero fallbacks, including the 64 decode steps.
+
+Earlier measurements with 2,304 context slots gave 154.95 prefill
+and 38.38 decode tokens/s on the resident pair, and 82.11 and 16.40
+on one board with SSD streaming. That smaller KV allocation left room
+for 991 extra expert slots. On that SSD run, 573,720 routes used
+10,552 distinct layer/expert pairs. The router predicted 1,879 reads
+and used 1,868 of them. The remaining 8,684 distinct experts were
+demand reads. The
+[ds4 hit rate](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash)
+was 98.49% including 563,168 repeated uses. Prediction precision was
+99.41%. The predictions covered 17.70% of distinct loads and 61.52%
+of all routes. The cache filled all 6,042 slots. Decode missed 1,011 of
+17,920 requests. Total expert data including speculation and decode
+was 18.78 GB. Prediction coverage varies with SSD and GPU timing.
+
+The previous build measured 79.11 prefill and 13.99 decode tokens/s
+with 1,239 decode misses on the same sequence. Redistributing slots
+toward the first six routed layers reduced misses by 18.4%. In separate
+trials with 96 and 192 speculative slots, prefill reached 80.58 and
+82.31 tokens/s respectively. Reading every expert in the first routed
+layer during the dense prefix raised the hit rate to 98.58% but dropped
+prefill to 79.69 tokens/s. The default retains 128 speculative slots
+and starts with exact routing.
+
+The BC-250 processes recurrent updates and attention in groups of eight
+tokens. A tile stops at the 2,048-key dense attention boundary. After
+that boundary, each query selects its own 2,048 keys from its causal
+prefix. The router and the ordered expert sum handle up to 32 tokens
+per dispatch. On a 32-token prompt with four decode steps,
+the FP32 router kernels went from 52.92 ms to 9.98 ms of GPU time.
+
+#### Sparse prefill through 32K
+
+The resident 19/21 pair used 262,144 context slots, 64-token chunks
+and three chunks in flight. The table shows the rate for each new
+interval of the same session, excluding weight loading. The first
+interval includes pipeline startup and uses dense attention only.
+
+| Tokens added | Before (tok/s) | Batched (tok/s) | Batched with wider top-k (tok/s) |
+| --- | ---: | ---: | ---: |
+| 0–2,048 | 185.76 | 177.65 | 188.40 |
+| 2,048–4,096 | 154.92 | 187.91 | 188.15 |
+| 4,096–8,192 | 143.19 | 175.91 | 174.65 |
+| 8,192–16,384 | 123.44 | 156.21 | 157.08 |
+| 16,384–32,768 | 107.98 | 141.70 | 144.62 |
+| All 32,768 | 120.94 | 153.28 | 155.56 |
+
+Across all 32,768 tokens, prefill time fell from 270.95 to 210.65
+seconds. The final build decoded 64 tokens at 33.91 tok/s after 32K.
+These are individual runs. The gain from batching is much larger than
+the difference between the two selectors. All 262,144 FP32 logits
+matched the original Vulkan run at each of the five boundaries.
+
+The BC-250 selector uses 1,024 threads per query and eight histograms
+to spread out atomic updates for ties. Reusing attention scores for
+index ranking saved 976,784 bytes of peak Vulkan allocation per board.
+The eight queries share the buffer through 32K. Beyond that point
+the engine processes as many prefixes at once as fit, down to one at
+262,144. K, V and index keys retain the same E4M3 representation and
+five FP32 scales per sparse layer per token.
+
+To reproduce the run, start the [resident worker](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
+and use the coordinator's address for `host`. Use a fresh output directory
+for each build and compare the five `frontier_*.logits.json` files.
+For a separate decode measurement after 32K, set `--ctx-start 32768`
+and `--gen-tokens 64`.
+
+```sh
+out=$(mktemp -d)
+story=tests/long_context_story_prompt.txt
+cat "$story" "$story" > "$out/long.txt"
+./q36-bench --vulkan -t 12 -m "$model" --role coordinator --layers 0:18 \
+  --listen "$host" 9911 --prompt-file "$out/long.txt" --ctx-alloc 262144 \
+  --ctx-start 2048 --step-mul 2 --ctx-max 32768 --gen-tokens 0 \
+  --dump-frontier-logits-dir "$out"
+```
+
+#### Earlier pipeline experiments
+
+Both resident stages keep all their experts. Only the coordinator
+reads input embeddings from disk. An earlier 16-step test varied the batch size
+on both boards and the coordinator's window, holding the weights and
+token sequence fixed. These measurements preceded the K-quant shader changes.
+
+| Tokens per chunk | In flight | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 128 | 2 | 132.86 | 35.68 |
+| 64 | 2 | 136.04 | 37.38 |
+| 64 | 3 | 146.02 | 36.38 |
+| 32 | 3 | 138.61 | 38.16 |
+
+In a separate parity run, we recorded the token ID and 262,144 FP32
+logits after each of 64 decode steps. Streamed Vulkan, both resident
+orientations and the previous Vulkan build matched byte for byte across
+all 64 IDs and 16,777,216 logits. The 19-layer coordinator and 21-layer
+worker also reproduced the entire sequence with 262,144 slots allocated.
+The table excludes the cost of recording those results.
+
+To repeat the single-board run, set `model` as above and run
+
+```sh
+out=$(mktemp -d)
+Q36_SSD_PROFILE=1 ./q36-bench -t 12 -m "$model" --vulkan --ssd-streaming \
+  --prompt-file tests/long_context_story_prompt.txt --ctx-start 2049 \
+  --ctx-max 2049 --ctx-alloc 2304 --gen-tokens 64 --dump-frontier-logits-dir "$out"
+```
+
+For the pair, start the worker with `--ctx 2304` and replace
+`--ssd-streaming` with the [coordinator options](DISTRIBUTED.md#nemochonk-nano-95b-a7b).
+To test the maximum allocation, change the worker's `--ctx` and the
+coordinator's `--ctx-alloc` to `262144`, leaving the prompt length
+unchanged. Set `Q36_VK_MEMORY_REPORT=1` on both processes. Use a
+different output directory for each run and compare the `logits` arrays
+in `frontier_002049.logits.json`. The two model paths can differ.
+
 ## Capability evaluation
 
 `q36-eval` is a real-model integration benchmark, not a leaderboard runner.

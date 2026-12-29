@@ -50,6 +50,8 @@ TODO.md
 
 /tests/test_distributed_mtp
 /tests/test_qwen4
+/tests/test_nemochonk
+/tests/test_nemochonk_vk
 /tests/qwen4_kernels
 /tests/test_mtp
 

@@ -9,6 +9,7 @@ MUSE_REPO="unsloth/Muse-Glimmer-1.5-30B-GGUF"
 MUSE_DFLASH2_REPO="Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF"
 INKLING_2_REPO="ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
 INKLING_DSPARK_REPO="Ninnix96/Inkling-2-Mini-DSpark-GGUF"
+NEMOCHONK_REPO="unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 
 Q2_FILE="Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf"
 Q4_FILE="Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf"
@@ -23,6 +24,7 @@ INKLING_FILE="Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
 INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
 MUSE_FILE="Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf"
 MUSE_DFLASH2_FILE="Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf"
+NEMOCHONK_FILE="NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
 
 INKLING_VISION_REPO="unsloth/Inkling-2-Mini-GGUF"
 Q36_VISION_REPO="unsloth/Qwen3.6-35B-A3B-GGUF"
@@ -61,6 +63,7 @@ Usage:
   ./download_model.sh inkling2-mini [--token TOKEN]
   ./download_model.sh inkling2-mini-dspark [--token TOKEN]
   ./download_model.sh inkling2-mini-vision [--token TOKEN]
+  ./download_model.sh nemochonk [--token TOKEN]
   ./download_model.sh qwen36-vision [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
 
@@ -129,6 +132,10 @@ Targets:
   inkling2-mini-vision
        Inkling-2-Mini F16 vision projector from $INKLING_VISION_REPO.
        It is downloaded as $INKLING_VISION_FILE for disk-streamed Vulkan vision.
+
+  nemochonk
+       NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS from
+       $NEMOCHONK_REPO, about 24.9 GiB.
 
   qwen36-vision
        Qwen3.6 35B A3B F16 vision projector from $Q36_VISION_REPO.
@@ -215,6 +222,7 @@ case "$MODEL" in
         LINK_MODEL=0
         ;;
     inkling2-mini) MODEL_REPO=$INKLING_2_REPO; MODEL_FILE=$INKLING_FILE ;;
+    nemochonk) MODEL_REPO=$NEMOCHONK_REPO; MODEL_FILE=$NEMOCHONK_FILE ;;
     inkling2-mini-dspark)
         MODEL_REPO=$INKLING_DSPARK_REPO
         MODEL_FILE=$INKLING_DSPARK_FILE
@@ -331,6 +339,10 @@ artifact_identity() {
         "$MUSE_DFLASH2_FILE")
             expected_bytes=596810112
             expected_sha=f74d02d90ab892954f92b9aa76715c256cf0886e8dba617a7bf04e0af0a6120e
+            ;;
+        "$NEMOCHONK_FILE")
+            expected_bytes=26760020512
+            expected_sha=72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839
             ;;
         "$INKLING_FILE")
             expected_bytes=11425259648

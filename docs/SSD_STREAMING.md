@@ -53,6 +53,70 @@ of zero on the BC-250: the dynamic-only cache is faster there.
 
 For Apple Silicon commands and cache behavior, see [Metal](METAL.md#memory).
 
+## NemoChonk Nano
+
+The [NemoChonk](MODELS.md#nemochonk-nano-95b-a7b) single-board Vulkan path uses
+84% of the device working set on a BC-250, including static weights,
+context buffers and a 256 MiB staging margin. Devices with less than
+14 GiB use 80%. Each of the 28 routed layers gets a share
+of the remaining space. Packing each layer at its own quantized row
+size saves padding. When the per-layer budget is 64 to 256 experts,
+the allocator redistributes one seventh of each pool to the first
+quarter of the network. The six routed layers there typically use
+more distinct experts than later layers. Both the byte budget and
+the slot limit still apply. A cache too small to hold ten experts per
+layer shares slots across layers. The [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
+keeps all layers and experts resident and reads embeddings from the GGUF.
+
+The scheduler follows the [ds4 Mistral 5 streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
+The shortcut determines ten exact experts per token before the mixer.
+Workers read UP and DOWN in parallel while Vulkan runs the mixer, shared
+FFN and cached experts. Missing UP projections can start while DOWN
+reads finish. Results are summed in router order. On Linux, aligned
+direct reads fall back to buffered reads if needed.
+
+Prefill groups all rows for the same expert and loads it once per batch.
+The BC-250 issues up to ten rows per expert dispatch. For even batches,
+two or four rows per workgroup share the IQ2_XXS and IQ1_S weight
+decoding. Row offsets point
+into the session arena, so an early UP result stays with its token until
+DOWN arrives. On a cold prompt, the scheduler borrows empty space in
+later layers for the least frequent experts. It can pack a larger
+expert across several smaller empty slots within a single Vulkan
+allocation. This lets more exact reads start during the mixer. The
+next router waits for the current layer before reusing those slots.
+Borrowing never evicts a resident expert.
+
+The next router samples up to 256 rows across the batch. Predictions
+can fill up to 128 host slots or one per 16 cache slots, whichever is
+smaller. `Q36_NC_AHEAD` changes the host limit up to 256. A fresh
+route cancels pending predictions and copies only matches. The CPU
+pool copies batches of eight or more matches in parallel. Prediction
+needs at least 1,024 slots and eight rows on an empty cache or 64 rows
+on a warm cache. Batches of 64 or more rows reset the frequency counts.
+For batches of at least 512 rows, the last 256 rows count five times
+as much as earlier rows so that experts used near the end of the prompt
+are more likely to stay resident for decode. When active experts exceed
+the available slots, the scheduler loads the lowest scoring misses first.
+Batches shorter than 64 rows give each request twice the ordinary prompt
+weight. Scores halve every 16 short batches, with age breaking ties.
+
+Set `Q36_SSD_PROFILE=1` for per-batch prefill and shutdown counters.
+`hit` follows ds4 and includes repeated uses of an expert in the same
+batch. `precision` is the fraction of speculative reads the exact router
+used. `load_coverage` divides useful predictions by all distinct experts
+that needed loading. `route_coverage` counts every token using a predicted
+expert and divides by all routes, including the first routed layer where
+no prediction was possible.
+
+At shutdown, `hits` counts resident
+IDs, `reuse` counts additional rows sharing those or newly loaded IDs,
+and `useful` counts prefetched experts selected by the exact router.
+`reads` counts demand loads. Their sum is 280 per token on one board.
+`bytes` and `prefetch_bytes` count requested expert data, excluding
+alignment padding. See the [BC-250 comparisons](TESTING.md#nemochonk-ssd-comparisons)
+for the individual switches.
+
 ## Qwen3.8 Flash Next
 
 Flash Next streams transformer weights through bounded Vulkan buffers and

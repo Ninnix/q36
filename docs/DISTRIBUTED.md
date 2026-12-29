@@ -52,6 +52,11 @@ On the coordinator:
 Either process can start first; the worker retries until the coordinator is
 ready. Keep both running. The coordinator opens the normal interactive chat.
 
+Either board can listen. To connect in the other direction, use
+`--listen HOST PORT` on the worker and `--worker HOST PORT` on the
+coordinator. Use the worker's address for both. The coordinator still
+runs the prefix and owns the session.
+
 Layer ranges are inclusive. `20:output` includes the remaining target layers
 and final normalization; the vocabulary projection stays on the coordinator.
 The optional MTP block is separate from the 40 target layers. Choose adjacent
@@ -112,6 +117,69 @@ Draft verification can overlap work on the two boards. Accepted tokens are
 committed on both stages; rejected tails restore recurrent state. Speed
 depends on draft acceptance and network latency. Compare against ordinary
 decoding with the same prompt and context. See [speculative decoding](SPECULATIVE_DECODING.md).
+
+## NemoChonk Nano 95B-A7B
+
+Build the Vulkan binaries and run `./download_model.sh nemochonk` on
+both boards. Use the 19/21 split to leave the most room for context.
+The benchmark runs the 19-layer coordinator on the faster BC-250.
+Replace the sample address with the coordinator's address on the
+trusted link and start the worker first.
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+./q36 --vulkan -m "$model" --ctx 262144 --role worker --layers 19:output \
+  --coordinator 192.168.1.10 9911
+```
+
+On the coordinator run
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+./q36 --vulkan -m "$model" --ctx 262144 --role coordinator --layers 0:18 \
+  --listen 192.168.1.10 9911 --temp 0 -n 64 -p "What is the capital of Italy?"
+```
+
+Both boards keep all their transformer layers and experts resident.
+Omit `--ssd-streaming` on both boards. The coordinator holds layers 0
+through 18 and the vocabulary projection. The worker holds layers 19
+through 39 and final normalization. The coordinator reads token rows
+from the mapped GGUF, saving a 432 MiB Q4_K embedding allocation.
+Unsloth varies the expert quantization by layer. The 19/21 split places
+12.15 GiB of weights on the coordinator and 12.33 GiB on the worker.
+The table includes the 528 MiB output matrix on the coordinator and
+excludes mapped input embeddings. All three cuts leave four sparse
+attention layers on each board. Cuts farther from the middle increase
+the larger stage's weight and context requirements.
+
+| Prefix / suffix layers | Coordinator weights | Worker weights | Largest weight allocation |
+| --- | ---: | ---: | ---: |
+| 18 / 22 | 11.22 GiB | 13.26 GiB | 13.26 GiB |
+| 19 / 21 | 12.15 GiB | 12.33 GiB | 12.33 GiB |
+| 20 / 20 | 13.08 GiB | 11.40 GiB | 13.08 GiB |
+
+Each sparse layer stores 660 bytes per token including scales for K,
+V and the index. Four layers need 660 MiB per board at 262,144 tokens.
+The recurrent states have a fixed size. The example uses QuarkStar's
+current context limit. Peak Vulkan allocations were [12.82 and 13.00
+GiB](TESTING.md#nemochonk-long-prefill) for one session. Leave room
+for the driver and OS. On a busy board, lower `--ctx` on both sides.
+
+The coordinator sends 9,216 FP32 values per token. For logits, the worker
+collapses the three streams and returns 3,072 normalized FP32 values.
+Both stages use the same FP8 cache format, keep only their own layers'
+states and negotiate the smaller prefill width. NemoChonk defaults to
+64-token chunks with up to three in flight. To tune these, use
+`--prefill-chunk` on both boards and `--dist-prefill-window` on the
+coordinator.
+
+Each resident stage groups the ten routes per token by expert across
+the whole chunk. The BC-250 handles up to 24 routes per UP, activation
+and DOWN pass. Groups of four or two tokens share the same expert
+weights. Single routes use the remaining slots in a separate pass.
+DOWN writes each result back to its original token and rank so the
+final sum follows the same order as single-board inference. The route
+list reuses the space reserved for SSD predictions.
 
 ## Qwen3.8 Flash Next
 

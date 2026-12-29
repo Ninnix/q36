@@ -184,8 +184,23 @@ static void bpe_tokenize_text(const q36_vocab *v, const char *s, token_vec *out)
                 end = next_utf8_char(s,n,end);
             while (end < n && bpe_unicode_class(s,n,end) == 1 && !(s[end] >= 'A' && s[end] <= 'Z'))
                 end = next_utf8_char(s,n,end);
-            qwen_match_suffix(s,n,end,&end);
+            if (!v->tekken) qwen_match_suffix(s,n,end,&end);
         } else if (c == 2) {
+            if (v->tekken) {
+                /* Tekken groups digits from the right, including Unicode numbers. */
+                uint64_t count=0;
+                while (bpe_unicode_class(s,n,end)==2) {
+                    end=next_utf8_char(s,n,end);
+                    count++;
+                }
+                for (uint64_t left=count;left;) {
+                    uint64_t p=start, take=1+(left-1)%3;
+                    for (int j=0;j<(int)take;j++) start=next_utf8_char(s,n,start);
+                    bpe_emit_piece(v,(q36_str){s+p,start-p},out);
+                    left-=take;
+                }
+                continue;
+            }
             end = next;
             for (int j = 1; j < (v->inkling_tokenizer ? 3 : 1) && bpe_unicode_class(s,n,end) == 2; j++) end = next_utf8_char(s,n,end);
         } else if (!c || (s[start] == ' ' && next < n && !bpe_unicode_class(s,n,next))) {

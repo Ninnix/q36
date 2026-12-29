@@ -60,6 +60,30 @@ int q36_gpu_muse_op(q36_gpu_tensor *out, q36_gpu_tensor *q,
     q36_gpu_tensor *k, q36_gpu_tensor *v, q36_gpu_tensor *gate,
     const uint32_t params[8], uint32_t gx, uint32_t gy, uint32_t gz);
 int q36_gpu_dspark_supported(void);
+enum {
+    NC_EXPAND=1,NC_READ,NC_WRITE,NC_CONVOLVE,NC_L2,NC_DELTA,NC_GATE,NC_NORM,
+    NC_PACK,NC_ROUND,NC_INDEX,NC_SELECT,NC_SCORE,NC_SOFTMAX,NC_VALUE,NC_ACT,NC_ADD,
+    NC_Q8,NC_SUM,NC_OPS
+};
+int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
+                  q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
+                  q36_gpu_tensor *d,q36_gpu_tensor *e);
+typedef struct {
+    unsigned n,first,group;
+    q36_gpu_tensor *latent[10],*act[10],*out[10];
+} q36_gpu_nc_batch;
+bool q36_gpu_nc_grouped(void);
+int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *bank,
+                       uint64_t offset,unsigned type,unsigned width,unsigned rows,
+                       q36_gpu_tensor *routes,unsigned tokens,const q36_gpu_nc_batch *batch);
+void q36_gpu_nc_cache_stats(unsigned used,unsigned size,uint64_t hits,uint64_t misses,
+                            uint64_t loads,uint64_t evictions);
+bool q36_gpu_nc_packed(void);
+int q36_gpu_nc_latent_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned n,unsigned stride);
+int q36_gpu_nc_act_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,const q36_gpu_nc_batch *batch);
+int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
+                 unsigned type,unsigned width,unsigned rows,unsigned tokens,unsigned out_stride);
+int q36_gpu_submit(void);
 int q36_gpu_dflash_op(q36_gpu_tensor *out, const q36_gpu_tensor *b,
     const q36_gpu_tensor *c, const q36_gpu_tensor *d, const uint32_t params[8],
     unsigned gx, unsigned gy, unsigned gz);

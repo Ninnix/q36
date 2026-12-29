@@ -1,0 +1,515 @@
+#include "../q36.c"
+
+static void check(bool ok,const char *what) {
+    if (!ok) {
+        fprintf(stderr,"FAIL: %s\n",what);
+        exit(1);
+    }
+}
+
+static void test_route(void) {
+    float z[NC_E]={0},bias[NC_E]={0},w[NC_USED];
+    uint32_t ids[NC_USED];
+    z[511]=-logf(3);
+    bias[511]=1;
+    nc_route(z,bias,ids,w);
+    check(ids[0]==511 && ids[1]==0 && ids[9]==8,"score bias and stable ties");
+    check(fabsf(w[0]-NC_SCALE/19)<1e-6f && fabsf(w[1]-2*w[0])<1e-6f,"unbiased weights");
+    for (int i=0;i<NC_E;i++) z[i]=-1000;
+    nc_route(z,bias,ids,w);
+    for (int i=0;i<NC_USED;i++) check(w[i]==0,"empty route");
+}
+
+static void test_delta(void) {
+    float state[NC_V][NC_K]={{0}},q[NC_K]={1},k[3*NC_G*NC_K]={0};
+    float beta[3*NC_G]={0},v[3*NC_INNER]={0},out[NC_V];
+    state[0][0]=8;
+    for (int i=0;i<3;i++) {
+        k[i*NC_G*NC_K]=1;
+        v[i*NC_INNER]=i+1;
+        beta[i*NC_G]=0.5f;
+    }
+    nc_delta(state,q,k,v,beta,0.5f,out);
+    check(state[0][0]==2.625f && out[0]==2.625f*(1/sqrtf(NC_K)),"one decay, three updates, one read");
+}
+
+static void test_index(void) {
+    unsigned n=4099;
+    uint16_t *idx=xcalloc(n*NC_ID,sizeof(*idx));
+    int32_t ids[NC_TOP];
+    float q[NC_IH*NC_ID]={1},w[NC_IH]={1,-2};
+    q[NC_ID+1]=1;
+    for (unsigned i=0;i<n;i++) idx[i*NC_ID]=q36_f32_to_f16(i/4+1);
+    idx[0]=q36_f32_to_f16(2000);
+    idx[NC_ID+1]=q36_f32_to_f16(100);
+    for (unsigned count=NC_TOP-1;count<=NC_TOP+1;count++) {
+        nc_select(idx,count,q,w,ids);
+        check(ids[0]==0 && ids[1]==(count>NC_TOP ? 2 : 1),"sparse threshold");
+        check(ids[(count<NC_TOP ? count : NC_TOP)-1]==(int)count-1,"current key");
+    }
+    nc_select(idx,n,q,w,ids);
+    check(ids[0]==0 && ids[NC_TOP-1]==(int)n-1,"old and new keys");
+    for (int i=1;i<NC_TOP;i++) check(ids[i]==i+2051,"causal gather order");
+    free(idx);
+}
+
+#ifndef Q36_NO_GPU
+static void test_route_order(void) {
+    const unsigned sizes[]={1,2,3,4,7,23,64,NC_MAX_BATCH};
+    nc_row *r=xcalloc(NC_MAX_BATCH,sizeof(*r));
+    uint32_t *order=xmalloc(2*NC_MAX_BATCH*NC_USED*sizeof(*order));
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
+        nc_plan d={.n=sizes[i]};
+        memset(d.head,-1,sizeof(d.head));
+        unsigned count=d.n*NC_USED,four,two;
+        bool seen[NC_MAX_BATCH*NC_USED]={0};
+        for (unsigned k=0;k<count;k++) {
+            unsigned id=(k/NC_USED*3+k%NC_USED)%NC_E;
+            r[k/NC_USED].next[k%NC_USED]=d.head[id];
+            d.head[id]=k;
+        }
+        nc_order_routes(&d,r,order,&four,&two);
+        check(four<=two && two<=count && !(four%4) && !(two%2),"route group boundaries");
+        for (unsigned j=0;j<count;j++) {
+            unsigned id=order[j]>>16,k=order[j]&65535;
+            unsigned group=j<four ? 4 : j<two ? 2 : 1;
+            check(k<count && !seen[k] && id==(k/NC_USED*3+k%NC_USED)%NC_E,"route permutation");
+            check(id==order[j-j%group]>>16,"shared expert in group");
+            seen[k]=true;
+        }
+    }
+    free(order);
+    free(r);
+}
+
+static void test_pools(void) {
+    nc_cache *p=xcalloc(1,sizeof(*p));
+    unsigned slots[NC_L]={0};
+    p->pool[3].stride=8;
+    p->pool[12].stride=6;
+    p->pool[13].stride=6;
+    for (unsigned cap=30;cap<=900;cap+=13) {
+        for (unsigned budget=200;budget<=6000;budget+=101) {
+            nc_pool_sizes(p,3,20,cap,budget,slots);
+            unsigned a=slots[3],b=slots[12],c=slots[13];
+            check(a+b+c<=cap && 8*a+6*(b+c)<=budget,"pool count and byte limits");
+            check(a>=NC_USED && b>=NC_USED && c>=NC_USED,"one route per pool");
+        }
+    }
+    nc_pool_sizes(p,3,20,600,4000,slots);
+    check(slots[3]>slots[12] && slots[12]==slots[13],"larger early pool");
+    free(p);
+
+    unsigned char data[(NC_BANK+2)*4];
+    nc_slot rows[NC_BANK+2]={0},temp[4];
+    nc_pool q={.slot=rows,.size=NC_BANK+2,.stride=4};
+    for (unsigned i=0;i<q.size;i++)
+        rows[i]=(nc_slot){.key=i<NC_BANK-2,.ptr=data+i*4,.offset=i%NC_BANK*4};
+    check(nc_borrow(&q,temp,4,5)==2 && temp[0].offset==(NC_BANK-2)*4 &&
+          temp[1].offset==0 && temp[1].ptr==data+NC_BANK*4 && !temp[0].age,
+          "borrow across strides without crossing allocations");
+    rows[NC_BANK].key=1;
+    check(nc_borrow(&q,temp,4,5)==1,"borrow preserves resident slots");
+}
+
+static void test_eviction(void) {
+    nc_cache *p=xcalloc(1,sizeof(*p));
+    nc_slot slot[]={{.key=1,.age=1},{.key=2,.age=2},{.key=3,.age=3}};
+    nc_pool b={.slot=slot,.size=3};
+    p->tick=3;
+    p->used=3;
+    for (int i=0;i<3;i++) p->map[i+1]=slot+i;
+    p->freq[1]=10;
+    p->freq[2]=1;
+    unsigned miss[]={0,2,1,3};
+    nc_cold_first(miss,4,p->freq+1);
+    check(miss[0]==2 && miss[1]==3 && miss[2]==1 && miss[3]==0,"cold misses first, stable ties");
+    check(nc_victim(p,&b)==slot+1 && !p->map[2],"evict colder expert");
+    check(nc_victim(p,&b)==slot && !p->map[1],"pin pending reads");
+    check(!nc_victim(p,&b) && p->map[3]==slot+2 && p->used==1,"pin route hits");
+    free(p);
+}
+
+static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor *w,
+                             q36_gpu_tensor *rank,q36_gpu_tensor *ids,
+                             q36_gpu_tensor *scores,q36_gpu_tensor *y) {
+    /* Each new key outranks the prefix for positive queries. Negative
+     * weights reverse that choice. Exercise a partial second dispatch. */
+    const unsigned start=4091;
+    unsigned char *p=q36_gpu_tensor_contents(kv);
+    float *q=q36_gpu_tensor_contents(x),*weights=q36_gpu_tensor_contents(w);
+    check(p && q && weights,"tile inputs");
+    for (unsigned i=0;i<start+NC_TILE;i++,p+=NC_FP8_ROW) {
+        memset(p,0,NC_FP8_ROW);
+        p[512]=p[256]=i<start ? 56 : 64;
+        ((float *)(p+640))[4]=((float *)(p+640))[2]=1;
+    }
+    memset(q,0,NC_TILE*NC_IH*NC_ID*4);
+    memset(weights,0,NC_TILE*NC_IH*4);
+    for (unsigned i=0;i<NC_TILE;i++) {
+        q[i*NC_IH*NC_ID+i%NC_IH*NC_ID]=1;
+        weights[i*NC_IH+i%NC_IH]=i%2 ? -1 : 1;
+    }
+    for (unsigned i=0;i<NC_TILE;i+=5) {
+        unsigned rows=i ? NC_TILE-i : 5;
+        check(q36_gpu_nc_op(NC_INDEX,start+i+rows,rows,start+i+1,i,rank,x,kv,w,NULL) &&
+              q36_gpu_nc_op(NC_SELECT,rows,1,start+i+1,i,ids,rank,NULL,NULL,NULL),"tile index");
+    }
+    unsigned *sel=q36_gpu_tensor_contents(ids);
+    check(sel && q36_gpu_tensor_zero(x) &&
+          q36_gpu_nc_op(NC_SCORE,NC_TOP,NC_H*NC_TILE,start+1,0,scores,x,kv,ids,NULL) &&
+          q36_gpu_nc_op(NC_SOFTMAX,NC_H,NC_TILE,start+1,0,scores,NULL,NULL,NULL,NULL) &&
+          q36_gpu_nc_op(NC_VALUE,NC_Q/128,NC_TILE,start+1,0,y,scores,kv,ids,NULL),"tile gather");
+    const float *out=q36_gpu_tensor_contents(y);
+    for (unsigned i=0;i<NC_TILE;i++) {
+        unsigned extra=i%2 ? 0 : i+1,old=NC_TOP-extra;
+        for (unsigned j=0;j<NC_TOP;j++)
+            check(sel[i*NC_TOP+j]==(j<old ? j : start+j-old),"causal top-k per row");
+        for (unsigned h=0;h<NC_H;h++)
+            check(out && out[i*NC_Q+h*NC_HD]==1+(float)extra/NC_TOP,"sparse tile value");
+    }
+}
+
+static void test_fp8(void) {
+    check(q36_gpu_init(),"Vulkan initialization");
+    unsigned n=4099;
+    q36_gpu_tensor *kv=q36_gpu_tensor_alloc(n*NC_FP8_ROW);
+    q36_gpu_tensor *x=q36_gpu_tensor_alloc(NC_TILE*NC_Q*4);
+    q36_gpu_tensor *w=q36_gpu_tensor_alloc(NC_TILE*NC_IH*4);
+    q36_gpu_tensor *y=q36_gpu_tensor_alloc(NC_TILE*NC_Q*4);
+    q36_gpu_tensor *rank=q36_gpu_tensor_alloc(NC_TILE*n*4);
+    q36_gpu_tensor *scores=q36_gpu_tensor_alloc(NC_TILE*NC_TOP*NC_H*4);
+    q36_gpu_tensor *ids=q36_gpu_tensor_alloc(NC_TILE*NC_TOP*4);
+    float src[128];
+    q36_block_q8_0 ref[4];
+    for (int j=0;j<128;j++) src[j]=sinf(j*0.075f)*(j-7);
+    q36_quant_q8_0_activation(src,ref,128);
+    check(q36_gpu_tensor_write(x,0,src,sizeof(src)) &&
+          q36_gpu_nc_op(NC_Q8,1,1,0,0,y,x,NULL,NULL,NULL),"Q8_0 activation");
+    const unsigned char *packed=q36_gpu_tensor_contents(y);
+    for (int j=0;j<4;j++)
+        check(packed && !memcmp(packed+j*36,&ref[j].d,2) &&
+              !memcmp(packed+j*36+4,ref[j].qs,32),"Q8_0 scale and codes");
+    float v[NC_Q]={448,-448,1,1.0625f,1.1875f,0x1p-9f,0x1p-10f,0x1p-6f};
+    unsigned char want[]={126,254,56,56,58,1,0,8};
+    v[128]=449;
+    check(q36_gpu_tensor_write(x,0,v,sizeof(v)) &&
+        q36_gpu_nc_op(NC_PACK,5,1,0,0,kv,x,x,x,NULL),"pack K, V, index");
+    unsigned char *p=q36_gpu_tensor_contents(kv);
+    check(p!=NULL,"mapped FP8 cache");
+    for (int i=0;i<5;i++) {
+        if (!(i&1)) {
+            check(!memcmp(p+i*128,want,sizeof(want)),"E4M3FN ties and subnormals");
+            check(((float *)(p+640))[i]==1,"power of two scale");
+            continue;
+        }
+        check(p[i*128]==118 && ((float *)(p+640))[i]==2,"rounded up scale");
+    }
+    check(q36_gpu_nc_op(NC_ROUND,NC_IH,1,0,0,x,NULL,NULL,NULL,NULL) &&
+        q36_gpu_tensor_read(x,0,v,sizeof(v)) && v[3]==1 && v[4]==1.25f && v[128]==448,
+        "round index queries");
+
+    // The first and last rows win. Exclude row 1 and break all remaining
+    // ties by position. Give each winner a distinct V to test the gather.
+    memset(v,0,sizeof(v));
+    check(q36_gpu_tensor_write(x,0,v,sizeof(v)) &&
+          q36_gpu_nc_op(NC_PACK,5,1,0,0,kv,x,x,x,NULL),"zero FP8 groups");
+    p=q36_gpu_tensor_contents(kv);
+    check(p!=NULL,"mapped zero groups");
+    for (int i=0;i<640;i++) check(!p[i],"zero FP8 codes");
+    for (int i=0;i<5;i++)
+        check(((float *)(p+640))[i]==(i==4 ? 0x1p-42f : 0),"index-only peak floor");
+
+    /* With zero queries, row t must average values 1 through t+1 even
+     * though the whole tile has already been written to the cache. */
+    for (unsigned t=0;t<NC_TILE;t++) v[t*NC_HD]=t+1;
+    check(q36_gpu_tensor_write(x,0,v,sizeof(v)) &&
+          q36_gpu_nc_op(NC_PACK,5,NC_TILE,0,0,kv,x,x,x,NULL) && q36_gpu_tensor_zero(x) &&
+          q36_gpu_nc_op(NC_SCORE,NC_TILE,NC_H*NC_TILE,1,0,scores,x,kv,ids,NULL) &&
+          q36_gpu_nc_op(NC_SOFTMAX,NC_H,NC_TILE,1,0,scores,NULL,NULL,NULL,NULL) &&
+          q36_gpu_nc_op(NC_VALUE,NC_Q/128,NC_TILE,1,0,y,scores,kv,ids,NULL),"causal tile");
+    const float *out=q36_gpu_tensor_contents(y);
+    for (unsigned t=0;t<NC_TILE;t++) for (unsigned h=0;h<NC_H;h++)
+        check(out && fabsf(out[t*NC_Q+h*NC_HD]-(t+2)*0.5f)<1e-5f,"causal prefix mean");
+    memset(v,0,sizeof(v));
+    p=q36_gpu_tensor_contents(kv);
+    v[0]=v[NC_ID+1]=1;
+    float weights[NC_IH]={1,-2};
+    for (unsigned i=0;i<n;i++,p+=NC_FP8_ROW) {
+        memset(p,0,NC_FP8_ROW);
+        for (int k=0;k<5;k++) ((float *)(p+640))[k]=1;
+        p[512]=!i || i==n-1 ? 64 : 56;
+        p[513]=i==1 ? 56 : 0;
+        p[256]=i==n-1 ? 64 : i==0 ? 56 : 0;
+    }
+    int32_t sel[NC_TOP];
+    check(q36_gpu_tensor_write(x,0,v,sizeof(v)) && q36_gpu_tensor_write(w,0,weights,sizeof(weights)) &&
+        q36_gpu_nc_op(NC_INDEX,n,1,n,0,rank,x,kv,w,NULL) &&
+        q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
+        q36_gpu_tensor_read(ids,0,sel,sizeof(sel)),"sparse index");
+    check(sel[0]==0 && sel[NC_TOP-1]==(int)n-1,"best keys");
+    for (int i=1;i<NC_TOP-1;i++) check(sel[i]==i+1,"stable ties");
+    check(q36_gpu_nc_op(NC_SCORE,NC_TOP,NC_H,n,0,scores,x,kv,ids,NULL) &&
+        q36_gpu_nc_op(NC_SOFTMAX,NC_H,1,n,0,scores,NULL,NULL,NULL,NULL) &&
+        q36_gpu_nc_op(NC_VALUE,NC_Q/128,1,n,0,y,scores,kv,ids,NULL) &&
+        q36_gpu_tensor_read(y,0,v,sizeof(v)),"sparse attention");
+    for (int i=0;i<NC_Q;i++) check(v[i]==(i%NC_HD ? 0 : 3.0f/NC_TOP),"causal gather");
+    /* Exercise every radix pass with signed scores and ties across waves. */
+    float values[4099],best[NC_TOP];
+    uint32_t expected[NC_TOP];
+    for (unsigned i=0;i<n;i++) values[i]=((int)(i*137%521)-271)*0.0625f;
+    q36_topk_indices(values,n,NC_TOP,expected,best);
+    qsort(expected,NC_TOP,sizeof(*expected),nc_position_cmp);
+    check(q36_gpu_tensor_write(rank,0,values,sizeof(values)) &&
+          q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
+          q36_gpu_tensor_read(ids,0,sel,sizeof(sel)) && !memcmp(sel,expected,sizeof(sel)),
+          "radix selection vs CPU");
+    test_sparse_tile(kv,x,w,rank,ids,scores,y);
+    /* Exercise every dispatch row at the context limit. The only positive
+     * key lives in the final row, beyond the X workgroup limit. */
+    memset(v,0,sizeof(v));
+    v[0]=1;
+    check(q36_gpu_tensor_write(x,0,v,sizeof(v)) && q36_gpu_tensor_write(w,0,weights,sizeof(weights)),
+          "long index inputs");
+    q36_gpu_tensor_free(kv);
+    q36_gpu_tensor_free(rank);
+    n=Q36_CONTEXT_MAX;
+    kv=q36_gpu_tensor_alloc((uint64_t)n*NC_FP8_ROW);
+    rank=q36_gpu_tensor_alloc(n*4);
+    p=q36_gpu_tensor_contents(kv);
+    check(p && rank,"long sparse cache");
+    p+=(uint64_t)(n-1)*NC_FP8_ROW;
+    p[512]=p[256]=56;
+    ((float *)(p+640))[4]=((float *)(p+640))[2]=1;
+    check(q36_gpu_nc_op(NC_INDEX,n,1,n,0,rank,x,kv,w,NULL) &&
+          q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
+          q36_gpu_tensor_read(ids,0,sel,sizeof(sel)),"long sparse index");
+    for (int i=0;i<NC_TOP-1;i++) check(sel[i]==i,"long sparse ties");
+    check(sel[NC_TOP-1]==(int)n-1 &&
+          q36_gpu_nc_op(NC_VALUE,NC_Q/128,1,n,0,y,scores,kv,ids,NULL) &&
+          q36_gpu_tensor_read(y,0,v,sizeof(v)) && v[0]==1.0f/NC_TOP,"last sparse value");
+    q36_gpu_tensor_free(kv);
+    q36_gpu_tensor_free(x);
+    q36_gpu_tensor_free(w);
+    q36_gpu_tensor_free(y);
+    q36_gpu_tensor_free(rank);
+    q36_gpu_tensor_free(scores);
+    q36_gpu_tensor_free(ids);
+    q36_gpu_cleanup();
+}
+
+/* Compare two panels of each packed format with the original GGUF rows,
+ * using the same quantized activation on both paths. */
+static void test_packed(q36_session *s) {
+    if (!q36_gpu_nc_packed()) return;
+    q36_engine *e=s->engine;
+    nc_gpu *g=s->runtime;
+    const q36_layer_weights *l=e->weights.layer;
+    while (l->kind!=Q36_LAYER_RECURRENT) l++;
+    const q36_tensor *w[]={l->attn_k,l->attn_q,l->attn_gate,l->ssm_alpha};
+    float x[NC_D],a[16],b[16];
+    for (unsigned i=0;i<NC_D;i++) x[i]=sinf(0.3152f*i)*cosf(0.103f*i);
+    check(q36_gpu_tensor_write(g->x,0,x,sizeof(x)),"projection input");
+    for (unsigned i=0;i<4;i++) {
+        const q36_tensor *t=w[i];
+        size_t bytes=t->bytes/t->dim[1]*16;
+        q36_gpu_tensor *raw=q36_gpu_tensor_alloc(bytes);
+        check(raw && q36_gpu_tensor_write(raw,0,(const char *)e->model.map+t->abs_offset,bytes) &&
+              nc_gpu_mm(e,g,t,g->x,g->mid,1) && q36_gpu_tensor_read(g->mid,0,a,sizeof(a)) &&
+              q36_gpu_nc_k(g->mid,g->packed,raw,t->type,NC_D,16,1,16) &&
+              q36_gpu_tensor_read(g->mid,0,b,sizeof(b)) && !memcmp(a,b,sizeof(a)),
+              "packed projection vs GGUF");
+        q36_gpu_tensor_free(raw);
+    }
+}
+
+/* FP8 can exchange nearly tied logits. Compare the entire distribution at
+ * the same positions, including tokens after an argmax disagreement. */
+static void test_logits(const char *path,const char *listen,int port) {
+    int tokens[15]={1,12345,12345,4321,1024,32768};
+    const char *prompt[15]={[6]="short_italian_fact",[10]="short_code_completion",
+                            [12]="short_reasoning_plain"};
+    unsigned n=getenv("Q36_NC_TEST_PROMPTS") ? 15 : 6;
+    float *ref=xmalloc(n*NC_VOCAB*sizeof(float));
+    for (int vk=0;vk<=(listen ? 2 : 1);vk++) {
+        q36_engine_options opt={.model_path=path,.n_threads=12,
+            .backend=vk ? Q36_BACKEND_VULKAN : Q36_BACKEND_CPU,.ssd_streaming=vk==1,
+            .ssd_streaming_cache_experts=vk==1 ? NC_USED : 0,.context_size=128};
+        if (vk==2) opt.distributed=(q36_distributed_options){
+            .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=18,.set=true},
+            .listen_host=listen,.listen_port=port};
+        q36_engine *e;
+        q36_session *s;
+        char err[128];
+        check(!q36_engine_open(&e,&opt) && !q36_session_create(&s,e,128),"comparison session");
+        if (vk) {
+            q36_context_memory m=q36_engine_context_memory(e,Q36_CONTEXT_MAX,0);
+            check(m.raw_bytes==(uint64_t)Q36_CONTEXT_MAX*NC_FP8_ROW*(vk==1 ? 8 : 4) &&
+                  m.compressed_bytes==NC_REC*4*(vk==1 ? 32 : 15),"local stage context bytes");
+        }
+        if (vk==1) test_packed(s);
+        unsigned rows=0;
+        for (unsigned i=0;i<n;i++) {
+            if (prompt[i]) {
+                char file[128],text[1024];
+                snprintf(file,sizeof(file),"tests/test-vectors/qwen3.6-35b-a3b/prompts/%s.txt",prompt[i]);
+                FILE *f=fopen(file,"rb");
+                check(f!=NULL,file);
+                size_t len=fread(text,1,sizeof(text),f);
+                check(len<sizeof(text) && feof(f),"short prompt");
+                fclose(f);
+                text[len]=0;
+                q36_tokens t={0};
+                q36_encode_chat_prompt(e,"",text,Q36_THINK_NONE,&t);
+                q36_session_invalidate(s);
+                check(!q36_session_sync(s,&t,err,sizeof(err)),"chat prefill");
+                rows+=t.len;
+                q36_tokens_free(&t);
+            } else {
+                if (!vk && i>=6) tokens[i]=q36_session_argmax(s);
+                check(!q36_session_eval(s,tokens[i],err,sizeof(err)),"teacher forcing");
+                rows++;
+            }
+            float *x=ref+i*NC_VOCAB;
+            const float *y=q36_session_logits(s,NULL);
+            check(y && q36_all_finite(y,NC_VOCAB),"finite logits");
+            if (!vk) {
+                memcpy(x,y,NC_VOCAB*sizeof(float));
+                continue;
+            }
+            if (vk==2) {
+                check(!memcmp(x,y,NC_VOCAB*sizeof(float)),"resident pair vs streamed Vulkan");
+                continue;
+            }
+            int a=0,b=0;
+            for (int j=1;j<NC_VOCAB;j++) {
+                if (x[j]>x[a]) a=j;
+                if (y[j]>y[b]) b=j;
+            }
+            double sx=0,sy=0,kl=0;
+            for (int j=0;j<NC_VOCAB;j++) {
+                double u=(double)x[j]-x[a],v=(double)y[j]-y[b];
+                sx+=exp(u);
+                sy+=exp(v);
+                kl+=exp(u)*(u-v);
+            }
+            kl=kl/sx+log(sy/sx);
+            printf("position %u CPU %d Vulkan %d KL %.6f\n",i,a,b,kl);
+            check(kl<0.05 && x[a]-x[b]<0.1,"FP8 logit drift");
+            memcpy(x,y,NC_VOCAB*sizeof(float));
+        }
+        if (vk) {
+            q36_tokens t={.v=tokens,.len=6};
+            q36_session_invalidate(s);
+            check(!q36_session_sync(s,&t,err,sizeof(err)) &&
+                !memcmp(ref+5*NC_VOCAB,s->logits,NC_VOCAB*sizeof(float)),"batch vs decode");
+            rows+=t.len;
+            /* Exercise a complete mixer tile, including the final row
+             * selected by the head and the recurrent state across it. */
+            int tile[NC_TILE];
+            for (int j=0;j<NC_TILE;j++) tile[j]=tokens[j%6];
+            for (int j=t.len;j<NC_TILE;j++)
+                check(!q36_session_eval(s,tile[j],err,sizeof(err)),"extend short batch");
+            float *last=xmalloc(NC_VOCAB*sizeof(float));
+            memcpy(last,s->logits,NC_VOCAB*sizeof(float));
+            rows+=NC_TILE-t.len;
+            q36_session_invalidate(s);
+            t=(q36_tokens){.v=tile,.len=NC_TILE};
+            check(!q36_session_sync(s,&t,err,sizeof(err)) &&
+                !memcmp(last,s->logits,NC_VOCAB*sizeof(float)),"full tile vs incremental prefill");
+            free(last);
+            rows+=NC_TILE;
+        }
+        if (vk==2) {
+            check(!e->nc->cache && !nc_weight(e,e->weights.token_embd),"resident pipeline with mapped embeddings");
+            for (unsigned i=0;i<e->model.n_tensors;i++) {
+                q36_tensor *t=e->model.tensors+i;
+                if (q36_engine_owns_tensor(e,t) && t!=e->weights.token_embd)
+                    check(nc_weight(e,t)!=NULL,"resident layer weights");
+            }
+            printf("resident pair matches all %u Vulkan distributions and batched prefill\n",n);
+        }
+        if (vk==1) {
+            nc_cache *p=e->nc->cache;
+            check(p->used==NC_USED && p->size==NC_USED && p->evictions && p->reuse &&
+                  q36_gpu_stream_expert_cache_current_count()==p->used,"bounded SSD cache");
+            check(p->hits+p->reuse+p->reads+p->useful==rows*28*NC_USED,"all routes accounted for");
+        }
+        q36_session_free(s);
+        q36_engine_close(e);
+    }
+    free(ref);
+}
+#endif
+
+static bool cancel(void *arg) {
+    return (*(int *)arg)--==0;
+}
+
+static void test_session(const char *path) {
+    q36_engine *e;
+    q36_engine_options opt={.model_path=path,.backend=Q36_BACKEND_CPU,.n_threads=12};
+#ifndef Q36_NO_GPU
+    opt.backend=Q36_BACKEND_VULKAN;
+    opt.ssd_streaming=true;
+    opt.ssd_streaming_cache_experts=512;
+    opt.prefill_chunk=2;
+#endif
+    check(!q36_engine_open(&e,&opt) && e->nc,"load NemoChonk");
+    q36_session *s,*other;
+    check(!q36_session_create(&s,e,128) && !q36_session_create(&other,e,128),"sessions");
+    q36_tokens t={0},expected={0};
+    q36_encode_chat_prompt(e,"Hello","Ciao!",Q36_THINK_HIGH,&t);
+    q36_chat_append_message(e,&t,"assistant","Salve!");
+    q36_chat_append_message(e,&t,"user","1234567");
+    q36_chat_append_assistant_prefix(e,&t,Q36_THINK_HIGH);
+    q36_tokenize_rendered_chat(e,"<s>[SYSTEM_PROMPT]Hello[/SYSTEM_PROMPT]"
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        "[INST]Ciao![/INST]Salve!</s>[INST]1234567[/INST]",&expected);
+    check(t.len==expected.len && !memcmp(t.v,expected.v,t.len*sizeof(int)),"chat follow-up");
+    q36_tokens_free(&t);
+    q36_tokens_free(&expected);
+    int tokens[]={1,12345,12345,4321,1024,32768};
+    char err[128];
+    q36_session_snapshot snap={0};
+    t=(q36_tokens){.v=tokens,.len=6};
+    int left=2;
+#ifndef Q36_NO_GPU
+    left=1;
+#endif
+    q36_session_set_cancel(s,cancel,&left);
+    check(q36_session_sync(s,&t,err,sizeof(err))==Q36_SESSION_SYNC_INTERRUPTED &&
+          q36_session_pos(s)==2,"interrupted prefill");
+    q36_session_set_cancel(s,NULL,NULL);
+    check(!q36_session_sync(s,&t,err,sizeof(err)),"resume");
+    check(!q36_session_save_snapshot(s,&snap,err,sizeof(err)),"snapshot");
+    t.len=5;
+    check(!q36_session_sync(other,&t,err,sizeof(err)) &&
+          !q36_session_eval(other,tokens[5],err,sizeof(err)),"split prefill and decode");
+    check(!memcmp(s->logits,other->logits,NC_VOCAB*sizeof(float)),"session isolation");
+    tokens[1]++;
+    check(!q36_session_sync(s,&t,err,sizeof(err)),"divergence");
+    check(!q36_session_load_snapshot(s,&snap,err,sizeof(err)) &&
+          !memcmp(s->logits,other->logits,NC_VOCAB*sizeof(float)),"reset and replay");
+    q36_session_snapshot_free(&snap);
+    q36_session_free(other);
+    q36_session_free(s);
+    q36_engine_close(e);
+}
+
+int main(int argc,char **argv) {
+    test_route();
+    test_delta();
+    test_index();
+#ifndef Q36_NO_GPU
+    test_route_order();
+    test_pools();
+    test_eviction();
+    test_fp8();
+    check(argc==1 || argc==2 || argc==4,"usage: test_nemochonk_vk [model [listen_host port]]");
+    if (argc>1) test_logits(argv[1],argc==4 ? argv[2] : NULL,argc==4 ? atoi(argv[3]) : 0);
+#endif
+    if (argc>1) test_session(argv[1]);
+    puts("NemoChonk: OK");
+    return 0;
+}

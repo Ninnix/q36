@@ -3,7 +3,7 @@
 [README](../README.md#start-here) | [Distributed inference](DISTRIBUTED.md) | [SSD streaming](SSD_STREAMING.md)
 
 QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B,
-Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for supported files.
+Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Nano GGUFs. Use the download targets below for supported files.
 `./download_model.sh --help` lists targets and options.
 
 ## Downloads
@@ -18,6 +18,7 @@ Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for su
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
 | `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
+| `nemochonk` | [NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS](#nemochonk-nano-95b-a7b) | 24.92 GiB | CPU, streamed Vulkan or two resident BC-250 stages |
 | `glimmer15` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
 | `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
@@ -49,6 +50,51 @@ download explicitly, use `-m q36moe.gguf`.
 Qwen4, Qwen3.6 and both dense Qwen3.8 downloads include an MTP head. Enable it with
 `--mtp`; see [speculative decoding](SPECULATIVE_DECODING.md). Flash Next has
 no implemented MTP head.
+
+## NemoChonk Nano 95B-A7B
+
+Use the [Unsloth Preview UD-IQ2_XXS file](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf).
+The downloader checks the file size and SHA-256. Pass the file explicitly.
+
+```sh
+./download_model.sh nemochonk
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+./q36 --vulkan --ssd-streaming -m "$model" --ctx 4096 --temp 0 -n 64 -p "What is the capital of Italy?"
+```
+
+This text model uses Tekken tokenization and three residual streams. The
+CPU reference uses F16 K, V and index keys. Run it with `--cpu` in place
+of `--vulkan --ssd-streaming`. Both Vulkan modes follow the
+[checkpoint's FP8 settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L24-L34).
+Each sparse layer stores 528 bytes of K and V plus 132 bytes for the index
+key per token. This includes one FP32 power-of-two scale per 128 E4M3FN
+values. As in Mistral's vLLM fork, the [K/V writer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py#L45-L66)
+rounds scales up and the [indexer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py#L55-L56)
+floors query and key peaks at `1e-10`. The BC-250 unpacks FP8 in the shader
+and computes attention in FP32. The eight sparse layers store 5,280 bytes
+per token in total. The 32 recurrent layers use 30.19 MiB of
+FP32 state per session. By default, streamed Vulkan groups up to 4,096
+prompt tokens to reuse expert reads. The resident pair uses 64-token
+chunks so the boards can work concurrently. Use `--prefill-chunk N` to
+change this, up to 4,096 rows or the context size.
+
+The GGUF already stores several projection matrices in Q8_0. The BC-250
+kernel processes blocks of those matrices in parallel while preserving
+the sum order. K, V and index keys still use the FP8 format above.
+Vision and MTP are unavailable for this model.
+
+The [SSD cache](SSD_STREAMING.md#nemochonk-nano) grows in occupancy as
+the router requests experts. Its automatic capacity depends on the
+context, prefill width and number of sessions. With a 256-token context
+on one BC-250 it holds 6,217 experts. To limit it, use
+`--ssd-streaming-cache-experts 512` for 794 MiB or specify a byte
+budget such as `--ssd-streaming-cache-experts 4GB`. Each slot holds both
+matrices of one expert. The minimum is ten slots. Both the single board
+and the resident pair read input embeddings on demand from the mapped
+GGUF. The 432 MiB embedding table stays out of the Vulkan allocation.
+
+See [two-board setup](DISTRIBUTED.md#nemochonk-nano-95b-a7b) and
+[reference comparisons](TESTING.md#nemochonk-nano-95b-a7b).
 
 ## Muse Glimmer 1.5 30B
 

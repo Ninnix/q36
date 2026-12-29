@@ -27,6 +27,7 @@ TARGETS = {
     'inkling2-mini': ['INKLING_FILE'],
     'inkling2-mini-dspark': ['INKLING_DSPARK_FILE'],
     'inkling2-mini-vision': ['INKLING_VISION_FILE'],
+    'nemochonk': ['NEMOCHONK_FILE'],
     'qwen36-vision': ['VISION_FILE'],
     'qwen38-vision': ['DENSE_VISION_FILE'],
 }
@@ -165,6 +166,10 @@ with out.open('ab') as dst:
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF'
                                          '/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf')
+                    elif target == 'nemochonk':
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'
+                                         '/resolve/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf')
                     elif target == 'inkling2-mini':
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF'

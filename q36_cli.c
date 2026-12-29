@@ -309,12 +309,9 @@ static q36_backend default_backend(void) {
 #endif
 }
 
-static void log_context_memory(q36_backend backend, int ctx_size,
-                               uint32_t prefill_chunk,
-                               q36_kv_cache_type cache_type_k,
-                               q36_kv_cache_type cache_type_v) {
-    q36_context_memory m = q36_context_memory_estimate_configured(
-            backend, ctx_size, prefill_chunk, cache_type_k, cache_type_v);
+static void log_context_memory(q36_engine *engine, q36_backend backend,
+                               int ctx_size, uint32_t prefill_chunk) {
+    q36_context_memory m = q36_engine_context_memory(engine, ctx_size, prefill_chunk);
     const uint64_t kv_bytes = m.raw_bytes + m.compressed_bytes;
     const bool color = q36_log_is_tty(stderr);
     const char *green = color ? "\x1b[32m" : "";
@@ -585,6 +582,7 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
         !strncmp(prompt,"<|message_system|>",18) || !strncmp(prompt,"<|message_user|>",16) ||
         !strncmp(prompt,"<|message_model|>",17) || !strncmp(prompt,"<|message_tool|>",16)) :
         q36_engine_is_muse(engine) ? prompt && !strncmp(prompt,"<|begin_of_text|>",17) :
+        q36_engine_is_nemochonk(engine) ? prompt && !strncmp(prompt,"<s>",3) :
         is_rendered_chat_prompt(prompt);
     if (rendered) {
         if (gen->prefix.count) {
@@ -1454,10 +1452,8 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                     fprintf(stderr, "q36: /ctx must not exceed %d\n", Q36_CONTEXT_MAX);
                 } else {
                     cfg->gen.ctx_size = ctx_size;
-                    log_context_memory(cfg->engine.backend, cfg->gen.ctx_size,
-                                       cfg->engine.prefill_chunk,
-                                       cfg->engine.cache_type_k,
-                                       cfg->engine.cache_type_v);
+                    log_context_memory(engine, cfg->engine.backend, cfg->gen.ctx_size,
+                                       cfg->engine.prefill_chunk);
                     rc = repl_chat_set_ctx(engine, &chat, cfg->gen.ctx_size);
                     if (rc != 0) {
                         linenoiseFree(line);
@@ -1951,10 +1947,8 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (!cfg.inspect) {
-        log_context_memory(cfg.engine.backend, cfg.gen.ctx_size,
-                           cfg.engine.prefill_chunk,
-                           cfg.engine.cache_type_k,
-                           cfg.engine.cache_type_v);
+        log_context_memory(engine, cfg.engine.backend, cfg.gen.ctx_size,
+                           cfg.engine.prefill_chunk);
         cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
     }
     int rc = 0;

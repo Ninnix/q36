@@ -32,6 +32,7 @@ typedef enum {
     Q36_KV_CACHE_Q8_0,
     Q36_KV_CACHE_Q4_0,
     Q36_KV_CACHE_AUTO, /* Resolve the Vulkan layout after reading the model. */
+    Q36_KV_CACHE_E4M3,
 } q36_kv_cache_type;
 
 typedef enum {
@@ -119,6 +120,8 @@ typedef struct {
     int coordinator_port;
     uint32_t prefill_chunk, prefill_window;
     bool debug, mtp_worker;
+    const char *worker_host;
+    int worker_port;
 } q36_distributed_options;
 
 typedef struct {
@@ -236,6 +239,7 @@ const char *q36_think_mode_name(q36_think_mode mode);
 const char *q36_think_max_prefix(void);
 uint32_t q36_think_max_min_context(void);
 q36_think_mode q36_think_mode_for_context(q36_think_mode mode, int ctx_size);
+q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, uint32_t prefill_chunk);
 q36_context_memory q36_context_memory_estimate(q36_backend backend, int ctx_size);
 q36_context_memory q36_context_memory_estimate_with_prefill(
         q36_backend backend,
@@ -310,6 +314,7 @@ typedef struct {
 char *q36_chat_stream_text(q36_engine *e,int token,bool show_thinking,q36_chat_stream *s,size_t *len);
 bool q36_engine_is_muse(q36_engine *e);
 bool q36_engine_is_inkling(q36_engine *e);
+bool q36_engine_is_nemochonk(q36_engine *e);
 int q36_token_think_start(q36_engine *e);
 int q36_token_think_end(q36_engine *e);
 

@@ -36,6 +36,9 @@ layout(push_constant) uniform Push {
     uint in_dim;
     uint blocks;
     uint n_tok;
+#ifdef Q36_NC_ACT
+    uint dst[10];
+#endif
 } pc;
 
 const uint QK_K = 256u;
@@ -90,6 +93,11 @@ void main(void) {
     uint elem0 = lid * 4u;
     uint xbase = (tok * pc.in_dim) + block * QK_K;
     uint out_base = (tok * pc.blocks + block) * Q8K_WORDS;
+#ifdef Q36_NC_ACT
+    // Latent rows are contiguous with a padded stride. Expert UP rows
+    // scatter into individual (token, rank) slots after activation.
+    out_base=(pc.in_dim==768 ? tok*pc.dst[0] : pc.dst[tok])+block*Q8K_WORDS;
+#endif
 #if defined(Q36_STRIDED) || defined(Q36_QWEN4_HC)
     xbase = tok * 16384u + block * QK_K;
     out_base = tok * 16384u + block * Q8K_WORDS;
@@ -140,8 +148,10 @@ void main(void) {
     float best_val = 0.0f;
     uint best_idx = elem0;
 
-#ifdef Q36_QWEN4_HC
+#if defined(Q36_QWEN4_HC) || defined(Q36_NC_ACT)
     float activated[4];
+#endif
+#ifdef Q36_QWEN4_HC
     if (ROUTED==0 && lid<4 && pc.n_tok!=0) {
         precise float den=1.0+q36_router_exp(-x[xbase+256+lid]*0.25);
         aux[xbase+lid]=2.0*q36_router_div(1.0,den);
@@ -156,6 +166,9 @@ void main(void) {
         xv=q36_router_div(xv,den);
         if (ROUTED!=0) xv*=aux[xbase+idx];
         activated[j]=xv;
+#elif defined(Q36_NC_ACT)
+        float v=16*tanh(max(xv,0)/16);
+        activated[j]=xv=pc.in_dim==768 ? xv : v*v;
 #endif
         float ax = abs(xv);
         if (ax > best_abs) {
@@ -216,7 +229,7 @@ void main(void) {
     int sum4 = 0;
 
     for (uint j = 0u; j < 4u; j++) {
-#ifdef Q36_QWEN4_HC
+#if defined(Q36_QWEN4_HC) || defined(Q36_NC_ACT)
         float xv=activated[j];
 #else
         float xv = x[xbase + elem0 + j];
@@ -232,6 +245,10 @@ void main(void) {
         q8[out_base + 1u] = 0u;
     }
     q8[out_base + 2u + lid] = pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+#ifdef Q36_NC_ACT
+    // IQ experts read signed codes and scale only.
+    return;
+#endif
 
 #ifdef Q36_QWEN4_HC
     if (gl_SubgroupSize==64) {

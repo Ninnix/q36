@@ -21,6 +21,7 @@ LLAMA_CPP_DIR ?= llama.cpp
 LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
 REFERENCE_MODEL ?= gguf/Qwen3.6-35B-A3B-Q8_0.gguf
 MUSE_MODEL ?= gguf/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf
+NEMOCHONK_MODEL ?= gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 INKLING_MODEL ?= gguf/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
 INKLING_DSPARK ?= gguf/Inkling-2-Mini-DSpark-333M.gguf
 QWEN4_MODEL ?= gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
@@ -78,7 +79,7 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
-	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv \
+	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv \
 	vulkan/muse_q4k_verify.spv vulkan/muse_iq2_s_verify.spv vulkan/muse_iq3_s_verify.spv \
 	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \
@@ -121,7 +122,7 @@ VULKAN_SHADERS := \
 	vulkan/delta_qkv.spv \
 	vulkan/delta_gates.spv \
 	vulkan/quantize_q8_0.spv \
-	vulkan/quantize_q8_k.spv \
+	vulkan/quantize_q8_k.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv \
 	vulkan/predequant_b16.spv vulkan/predequant_pairs.spv \
 	vulkan/dense_pack_q4k_bm64_mmq.spv vulkan/dense_pack_q4k_bm96_mmq.spv \
 	vulkan/dense_pack_q4k_kv_mmq.spv vulkan/dense_pack_iq3_xxs_bm64_mmq.spv \
@@ -983,6 +984,18 @@ vulkan/quant_matmul_tile.spv: vulkan/quant_matvec.comp
 vulkan/quant_matvec_dot.spv: vulkan/quant_matvec.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -o $@ $<
 
+vulkan/nemochonk.spv: vulkan/nemochonk.comp vulkan/reference_math.glsl
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
+
+vulkan/nemochonk_mm.spv: vulkan/nemochonk_mm.comp vulkan/quant_matvec_dot.spv
+	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $< || cp vulkan/quant_matvec_dot.spv $@
+
+vulkan/nemochonk_act_q8.spv: vulkan/quantize_q8_k.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_NC_ACT=1 -o $@ $<
+
+vulkan/nemochonk_expert.spv: vulkan/dense_extra_decode.comp
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_INT_DOT=1 -DQ36_NC -o $@ $<
+
 vulkan/%.spv: vulkan/%.comp
 	$(GLSLC) -O -o $@ $<
 
@@ -1098,12 +1111,12 @@ rax_cpu.o: rax.c rax.h rax_malloc.h
 # Some glslang versions return success even when --spirv-val reports an
 # invalid specialization expression. Validate the shared prefill shaders directly.
 .PHONY: test-tensor-ops
-test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv
+test-tensor-ops: vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_expert.spv
 	@if command -v spirv-val >/dev/null; then \
 		for shader in $^; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader" || exit 1; done; \
 	else echo "test-tensor-ops: SKIP (spirv-val not installed)"; fi
 
-test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwen4 test-ssd-prefetch test-download test-tensor-ops
+test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwen4 test-nemochonk test-ssd-prefetch test-download test-tensor-ops
 	$(MAKE) -C gguf-tools test
 	./q36-eval --self-test-extractors
 	./q36_agent_test
@@ -1178,6 +1191,11 @@ test-metal: metal q36_agent_test_metal $(SAMPLING_TEST)
 test-metal-model: metal
 	@echo "=== Metal model-dependent tests (requires q36moe.gguf) ==="
 	./q36_test --tool-call-quality --qwen-tool-call-quality --thinking-generation --kv-cache-save-restore --session-sync-resume --gpu-cpu-parity --vulkan-fusion-parity --ssd-streaming-parity --mtp-verifier
+
+.PHONY: test-nemochonk-llama-parity
+test-nemochonk-llama-parity: q36_llama_test
+	@test -r "$(NEMOCHONK_MODEL)"
+	Q36_TEST_REQUIRE_BACKEND=1 Q36_TEST_THREADS=12 ./q36_llama_test --llama-parity-seq --model "$(NEMOCHONK_MODEL)" --case nemochonk_,short
 
 .PHONY: test-muse-llama-parity test-muse-vulkan-parity
 test-muse-llama-parity: q36_llama_test
@@ -1402,7 +1420,7 @@ q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o 
 clean:
 	rm -f tests/test_perplexity
 	rm -f speed-bench/session_concurrency_bench
-	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/qwen4_kernels tests/test_mtp tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
+	rm -f q36 q36-server q36-bench q36-agent q36-eval q36_test q36_reference_test q36_llama_test q36_agent_test q36_agent_test_metal $(SAMPLING_TEST) tests/test_sampling.o tests/test_prompt_prefix tests/test_quality_api tests/test_distributed tests/test_distributed_model tests/test_distributed_mtp tests/test_qwen4 tests/test_nemochonk tests/test_nemochonk_vk tests/qwen4_kernels tests/test_mtp tests/test_ssd_prefetch dir-steering/tools/probe gguf-tools/quality-testing/score_openrouter gguf-tools/quality-testing/score_openrouter.o *.o $(VULKAN_SHADERS)
 
 q36_prompt_prefix.o: q36_prompt_prefix.c q36_prompt_prefix.h q36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_prompt_prefix.c
@@ -1443,10 +1461,27 @@ tests/test_distributed_model: tests/test_distributed_model.c q36_distributed.h q
 tests/test_distributed_mtp: tests/test_distributed_mtp.c q36_distributed.h q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
-MODEL_INCLUDES := q36_dot_avx2.inc q36_muse_model.inc q36_muse.inc q36_muse_gpu.inc q36_muse_dflash.inc q36_muse_chat.inc q36_muse_vision.inc q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
+MODEL_INCLUDES := q36_nemochonk_model.inc q36_nemochonk.inc q36_nemochonk_gpu.inc q36_nemochonk_ssd.inc q36_dot_avx2.inc q36_muse_model.inc q36_muse.inc q36_muse_gpu.inc q36_muse_dflash.inc q36_muse_chat.inc q36_muse_vision.inc q36_inkling_dspark.inc q36_inkling.inc q36_inkling_gpu.inc q36_inkling_model.inc q36_bpe_unicode.inc \
                   q36_qwen4.inc q36_qwen4_model.inc q36_qwen4_gpu.inc q36_qwen4_batch.inc q36_ssd_route.inc
 
 q36_cpu.o q36_gpu_core.o q36_gpu_core_metal.o q36_gpu_core_metal_test.o q36_sampling_test_core.o: $(MODEL_INCLUDES)
+
+.PHONY: test-nemochonk test-nemochonk-session
+test-nemochonk: tests/test_nemochonk
+	./tests/test_nemochonk
+
+test-nemochonk-session: tests/test_nemochonk
+	./tests/test_nemochonk "$(NEMOCHONK_MODEL)"
+
+.PHONY: test-nemochonk-vulkan
+test-nemochonk-vulkan: tests/test_nemochonk_vk
+	./tests/test_nemochonk_vk "$(NEMOCHONK_MODEL)"
+
+tests/test_nemochonk_vk: tests/test_nemochonk.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_ssd.o q36_prompt_prefix.o q36_vulkan.o
+	$(CC) $(filter-out -ffast-math,$(GPU_CFLAGS)) -I. -o $@ $< q36_distributed.o q36_image.o q36_ssd.o q36_prompt_prefix.o q36_vulkan.o $(GPU_LDLIBS)
+
+tests/test_nemochonk: tests/test_nemochonk.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_ssd_cpu.o q36_prompt_prefix.o
+	$(CC) $(CPU_CFLAGS) -I. -o $@ $< q36_distributed.o q36_image.o q36_ssd_cpu.o q36_prompt_prefix.o $(LDLIBS)
 
 tests/test_qwen4: tests/test_qwen4.c q36.c $(MODEL_INCLUDES) q36_distributed.o q36_image.o q36_ssd_cpu.o q36_prompt_prefix.o
 	$(CC) $(CPU_CFLAGS) -I. -o $@ $< q36_distributed.o q36_image.o q36_ssd_cpu.o q36_prompt_prefix.o $(LDLIBS)

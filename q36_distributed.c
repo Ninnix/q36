@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -166,11 +167,13 @@ static int dist_endpoint(const char *host, int port, bool listen_socket) {
         if (listen_socket) {
             int one = 1;
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            /* Queue a prefill frame while the worker finishes the previous batch. */
-            int send_bytes = 4 * 1024 * 1024;
-            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes));
             if (!bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 8)) break;
-        } else if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
+        } else {
+            /* Keep a coordinator dialing an unreachable worker cancellable. */
+            struct timeval timeout = {1, 0};
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
+        }
         close(fd);
         fd = -1;
     }
@@ -367,22 +370,46 @@ done:
     return rc;
 }
 
+/* TCP direction is independent of layer ownership. Either board may be
+ * the only one reachable on the private link. */
+static int dist_peer(q36_dist_engine *d) {
+    const q36_dist_options *o = &d->opt;
+    if (!o->listen_host) {
+        int fd = o->worker_host ? dist_endpoint(o->worker_host, o->worker_port, false)
+                                : dist_endpoint(o->coordinator_host, o->coordinator_port, false);
+        if (fd < 0) {
+            struct timespec t = o->worker_host ? (struct timespec){0, 100000000}
+                                               : (struct timespec){1, 0};
+            nanosleep(&t, NULL);
+        }
+        return fd;
+    }
+    int fd = accept(d->listener, NULL, NULL);
+    if (fd >= 0) dist_socket_options(fd);
+    return fd;
+}
+
 static int dist_route(q36_dist_engine *d, q36_session *owner,
                       char *err, size_t errlen) {
     if (d->fd >= 0) return 0;
     fprintf(stderr, "q36: waiting for pipeline worker on %s:%d\n",
-            d->opt.listen_host, d->opt.listen_port);
+            d->opt.listen_host ? d->opt.listen_host : d->opt.worker_host,
+            d->opt.listen_host ? d->opt.listen_port : d->opt.worker_port);
     for (;;) {
         if (q36_session_distributed_cancelled(owner))
             return dist_error(err, errlen, "interrupted waiting for pipeline worker");
-        struct pollfd p = {d->listener, POLLIN, 0};
-        int n = poll(&p, 1, 100);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return dist_error(err, errlen, "pipeline accept: %s", strerror(errno));
-        if (!n) continue;
-        int fd = accept(d->listener, NULL, NULL);
+        if (d->opt.listen_host) {
+            struct pollfd p = {d->listener, POLLIN, 0};
+            int n = poll(&p, 1, 100);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return dist_error(err, errlen, "pipeline accept: %s", strerror(errno));
+            if (!n) continue;
+        }
+        int fd = dist_peer(d);
         if (fd < 0) continue;
-        dist_socket_options(fd);
+        /* Queue a prefill frame while the worker finishes the previous batch. */
+        int send_bytes = 4 * 1024 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes));
         if (dist_hello(d, fd, owner, err, errlen)) { close(fd); return 1; }
         d->fd = fd;
         d->generation++;
@@ -466,10 +493,10 @@ int q36_dist_engine_open(q36_dist_engine **out, q36_engine *engine,
     if (!rc) rc = pthread_mutex_init(&d->mutex, &attr);
     pthread_mutexattr_destroy(&attr);
     if (rc) { free(d); return 1; }
-    if (opt->role == Q36_DISTRIBUTED_COORDINATOR) {
+    if (opt->listen_host) {
         d->listener = dist_endpoint(opt->listen_host, opt->listen_port, true);
         if (d->listener < 0) {
-            fprintf(stderr, "q36: cannot listen for pipeline worker at %s:%d\n", opt->listen_host, opt->listen_port);
+            fprintf(stderr, "q36: cannot listen for pipeline peer at %s:%d\n", opt->listen_host, opt->listen_port);
             q36_dist_engine_close(d);
             return 1;
         }
@@ -1219,11 +1246,13 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
 int q36_dist_run(q36_engine *engine) {
     q36_dist_engine *d = q36_engine_distributed(engine);
     if (!d || d->opt.role != Q36_DISTRIBUTED_WORKER) return 1;
-    fprintf(stderr, "q36: pipeline worker layers %u:output, coordinator %s:%d\n",
-            d->info.layer_start, d->opt.coordinator_host, d->opt.coordinator_port);
+    fprintf(stderr, "q36: pipeline worker layers %u:output, %s %s:%d\n",
+            d->info.layer_start, d->opt.listen_host ? "listening on" : "coordinator",
+            d->opt.listen_host ? d->opt.listen_host : d->opt.coordinator_host,
+            d->opt.listen_host ? d->opt.listen_port : d->opt.coordinator_port);
     for (;;) {
-        int fd = dist_endpoint(d->opt.coordinator_host, d->opt.coordinator_port, false);
-        if (fd < 0) { struct timespec t = {1, 0}; nanosleep(&t, NULL); continue; }
+        int fd = dist_peer(d);
+        if (fd < 0) continue;
         char err[256] = {0};
         int hello = dist_hello(d, fd, NULL, err, sizeof(err));
         if (hello) {
@@ -1262,8 +1291,9 @@ void q36_dist_usage(FILE *fp) {
         "\nDistributed inference (two-stage TCP pipeline):\n"
         "  --role coordinator|worker\n"
         "  --layers A:B       Inclusive layers; use A:output for the worker.\n"
-        "  --listen HOST PORT Coordinator TCP bind address.\n"
+        "  --listen HOST PORT TCP bind address for either stage.\n"
         "  --coordinator HOST PORT  Worker connects to this IP or hostname.\n"
+        "  --worker HOST PORT       Coordinator connects to this IP or hostname.\n"
         "  --dist-prefill-chunk N   Maximum tokens per pipeline chunk.\n"
         "  --dist-prefill-window N  Chunks in flight, 1..64 (default 2).\n"
         "  --mtp-worker             Run the Qwen4 predictor on the worker (set on both stages).\n"
@@ -1275,11 +1305,12 @@ q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
         int argc, char **argv, q36_dist_options *opt, char *err, size_t errlen) {
     bool role = !strcmp(arg, "--role"), layers = !strcmp(arg, "--layers");
     bool listen_arg = !strcmp(arg, "--listen"), coord = !strcmp(arg, "--coordinator");
+    bool worker = !strcmp(arg, "--worker");
     bool chunk = !strcmp(arg, "--dist-prefill-chunk"), window = !strcmp(arg, "--dist-prefill-window");
     if (!strcmp(arg, "--debug")) { opt->debug = true; return Q36_DIST_CLI_MATCHED; }
     if (!strcmp(arg, "--mtp-worker")) { opt->mtp_worker = true; return Q36_DIST_CLI_MATCHED; }
-    if (!role && !layers && !listen_arg && !coord && !chunk && !window) return Q36_DIST_CLI_NOT_MATCHED;
-    int needed = listen_arg || coord ? 2 : 1;
+    if (!role && !layers && !listen_arg && !coord && !worker && !chunk && !window) return Q36_DIST_CLI_NOT_MATCHED;
+    int needed = listen_arg || coord || worker ? 2 : 1;
     if (*index + needed >= argc) goto invalid;
     const char *value = argv[++*index];
     uint32_t n;
@@ -1299,14 +1330,15 @@ q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
         if (!opt->layers.has_output && (!dist_u32(colon + 1, &opt->layers.end) ||
             opt->layers.end < opt->layers.start)) goto invalid;
         opt->layers.set = true;
-    } else if (listen_arg || coord) {
+    } else if (listen_arg || coord || worker) {
         if (!*value || !dist_u32(argv[++*index], &n) || !n || n > 65535) goto invalid;
+        if (opt->listen_host || opt->coordinator_host || opt->worker_host) goto invalid;
         if (listen_arg) {
-            if (opt->listen_host) goto invalid;
             opt->listen_host = value; opt->listen_port = (int)n;
-        } else {
-            if (opt->coordinator_host) goto invalid;
+        } else if (coord) {
             opt->coordinator_host = value; opt->coordinator_port = (int)n;
+        } else {
+            opt->worker_host = value; opt->worker_port = (int)n;
         }
     } else {
         if (!dist_u32(value, &n) || !n || n > (window ? 64u : 8192u)) goto invalid;
@@ -1323,7 +1355,7 @@ int q36_dist_prepare_engine_options(const q36_dist_options *opt,
         q36_engine_options *engine, char *err, size_t errlen) {
     if (!opt) return 0;
     if (!q36_dist_enabled(opt)) {
-        if (opt->layers.set || opt->listen_host || opt->coordinator_host ||
+        if (opt->layers.set || opt->listen_host || opt->coordinator_host || opt->worker_host ||
             opt->prefill_chunk || opt->prefill_window || opt->mtp_worker)
             return dist_error(err, errlen, "distributed options require --role");
         return 0;
@@ -1331,14 +1363,17 @@ int q36_dist_prepare_engine_options(const q36_dist_options *opt,
     if (!opt->layers.set || (opt->role != Q36_DISTRIBUTED_COORDINATOR && opt->role != Q36_DISTRIBUTED_WORKER) ||
         opt->prefill_window > 64 || opt->prefill_chunk > 8192)
         return dist_error(err, errlen, "pipeline role requires a valid --layers range");
+    int port = opt->listen_host ? opt->listen_port :
+               opt->worker_host ? opt->worker_port : opt->coordinator_port;
+    if (!!opt->listen_host + !!opt->worker_host + !!opt->coordinator_host != 1 ||
+        port < 1 || port > 65535)
+        return dist_error(err, errlen, "provide one pipeline endpoint with a valid port");
     if (opt->role == Q36_DISTRIBUTED_COORDINATOR) {
-        if (!opt->listen_host || opt->listen_port < 1 || opt->listen_port > 65535 ||
-            opt->coordinator_host || opt->layers.start || opt->layers.has_output)
-            return dist_error(err, errlen, "coordinator requires --layers 0:N --listen HOST PORT");
-    } else if (!opt->coordinator_host || opt->coordinator_port < 1 || opt->coordinator_port > 65535 ||
-               opt->listen_host || !opt->layers.start || !opt->layers.has_output ||
+        if (opt->coordinator_host || opt->layers.start || opt->layers.has_output)
+            return dist_error(err, errlen, "coordinator requires --layers 0:N and --listen or --worker");
+    } else if (opt->worker_host || !opt->layers.start || !opt->layers.has_output ||
                opt->prefill_chunk || opt->prefill_window)
-        return dist_error(err, errlen, "worker requires --layers N:output --coordinator HOST PORT");
+        return dist_error(err, errlen, "worker requires --layers N:output and --listen or --coordinator");
     if (engine) engine->distributed = *opt;
     return 0;
 }

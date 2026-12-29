@@ -908,17 +908,9 @@ static agent_config parse_options(int argc, char **argv) {
     return c;
 }
 
-static void log_context_memory(q36_backend backend,
-                               int         ctx_size,
-                               uint32_t    prefill_chunk,
-                               q36_kv_cache_type cache_type_k,
-                               q36_kv_cache_type cache_type_v) {
-    q36_context_memory m =
-        q36_context_memory_estimate_configured(backend,
-                                               ctx_size,
-                                               prefill_chunk,
-                                               cache_type_k,
-                                               cache_type_v);
+static void log_context_memory(q36_engine *engine, q36_backend backend,
+                               int ctx_size, uint32_t prefill_chunk) {
+    q36_context_memory m = q36_engine_context_memory(engine, ctx_size, prefill_chunk);
     const uint64_t kv_bytes = m.raw_bytes + m.compressed_bytes;
     const bool color = q36_log_is_tty(stderr);
     const char *green = color ? "\x1b[32m" : "";
@@ -13815,11 +13807,9 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    log_context_memory(cfg.engine.backend,
+    log_context_memory(engine, cfg.engine.backend,
                        cfg.gen.ctx_size,
-                       cfg.engine.prefill_chunk,
-                       cfg.engine.cache_type_k,
-                       cfg.engine.cache_type_v);
+                       cfg.engine.prefill_chunk);
 
     struct sigaction old_int;
     struct sigaction sa;
