@@ -49,6 +49,9 @@ static bool g_enable_cors = false;
 #define Q36_SERVER_SEND_TIMEOUT_SEC 10
 #define Q36_SERVER_SEND_STALL_TIMEOUT_MS 2000
 #define Q36_SERVER_PING_SEC 10
+#define Q36_SERVER_SPARE_CLIENTS 64
+#define Q36_SERVER_UPLOAD_BYTES (128u * 1024 * 1024)
+#define Q36_SERVER_UPLOAD_MIN_RATE (64 * 1024)
 
 #define Q36_TOOL_CALLS_START "<tool_call>"
 #define Q36_TOOL_CALLS_END "</tool_call>"
@@ -4267,13 +4270,16 @@ static bool http_response(int fd, int code, const char *type, const char *body) 
                          code == 400 ? "Bad Request" :
                          code == 408 ? "Request Timeout" :
                          code == 404 ? "Not Found" :
-                         code == 500 ? "Internal Server Error" : "Error";
+                         code == 500 ? "Internal Server Error" :
+                         code == 503 ? "Service Unavailable" :
+                         code == 529 ? "Overloaded" : "Error";
     buf h = {0};
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n",
         code, reason, type, strlen(body));
+    if (code == 503 || code == 529) buf_puts(&h, "Retry-After: 5\r\n");
     if (g_enable_cors) {
         buf_puts(&h,
             "Access-Control-Allow-Origin: *\r\n"
@@ -6502,6 +6508,9 @@ struct server {
     job *tail;
     bool stopping;
     int clients;
+    int max_clients;
+    size_t upload_bytes;
+    double busy_logged;
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
@@ -10387,11 +10396,15 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    buf raw;            /* Headers, and any body bytes that came with them. */
+    size_t header_len;
     char *body;
-    size_t body_len;
+    size_t body_len;    /* Declared by the client; body is set once it is read. */
+    double deadline;    /* Sending a byte now and then must not hold a thread. */
 } http_request;
 
 static void http_request_free(http_request *r) {
+    buf_free(&r->raw);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -10423,63 +10436,114 @@ static long content_length(const char *h, size_t n) {
     return 0;
 }
 
-/* Return zero on success or the HTTP error to send before queuing any work. */
-static int read_http_request(int fd, http_request *r) {
-    buf b = {0};
-    ssize_t hend = -1;
-    ssize_t n;
-    int error = 400;
+/* The socket is still blocking. An idle upload can be retried safely, while a
+ * malformed request or an early EOF remains a client error. */
+static int http_read_error(ssize_t n, size_t received) {
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT)) return 400;
+    if (received) server_log(Q36_LOG_DEFAULT,
+                             "q36-server: request timed out after %zu bytes", received);
+    return 408;
+}
+
+static ssize_t http_recv(int fd, const http_request *r, void *dst, size_t len) {
+    double left = r->deadline - now_sec();
+    if (left <= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    /* The socket already bounds idle reads. Shorten the wait near the deadline. */
+    if (left < Q36_SERVER_RECV_TIMEOUT_SEC - 1) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int rc = poll(&p, 1, (int)(left * 1000) + 1);
+        if (rc < 0) return -1;
+        if (!rc) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
+    return recv(fd, dst, len, 0);
+}
+
+/* Both readers return zero on success or the HTTP error to send. The caller
+ * can refuse a request between them, before its body takes any memory. */
+static int read_http_headers(int fd, http_request *r) {
     const size_t max_header = 64 * 1024;
     const size_t max_body = 64 * 1024 * 1024;
+    buf *b = &r->raw;
+    ssize_t hend = -1;
 
-    while (hend < 0 && b.len < max_header) {
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC;
+    while (hend < 0 && b->len < max_header) {
         char tmp[4096];
-        n = recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = http_recv(fd, r, tmp, sizeof(tmp));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-        hend = header_end(b.ptr, b.len);
+        if (n <= 0) return http_read_error(n, b->len);
+        buf_append(b, tmp, (size_t)n);
+        hend = header_end(b->ptr, b->len);
     }
-    if (hend < 0) goto fail;
+    if (hend < 0 || (size_t)hend > max_header) return 400;
+    r->header_len = (size_t)hend;
 
     char line[512];
     size_t i = 0;
-    while (i < b.len && b.ptr[i] != '\n' && i + 1 < sizeof(line)) {
-        line[i] = b.ptr[i];
+    while (i < b->len && b->ptr[i] != '\n' && i + 1 < sizeof(line)) {
+        line[i] = b->ptr[i];
         i++;
     }
     line[i] = '\0';
-    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
+    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) return 400;
     char *q = strchr(r->path, '?');
     if (q) *q = '\0';
 
-    long clen = content_length(b.ptr, (size_t)hend);
-    if (clen < 0 || (size_t)clen > max_body) goto fail;
-    while (b.len < (size_t)hend + (size_t)clen) {
-        char tmp[8192];
-        n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-    }
-
+    long clen = content_length(b->ptr, r->header_len);
+    if (clen < 0 || (size_t)clen > max_body) return 400;
     r->body_len = (size_t)clen;
-    r->body = xmalloc(r->body_len + 1);
-    memcpy(r->body, b.ptr + hend, r->body_len);
-    r->body[r->body_len] = '\0';
-    buf_free(&b);
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC + (double)clen / Q36_SERVER_UPLOAD_MIN_RATE;
     return 0;
-read_failed:
-    /* The socket is still blocking. An idle upload can be retried safely,
-     * while a malformed request or an early EOF remains a client error. */
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-        error = 408;
-        if (b.len) server_log(Q36_LOG_DEFAULT,
-                              "q36-server: request timed out after %zu bytes", b.len);
+}
+
+static int read_http_body(int fd, http_request *r) {
+    size_t got = r->raw.len - r->header_len;
+    if (got > r->body_len) got = r->body_len;
+    r->body = xmalloc(r->body_len + 1);
+    memcpy(r->body, r->raw.ptr + r->header_len, got);
+    while (got < r->body_len) {
+        ssize_t n = http_recv(fd, r, r->body + got, r->body_len - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return http_read_error(n, r->header_len + got);
+        got += (size_t)n;
     }
-fail:
+    r->body[r->body_len] = '\0';
+    buf_free(&r->raw);
+    return 0;
+}
+
+/* Refuse a request whose body may still be unread, in the API's own error format.
+ * Closing at once would reset the connection and could lose the reply, so
+ * discard what the client is still sending for a few seconds. */
+static void http_refuse(int fd, const http_request *r, int code, const char *type,
+                        const char *msg) {
+    buf b = {0};
+    const bool anthropic = !strcmp(r->path, "/v1/messages");
+    buf_puts(&b, anthropic ? "{\"type\":\"error\",\"error\":{\"message\":" : "{\"error\":{\"message\":");
+    json_escape(&b, msg);
+    buf_printf(&b, ",\"type\":\"%s\"", type);
+    if (!anthropic) buf_printf(&b, ",\"code\":%d", code);
+    buf_puts(&b, "}}\n");
+    bool ok = http_response(fd, code, "application/json", b.ptr);
     buf_free(&b);
-    return error;
+    size_t got = r->body ? r->body_len : r->raw.len - r->header_len;
+    if (!ok || shutdown(fd, SHUT_WR)) return;
+    const double deadline = now_sec() + 5;
+    while (got < r->body_len && !g_stop_requested) {
+        char tmp[8192];
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        double left = deadline - now_sec();
+        if (left <= 0 || poll(&p, 1, (int)(left * 1000) + 1) <= 0) return;
+        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return;
+        got += (size_t)n;
+    }
 }
 
 typedef struct {
@@ -10554,6 +10618,55 @@ static void client_done(server *s) {
 
 static void set_client_socket_nonblocking(int fd);
 
+static bool log_due(double *last) {
+    const double now = now_sec();
+    if (*last && now - *last < 10) return false;
+    *last = now;
+    return true;
+}
+
+/* Reserve memory for a body before reading it. */
+static bool server_upload_begin(server *s, size_t bytes) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = bytes <= Q36_SERVER_UPLOAD_BYTES - s->upload_bytes;
+    if (ok) s->upload_bytes += bytes;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static void server_upload_end(server *s, size_t *bytes) {
+    if (!*bytes) return;
+    pthread_mutex_lock(&s->mu);
+    s->upload_bytes -= *bytes;
+    pthread_mutex_unlock(&s->mu);
+    *bytes = 0;
+}
+
+/* 503 means that the server is busy; clients read 429 as a limit on their key
+ * and may give up on it. Anthropic uses 529. */
+static void server_refuse_busy(server *s, int fd, const http_request *r, const char *why) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Server is overloaded: %s", why);
+    pthread_mutex_lock(&s->mu);
+    bool due = log_due(&s->busy_logged);
+    pthread_mutex_unlock(&s->mu);
+    if (due) server_log(Q36_LOG_DEFAULT, "q36-server: request refused: %s", why);
+    http_refuse(fd, r, strcmp(r->path, "/v1/messages") ? 503 : 529, "overloaded_error", msg);
+}
+
+/* Leave new connections in the kernel's queue while too many are open. */
+static void server_client_enter(server *s) {
+    pthread_mutex_lock(&s->mu);
+    while (s->clients >= s->max_clients && !g_stop_requested) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;     /* The stop signal cannot wake this wait. */
+        pthread_cond_timedwait(&s->clients_cv, &s->mu, &until);
+    }
+    s->clients++;
+    pthread_mutex_unlock(&s->mu);
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -10561,55 +10674,60 @@ static void *client_main(void *arg) {
     free(ca);
 
     http_request hr = {0};
-    int status = read_http_request(fd, &hr);
-    if (status) {
-        http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
-        goto done;
-    }
-
+    size_t upload = 0;
+    int status = read_http_headers(fd, &hr);
+    if (status) goto unreadable;
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, 200, "text/plain", "");
-        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET")) {
+        char path[320];
+        snprintf(path, sizeof(path), "/v1/models/%s", q36_engine_model_name(s->engine));
+        if (!strcmp(hr.path, "/v1/models")) send_models(s, fd);
+        else if (!strcmp(hr.path, path)) send_model(s, fd);
+        else http_error(fd, 404, "unknown endpoint");
         goto done;
     }
 
-    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
-        send_models(s, fd);
-        http_request_free(&hr);
+    bool messages = !strcmp(hr.path, "/v1/messages");
+    bool responses = !strcmp(hr.path, "/v1/responses");
+    bool chat = !strcmp(hr.path, "/v1/chat/completions");
+    if (strcmp(hr.method, "POST") || (!messages && !responses && !chat && strcmp(hr.path, "/v1/completions"))) {
+        http_refuse(fd, &hr, 404, "invalid_request_error", "unknown endpoint");
         goto done;
     }
-    char model_path[320];
-    snprintf(model_path, sizeof(model_path), "/v1/models/%s",
-             q36_engine_model_name(s->engine));
-    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, model_path)) {
-        send_model(s, fd);
-        http_request_free(&hr);
+    if (!server_upload_begin(s, hr.body_len)) {
+        server_refuse_busy(s, fd, &hr, "too many uploads at once");
         goto done;
     }
+    upload = hr.body_len;
+    status = read_http_body(fd, &hr);
+    if (status) goto unreadable;
 
     request req;
     char err[160];
     bool ok = false;
     const int ctx_size = q36_session_ctx(s->session);
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    if (messages) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
+    } else if (responses) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
+    } else if (chat) {
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/completions")) {
+    } else {
         ok = parse_completion_request(s->engine, hr.body, s->default_tokens,
                                       ctx_size, &req, err, sizeof(err));
-    } else {
-        http_error(fd, 404, "unknown endpoint");
-        http_request_free(&hr);
-        goto done;
     }
-    if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
+    if (ok && s->trace) {
+        req.raw_body = hr.body;
+        hr.body = NULL;
+    }
     http_request_free(&hr);
+    if (!ok || !s->trace) server_upload_end(s, &upload);
     if (!ok) {
         http_error(fd, 400, err);
         goto done;
@@ -10652,7 +10770,13 @@ static void *client_main(void *arg) {
     pthread_cond_destroy(&j.cv);
     pthread_mutex_destroy(&j.mu);
     request_free(&j.req);
+    goto done;
+
+unreadable:
+    http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
 done:
+    http_request_free(&hr);
+    server_upload_end(s, &upload);
     close(fd);
     client_done(s);
     return NULL;
@@ -11181,6 +11305,7 @@ int main(int argc, char **argv) {
     memset(&s, 0, sizeof(s));
     s.engine = engine;
     s.slot_count = slot_count;
+    s.max_clients = slot_count + Q36_SERVER_SPARE_CLIENTS;
     s.batched_mode = cfg.batched_sessions > 0;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
@@ -11316,34 +11441,32 @@ int main(int argc, char **argv) {
     g_listen_fd = lfd;
     server_log(Q36_LOG_DEFAULT, "q36-server: listening on http://%s:%d", cfg.host, cfg.port);
 
+    double accept_logged = 0;
     while (!g_stop_requested) {
+        server_client_enter(&s);
         int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) {
+        if (fd < 0 || g_stop_requested) {
+            int error = errno;
+            if (fd >= 0) close(fd);
+            client_done(&s);
             if (g_stop_requested) break;
-            if (errno == EINTR) continue;
-            server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(errno));
+            if (error == EINTR) continue;
+            if (log_due(&accept_logged))
+                server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(error));
+            /* Running out of descriptors fails at once, again and again. */
+            poll(NULL, 0, 100);
             continue;
-        }
-        if (g_stop_requested) {
-            close(fd);
-            break;
         }
 
         configure_client_socket(fd);
         client_arg *ca = xmalloc(sizeof(*ca));
         ca->srv = &s;
         ca->fd = fd;
-        pthread_mutex_lock(&s.mu);
-        s.clients++;
-        pthread_mutex_unlock(&s.mu);
         pthread_t th;
         if (pthread_create(&th, NULL, client_main, ca) != 0) {
-            pthread_mutex_lock(&s.mu);
-            s.clients--;
-            pthread_cond_broadcast(&s.clients_cv);
-            pthread_mutex_unlock(&s.mu);
             free(ca);
             close(fd);
+            client_done(&s);
             continue;
         }
         pthread_detach(th);
@@ -13774,9 +13897,74 @@ static void test_http_request_read_errors(void) {
         http_request hr = {0};
         TEST_ASSERT(send_all(sv[1], body, strlen(body)));
         close(sv[1]);
-        TEST_ASSERT(read_http_request(sv[0], &hr) == 400);
+        TEST_ASSERT(read_http_headers(sv[0], &hr) == 0 && read_http_body(sv[0], &hr) == 400);
+        http_request_free(&hr);
         close(sv[0]);
     } else TEST_ASSERT(false);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static char *test_client_reply(server *s, const char *request) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { TEST_ASSERT(false); return xstrdup(""); }
+    TEST_ASSERT(send_all(sv[1], request, strlen(request)));
+    TEST_ASSERT(shutdown(sv[1], SHUT_WR) == 0);
+    client_arg *ca = xmalloc(sizeof(*ca));
+    *ca = (client_arg){.srv = s, .fd = sv[0]};
+    client_main(ca);
+    char *out = read_socket_text(sv[1]);
+    close(sv[1]);
+    return out;
+}
+
+static void *test_client_enter(void *arg) {
+    server_client_enter(arg);
+    return NULL;
+}
+
+static void test_connection_limits(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.slot_count = 1;
+    /* Refused before any body arrives. The other uploads keep their share. */
+    s.upload_bytes = Q36_SERVER_UPLOAD_BYTES - 100;
+    static const struct { const char *path; const char *status; } cases[] = {
+        {"/v1/chat/completions", "HTTP/1.1 503 Service Unavailable\r\n"},
+        {"/v1/messages", "HTTP/1.1 529 Overloaded\r\n"},
+    };
+    for (int i = 0; i < 2; i++) {
+        char req[128];
+        snprintf(req, sizeof(req), "POST %s HTTP/1.1\r\nContent-Length: 101\r\n\r\n", cases[i].path);
+        char *out = test_client_reply(&s, req);
+        TEST_ASSERT(!strncmp(out, cases[i].status, strlen(cases[i].status)));
+        TEST_ASSERT(strstr(out, "\r\nRetry-After: 5\r\n") && strstr(out, "\"overloaded_error\""));
+        TEST_ASSERT(s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+        free(out);
+    }
+    /* A body that ends early gives its share back. */
+    char *out = test_client_reply(&s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 400 ") && s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+    free(out);
+
+    s.clients = s.max_clients = 2;
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, test_client_enter, &s) == 0);
+    usleep(20000);
+    pthread_mutex_lock(&s.mu);
+    TEST_ASSERT(s.clients == 2);
+    pthread_mutex_unlock(&s.mu);
+    client_done(&s);
+    pthread_join(th, NULL);
+    TEST_ASSERT(s.clients == 2);
+
+    http_request r = {.deadline = now_sec() - 1};
+    char c;
+    TEST_ASSERT(http_recv(-1, &r, &c, 1) < 0 && http_read_error(-1, 0) == 408);
+    double last = 0;
+    TEST_ASSERT(log_due(&last) && !log_due(&last));
     pthread_cond_destroy(&s.clients_cv);
     pthread_mutex_destroy(&s.mu);
 }
@@ -15676,6 +15864,7 @@ static void q36_server_unit_tests_run(void) {
     test_model_metadata_clamps_completion_to_context();
     test_gguf_counts_are_rejected_before_allocation();
     test_http_request_read_errors();
+    test_connection_limits();
     test_client_socket_nonblocking_flag();
     test_thinking_state_tracks_prompt_and_generated_tags();
     test_thinking_checkpoint_canonicalization_gate();
