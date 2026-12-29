@@ -38,6 +38,25 @@ run it at a decent speed.
 * You can run the same CLI, agent, evaluation harness, benchmark, and server on
   Apple Silicon through the native Metal graph runtime.
 
+## Improvements in this fork
+
+Changes in this branch compared with [upstream QuarkStar](https://github.com/Ninnix/q36).
+They target Qwen4-35B-A3B on the BC-250.
+
+### Disk checkpoints no longer stall the server
+
+Qwen4 disk checkpoints hold only tokens, so using one means reading the
+prompt again. The server used to do this silently while other requests waited,
+for up to three minutes at 90,000 tokens.
+
+- Replays now show progress in the log, let other sessions keep generating,
+  and resume if the client disconnects and retries.
+- API usage counts replayed tokens as uncached.
+- Short background requests, such as chat titles, no longer evict a long
+  conversation from memory.
+
+See [KV caches](docs/KV_CACHE.md).
+
 ## Requirements
 
 QuarkStar has two native GPU backends:
