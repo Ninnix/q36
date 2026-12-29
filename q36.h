@@ -87,6 +87,11 @@ void q36_apply_sampling_defaults(q36_engine *e, q36_think_mode mode, q36_samplin
 /* Only emitted tokens in the current assistant message count toward presence. */
 void q36_session_begin_sampling(q36_session *s, float presence_penalty);
 void q36_session_note_output(q36_session *s, int token);
+/* Exact mode: sample each drafted row like plain decoding, and accept the
+ * draft only on a match. The sample that rejects a draft is the next token. */
+void q36_session_set_mtp_sampling(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
+int q36_session_take_mtp_sample(q36_session *s);
+void q36_session_put_mtp_sample(q36_session *s, int token);
 
 typedef struct {
     q36_session *session;

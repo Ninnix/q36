@@ -6649,6 +6649,7 @@ struct server {
     tool_memory tool_mem;
     bool disable_loop_escaping;
     bool disable_exact_tool_replay;
+    bool mtp_exact;
     bool mtp_opportunistic;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
@@ -6762,6 +6763,7 @@ struct server_slot {
     bool decode_tools;
     int decode_count;
     int decode_out[Q36_SERVER_BLOCK];
+    uint64_t mtp_rng;
     int decode_rc;
     char decode_err[160];
 };
@@ -9907,6 +9909,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
+    /* A failed decode can leave the previous request's sampling state set. */
+    q36_session_set_mtp_sampling(slot->session, 0, 0, 0, 0, NULL);
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            q36_session_pos(slot->session) < q36_session_ctx(slot->session)) {
@@ -9945,7 +9949,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             trace_event(s, trace_id, "closing thinking loop period=%d token=%d", period, completion);
         if (inkling && close_rank && !j->req.ignore_eos)
             excluded_token = q36_token_think_start(s->engine);
+        int drafted = q36_session_take_mtp_sample(slot->session);
         int token = period || close_rank ? close :
+            drafted >= 0 && !greedy_tool_syntax ? drafted :
             greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
             q36_session_sample_penalized_excluding(slot->session, excluded_token,
                 sampling->temperature, sampling->top_k, sampling->top_p, sampling->min_p,
@@ -9975,17 +9981,32 @@ static void generate_job(server *s, server_slot *slot, job *j) {
          * Rewinding that block otherwise rebuilds the entire recurrent state,
          * so Qwen4 blocks stop before any token that can cause it. */
         const bool tools = j->req.has_tools;
+        const bool exact = s->mtp_exact && sampling->temperature > 0.0f;
         const bool speculate =
             (!multimodal || (muse_image && !j->req.ignore_eos)) && !period && excluded_token < 0 &&
             (!tools || (q36_engine_is_qwen4(s->engine) &&
                         qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len))) &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
+            !(exact && greedy_tool_syntax) &&
             frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL;
+        int block_max = speculate ? max_tokens - completion : 1;
+        /* Thinking closure is ranked at every token once the budget is spent. */
+        if (speculate && s->mtp_exact && in_think && j->req.thinking_budget > 0) {
+            int to_close = j->req.thinking_budget - completion;
+            block_max = to_close < 1 ? 1 : to_close < block_max ? to_close : block_max;
+        }
+        /* The decode worker can outlive this wait at shutdown, so the random
+         * state it advances lives in the slot. */
+        if (speculate && exact) {
+            slot->mtp_rng = rng;
+            q36_session_set_mtp_sampling(slot->session, sampling->temperature, sampling->top_k,
+                                         sampling->top_p, sampling->min_p, &slot->mtp_rng);
+        }
         if (speculate && !s->batched_mode) {
             ntok = q36_session_eval_speculative_argmax_with_boundary(
-                slot->session, token, max_tokens - completion, q36_token_eos(s->engine),
+                slot->session, token, block_max, q36_token_eos(s->engine),
                 toks, Q36_SERVER_BLOCK, tools ? server_mtp_tool_boundary : NULL, s->engine,
                 err, sizeof(err));
             if (ntok < 0) {
@@ -9993,8 +10014,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 break;
             }
         } else {
-            ntok = server_eval_tokens(s, slot, token, speculate ? max_tokens - completion : 1,
-                                      tools, toks, err, sizeof(err));
+            ntok = server_eval_tokens(s, slot, token, block_max, tools, toks, err, sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -10221,6 +10241,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 !qwen_tool_decode_state_uses_payload_sampling(qwen_tool_tracker.decode);
             if (ti + 1 < ntok && sampling->temperature > 0.0f &&
                 next_greedy != greedy_tool_syntax) break;
+        }
+        if (speculate && exact) {
+            rng = slot->mtp_rng;
+            int next = q36_session_take_mtp_sample(slot->session);
+            q36_session_set_mtp_sampling(slot->session, 0, 0, 0, 0, NULL);
+            if (next >= 0 && kept == ntok) q36_session_put_mtp_sample(slot->session, next);
         }
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
             server_inference_lock(s);
@@ -11469,6 +11495,7 @@ int main(int argc, char **argv) {
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
     s.mtp_opportunistic = cfg.mtp_opportunistic;
+    s.mtp_exact = getenv("Q36_MTP_EXACT") != NULL;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     if (s.disable_exact_tool_replay) {
         server_log(Q36_LOG_DEFAULT,

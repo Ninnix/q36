@@ -705,6 +705,9 @@ struct q36_session {
     bool vision_state;
     bool ink_disk_cache;
     uint64_t muse_disk_key;
+    /* Exact speculative sampling: verify drafts against sampled tokens, and
+     * keep the sample that rejected a draft as the next token. */
+    struct { uint64_t *rng; float temperature, top_p, min_p; int top_k, next; } mtp_sample;
     q36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;
@@ -13753,6 +13756,10 @@ static float *session_sampling_logits(q36_session *s, float *raw,
     return out;
 }
 
+static int q36_sample_top_p_min_p(const float *logits, uint32_t n_vocab,
+                                  float temperature, int top_k,
+                                  float top_p, float min_p,
+                                  uint64_t *rng, float *prob_scratch);
 #ifndef Q36_NO_GPU
 /* A positive penalty cannot dislodge a winner that hasn't appeared yet.
  * Only read back rows where the winner could change. Keep the cached top
@@ -13760,6 +13767,19 @@ static float *session_sampling_logits(q36_session *s, float *raw,
 static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
                                  int count, int eos, int excluded,
                                  const q36_gpu_tensor *rows, uint32_t stride) {
+    if (s->mtp_sample.rng && excluded < 0) {
+        int n = 1;
+        for (; n < count && tokens[n-1] != eos; n++) {
+            uint64_t offset = (uint64_t)(n-1) * stride * sizeof(float);
+            s->logits_host_valid = false;
+            if (!q36_gpu_tensor_read(rows, offset, s->logits, Q36_N_VOCAB * sizeof(float))) return 0;
+            int token = q36_sample_top_p_min_p(session_sampling_logits(s, s->logits, tokens, n),
+                Q36_N_VOCAB, s->mtp_sample.temperature, s->mtp_sample.top_k, s->mtp_sample.top_p,
+                s->mtp_sample.min_p, s->mtp_sample.rng, s->sample_probs);
+            if (token != tokens[n]) { s->mtp_sample.next = token + 1; break; }
+        }
+        return n;
+    }
     if (s->presence_penalty == 0)
         return q36_mtp_accepted_prefix(tokens, tops, count, eos, excluded);
     int n = 1;
@@ -13782,6 +13802,26 @@ static int session_verify_prefix(q36_session *s, const int *tokens, const int *t
     return n;
 }
 #endif
+
+void q36_session_set_mtp_sampling(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
+    if (!s) return;
+    s->mtp_sample.rng = temperature > 0 ? rng : NULL;
+    s->mtp_sample.temperature = temperature;
+    s->mtp_sample.top_k = top_k;
+    s->mtp_sample.top_p = top_p;
+    s->mtp_sample.min_p = min_p;
+    s->mtp_sample.next = 0;
+}
+
+void q36_session_put_mtp_sample(q36_session *s, int token) {
+    if (s) s->mtp_sample.next = token + 1;
+}
+
+int q36_session_take_mtp_sample(q36_session *s) {
+    int token = s ? s->mtp_sample.next - 1 : -1;
+    if (s) s->mtp_sample.next = 0;
+    return token;
+}
 
 int q36_session_sample_excluding(q36_session *s, int excluded_id,
                                   float temperature, int top_k, float top_p,

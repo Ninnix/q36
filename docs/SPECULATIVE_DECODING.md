@@ -188,6 +188,12 @@ Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.
 
+Set `Q36_MTP_EXACT=1` in `q36-server` to keep MTP without changing the
+sampling distribution. The verifier then samples every drafted row with the
+request's settings and random state, and accepts the draft only while it
+equals the sampled token. The sample that rejects a draft becomes the next
+token. Fewer drafts are accepted than with greedy tails.
+
 With `--mtp-margin 0`, dense Vulkan drafting uses the MTP head's
 confidence to choose its length. It verifies at least one proposal and
 extends up to four rows while the top-two logit gap is at least 1.0.
