@@ -347,10 +347,47 @@ static void test_pair(q36_gpu_tensor *x,q36_gpu_tensor *q,q36_gpu_tensor *tmp) {
     }
 }
 
+/* The source draft packs E8M0 scales and 16 pairs into 17 bytes. Vary
+ * the row, block, expert and route so neither stride can be ignored. */
+static void test_mxfp4(void) {
+    static const int code[]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+    uint32_t ids[]={1u<<16,1};
+    q36_gpu_tensor *routes=q36_gpu_tensor_alloc(sizeof(ids));
+    check(routes && q36_gpu_tensor_write(routes,0,ids,sizeof(ids)),"MXFP4 routes");
+    for (int down=0;down<2;down++) {
+        unsigned width=down ? NC_F : NC_LATENT,blocks=width/32;
+        q36_gpu_tensor *w=q36_gpu_tensor_alloc(6*blocks*17);
+        q36_gpu_tensor *x=q36_gpu_tensor_alloc(2*width*4),*y=q36_gpu_tensor_alloc(6*4);
+        check(w && x && y,"MXFP4 buffers");
+        uint8_t *p=q36_gpu_tensor_contents(w);
+        float *a=q36_gpu_tensor_contents(x),out[6],expected[6]={0};
+        check(p && a,"MXFP4 mapping");
+        for (unsigned i=0;i<2*width;i++) a[i]=(int)(i%31)-15;
+        for (unsigned i=0;i<6;i++) for (unsigned b=0;b<blocks;b++) {
+            uint8_t *q=p+((i+3)%6*blocks+b)*17;
+            q[0]=126+(i+b)%4;
+            for (int j=0;j<16;j++) {
+                q[j+1]=i*39+b*11+j*7;
+                unsigned k=(down ? i/3*width : 0)+32*b+j;
+                float pair=a[k]*code[q[j+1]&15]+a[k+16]*code[q[j+1]>>4];
+                expected[i]+=ldexpf(pair,q[0]-128);
+            }
+        }
+        check(q36_gpu_nc_op(NC_MXFP4,3,2,width,0,y,x,w,routes,NULL) &&
+              q36_gpu_tensor_read(y,0,out,sizeof(out)) &&
+              !memcmp(out,expected,sizeof(out)),"GPU vs CPU MXFP4 projections");
+        q36_gpu_tensor_free(y);
+        q36_gpu_tensor_free(x);
+        q36_gpu_tensor_free(w);
+    }
+    q36_gpu_tensor_free(routes);
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
     test_gpu_route();
     test_expert_signs();
+    test_mxfp4();
     test_q6_sum();
     test_q8_batch();
     unsigned n=4099;

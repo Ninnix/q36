@@ -218,6 +218,48 @@ The output model runs directly across all Q36 binaries using the `-m` option:
   --ctx-start 32 --ctx-max 64 --ctx-alloc 128 --gen-tokens 8
 ```
 
+## NemoChonk Nano MTP
+
+Download the [Unsloth BF16 head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf)
+into `gguf/`. The builder verifies its SHA-256 before conversion. It needs
+Python 3.11+, NumPy and a C compiler for the bundled quantizers.
+The measured compact heads use a short calibration run on the BC-250.
+The eight calibration prompts are separate from the benchmark.
+
+```sh
+src=gguf/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+target=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+make tests/nemochonk_mtp
+dir=$(mktemp -d)
+./tests/nemochonk_mtp capture "$target" "$dir/cal" 56 < tests/test-vectors/nemochonk/mtp-calibrate.txt
+OPENBLAS_NUM_THREADS=1 python3 gguf-tools/nemochonk_mtp.py "$src" gguf --jobs 12 --calibration "$dir/cal"
+```
+
+By default this writes all three GGUFs. Use `--size 500` for one budget
+in decimal MB. Existing outputs are never overwritten. Each file contains
+only the 27 tensors of block 40. It needs the tokenizer, Q4_K embedding
+and Q5_K output from the matching Unsloth UD-IQ2_XXS target.
+
+The original expert banks are MXFP4. Both banks become IQ2_XXS. All 512
+experts and the ten-way router remain. The 920, 800 and 500 MB budgets
+retain 4096, 3584 and 2048 channels per expert respectively. The smaller
+heads remove matching UP rows and DOWN columns independently per expert.
+Each channel's score multiplies the sum of squared activations by the
+squared norm of the matching DOWN column.
+Omitting `--calibration` estimates activation energy from the UP weights
+alone. This costs acceptance, especially at 500 MB. The full-width head
+is independent of the calibration trace.
+
+The 800 MB variant uses Q4_K for attention output and the two shared
+expert projections. At 500 MB the narrower experts leave enough space
+to use Q4_K only for the shared UP projection. Other BF16 projections
+use Q8_0. The router and norms stay in FP32.
+
+Run `make -C gguf-tools test-nemochonk-mtp` for the weight-free tests.
+
+Use the [Vulkan replay tool](../docs/TESTING.md#nemochonk-mtp-replay)
+to compare heads. The current Nano CLI does not implement `--mtp` decoding.
+
 ## Muse Glimmer 1.5 DFlash2
 
 Use [the prebuilt head](../docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250)

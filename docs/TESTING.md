@@ -137,6 +137,76 @@ choices. The largest CPU-to-Vulkan KL was 0.021979 nats. The ten-slot
 run accounted for all 35,000 routes, including the batch replays, and
 evicted 16,836 experts.
 
+### NemoChonk MTP replay
+
+Build the [shared-table draft blocks](../gguf-tools/README.md#nemochonk-nano-mtp)
+and `make tests/nemochonk_mtp` on a BC-250. Capture once with the Unsloth
+UD-IQ2_XXS target in SSD mode. The draft runs separately so all heads see
+the same token IDs, normalized target states and greedy labels.
+
+```sh
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+target=$base-UD-IQ2_XXS.gguf
+src=gguf/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+tool=./tests/nemochonk_mtp
+dir=$(mktemp -d)
+"$tool" capture "$target" "$dir/dev" 128 < tests/test-vectors/nemochonk/mtp.txt
+"$tool" capture "$target" "$dir/validation" 80 < tests/test-vectors/nemochonk/mtp-validation.txt
+# Join the rows under one eight-byte trace header.
+{ cat "$dir/dev"; tail -c +9 "$dir/validation"; } > "$dir/states"
+"$tool" bench "$src" - "$dir/states" > "$dir/original"
+"$tool" bench "$src" "$target" "$dir/states" > "$dir/shared"
+for size in 920 800 500; do
+    "$tool" bench "$base-MTP-IQ2_XXS-${size}M.gguf" "$target" "$dir/states" > "$dir/$size"
+done
+```
+
+The binary trace contains prompt information. The capture command creates a
+new file and refuses to overwrite an existing trace. The second argument to
+`bench` selects the embedding and vocabulary matrices. Use `-` for the
+original head's own BF16 tables. Standard output contains prompt number,
+position, target ID and draft ID. Each prompt warms its own draft attention
+history before scoring starts.
+
+**Greedy** counts exact top-1 matches at every labeled position. **Accepted**
+simulates one-token speculation. A match consumes the next position, so
+the next proposal comes two positions later. The draft KV history still
+advances at every position. **ms/row** includes the full vocabulary
+projection, readback and greedy selection, excluding prompt rows and the
+first scored row. This measures standalone draft cost. It excludes target
+verification and cannot predict an end-to-end decoding speedup by itself.
+Set `Q36_VK_MEMORY_REPORT=1` for the Vulkan allocation report. The replay
+allocates its own output table and one 262144-position FP8 cache. It
+does not allocate the target transformer layers.
+
+On one BC-250 the development set produced 2,047 predictions. It was
+used to select the channel budgets and projection precisions. The final
+12 prompts added 960 validation predictions after selection. The table
+shows combined results with validation acceptance reported separately.
+The source row uses the original BF16 tables and MXFP4 experts. The
+shared row uses the same block with the target's Q4_K and Q5_K tables.
+
+| Draft | GGUF MB | Greedy | Accepted | Validation accepted | ms/row |
+|---|---:|---:|---:|---:|---:|
+| Unsloth original | 5113.1 | 71.10% | 1233/1785 (69.08%) | 411/553 (74.32%) | 5.589 |
+| Unsloth shared | 5113.1 | 71.40% | 1237/1782 (69.42%) | 409/556 (73.56%) | 2.769 |
+| IQ2_XXS 920M | 919.2 | 70.67% | 1224/1794 (68.23%) | 406/557 (72.89%) | 2.279 |
+| IQ2_XXS 800M | 796.5 | 71.20% | 1234/1784 (69.17%) | 412/551 (74.77%) | 2.251 |
+| IQ2_XXS 500M | 497.7 | 69.47% | 1219/1798 (67.80%) | 408/555 (73.51%) | 2.349 |
+
+These are short, greedy sequences with native E4M3FN K/V and index
+storage. The sample does not establish a quality advantage for differences
+of a few accepted tokens. Timing is one run per file. The reference MXFP4
+kernel prioritizes matching the source values. All three IQ2 runs use
+the BC-250 integer dot kernels with quantized activations.
+
+An 80-row replay with the same cache capacity peaked at 4.574 GB of
+Vulkan allocations for the source, 2.980 GB for shared tables, 1.806 GB
+for both 920M and 800M, and 1.269 GB for 500M. The Vulkan allocator
+reserves whole arenas. The two middle sizes fit the same number of
+arenas. These figures include the vocabulary projection and scratch
+buffers. Additional memory for a live target plus draft remains unmeasured.
+
 ### NemoChonk SSD comparisons
 
 Run the switches sequentially on one BC-250 with the Unsloth UD-IQ2_XXS GGUF.

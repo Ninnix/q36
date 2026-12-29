@@ -1,0 +1,16 @@
+Write a Python function to merge two sorted lists without importing anything. Include a short example.
+Explain in plain language how a solar eclipse happens and why it does not happen every month.
+A shop buys 24 crates with 18 bottles each and sells three quarters of its stock. How many bottles are left? Show the steps.
+Write a short story about a night train that stops in an unfamiliar town.
+Give a compact C implementation of binary search on an array of signed integers and discuss overflow.
+Translate into Italian, then explain the verb choices. We would have gone sailing if the wind had been stronger.
+Give a JSON array with six European cities, their countries, and one well known landmark per city. Return only JSON.
+Describe how a gardener can grow basil from seed on a windowsill. Give a numbered list.
+Write a Rust function that counts the number of occurrences of each word in a string. Explain the ownership choices.
+Spiega perché il mare appare blu e perché il colore cambia vicino alla costa. Usa due paragrafi.
+A cyclist rides 48 km in two hours and returns the same distance at 16 km per hour. Calculate the average speed for the entire ride and check the result.
+Write the opening scene of a mystery set in a library. Include dialogue and one unusual clue.
+Create a SQL query for the top three products by revenue in each region. Assume sales has columns region, product, units and price. Explain ties.
+Compare breadth first and depth first graph traversal. Describe a case where each one is useful.
+Make a Markdown table comparing the five most common ways to prepare coffee at home. Include equipment, time, and taste.
+Explain photosynthesis to a ten year old. Then give two experiments they could try with a houseplant.

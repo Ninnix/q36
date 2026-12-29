@@ -46,7 +46,8 @@ layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
 #endif
 
 #ifdef Q36_NC
-const uint N_TOKENS=1+KEY/1024;
+const uint N_TOKENS=1+KEY/1024%8;
+const uint HIDDEN=KEY>=8192 ? (KEY>>13)*256 : 4096;
 uint src[N_TOKENS],dst[N_TOKENS];
 #elif Q36_TOKENS > 1
 layout(constant_id = 0) const uint N_TOKENS = Q36_TOKENS;
@@ -76,7 +77,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 #if defined(Q36_NC)
-#define BLOCKS (UP ? 3u : 16u)
+#define BLOCKS (UP ? 3u : HIDDEN/256)
 #elif defined(Q36_PAIRED)
 layout(constant_id=0) const uint QTYPE=16;
 #elif defined(Q36_TYPE)
@@ -152,9 +153,9 @@ void init_route() {
         uint i=first+t;
         if(pc.type==0) {
             uint item=route[pc.src[0]+i],rank=item&65535;
-            base_offset=(item>>16)*(UP ? 4096 : 768)*BLOCKS*BLOCK_BYTES;
-            src[t]=UP ? rank/10*256 : i*16*Q8K_WORDS;
-            dst[t]=UP ? i*4096 : rank*768;
+            base_offset=(item>>16)*(UP ? HIDDEN : 768)*BLOCKS*BLOCK_BYTES;
+            src[t]=UP ? rank/10*256 : i*BLOCKS*Q8K_WORDS;
+            dst[t]=UP ? i*HIDDEN : rank*768;
         } else {
             src[t]=pc.src[i];
             dst[t]=pc.dst[i];

@@ -143,7 +143,7 @@ static bool nc_gpu_mm(const q36_engine *e,nc_gpu *g,const q36_tensor *t,
     if (t->type==Q36_TENSOR_Q8_0)
         return q36_gpu_nc_op(NC_Q8,n*w/128,1,0,0,g->packed,x,NULL,NULL,NULL) &&
                q36_gpu_nc_k(out,g->packed,nc_weight(e,t),t->type,w,h,n,h);
-    if (t->type==Q36_TENSOR_F32)
+    if (t->type==Q36_TENSOR_F32 || t->type==Q36_TENSOR_BF16)
         return q36_gpu_tensor_matmul_scaled(&e->model,t,x,out,w,h,n,1);
     if (!q36_gpu_quantize_q8_k_tensor(g->packed,x,w,n)) return false;
     if (t->type==Q36_TENSOR_Q4_K || t->type==Q36_TENSOR_Q5_K) {
@@ -199,8 +199,13 @@ static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     unsigned n=pos+1;
     TRY(nc_gpu_mm(e,g,l->attn_q,g->x,g->att,rows));
     TRY(nc_gpu_mm(e,g,l->attn_k,g->x,g->k,rows));
-    TRY(q36_gpu_nc_k(g->v,g->packed,W(l->attn_v),Q36_TENSOR_Q8_0,NC_D,NC_HD,rows,NC_HD));
-    TRY(q36_gpu_nc_k(g->key,g->packed,W(l->indexer_k_proj),Q36_TENSOR_Q8_0,NC_D,NC_ID,rows,NC_ID));
+    if (l->attn_k->type==Q36_TENSOR_BF16) {
+        TRY(nc_gpu_mm(e,g,l->attn_v,g->x,g->v,rows));
+        TRY(nc_gpu_mm(e,g,l->indexer_k_proj,g->x,g->key,rows));
+    } else {
+        TRY(q36_gpu_nc_k(g->v,g->packed,W(l->attn_v),Q36_TENSOR_Q8_0,NC_D,NC_HD,rows,NC_HD));
+        TRY(q36_gpu_nc_k(g->key,g->packed,W(l->indexer_k_proj),Q36_TENSOR_Q8_0,NC_D,NC_ID,rows,NC_ID));
+    }
     OP(NC_NORM,rows,NC_ID,g->key,g->key,W(l->indexer_k_norm),W(a->index_k_bias),NULL);
     TRY(q36_gpu_nc_op(NC_PACK,5,rows,pos,0,kv,g->k,g->v,g->key,NULL));
     if (n>NC_TOP) {

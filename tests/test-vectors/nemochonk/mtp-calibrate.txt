@@ -1,0 +1,8 @@
+Explain why sourdough rises. Give the main steps for a simple loaf.
+Implement a JavaScript function that walks a directory tree asynchronously. Include error handling.
+A rectangle has perimeter 54 cm and its length is twice its width. Find the area and check the result.
+Write a dialogue in French between two friends planning a visit to a museum.
+Produce a CSV sample with dates, numeric amounts, product codes and departments for a fictional store.
+Write a small Python class representing a queue with a maximum size. Include a usage example.
+Describe in Spanish how an electric motor works and what it is used for.
+Draft a letter to a neighbor about a community event next week. Keep the tone friendly.
