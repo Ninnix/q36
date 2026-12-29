@@ -48,6 +48,13 @@ static bool g_enable_cors = false;
 #define Q36_SERVER_SEND_TIMEOUT_SEC 10
 #define Q36_SERVER_SEND_STALL_TIMEOUT_MS 2000
 #define Q36_SERVER_PING_SEC 10
+/* Connections beyond the running and waiting requests, for uploads, health
+ * checks and metrics. */
+#define Q36_SERVER_SPARE_CLIENTS 64
+/* All request bodies being received or parsed. */
+#define Q36_SERVER_UPLOAD_BYTES (128u * 1024 * 1024)
+/* Slower uploads than this are cut off. */
+#define Q36_SERVER_UPLOAD_MIN_RATE (64 * 1024)
 
 #define Q36_TOOL_CALLS_START "<tool_call>"
 #define Q36_TOOL_CALLS_END "</tool_call>"
@@ -4243,7 +4250,9 @@ static bool http_response_with(int fd, int code, const char *type, const char *e
                          code == 401 ? "Unauthorized" :
                          code == 408 ? "Request Timeout" :
                          code == 404 ? "Not Found" :
-                         code == 500 ? "Internal Server Error" : "Error";
+                         code == 500 ? "Internal Server Error" :
+                         code == 503 ? "Service Unavailable" :
+                         code == 529 ? "Overloaded" : "Error";
     buf h = {0};
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
@@ -6756,7 +6765,9 @@ struct server {
     job *tail;
     bool stopping;
     int clients;
-    double unauthorized_logged;
+    int max_clients;
+    size_t upload_bytes;
+    double unauthorized_logged, busy_logged;
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
@@ -10801,6 +10812,7 @@ typedef struct {
     size_t header_len;
     char *body;
     size_t body_len;    /* Declared by the client; body is set once it is read. */
+    double deadline;    /* Sending a byte now and then must not hold a thread. */
 } http_request;
 
 static void http_request_free(http_request *r) {
@@ -10855,6 +10867,14 @@ static int http_read_error(ssize_t n, size_t received) {
     return 408;
 }
 
+static ssize_t http_recv(int fd, const http_request *r, void *dst, size_t len) {
+    if (now_sec() > r->deadline) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return recv(fd, dst, len, 0);
+}
+
 /* Both readers return zero on success or the HTTP error to send. The caller
  * can refuse a request between them, before its body takes any memory. */
 static int read_http_headers(int fd, http_request *r) {
@@ -10863,9 +10883,10 @@ static int read_http_headers(int fd, http_request *r) {
     buf *b = &r->raw;
     ssize_t hend = -1;
 
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC;
     while (hend < 0 && b->len < max_header) {
         char tmp[4096];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = http_recv(fd, r, tmp, sizeof(tmp));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return http_read_error(n, b->len);
         buf_append(b, tmp, (size_t)n);
@@ -10888,6 +10909,7 @@ static int read_http_headers(int fd, http_request *r) {
     long clen = content_length(b->ptr, r->header_len);
     if (clen < 0 || (size_t)clen > max_body) return 400;
     r->body_len = (size_t)clen;
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC + (double)clen / Q36_SERVER_UPLOAD_MIN_RATE;
     return 0;
 }
 
@@ -10897,7 +10919,7 @@ static int read_http_body(int fd, http_request *r) {
     r->body = xmalloc(r->body_len + 1);
     memcpy(r->body, r->raw.ptr + r->header_len, got);
     while (got < r->body_len) {
-        ssize_t n = recv(fd, r->body + got, r->body_len - got, 0);
+        ssize_t n = http_recv(fd, r, r->body + got, r->body_len - got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return http_read_error(n, r->header_len + got);
         got += (size_t)n;
@@ -10993,7 +11015,7 @@ static bool http_request_authorized(const api_keys *k, const http_request *r) {
     return n && api_keys_match(k, v, n);
 }
 
-/* Refuse a request whose body is still unread, in the API's own error format.
+/* Refuse a request whose body may still be unread, in the API's own error format.
  * Closing at once would reset the connection and could lose the reply, so
  * discard what the client is still sending for a few seconds. */
 static void http_refuse(int fd, const http_request *r, int code, const char *type,
@@ -11007,7 +11029,7 @@ static void http_refuse(int fd, const http_request *r, int code, const char *typ
     buf_puts(&b, "}}\n");
     bool ok = http_response_with(fd, code, "application/json", extra, b.ptr);
     buf_free(&b);
-    size_t got = r->raw.len - r->header_len;
+    size_t got = r->body ? r->body_len : r->raw.len - r->header_len;
     if (!ok || shutdown(fd, SHUT_WR)) return;
     const double deadline = now_sec() + 5;
     while (got < r->body_len && !g_stop_requested) {
@@ -11118,6 +11140,48 @@ static void server_unauthorized(server *s) {
     if (due) server_log(Q36_LOG_DEFAULT, "q36-server: unauthorized: invalid API key (%llu so far)", total);
 }
 
+/* Reserve memory for a body before reading it. */
+static bool server_upload_begin(server *s, size_t bytes) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = bytes <= Q36_SERVER_UPLOAD_BYTES - s->upload_bytes;
+    if (ok) s->upload_bytes += bytes;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static void server_upload_end(server *s, size_t *bytes) {
+    pthread_mutex_lock(&s->mu);
+    s->upload_bytes -= *bytes;
+    pthread_mutex_unlock(&s->mu);
+    *bytes = 0;
+}
+
+/* 503 means that the server is busy; clients read 429 as a limit on their key
+ * and may give up on it. Anthropic uses 529. */
+static void server_refuse_busy(server *s, int fd, const http_request *r, const char *why) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Server is overloaded: %s", why);
+    pthread_mutex_lock(&s->mu);
+    bool due = log_due(&s->busy_logged);
+    pthread_mutex_unlock(&s->mu);
+    if (due) server_log(Q36_LOG_DEFAULT, "q36-server: request refused: %s", why);
+    http_refuse(fd, r, strcmp(r->path, "/v1/messages") ? 503 : 529, "overloaded_error", msg,
+                "Retry-After: 5\r\n");
+}
+
+/* Leave new connections in the kernel's queue while too many are open. */
+static void server_client_enter(server *s) {
+    pthread_mutex_lock(&s->mu);
+    while (s->clients >= s->max_clients && !g_stop_requested) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;     /* The stop signal cannot wake this wait. */
+        pthread_cond_timedwait(&s->clients_cv, &s->mu, &until);
+    }
+    s->clients++;
+    pthread_mutex_unlock(&s->mu);
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -11125,6 +11189,7 @@ static void *client_main(void *arg) {
     free(ca);
 
     http_request hr = {0};
+    size_t upload = 0;
     int status = read_http_headers(fd, &hr);
     if (status) goto unreadable;
 
@@ -11172,6 +11237,12 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    if (!server_upload_begin(s, hr.body_len)) {
+        server_refuse_busy(s, fd, &hr, "too many uploads at once");
+        http_request_free(&hr);
+        goto done;
+    }
+    upload = hr.body_len;
     status = read_http_body(fd, &hr);
     if (status) goto unreadable;
 
@@ -11192,8 +11263,9 @@ static void *client_main(void *arg) {
         ok = parse_completion_request(s->engine, hr.body, s->default_tokens,
                                       ctx_size, &req, err, sizeof(err));
     }
-    if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
+    if (ok && s->trace) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
+    server_upload_end(s, &upload);
     if (!ok) {
         metrics_reject(&s->metrics, endpoint);
         http_error(fd, 400, err);
@@ -11244,6 +11316,7 @@ unreadable:
     http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
     http_request_free(&hr);
 done:
+    server_upload_end(s, &upload);
     close(fd);
     client_done(s);
     return NULL;
@@ -11830,6 +11903,7 @@ int main(int argc, char **argv) {
         memset(s.slot_threads, 0, (size_t)slot_count * sizeof(*s.slot_threads));
     }
     s.keys = cfg.keys;
+    s.max_clients = slot_count + Q36_SERVER_SPARE_CLIENTS;
     s.default_tokens = cfg.default_tokens;
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
@@ -11973,34 +12047,32 @@ int main(int argc, char **argv) {
         server_log(Q36_LOG_DEFAULT, "q36-server: warning: anyone who can reach this address can use the server; "
                    "set --api-key-file");
 
+    double accept_logged = 0;
     while (!g_stop_requested) {
+        server_client_enter(&s);
         int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) {
+        if (fd < 0 || g_stop_requested) {
+            int error = errno;
+            if (fd >= 0) close(fd);
+            client_done(&s);
             if (g_stop_requested) break;
-            if (errno == EINTR) continue;
-            server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(errno));
+            if (error == EINTR) continue;
+            if (log_due(&accept_logged))
+                server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(error));
+            /* Running out of descriptors fails at once, again and again. */
+            poll(NULL, 0, 100);
             continue;
-        }
-        if (g_stop_requested) {
-            close(fd);
-            break;
         }
 
         configure_client_socket(fd);
         client_arg *ca = xmalloc(sizeof(*ca));
         ca->srv = &s;
         ca->fd = fd;
-        pthread_mutex_lock(&s.mu);
-        s.clients++;
-        pthread_mutex_unlock(&s.mu);
         pthread_t th;
         if (pthread_create(&th, NULL, client_main, ca) != 0) {
-            pthread_mutex_lock(&s.mu);
-            s.clients--;
-            pthread_cond_broadcast(&s.clients_cv);
-            pthread_mutex_unlock(&s.mu);
             free(ca);
             close(fd);
+            client_done(&s);
             continue;
         }
         pthread_detach(th);
@@ -14379,6 +14451,58 @@ static void test_api_keys(void) {
     pthread_mutex_destroy(&s.mu);
 }
 
+static void *test_client_enter(void *arg) {
+    server_client_enter(arg);
+    return NULL;
+}
+
+static void test_connection_limits(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    /* Refused before any body arrives. The other uploads keep their share. */
+    s.upload_bytes = Q36_SERVER_UPLOAD_BYTES - 100;
+    static const struct { const char *path; const char *status; } cases[] = {
+        {"/v1/chat/completions", "HTTP/1.1 503 Service Unavailable\r\n"},
+        {"/v1/messages", "HTTP/1.1 529 Overloaded\r\n"},
+    };
+    for (int i = 0; i < 2; i++) {
+        char req[128];
+        snprintf(req, sizeof(req), "POST %s HTTP/1.1\r\nContent-Length: 101\r\n\r\n", cases[i].path);
+        char *out = test_client_reply(&s, req);
+        TEST_ASSERT(!strncmp(out, cases[i].status, strlen(cases[i].status)));
+        TEST_ASSERT(strstr(out, "\r\nRetry-After: 5\r\n") && strstr(out, "\"overloaded_error\""));
+        TEST_ASSERT(s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+        free(out);
+    }
+    /* A body that ends early gives its share back. */
+    char *out = test_client_reply(&s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 400 ") && s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+    free(out);
+
+    s.clients = s.max_clients = 2;
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, test_client_enter, &s) == 0);
+    usleep(20000);
+    pthread_mutex_lock(&s.mu);
+    TEST_ASSERT(s.clients == 2);
+    pthread_mutex_unlock(&s.mu);
+    client_done(&s);
+    pthread_join(th, NULL);
+    TEST_ASSERT(s.clients == 2);
+
+    http_request r = {.deadline = now_sec() - 1};
+    char c;
+    TEST_ASSERT(http_recv(-1, &r, &c, 1) < 0 && http_read_error(-1, 0) == 408);
+    double last = 0;
+    TEST_ASSERT(log_due(&last) && !log_due(&last));
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.metrics.mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
 static void test_client_socket_nonblocking_flag(void) {
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -16382,6 +16506,7 @@ static void test_server_image_embedding_cache(void) {
 
 static void q36_server_unit_tests_run(void) {
     test_api_keys();
+    test_connection_limits();
     test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
