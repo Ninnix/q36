@@ -13,20 +13,23 @@ layout(binding=2) writeonly buffer Output { float y[]; };
 layout(constant_id=0) const uint KEY=12+64*3072;
 layout(push_constant) uniform Params { uint stride; };
 
-// Two adjacent eight-row tiles share an eight-token activation panel.
+// Adjacent eight-row tiles share an eight-token activation panel.
 // Operation 35 packs each pair of signed Q8 codes in one word.
 void main() {
-    const uint blocks=KEY/64/256;
+    const uint blocks=(KEY/64)%16384/256;
+    const uint tiles=KEY>=(1u<<20) ? 4 : 2;
     const bool q5=KEY%64==13;
     const uint M=q5 ? 2 : 4;
     uint j=gl_LocalInvocationIndex%8,r=gl_LocalInvocationIndex/8;
-    uint tile=2*gl_WorkGroupID.x;
-    precise float acc[2][8],off[2][M];
-    [[unroll]] for(uint t=0;t<8;t++) acc[0][t]=acc[1][t]=0;
-    [[unroll]] for(uint t=0;t<M;t++) off[0][t]=off[1][t]=0;
+    uint tile=tiles*gl_WorkGroupID.x;
+    precise float acc[tiles][8],off[tiles][4];
+    [[unroll]] for(uint u=0;u<tiles;u++) {
+        [[unroll]] for(uint t=0;t<8;t++) acc[u][t]=0;
+        [[unroll]] for(uint t=0;t<M;t++) off[u][t]=0;
+    }
     for(uint b=0;b<blocks;b++) {
         uint panel=b*1096;
-        [[unroll]] for(uint u=0;u<2;u++) {
+        [[unroll]] for(uint u=0;u<tiles;u++) {
             uint base=((tile+u)*blocks+b)*(q5 ? 352 : 288)+r;
             vec2 scale=unpackHalf2x16(w[base]);
             uint lo=w[base+8],hi=w[base+16],mid=w[base+24];
@@ -36,12 +39,16 @@ void main() {
             vec2 total[4];
             [[unroll]] for(uint t=0;t<4;t++) total[t]=vec2(0);
             [[unroll]] for(uint g=0;g<8;g++) {
-                uint s=((g<4 ? sc0 : sc1)>>(8*(g%4)))&63u;
+                float s=float(((g<4 ? sc0 : sc1)>>(8*(g%4)))&255u);
                 uint l=w[base+8*j+(q5 ? 96 : 32)+64*(g/2)];
-                uint v=(l>>(4*(g%2)))&0x0f0f0f0fu;
-                if(q5) v|=((high>>g)&0x01010101u)<<4;
-                i16vec2 even=unpackInt2x16(int(v&0x00ff00ffu));
-                i16vec2 odd=unpackInt2x16(int((v>>8)&0x00ff00ffu));
+                uint v=l>>(4*(g%2));
+                if(q5) {
+                    uint bits=g<4 ? high<<(4-g) : high>>(g-4);
+                    v=(v&0x0f0f0f0fu)|(bits&0x10101010u);
+                }
+                uint mask=q5 ? 0x00ff00ffu : 0x000f000fu;
+                i16vec2 even=unpackInt2x16(int(v&mask));
+                i16vec2 odd=unpackInt2x16(int((v>>8)&mask));
                 // Four products fit int16. The scaled integer sum is exact in
                 // binary32 even for Q5_K (32 * 128 * 31 * 63 < 2^24).
                 [[unroll]] for(uint t=0;t<4;t++) {
@@ -68,7 +75,7 @@ void main() {
                     uint p=j%M+i*M;
                     uint mins=(p<2 ? mn0 : mn1)>>(16*(p%2));
                     int z=int(x[panel+1032+tok+8*p]);
-                    m+=float(mins&63)*bitfieldExtract(z,0,16)+float((mins>>8)&63)*(z>>16);
+                    m+=float(mins&255)*bitfieldExtract(z,0,16)+float((mins>>8)&255)*(z>>16);
                 }
                 if(q5) m+=subgroupShuffleXor(m,1);
                 float xd=uintBitsToFloat(x[panel+tok]);
@@ -76,15 +83,24 @@ void main() {
             }
         }
     }
-    [[unroll]] for(uint u=0;u<2;u++) {
-        [[unroll]] for(uint t=0;t<8;t++) {
-            precise float v=acc[u][t];
-            precise float m=subgroupShuffleXor(off[u][t%M],M*(t/M));
-            v+=subgroupShuffleXor(v,4);
-            v+=subgroupShuffleXor(v,2);
-            v+=subgroupShuffleXor(v,1);
-            if(!q5){m+=subgroupShuffleXor(m,2);m+=subgroupShuffleXor(m,1);}
-            if(j==0) y[t*stride+(tile+u)*8+r]=v+m;
+    // At each reduction keep the tokens whose next bit matches the lane.
+    // This preserves the 4,2,1 sum order and lets every lane store a token.
+    [[unroll]] for(uint u=0;u<tiles;u++) {
+        [[unroll]] for(uint k=4;k!=0;k>>=1) {
+            [[unroll]] for(uint t=0;t<4;t++) if(t<k) {
+                precise float a=acc[u][t],b=acc[u][t+k];
+                a+=subgroupShuffleXor(a,k);
+                b+=subgroupShuffleXor(b,k);
+                acc[u][t]=(j&k)==0 ? a : b;
+                if(!q5 && k<4) {
+                    precise float c=off[u][t],d=off[u][t+k];
+                    c+=subgroupShuffleXor(c,k);
+                    d+=subgroupShuffleXor(d,k);
+                    off[u][t]=(j&k)==0 ? c : d;
+                }
+            }
         }
+        float m=q5 && (j&1)!=0 ? off[u][1] : off[u][0];
+        y[j*stride+(tile+u)*8+r]=acc[u][0]+m;
     }
 }

@@ -174,8 +174,9 @@ states and negotiate the smaller prefill width. NemoChonk defaults to
 coordinator.
 
 During prefill the BC-250 projects eight tokens at once through Q4_K
-and Q5_K weights. Each workgroup applies 16 output rows to the same
-eight tokens. The recurrent Q, K and V projections share one panel of
+and Q5_K weights. Q4_K matrices with 3,072 inputs and a multiple of
+32 outputs use 32 rows per workgroup. Other paired projections use
+16 rows. The recurrent Q, K and V projections share one panel of
 Q8_K activations and signed sums in the attention score buffer. This
 leaves the FP8 cache unchanged. Update `vulkan/nemochonk_pair.spv` and
 the executable together on both boards. They must agree on the row

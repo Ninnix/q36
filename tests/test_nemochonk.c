@@ -312,6 +312,41 @@ static void test_q8_batch(void) {
     q36_gpu_tensor_free(x);
 }
 
+/* Select one code from each scale group with a different token and
+ * lane. A peak of 127 gives an exact unit Q8_K activation scale. */
+static void test_pair(q36_gpu_tensor *x,q36_gpu_tensor *q,q36_gpu_tensor *tmp) {
+    if (!q36_gpu_nc_packed()) return;
+    enum { blocks=NC_D/256, stride=40 };
+    static uint16_t data[3][32*blocks*sizeof(q36_block_q5_k)/2];
+    float src[8][NC_D]={{0}},got[8][stride],row[256];
+    for (int t=0;t<8;t++) src[t][32*t+4*t+t%4]=127;
+    check(q36_gpu_tensor_write(x,0,src,sizeof(src)) &&
+          q36_gpu_quantize_q8_k_tensor(q,x,NC_D,8),"paired projection input");
+    q36_gpu_tensor *panel=q36_gpu_nc_panel(tmp,q,NC_D,8);
+    check(panel!=NULL,"paired activation sums");
+    if (panel==q) return;
+    for (unsigned k=0;k<3;k++) {
+        unsigned rows=k ? 32 : 16,type=k==2 ? Q36_TENSOR_Q5_K : Q36_TENSOR_Q4_K;
+        unsigned size=k==2 ? sizeof(q36_block_q5_k) : sizeof(q36_block_q4_k);
+        unsigned bytes=rows*blocks*size;
+        for (unsigned i=0;i<rows;i++) {
+            uint16_t *p=data[k]+i*blocks*size/2;
+            p[0]=p[1]=q36_f32_to_f16(1);
+            for (unsigned j=4;j<size;j++) ((uint8_t *)p)[j]=37*i+101*j;
+        }
+        check(q36_gpu_inkling_cache(data[k],bytes,0,bytes,type,NC_D),"paired projection cache");
+        q36_gpu_tensor *w=q36_gpu_cached_tensor(data[k],bytes,0,bytes);
+        check(w && q36_gpu_nc_k(x,panel,w,type,NC_D,rows,8,stride) &&
+              q36_gpu_tensor_read(x,0,got,sizeof(got)),"paired projection output");
+        for (unsigned i=0;i<rows;i++) {
+            const uint8_t *p=(const uint8_t *)data[k]+i*blocks*size;
+            check(q36_dequantize_row_from_ptr(type,p,row,256),"CPU paired row");
+            for (int t=0;t<8;t++)
+                check(got[t][i]==127*row[32*t+4*t+t%4],"paired projection token and lane");
+        }
+    }
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
     test_gpu_route();
@@ -326,6 +361,7 @@ static void test_fp8(void) {
     q36_gpu_tensor *rank=q36_gpu_tensor_alloc(NC_TILE*n*4);
     q36_gpu_tensor *scores=q36_gpu_tensor_alloc(NC_TILE*NC_TOP*NC_H*4);
     q36_gpu_tensor *ids=q36_gpu_tensor_alloc(NC_TILE*NC_TOP*4);
+    test_pair(x,y,scores);
     float src[128];
     q36_block_q8_0 ref[4];
     for (int j=0;j<128;j++) src[j]=sinf(j*0.075f)*(j-7);

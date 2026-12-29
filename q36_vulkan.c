@@ -326,7 +326,7 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_k[2][4][5],nc_pair[2][5],nc_narrow;
+    q36_vk_kernel nc[NC_OPS],nc_k[2][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
     q36_vk_kernel nc_expert[NC_GROUP+1][2][4];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
     q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
@@ -4301,6 +4301,8 @@ int q36_gpu_init(void) {
                     q36_vk.nc_pair[i][j]=q36_vk.nc_k[0][1+i][j];
                     q36_vk.nc_pair[i][j].path=path;
                 }
+                q36_vk.nc_pair32=q36_vk.nc_pair[0][2];
+                q36_vk.nc_pair32.tokens|=1u<<20;
             }
         }
     }
@@ -4540,6 +4542,7 @@ void q36_gpu_cleanup(void) {
     for (unsigned i=1;i<NC_OPS;i++) q36_vk_kernel_destroy(&q36_vk.nc[i]);
     q36_vk_kernel_destroy(&q36_vk.nc_narrow);
     for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_pair[i][j]);
+    q36_vk_kernel_destroy(&q36_vk.nc_pair32);
     for (unsigned i=0;i<=NC_GROUP;i++) for (unsigned d=0;d<2;d++)
         for (unsigned j=0;j<4;j++) q36_vk_kernel_destroy(&q36_vk.nc_expert[i][d][j]);
     for (unsigned b=0;b<2;b++) for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++)
@@ -10754,7 +10757,9 @@ int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
         struct { unsigned rows,blocks,stride; float scale; unsigned n; } p={rows,blocks,stride,1,tokens};
         ok=q36_vk_run_unlocked("nc_iq4",&q36_vk.dense_iq4_xs_decode_batch[tokens-2],b,&p,sizeof(p),rows/4,1,1);
     } else if (paired && weight->interleaved_rows) {
-        ok=q36_vk_run_unlocked("nc_pair",&q36_vk.nc_pair[type-12][wi],b,&out_stride,4,rows/16,1,1);
+        bool wide=type==12 && width==3072 && rows%32==0;
+        q36_vk_kernel *k=wide ? &q36_vk.nc_pair32 : &q36_vk.nc_pair[type-12][wi];
+        ok=q36_vk_run_unlocked("nc_pair",k,b,&out_stride,4,rows/(wide ? 32 : 16),1,1);
     } else if (q8 ? weight->qwen4_q8_packed : weight->interleaved_rows) {
         bool batch=q8 ? q36_vk.bc250 && rows>=768 && tokens>=16 && tokens%4==0 : tokens!=1;
         unsigned tile=batch ? 4 : 1;

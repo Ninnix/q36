@@ -82,8 +82,10 @@ expert checks every IQ2_XXS, IQ2_XS and IQ2_S sign pattern against the
 CPU dequantizer. A synthetic Q6_K projection checks exact single-token
 and four-token results when the uncorrected sum exceeds the FP32
 integer precision limit. A 16-token Q8_0 batch selects a different
-weight column per token and checks the output stride. The test also
-checks Q8_0 activation rounding, E4M3
+weight column per token and checks the output stride. An eight-token
+batch selects one code from each of the eight scale groups. It checks
+16- and 32-row Q4_K projections and Q5_K against CPU dequantization
+with a padded output stride. The test also checks Q8_0 activation rounding, E4M3
 storage, sparse selection and attention over 4,099 synthetic rows.
 A 262,144-row test
 places the only positive key in the final row, checks the selected
@@ -197,6 +199,7 @@ chunks with three in flight. The faster board always runs layers
 | SSD with 16 output rows per Q4_K and Q5_K workgroup | 83.37 | 12.38 | 12.27 |
 | SSD with shared IQ2 sign masks and eight-lane UP for all routes | 86.15 | 12.36 | 12.27 |
 | SSD with exact FP32 partial sums and tiled Q8_0 | 85.80 | 13.13 | 12.27 |
+| SSD with 16- and 32-row projections and one token per output lane | 85.83 | 11.55 | 12.27 |
 | Resident 19/21 before grouping | 151.11 | 38.60 | 12.82 and 13.00 |
 | Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
 | Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
@@ -209,6 +212,7 @@ chunks with three in flight. The faster board always runs layers
 | Same resident pair with 16 output rows per Q4_K and Q5_K workgroup | 262.96 | 46.90 | 12.82 and 13.00 |
 | Same resident pair with shared IQ2 sign masks and eight-lane UP for all routes | 263.41 | 47.94 | 12.82 and 13.00 |
 | Same resident pair with exact FP32 partial sums and tiled Q8_0 | 254.99 | 49.28 | 12.82 and 13.00 |
+| Same resident pair with 16- and 32-row projections and one token per output lane | 264.73 | 49.04 | 12.82 and 13.00 |
 
 Separate capture runs compared all 262,144 prompt logits, 64 generated
 IDs and 16,777,216 decode logits against the original Vulkan output.
@@ -226,7 +230,9 @@ pair, and 83.01 and 12.55 on one board. With shared IQ2 sign masks,
 capture measured 258.55 and 47.57 on the pair, and 85.06 and 12.14
 on one board. With exact FP32 partial sums and tiled Q8_0, capture
 measured 282.59 and 47.83 on the pair, and 84.70 and 12.37 on one
-board. Both captures again matched bit for bit.
+board. With the new paired reduction, capture measured 274.93 and
+48.08 on the pair, and 82.29 and 12.44 on one board. Both captures
+again matched bit for bit.
 
 Six consecutive runs in one resident session with the paired projections
 gave a median of 242.05 prefill and 45.86 decode tok/s. Prefill ranged
@@ -288,6 +294,14 @@ decode steps per shader, total worker wait fell from 5.15 to 5.01 s.
 | --- | ---: | ---: | ---: |
 | Prefill | 252.36 | 257.34 | +2.0% |
 | Decode | 44.33 | 45.37 | +2.4% |
+
+With the new paired reduction, the six-run median was 285.62 prefill
+and 47.29 decode tok/s. The ranges were 271.22–307.05 and 41.06–49.59.
+In the separate alternating comparison against `487ff4f`, the new
+shader won five of six prefill pairs. Dividing tokens by total time
+gave 252.93 tok/s for the previous shader and 257.66 for the new one
+(+1.9%). Decode split three wins each at 45.59 and 45.70 tok/s.
+All six standalone and 14 alternating prompt distributions matched.
 
 The grouped kernels reuse IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S grids.
 In a separate profile of 2,048 prompt tokens, the
@@ -437,6 +451,23 @@ The 22,144 prefill dispatches issued 10,829,824 workgroups, down from
 | All `nemochonk_mm.spv` decode | 267.3 | 262.1 |
 | All decode kernels | 560.4 | 570.0 |
 
+The paired projection kernel now reduces eight tokens in the same
+4, 2, 1 lane order, keeping half the tokens after each step. Each lane
+writes one token. Workgroups cover 32 rows for the 3,072-input Q4_K
+matrices and 16 for the other shapes. With five input patterns, every
+output bit matched the previous shader on all seven coordinator and
+eight worker shapes. Including panel packing, the weighted sum of median
+times fell from 1.141 to 1.072 ms per token on the worker and from
+0.764 to 0.723 ms on the coordinator. Each median used nine trials
+of 26 projections with alternating order.
+
+On the worker's 2,048-token prefill, the same 24,064 paired launches
+issued 5,865,472 workgroups, down from 7,315,456. Their GPU time
+fell 4.4% from 2,026 to 1,938 ms. Panel packing took 27 ms. Total
+worker GPU time fell from 5,826 to 5,811 ms. The paired kernel took
+33.3% of that time and expert products took 34.2%. Single-token
+decode does not use this kernel.
+
 Three SSD timing runs with eight-lane grouped UP measured 83.15,
 83.38 and 84.42 prefill tok/s and 11.84, 12.33 and 11.53 decode
 tok/s. The previous build's three-run medians were 83.45 prefill
@@ -461,6 +492,15 @@ With the updated projection kernel the three SSD runs measured
 85.80, 85.77 and 86.67 prefill tok/s and 13.13, 12.42 and 12.78
 decode tok/s. Both medians, 85.80 and 12.78, fell within the previous
 ranges. The prompt logits and decode miss counts were unchanged.
+
+With the new paired reduction, SSD prefill measured 85.83, 86.19 and
+84.56 tok/s. Decode measured 11.55, 12.46 and 12.15 tok/s. To check
+the lower decode median, four more runs started with empty expert
+caches in previous, new, new, previous order. Total tokens divided
+by elapsed time per phase gave 84.37 and 84.81 prefill tok/s, and
+12.74 and 12.44 decode tok/s, for the previous and new shader
+respectively. Each shader won one pair in each phase. All seven
+prompt distributions matched and each run had 1,484 decode misses.
 
 The narrow Q8_0 kernel computes four blocks in parallel and adds the
 products in the same order as the single-row reference. In isolated
@@ -563,6 +603,7 @@ All timings exclude weight loading.
 | 16-row paired projections | 253.80 | 269.54 | 269.00 | 240.98 | 211.63 | 230.26 | 39.37 |
 | Shared IQ2 sign masks and eight-lane UP for all routes | 247.29 | 276.06 | 261.41 | 231.91 | 205.32 | 223.69 | 39.63 |
 | Exact FP32 partial sums and tiled Q8_0 | 277.31 | 282.21 | 272.04 | 236.90 | 208.89 | 229.61 | 39.97 |
+| 16- and 32-row projections, one token per output lane | 272.81 | 283.84 | 268.82 | 236.90 | 210.12 | 229.93 | 39.02 |
 
 Paired projections cut prefill time from 198.43 to 162.12
 seconds. Larger expert groups cut it to 155.29 seconds and eight-lane
@@ -575,6 +616,10 @@ With the new projection kernel, prefill took 142.71 seconds. During
 the last 16K, local computation took 47.30 seconds and worker wait
 took 30.81 seconds. The lowest available memory samples were 445 MiB
 on the coordinator and 1,484 MiB on the worker.
+With the new paired reduction, prefill took 142.51 seconds. During
+the last 16K, local computation took 45.46 seconds and worker wait
+took 32.20 seconds. Available memory stayed above 586 MiB and
+1,487 MiB respectively in the recorded samples.
 These are individual runs. All 262,144 FP32 logits matched the
 original Vulkan run at each of the five boundaries.
 With paired projections and the earlier group sizes, one continuous
@@ -599,6 +644,12 @@ or 208.18 and 212.12 tok/s (+1.9%). The new shader was faster in
 all 16 intervals. Worker wait fell from 65.17 to 63.62 seconds.
 The two passes produced identical logits at every boundary and
 matched the five saved distributions.
+
+With the new paired reduction, the previous shader took 158.25
+seconds and the new one took 155.06, or 207.07 and 211.33 tok/s
+(+2.1%). The new shader won 15 of 16 intervals. Worker wait fell
+from 69.24 to 67.71 seconds. All 16 distributions were identical
+between passes, including exact matches to the five saved references.
 
 The BC-250 selector uses 1,024 threads per query and eight histograms
 to spread out atomic updates for ties. Reusing attention scores for
