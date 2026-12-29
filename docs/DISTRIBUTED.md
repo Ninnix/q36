@@ -174,10 +174,12 @@ states and negotiate the smaller prefill width. NemoChonk defaults to
 coordinator.
 
 During prefill the BC-250 projects eight tokens at once through Q4_K
-and Q5_K weights. The recurrent Q, K and V projections share the same
-packed activations. The kernel uses the attention score buffer before
-or after attention, with no change to the FP8 cache. Install
-`vulkan/nemochonk_pair.spv` on both boards to use this kernel.
+and Q5_K weights. Each workgroup applies 16 output rows to the same
+eight tokens. The recurrent Q, K and V projections share one panel of
+Q8_K activations and signed sums in the attention score buffer. This
+leaves the FP8 cache unchanged. Update `vulkan/nemochonk_pair.spv` and
+the executable together on both boards. They must agree on the row
+count per workgroup and the layout of the sums.
 
 Each resident stage groups the ten routes per token by expert across
 the whole chunk. Up to six tokens share one expert weight decode.

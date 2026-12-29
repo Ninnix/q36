@@ -362,11 +362,12 @@ static void test_packed(q36_session *s) {
               "packed projection vs GGUF");
         q36_gpu_tensor_free(raw);
     }
-    /* Check every output of a shared Q/K/V panel against eight separate
-     * projections. Include zero blocks and adjacent rows with opposite signs. */
+    /* Check a shared Q/K/V panel against eight separate projections.
+     * Include zero sums and opposite, near-maximal sums within one pair. */
     float *tile=xmalloc(NC_TILE*NC_D*sizeof(float));
     for (unsigned t=0;t<NC_TILE;t++) for (unsigned i=0;i<NC_D;i++)
         tile[t*NC_D+i]=t==0 ? 0 : t==1 ? (i%2 ? 1 : -1) :
+                       t==2 ? (i%256==0 ? 1 : i%64<32 ? 0.99f : -0.99f) :
                        sinf((i+t*NC_D)*0.319f)*(t%2 ? t+1.0f : -0.5f);
     check(q36_gpu_tensor_write(g->x,0,tile,NC_TILE*NC_D*4) &&
           q36_gpu_quantize_q8_k_tensor(g->packed,g->x,NC_D,NC_TILE),"projection tile");
@@ -375,6 +376,18 @@ static void test_packed(q36_session *s) {
     if (panel==g->packed) {
         free(tile);
         return;
+    }
+    const uint32_t *words=q36_gpu_tensor_contents(panel);
+    const int8_t *codes=q36_gpu_tensor_contents(g->packed);
+    check(words && codes,"projection buffers");
+    for (unsigned t=0;t<NC_TILE;t++) for (unsigned b=0;b<NC_D/256;b++) {
+        const int8_t *q=codes+(t*(NC_D/256)+b)*Q36_VK_Q8_K_BYTES+8;
+        for (unsigned i=0;i<8;i++) {
+            uint32_t pair=words[b*1096+1032+(i/2)*NC_TILE+t];
+            int sum=0;
+            for (unsigned j=0;j<32;j++) sum+=q[i*32+j];
+            check((int16_t)(pair>>(16*(i%2)))==sum,"paired projection minimum sums");
+        }
     }
     const q36_tensor *qkv[]={l->attn_q,l->attn_k,l->attn_v};
     for (unsigned i=0;i<3;i++) {
