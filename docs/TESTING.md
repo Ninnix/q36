@@ -93,7 +93,8 @@ positions and reads the corresponding value. An eight-row test
 checks each causal prefix against its expected mean. Another splits eight
 queries into groups of five and three with alternating index weights.
 It checks the selected keys and values for each row. The radix selector
-is compared with CPU top-k with signed scores and ties. When the packed kernels
+is compared with CPU top-k with signed scores and ties, including mixed
+positive and negative zero at the cutoff. When the packed kernels
 are available, it compares Q4_K, Q5_K, Q6_K and Q8_0 projections against
 the same rows in GGUF layout. On the BC-250 it recomputes each packed
 32-code sum from the signed Q8_K inputs, including zero and adjacent
@@ -319,6 +320,86 @@ one bank at a time raised repeated prefill from 97.18 to 122.35 tok/s
 and subsequent decode from 8.01 to 12.73 tok/s in single runs. Total
 demand reads including warm-up fell from 19,741 to 16,991. All 128
 measured tokens and 76 block-end logit hashes matched plain decode.
+
+#### Expert retention and sparse attention
+
+These comparisons use the same UD-IQ2_XXS weights and 342 MB head as
+above. The baseline is `d0e9193`. Both versions allocated 262,144 tokens,
+used E4M3FN for K, V and index keys and traced generated IDs and hashes
+of all 262,144 FP32 logits at each block end. Rates exclude loading.
+
+On the 19/21 resident pair, use the story command above with
+`--ctx-start 8193 --ctx-max 8193 --gen-tokens 96`, 64-row chunks and
+`--mtp-draft 8 --mtp-margin 0` for MTP. Plain decode matched the 96
+baseline IDs and hashes. Both MTP runs produced the same IDs, matched
+the 14 block-end hashes and accepted 82 of 85 proposals. This high
+acceptance is specific to the continuation.
+
+| Resident pair | Prefill tok/s before → after | Decode tok/s before → after | Peak GiB, both runs |
+|---|---:|---:|---:|
+| Plain | 272.18 → 279.17 | 44.63 → 45.93 | 12.82 / 13.00 |
+| MTP | 272.80 → 285.14 | 79.50 → 82.05 | 13.32 / 13.00 |
+
+These are individual first passes. Peak allocations are Vulkan totals,
+coordinator first. Free system memory is tight with both models loaded.
+The minimum sampled `MemAvailable` on the coordinator was 178 MiB with MTP.
+
+The single-board SSD runs used 2,049 prompt tokens and 128 generated
+tokens with a cold expert cache. The second prompt was
+`tests/long_context_security_prompt.txt`. Reduce the final `reads`
+counter by the initial prefill's `demand` to count decode reads. Both
+plain and MTP matched all generated IDs and block-end hashes on both
+prompts. The story accepted 52 of 54 proposals and the second prompt
+accepted 37 of 37 with the SSD confidence gate.
+
+| SSD run | Prefill tok/s before → after | Decode tok/s before → after | Decode reads before → after |
+|---|---:|---:|---:|
+| Story, plain | 85.97 → 84.45 | 11.18 → 12.87 | 3,327 → 2,585 |
+| Story, MTP (two runs) | 84.26–85.81 → 84.12–84.75 | 12.86–13.66 → 12.40–13.40 | 2,966 → 2,966 |
+| Security, plain | 83.83 → 85.55 | 15.04 → 17.74 | 2,302 → 1,680 |
+| Security, MTP | 84.47 → 81.38 | 14.63 → 18.32 | 2,388 → 1,865 |
+
+SSD prefill and story MTP decode showed no consistent gain. Plain
+decode borrowed 410 slots. Its Vulkan peak rose from 12.27 to
+12.50 GiB because the prediction buffer moved from ordinary host
+memory to a host-visible Vulkan allocation. The MTP peak stayed at
+12.49 GiB. The last 256 prompt rows shared an average of 2.16 experts
+with their preceding rows on the story and 3.72 on the security prompt.
+This selected aging intervals of 32 and eight batches respectively.
+
+The 2,049-token story prefill had 573,720 routes across 28 layers and 10,552
+distinct layer/expert pairs. In a traced run, 1,612 of 1,619 predictions
+were useful. They covered 58.85% of routes and 15.28% of distinct
+loads. The 98.44% hit rate includes reuse within the batch. To measure
+the upper bound, count each expert's exact routes per layer, discard the
+first layer and sum the 128 largest counts per remaining layer. Even
+with all predictions correct and timely, that covers 82.53% of routes
+on this prompt. Sampling contiguous groups of eight rows and increasing
+staging to 192 slots covered 14.54% of loads and cost 117 MiB more.
+
+Splitting small demand reads into two or four pieces gave no consistent
+gain. Predicting two experts per layer during SSD decode added 536
+speculative reads for 375 hits and ran at 12.32 tok/s on the story.
+One prediction ran at 12.74 tok/s. The default still uses exact routes
+during decode and predicts only during prefill.
+
+Alternating the old and new shaders on each board gave these median
+times. The index and selection tests used one query at 131,072 keys.
+The IQ2_XXS test used single-token DOWN groups with real expert weights.
+All output bytes matched.
+
+| Kernel | Coordinator µs before → after | Worker µs before → after |
+|---|---:|---:|
+| Sparse index | 354.90 → 293.74 | 488.65 → 399.25 |
+| Select 2,048 keys | 603.98 → 498.15 | 499.00 → 416.28 |
+| IQ2_XXS DOWN per route | 4.17 → 3.61 | 4.80 → 4.32 |
+
+Alternate Q4_K and Q5_K panel layouts and row counts gave mixed results
+across the boards. Deferring the resident MTP prefix readback and varying
+the submission limit also gave no repeatable gain. With a 65-token
+prefix, 96 generated tokens and a limit of 32, warm runs reached
+69.38–69.57 tok/s with immediate readback and 69.25–69.53 with deferred
+readback. Both paths matched all 96 IDs and 50 block-end checksums.
 
 ### NemoChonk SSD comparisons
 

@@ -145,6 +145,20 @@ static void test_eviction(void) {
     p->used++;
     nc_release_spare(p);
     check(!p->map[4] && p->used==1 && p->size==1 && p->map[3]==slot+2,"return prefill arena");
+    const struct { bool borrow; unsigned repeats,period; } cases[]={
+        {true,768,8}, {true,767,32}, {false,768,16}
+    };
+    for (unsigned j=0;j<sizeof(cases)/sizeof(*cases);j++) {
+        nc_age(p,2048,cases[j].borrow);
+        check(!p->samples && !p->repeats && !p->steps,"new prompt resets route history");
+        p->samples=256;
+        p->repeats=cases[j].repeats;
+        p->freq[3]=11;
+        for (unsigned i=0;i<cases[j].period;i++) nc_age(p,1,cases[j].borrow);
+        check(p->freq[3]==11,"retain prompt frequencies");
+        nc_age(p,1,cases[j].borrow);
+        check(p->freq[3]==5 && p->steps==1,"age frequencies at the route-dependent interval");
+    }
     free(p);
 }
 
@@ -395,8 +409,31 @@ static void test_mxfp4(void) {
     q36_gpu_tensor_free(routes);
 }
 
+static void test_spare(void) {
+    nc_cache *p=xcalloc(1,sizeof(*p));
+    nc_gpu g={.cache=p,.cap=64};
+    p->stride=1u<<20;
+    p->limit=1;
+    p->staging=q36_gpu_tensor_alloc(p->stride);
+    g.arena=q36_gpu_tensor_alloc(g.cap*NC_BATCH_BYTES);
+    check(p->staging && g.arena,"decode scratch allocations");
+    p->stage=q36_gpu_tensor_contents(p->staging);
+    nc_spare(&g,1);
+    unsigned n=p->size;
+    check(n>1 && p->spare.slot[0].bank==g.arena && p->spare.slot[n-1].bank==p->staging,
+          "plain decode borrows arena and prediction slots");
+    nc_spare(&g,2);
+    check(p->size==n,"verification reuses borrowed slots");
+    nc_spare(&g,3);
+    check(!p->size && !p->arena && !p->spare.slot,"larger batch reclaims scratch");
+    q36_gpu_tensor_free(g.arena);
+    q36_gpu_tensor_free(p->staging);
+    free(p);
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
+    test_spare();
     test_gpu_route();
     test_expert_signs();
     test_mxfp4();
@@ -488,13 +525,19 @@ static void test_fp8(void) {
     /* Exercise every radix pass with signed scores and ties across waves. */
     float values[4099],best[NC_TOP];
     uint32_t expected[NC_TOP];
-    for (unsigned i=0;i<n;i++) values[i]=((int)(i*137%521)-271)*0.0625f;
-    q36_topk_indices(values,n,NC_TOP,expected,best);
-    qsort(expected,NC_TOP,sizeof(*expected),nc_position_cmp);
-    check(q36_gpu_tensor_write(rank,0,values,sizeof(values)) &&
-          q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
-          q36_gpu_tensor_read(ids,0,sel,sizeof(sel)) && !memcmp(sel,expected,sizeof(sel)),
-          "radix selection vs CPU");
+    for (int pass=0;pass<3;pass++) {
+        for (unsigned i=0;i<n;i++) {
+            if (!pass) values[i]=((int)(i*137%521)-271)*0.0625f;
+            else if (pass==1) values[i]=1.0f+(i%17)*0x1p-23f;
+            else values[i]=i%3 ? (i%2 ? -0.0f : 0.0f) : 1.0f;
+        }
+        q36_topk_indices(values,n,NC_TOP,expected,best);
+        qsort(expected,NC_TOP,sizeof(*expected),nc_position_cmp);
+        check(q36_gpu_tensor_write(rank,0,values,sizeof(values)) &&
+              q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
+              q36_gpu_tensor_read(ids,0,sel,sizeof(sel)) && !memcmp(sel,expected,sizeof(sel)),
+              "radix selection vs CPU");
+    }
     test_sparse_tile(kv,x,w,rank,ids,scores,y);
     /* Exercise every dispatch row at the context limit. The only positive
      * key lives in the final row, beyond the X workgroup limit. */

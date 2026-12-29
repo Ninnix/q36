@@ -1727,9 +1727,11 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
     bool nc_select=k==&q36_vk.nc[NC_SELECT] &&
         q36_vk.props.limits.maxComputeWorkGroupInvocations>=1024 &&
         q36_vk.props.limits.maxComputeWorkGroupSize[0]>=1024;
-    uint32_t spec[2]={k->tokens,nc_select ? 1024u : ink_flash ? 64u : 256u};
+    bool nc_heads=q36_vk.subgroup_size==64 &&
+        (k==&q36_vk.nc[NC_INDEX] || k==&q36_vk.nc[NC_SCORE]);
+    uint32_t spec[2]={k->tokens,nc_select ? 1024u : ink_flash || nc_heads ? 64u : 256u};
     VkSpecializationMapEntry entries[2]={token_entry,{.constantID=1,.offset=4,.size=4}};
-    if (q36_vk.bc250 && (nc_select || ink_flash || k==&q36_vk.tensor_ops[0][0] || k==&q36_vk.tensor_ops[0][7] ||
+    if (q36_vk.bc250 && (nc_select || nc_heads || ink_flash || k==&q36_vk.tensor_ops[0][0] || k==&q36_vk.tensor_ops[0][7] ||
                         k==&q36_vk.tensor_ops[7][32] || k==&q36_vk.tensor_ops[0][28])) {
         token_info.mapEntryCount=2;
         token_info.pMapEntries=entries;

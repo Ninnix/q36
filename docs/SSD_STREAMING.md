@@ -68,13 +68,14 @@ the slot limit still apply. A cache too small to hold ten experts per
 layer shares slots across layers. The [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
 keeps all layers and experts resident and reads embeddings from the GGUF.
 
-With the [342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
-and a 262,144-token context, automatic sizing on the test BC-250 leaves
-4,713 permanent slots. Pair verification uses just two rows of the
-4,096-row prefill arena. The unused ranges hold 282 more experts during
-decode. The 128 prediction slots use host-visible Vulkan memory and can
-also hold experts during decode, bringing the total to 5,123. A longer
-batch or session switch releases the borrowed slots before reuse.
+With a 262,144-token context, automatic sizing on the test BC-250 leaves
+5,051 permanent slots for plain decode or 4,713 with the
+[342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
+Plain decode and pair verification need at most two rows of the
+4,096-row prefill arena. The unused ranges hold 282 more experts.
+The 128 prediction slots use host-visible Vulkan memory and can also
+hold experts during decode, bringing the totals to 5,461 and 5,123.
+A longer batch or session switch releases the borrowed slots before reuse.
 Set `Q36_NC_SPARE=0` to measure without borrowing. Explicit cache limits
 also disable it.
 
@@ -113,9 +114,14 @@ the available slots, the scheduler loads the lowest scoring misses first.
 Batches shorter than 64 rows give each request twice the ordinary prompt
 weight. Scores halve every 16 short batches, with age breaking ties.
 
-The automatic MTP cache uses a longer history after a batch of at least
-2,048 rows. The last 1,024 rows have weight 15, earlier rows have weight 1
-and short batches have weight 32. Scores halve every 32 short batches.
+With borrowing enabled, a batch of at least 2,048 rows changes the
+weights and aging interval. The last 1,024 rows have weight 15, earlier
+rows have weight 1 and short batches have weight 32. Over the last
+256 rows, the scheduler counts how many of the ten experts also served
+the preceding row in that layer. If the average is at least three, scores
+halve every eight short batches so new routes can displace old bursts.
+Otherwise scores halve every 32 short batches.
+
 When a warm prompt pins the layer's hot experts, the first reads can use
 unclaimed prediction slots. Once those reads finish and their results
 have been consumed, the scheduler recycles up to 32 slots per pass.

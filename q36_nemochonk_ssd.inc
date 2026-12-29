@@ -34,7 +34,7 @@ typedef struct nc_cache {
     q36_gpu_tensor *arena;
     nc_slot *map[NC_L*NC_E+1];
     uint16_t freq[NC_L*NC_E+1];
-    unsigned size,used,stride,steps;
+    unsigned size,used,stride,steps,repeats,samples;
     bool shared,early,resident,split,frequency,profile,long_prompt;
     uint64_t fixed,capacity,tick,hits,reuse,reads,bytes,evictions;
     uint64_t prefetched,useful,covered,ahead_bytes,direct_reads,fallback,overlap,immediate;
@@ -363,7 +363,7 @@ static bool nc_gpu_open(q36_engine *e) {
         unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
         if (p->limit>ahead) p->limit=ahead;
         size_t bytes=(size_t)p->limit*p->stride;
-        if (bytes && e->nc_draft && !e->ssd_streaming_cache_bytes && !e->ssd_streaming_cache_experts &&
+        if (bytes && !e->ssd_streaming_cache_bytes && !e->ssd_streaming_cache_experts &&
             !p->shared && nc_flag("Q36_NC_SPARE",true)) {
             p->staging=q36_gpu_tensor_alloc_uninitialized(bytes);
             if (p->staging) p->stage=q36_gpu_tensor_contents(p->staging);
@@ -425,6 +425,21 @@ static void nc_predict(q36_engine *e,unsigned il,unsigned *votes) {
     p->n_guess=n;
     pthread_cond_broadcast(&p->work);
     pthread_mutex_unlock(&p->lock);
+}
+
+static void nc_age(nc_cache *p,unsigned n,bool borrow) {
+    if (n>=64) {
+        p->steps=p->samples=p->repeats=0;
+        p->long_prompt=borrow && n>=2048;
+        return;
+    }
+    /* When neighboring prompt rows share many routes, let old bursts of
+     * activity give way quickly to the current working set. */
+    unsigned period=16;
+    if (p->long_prompt) period=p->samples && p->repeats>=3*p->samples ? 8 : 32;
+    if (p->steps++<period) return;
+    for (unsigned i=1;i<=NC_L*NC_E;i++) p->freq[i]>>=1;
+    p->steps=1;
 }
 
 /* A full wave pins every slot until its dispatches finish. Load cold misses

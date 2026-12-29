@@ -182,6 +182,13 @@ states and negotiate the smaller prefill width. NemoChonk defaults to
 `--prefill-chunk` on both boards and `--dist-prefill-window` on the
 coordinator.
 
+On a wave64 BC-250, each sparse index or attention score workgroup uses
+one wave to reduce two halves of each dot product. The selector refines
+the cutoff one byte at a time and keeps tied keys in causal order.
+Update the executable, `vulkan/nemochonk.spv` and
+`vulkan/nemochonk_expert.spv` together on both boards. The executable
+sets the workgroup width for the index and score kernels.
+
 During prefill the BC-250 projects eight tokens at once through Q4_K
 and Q5_K weights. Q4_K matrices with 3,072 inputs and a multiple of
 32 outputs use 32 rows per workgroup. Other paired projections use

@@ -65,35 +65,42 @@ vec4 sum_heads(vec4 v) {
     return total;
 }
 
-shared uint bits[128];
+shared uint bits[1024];
 uint ordered(float v) {
     uint z=floatBitsToUint(v==0 ? 0 : v);
     return (z>>31)!=0 ? ~z : z^0x80000000u;
 }
 
-// Refine the cutoff four bits at a time. The scan counts winners in its
-// low half and ties in the high half, so tied keys stay in causal order.
+// Each pass selects a byte of the cutoff. Count four histograms in
+// parallel, then find the winning group of 16 bins before scanning it.
 void select_keys() {
     uint len=n+g,base_in=g*(n+gl_NumWorkGroups.x-1);
     uint base_out=(uint(weight)+g)*2048;
     uint cut=0,mask=0,left=2048;
-    for(int shift=28;shift>=0;shift-=4) {
-        // Spread equal scores across eight histograms to limit atomic contention.
-        if (j<128) bits[j]=0;
+    for(int shift=24;shift>=0;shift-=8) {
+        for(uint k=j;k<1024;k+=gl_WorkGroupSize.x) bits[k]=0;
         barrier();
         for(uint t=j;t<len;t+=gl_WorkGroupSize.x) {
             uint v=ordered(b[base_in+t]);
-            if((v&mask)==cut) atomicAdd(bits[16*(j%8)+((v>>shift)&15)],1);
+            if((v&mask)==cut) atomicAdd(bits[256*(j%4)+((v>>shift)&255)],1);
         }
         barrier();
-        if (j<16) {
-            uint total=bits[j];
-            for(uint k=1;k<8;k++) total+=bits[16*k+j];
-            bits[j]=total;
+        for(uint k=j;k<256;k+=gl_WorkGroupSize.x)
+            bits[k]+=bits[256+k]+bits[512+k]+bits[768+k];
+        barrier();
+        if(j<16) {
+            uint total=0;
+            [[unroll]] for(uint k=0;k<16;k++) total+=bits[16*j+k];
+            bits[256+j]=total;
         }
         barrier();
+        int group=15;
+        for(;group>0;group--) {
+            if(bits[256+group]>=left) break;
+            left-=bits[256+group];
+        }
         bool full=false;
-        for(int k=15;k>=0;k--) {
+        for(int k=16*group+15;k>=16*group;k--) {
             uint total=bits[k];
             if(total>=left) {
                 cut|=uint(k)<<shift;
@@ -104,9 +111,10 @@ void select_keys() {
         }
         // All keys in this bucket fit. No lower bit can change the set.
         if (full) break;
-        mask|=15u<<shift;
+        mask|=255u<<shift;
         barrier();
     }
+    // Count winners and ties separately so equal scores stay in causal order.
     uint outidx=0;
     for(uint base=0;base<len;base+=gl_WorkGroupSize.x) {
         uint t=base+j;
@@ -206,7 +214,14 @@ void main() {
         float v=cached(t,512+j);
         vec4 dots;
         for(uint k=0;k<4;k++) dots[k]=b[q*512+128*k+j]*v;
-        dots=sum_heads(dots);
+        // On a wave64 board, one wave computes both original subgroup
+        // sums independently. Add them in the same order without a barrier.
+        if(gl_WorkGroupSize.x==64) {
+            float w=cached(t,576+j);
+            vec4 hi;
+            for(uint k=0;k<4;k++) hi[k]=b[q*512+128*k+64+j]*w;
+            dots=subgroupAdd(dots)+subgroupAdd(hi);
+        } else dots=sum_heads(dots);
         if (j==0) {
             float score=0;
             for(uint k=0;k<4;k++) score+=max(0,dots[k])*d[q*4+k];
@@ -224,7 +239,16 @@ void main() {
             uint h=gl_WorkGroupID.y*4u+k;
             dots[k]=b[256*h+j]*x+b[256*h+j+128]*y;
         }
-        dots=sum_heads(dots)/16;
+        if(gl_WorkGroupSize.x==64) {
+            float u=cached(t,j+64),v=cached(t,j+192);
+            vec4 hi;
+            [[unroll]] for(uint k=0;k<4u;k++) {
+                uint h=gl_WorkGroupID.y*4u+k;
+                hi[k]=b[256*h+j+64]*u+b[256*h+j+192]*v;
+            }
+            dots=subgroupAdd(dots)+subgroupAdd(hi);
+        } else dots=sum_heads(dots);
+        dots/=16;
         if (j==0) for(uint k=0;k<4;k++) a[2048*(gl_WorkGroupID.y*4+k)+g]=dots[k];
     } else if (op==14) {
         uint row=gl_WorkGroupID.y,len=min(n+row,2048),base=(row*16+g)*2048;
@@ -238,7 +262,7 @@ void main() {
     } else if (op==15) {
         float v=0;
         // Issue independent cache loads together but keep the serial FMA order.
-        const uint STEP=16;
+        const uint STEP=20;
         uint row=gl_WorkGroupID.y,len=min(n+row,2048),t=0;
         uint base=2048*(row*16+i/256);
         for(;t+STEP<=len;t+=STEP) {

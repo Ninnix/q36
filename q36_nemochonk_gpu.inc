@@ -177,10 +177,10 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
         }
     }
 #undef ALLOC
+    if (e->nc->cache && !e->nc->cache->shared && !e->ssd_streaming_cache_bytes &&
+        !e->ssd_streaming_cache_experts && nc_flag("Q36_NC_SPARE",true))
+        g->cache=e->nc->cache;
     if (e->nc_draft) {
-        if (e->nc->cache && !e->nc->cache->shared && !e->ssd_streaming_cache_bytes &&
-            !e->ssd_streaming_cache_experts && nc_flag("Q36_NC_SPARE",true))
-            g->cache=e->nc->cache;
         g->draft=nc_gpu_create(e->nc_draft,ctx);
         if (!g->draft) goto fail;
         g->draft->y=g->draft->row->y;
@@ -407,8 +407,11 @@ static bool nc_gpu_route(q36_engine *e,nc_gpu *g,nc_plan *d,bool predict) {
         /* Bias retention toward the end of long prompts, closest to decode. */
         unsigned credit=d->n<64 ? 8 : d->n>=512 && t+256>=d->n ? 20 : 4;
         if (p && p->long_prompt) credit=d->n<64 ? 32 : t+1024>=d->n ? 15 : 1;
+        bool sample=p && p->long_prompt && d->n>=2048 && t+256>=d->n;
+        if (sample) p->samples++;
         for (unsigned j=0;j<NC_USED;j++) {
             unsigned id=ids[j];
+            if (sample && d->head[id]>=(int)((t-1)*NC_USED)) p->repeats++;
             r->next[j]=d->head[id];
             d->head[id]=t*NC_USED+j;
             if (freq && freq[id]<=UINT16_MAX-credit) freq[id]+=credit;
@@ -716,17 +719,7 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
         before[3]=p->prefetched; before[4]=p->useful; before[5]=p->covered;
     }
     bool predict=p && p->limit && n>=(p->used ? 64 : 8);
-    if (p && p->frequency) {
-        if (n>=64) {
-            p->steps=0;
-            /* With the smaller MTP cache, protect experts from the most
-             * recent 1K rows through the first decode blocks. */
-            p->long_prompt=g->cache && n>=2048;
-        } else if (p->steps++==(p->long_prompt ? 32 : 16)) {
-            for (unsigned i=1;i<=NC_L*NC_E;i++) p->freq[i]>>=1;
-            p->steps=1;
-        }
-    }
+    if (p && p->frequency) nc_age(p,n,g->cache!=NULL);
     for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
         const q36_layer_weights *l=&e->weights.layer[i];
         const nc_layer *a=e->nc->layer+i;

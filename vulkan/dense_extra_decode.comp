@@ -111,21 +111,28 @@ const uint TAB_IQ1S = 3360u;
 const uint TAB_IQ2XS = 7456u;
 
 #ifdef Q36_NC
-// Expand each sign pattern once per workgroup. The first two words
-// flip the bytes and the other two complete the two's complement.
+// Single-token IQ2_XXS DOWN can recover the carry from each XOR mask.
+// The grouped kernels reuse precomputed carries across tokens.
 const uint N_SIGNS=QTYPE==IQ2_S ? 256 : 128;
-shared uvec4 masks[N_SIGNS];
+const bool compact=QTYPE==IQ2_XXS && !UP && N_TOKENS==1;
+shared uvec4 masks[compact ? 1 : N_SIGNS];
+shared uvec2 flips[compact ? N_SIGNS : 1];
 
 void init_signs() {
     for(uint i=gl_LocalInvocationIndex;i<N_SIGNS;i+=64) {
         uint signs=QTYPE==IQ2_S ? i : i|((bitCount(i)&1u)<<7);
         uvec2 bits=(uvec2(signs&15u,signs>>4)*0x00204081u)&0x01010101u;
-        masks[i]=uvec4(bits*255u,bits);
+        if(compact) flips[i]=bits*255u;
+        else masks[i]=uvec4(bits*255u,bits);
     }
     barrier();
 }
 
 int nc_signed(uint grid,uint signs,uint k) {
+    if(compact) {
+        uint m=flips[signs][k];
+        return int((grid^m)+(m&0x01010101u));
+    }
     uvec4 m=masks[signs];
     return int((grid^m[k])+m[k+2]);
 }
