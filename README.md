@@ -38,6 +38,46 @@ run it at a decent speed.
 * You can run the same CLI, agent, evaluation harness, benchmark, and server on
   Apple Silicon through the native Metal graph runtime.
 
+## Improvements in this fork
+
+Changes in this branch compared with [upstream QuarkStar](https://github.com/Ninnix/q36).
+They target Qwen4-35B-A3B on the BC-250.
+
+### Disk checkpoints no longer stall the server
+
+Qwen4 disk checkpoints hold only tokens, so using one means reading the
+prompt again. The server used to do this silently while other requests waited,
+for up to three minutes at 90,000 tokens.
+
+- Replays now show progress in the log, let other sessions keep generating,
+  and resume if the client disconnects and retries.
+- API usage counts replayed tokens as uncached.
+- Short background requests, such as chat titles, no longer evict a long
+  conversation from memory.
+
+See [KV caches](docs/KV_CACHE.md).
+
+### MTP with several sessions
+
+`--mtp` now works together with `--batched-session` for resident Qwen4. Each
+session drafts and verifies its own tokens in turn. Other models still turn MTP
+off in batched mode. See [session scheduling](docs/SERVER.md#session-scheduling).
+
+### MTP with tools
+
+Qwen4 requests that include tools now use MTP too. The server drafts plain text,
+reasoning and argument values, and decodes the tool-call markup one token at a
+time, so a call never forces the context to be read again.
+See [speculative decoding](docs/SPECULATIVE_DECODING.md).
+
+### LoRA adapters
+
+`--lora FILE` applies a llama.cpp-format attention LoRA to Qwen4-35B-A3B at
+startup, without merging it into the model. `--lora-scale` changes its
+strength. The CLI, agent, server and benchmark accept both options. With a
+rank 32 adapter, decode drops from 69.5 to 68.3 tokens/s.
+See [LoRA adapters](docs/MODELS.md#lora-adapters).
+
 ## Requirements
 
 QuarkStar has two native GPU backends:
