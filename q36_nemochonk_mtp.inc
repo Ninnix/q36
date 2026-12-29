@@ -180,11 +180,10 @@ static bool nc_catchup(q36_session *s,const int *tokens,unsigned n,unsigned pos,
         if (!x) return false;
         for (unsigned t=0;t<rows;t++) {
             const float *prev=j+t ? hidden+(j+t-1)*NC_D : g->last;
-            if (!nc_head_input(head,e,prev,tokens[j+t],x+t*3*NC_D)) return false;
+            if (!nc_head_input(head,e,prev,tokens[j+t],x+t*2*NC_D)) return false;
         }
-        for (unsigned t=0;t<rows;t++)
-            if (!q36_gpu_tensor_matmul_scaled(&head->model,head->nc->eh,d->row[t].streams,
-                                              d->row[t].y,2*NC_D,NC_D,1,1)) return false;
+        if (!q36_gpu_tensor_matmul_scaled(&head->model,head->nc->eh,d->arena,
+                                         d->row->y,2*NC_D,NC_D,rows,1)) return false;
         if (!q36_gpu_rms_norm_weight_rows_tensor(d->x,d->row->y,head->model.map,head->model.size,
                 head->weights.layer->attn_norm->abs_offset,NC_D,rows,NC_EPS) ||
             !nc_gpu_kv(head,d,0,pos+j-1,rows)) return false;
@@ -198,7 +197,7 @@ static bool nc_catchup(q36_session *s,const int *tokens,unsigned n,unsigned pos,
 static bool nc_mtp_observe(q36_session *s,const int *tokens,unsigned n,unsigned pos) {
     nc_gpu *g=s->runtime;
     float *hidden=xmalloc((size_t)n*NC_D*4);
-    bool ok=n==1 && s->logits_host_valid ?
+    bool ok=n==1 && (s->logits_host_valid || s->gpu_top2_valid) ?
         q36_gpu_tensor_read(g->x,0,hidden,NC_D*4) : nc_final_rows(s,n,hidden);
     if (ok) ok=nc_catchup(s,tokens,n,pos,hidden);
     free(hidden);
@@ -233,12 +232,6 @@ static int nc_target_top(q36_session *s,int *tokens,int n,int excluded) {
     return sample_argmax_margin(z,NC_VOCAB,excluded,NULL);
 }
 
-static bool nc_rollback(nc_gpu *g) {
-    for (int i=0;i<NC_L;i++)
-        if (g->saved[i] && !nc_checkpoint_layer(g,i,true)) return false;
-    return true;
-}
-
 /* Both rows share the SSD demand pass. The speculative row writes a
  * disjoint FP8 slot. A mismatch only needs the post-seed recurrent state. */
 static int nc_verify_ssd(q36_session *s,int *tokens,int excluded) {
@@ -258,8 +251,8 @@ static int nc_verify_ssd(q36_session *s,int *tokens,int excluded) {
         !q36_gpu_tensor_read(g->x,0,g->last,NC_D*4)) return -1;
     g->frontier++;
     if (!verify) return 1;
-    if (nc_target_top(s,tokens,1,excluded)!=tokens[1])
-        return nc_rollback(g) ? 1 : -1;
+    if (nc_target_top(s,tokens,1,excluded)!=tokens[1]) return 1;
+    g->bank^=1;
     nc_select_row(g,1);
     if (!nc_gpu_final(s) || !nc_gpu_project(s,s->logits) ||
         !nc_mtp_observe(s,tokens+1,1,pos+1)) return -1;
@@ -282,16 +275,20 @@ static bool nc_next_prefix(q36_session *s,float *prefix,void *arg) {
     return ok;
 }
 
-static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int excluded,
+static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int excluded,bool carry,
                           q36_token_boundary_fn boundary,void *ud,char *err,size_t errlen) {
     nc_gpu *g=s->runtime;
-    float prefix[3*NC_D],hidden[NC_D];
-    if (g->frontier!=s->slice_pos ||
-        !nc_gpu_forward(s,tokens,1,g->frontier,NULL,prefix,NULL)) return -1;
+    float hidden[NC_D];
+    if (g->frontier!=s->slice_pos) return -1;
+    if (g->pending && g->pending==(unsigned)tokens[0]+1 && !g->reset) {
+        g->pending=0;
+        g->bank^=1;
+        g->reused++;
+    } else if (!nc_gpu_forward(s,tokens,1,g->frontier,NULL,g->prefix,NULL)) return -1;
     for (int i=0;i<cap;i++) {
         nc_lookahead a={.token=tokens[i],.excluded=excluded};
-        bool more=i+1<cap && a.token!=eos && !(boundary && boundary(ud,a.token));
-        int rc=q36_dist_session_overlap(s->dist,s,a.token,g->frontier,prefix,hidden,s->logits,
+        bool more=(i+1<cap || carry) && a.token!=eos && !(boundary && boundary(ud,a.token));
+        int rc=q36_dist_session_overlap(s->dist,s,a.token,g->frontier,g->prefix,hidden,s->logits,
                                         more ? nc_next_prefix : NULL,&a,err,errlen);
         if (rc<=0) return rc;
         s->slice_pos++;
@@ -300,9 +297,15 @@ static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int exclude
         /* Proposing already appended the seed's shifted KV. */
         memcpy(g->last,hidden,sizeof(hidden));
         g->frontier++;
+        /* At a block boundary the caller owns the next token choice.
+         * Keep the tentative prefix only until the next forward pass. */
+        if (i+1==cap) {
+            g->pending=a.guess+1;
+            return cap;
+        }
         g->proposed++;
-        if (nc_target_top(s,tokens,i+1,excluded)!=a.guess)
-            return nc_rollback(g) ? i+1 : -1;
+        if (nc_target_top(s,tokens,i+1,excluded)!=a.guess) return i+1;
+        g->bank^=1;
         tokens[i+1]=a.guess;
         g->accepted++;
     }

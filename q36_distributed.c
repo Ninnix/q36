@@ -389,6 +389,13 @@ static int dist_peer(q36_dist_engine *d) {
     return fd;
 }
 
+/* Queue a prefill frame while the other board computes. Nano MTP
+ * also sends the normalized hidden rows in the reverse direction. */
+static void dist_prefill_socket(int fd) {
+    int bytes = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
+}
+
 static int dist_route(q36_dist_engine *d, q36_session *owner,
                       char *err, size_t errlen) {
     if (d->fd >= 0) return 0;
@@ -407,9 +414,7 @@ static int dist_route(q36_dist_engine *d, q36_session *owner,
         }
         int fd = dist_peer(d);
         if (fd < 0) continue;
-        /* Queue a prefill frame while the worker finishes the previous batch. */
-        int send_bytes = 4 * 1024 * 1024;
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes));
+        dist_prefill_socket(fd);
         if (dist_hello(d, fd, owner, err, errlen)) { close(fd); return 1; }
         d->fd = fd;
         d->generation++;
@@ -1287,6 +1292,7 @@ int q36_dist_run(q36_engine *engine) {
             }
             return 1;
         }
+        if (d->info.nano && d->peer.mtp) dist_prefill_socket(fd);
         fprintf(stderr, "q36: pipeline worker connected%s\n", d->peer.steering ? " with steering" : "");
         dist_worker_loop(d, fd, err, sizeof(err));
         if (d->peer.steering) q36_engine_set_steering_bank(d->engine, NULL);

@@ -216,11 +216,13 @@ remeasured on 80 rows.
 
 ### NemoChonk live MTP
 
-The Vulkan test first generates 48 ordinary greedy tokens, then resets
-the session and repeats with speculation. It compares all token IDs and
-all 262,144 FP32 logits byte for byte at each committed position. Both
-acceptance and rollback must occur. The SSD test uses a low confidence
-threshold to exercise rejections.
+The Vulkan test first compares the draft's FP8 cache after batched
+prefill and scalar replay, including index keys and scales. It generates
+48 ordinary greedy tokens, resets the session and repeats with speculation.
+It compares all token IDs and all 262,144 FP32 logits byte for byte at
+each block end. Both acceptance and rejection must occur. The SSD test
+uses a low confidence threshold to exercise rejections. The resident
+test also checks prefix reuse across blocks and stops at the token limit.
 
 ```sh
 make tests/test_nemochonk_vk q36-bench
@@ -245,7 +247,8 @@ Q36_VK_MEMORY_REPORT=1 Q36_MTP_PROFILE=1 ./q36-bench --vulkan -t 12 \
   --mtp "$head" --mtp-draft 2 --mtp-margin 3
 ```
 
-These BC-250 runs used the 342 MB head and native E4M3FN caches.
+The initial BC-250 runs used 64-token resident batches, the 342 MB head
+and native E4M3FN caches.
 All configurations matched the 128 generated IDs and full-logit checksums
 at shared positions. Peak Vulkan allocations exclude host memory and
 mapped files. The coordinator is listed first. Timings include token
@@ -270,6 +273,52 @@ accepted and 53 were skipped. Treat small differences as indicative.
 The coordinator had about 200 MiB of available system memory at the
 low point of the dual MTP run. Check available memory before starting
 other workloads at this context size.
+
+#### Batched draft prefill and recurrent state banks
+
+The same traced story benchmark after the changes gave the following
+results. The SSD runs verified 52 of 54 guesses successfully. Both
+resident runs accepted 99 of 117 in-block guesses and reused eight
+prefixes across block boundaries. Every token and the full-logit hashes
+at block ends matched ordinary decode. The 28-prompt replay produced
+the same 3,007 predictions and 1,203 accepts in 1,814 attempts.
+
+| Setup | Prefill tok/s | Decode tok/s | Peak GiB |
+|---|---:|---:|---:|
+| SSD MTP, two runs | 84.26–85.81 | 12.86–13.66 | 12.49 |
+| Resident 19/21 MTP, 64 rows | 271.20 | 76.19 | 13.32 / 13.00 |
+| Resident 19/21 MTP, 96 rows | 251.13 | 75.68 | 13.32 / 13.01 |
+| Resident 19/21 plain, 96 rows | 278.03 | 42.65 | 12.83 / 13.01 |
+
+SSD demand reads during story decode fell from 3,249 to 2,966.
+The prediction buffer now counts toward Vulkan usage during both
+phases. On the 65-token prefix, decode reached 11.55 tok/s. Switching
+to `tests/long_context_security_prompt.txt` at 2,049 tokens gave
+14.55 before and 14.63 tok/s after. The difference on that prompt
+is small enough to be run-to-run variation.
+
+An isolated replay alternated the old and batched input projection
+on the same 2,048 token and hidden-state pairs. Median draft cache
+construction time over four warm runs fell from 160.5 to 67.8 ms.
+Every cache byte matched. End-to-end prefill also depends on the
+worker. On one loaded pair, two 96-row passes averaged 280.2 tok/s
+with draft catch-up and 285.4 without. These passes alternated on
+the same allocation. First-run timings above include pipeline setup.
+
+With the final worker and stock `q36-bench --warmup`, the 64-row
+resident pair measured 308.34 prefill and 76.92 decode tok/s with
+MTP, versus 310.48 and 46.52 with plain decode. At 96 rows MTP
+measured 285.01 and 77.18 tok/s. The default stays at 64. These are
+single runs and include no full-logit tracing. Available system memory
+on the coordinator dropped to about 215 MiB in the warm 64-row MTP run.
+
+To exercise the warm SSD cache, add `--warmup` to the story command.
+It prefills the prompt and generates eight tokens before starting
+the measurement. With all 4,713 permanent slots in use, recycling
+one bank at a time raised repeated prefill from 97.18 to 122.35 tok/s
+and subsequent decode from 8.01 to 12.73 tok/s in single runs. Total
+demand reads including warm-up fell from 19,741 to 16,991. All 128
+measured tokens and 76 block-end logit hashes matched plain decode.
 
 ### NemoChonk SSD comparisons
 

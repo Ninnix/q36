@@ -1909,7 +1909,9 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
     }
     if (e->nc_draft) {
         q36_context_memory draft=q36_engine_context_memory(e->nc_draft,ctx_size,NC_TILE);
-        m.scratch_bytes+=draft.scratch_bytes+m.compressed_bytes+NC_D*4;
+        uint64_t recurrent=m.compressed_bytes/(NC_REC*4);
+        m.scratch_bytes+=draft.scratch_bytes+recurrent*(NC_INNER*NC_K+NC_CONV)*4+
+                         (e->ssd_streaming ? 1 : 4)*NC_D*4;
         m.raw_bytes+=draft.raw_bytes;
     }
     m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
@@ -13854,6 +13856,12 @@ static bool q36_session_ensure_logits_host(q36_session *s) {
     if (s->logits_host_valid) return true;
 #ifndef Q36_NO_GPU
 #if !defined(Q36_METAL)
+    if (s->engine->nc_draft && s->gpu_top2_valid) {
+        nc_gpu *g=s->runtime;
+        s->logits_host_valid=q36_gpu_tensor_read(g->logits,0,s->logits,NC_VOCAB*4) &&
+                             q36_all_finite(s->logits,NC_VOCAB);
+        return s->logits_host_valid;
+    }
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
         ink_vk *g=s->runtime;
         if (!s->gpu_top2_valid || !g || !q36_gpu_tensor_read(g->buf[IV_LOGITS],0,s->logits,INK_VOCAB*4)) return false;
@@ -14785,7 +14793,8 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
             first_token==eos_token || (!s->dist && (g->cap<2 || (boundary && boundary(ud,first_token)))))
             return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
         unsigned before=g->proposed;
-        int keep=s->dist ? nc_verify_dual(s,accepted,cap,eos_token,excluded_id,boundary,ud,err,errlen)
+        bool carry=max_tokens>cap && s->ctx_size-s->checkpoint.len>cap;
+        int keep=s->dist ? nc_verify_dual(s,accepted,cap,eos_token,excluded_id,carry,boundary,ud,err,errlen)
                          : nc_verify_ssd(s,accepted,excluded_id);
         if (!keep) return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
         if (keep<1) {
@@ -15044,7 +15053,7 @@ static void q36_session_reset_runtime(q36_session *s) {
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
             nc_gpu *g=s->runtime;
             g->reset=true;
-            g->frontier=g->trial=0;
+            g->frontier=g->trial=g->pending=0;
         }
         else
 #endif

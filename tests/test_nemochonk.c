@@ -787,22 +787,38 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
     size_t bytes=NC_VOCAB*sizeof(float);
     float *ref=xmalloc(N*bytes);
     check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP prompt");
+    nc_gpu *g=s->runtime;
+    /* Each prompt row except the last has a known successor. Compare all
+     * packed keys, values, index keys and scales against scalar catchup. */
+    size_t cache_bytes=(t.len-1)*NC_FP8_ROW;
+    unsigned char *cache=xmalloc(cache_bytes);
+    check(q36_gpu_tensor_read(g->draft->kv[0],0,cache,cache_bytes),"batched MTP cache");
+    q36_session_invalidate(s);
+    for (int i=0;i<t.len;i++)
+        check(!q36_session_eval(s,t.v[i],err,sizeof(err)),"scalar prompt");
+    const void *scalar=q36_gpu_tensor_contents(g->draft->kv[0]);
+    check(scalar && !memcmp(cache,scalar,cache_bytes),"batched vs scalar MTP cache");
+    free(cache);
     for (int i=0;i<N;i++) {
         ids[i]=q36_session_argmax_excluding(s,eos);
         check(!q36_session_eval(s,ids[i],err,sizeof(err)),"ordinary decode");
-        memcpy(ref+i*NC_VOCAB,s->logits,bytes);
+        const float *z=q36_session_logits(s,NULL);
+        check(z!=NULL,"ordinary logits");
+        memcpy(ref+i*NC_VOCAB,z,bytes);
     }
     q36_session_invalidate(s);
     check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP replay");
     for (int i=0;i<N;) {
         int first=q36_session_argmax_excluding(s,eos);
-        int n=q36_session_eval_speculative_argmax_excluding(s,first,N-i,eos,out,8,err,sizeof(err));
-        check(n>0 && n<=N-i && n<=8 && !memcmp(ids+i,out,n*sizeof(int)),"MTP tokens");
+        int cap=i<N/2 ? 2 : 8;
+        int n=q36_session_eval_speculative_argmax_excluding(s,first,N-i,eos,out,cap,err,sizeof(err));
+        check(n>0 && n<=N-i && n<=cap && !memcmp(ids+i,out,n*sizeof(int)),"MTP tokens");
         i+=n;
-        check(q36_session_pos(s)==t.len+i && !memcmp(ref+(i-1)*NC_VOCAB,s->logits,bytes),"MTP logits");
+        const float *z=q36_session_logits(s,NULL);
+        check(z && q36_session_pos(s)==t.len+i && !memcmp(ref+(i-1)*NC_VOCAB,z,bytes),"MTP logits");
     }
-    nc_gpu *g=s->runtime;
     check(g->accepted && g->proposed>g->accepted,"exercise acceptance and rollback");
+    if (listen) check(g->reused && !g->pending,"reuse across blocks and stop at the token limit");
     free(ref);
     q36_tokens_free(&t);
     q36_session_free(s);

@@ -63,7 +63,7 @@ int q36_gpu_dspark_supported(void);
 enum {
     NC_EXPAND=1,NC_READ,NC_WRITE,NC_CONVOLVE,NC_L2,NC_DELTA,NC_GATE,NC_NORM,
     NC_PACK,NC_ROUND,NC_INDEX,NC_SELECT,NC_SCORE,NC_SOFTMAX,NC_VALUE,NC_ACT,NC_ADD,
-    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_OPS
+    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_OPS
 };
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,

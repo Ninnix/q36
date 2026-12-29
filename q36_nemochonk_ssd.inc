@@ -35,7 +35,7 @@ typedef struct nc_cache {
     nc_slot *map[NC_L*NC_E+1];
     uint16_t freq[NC_L*NC_E+1];
     unsigned size,used,stride,steps;
-    bool shared,early,resident,split,frequency,profile;
+    bool shared,early,resident,split,frequency,profile,long_prompt;
     uint64_t fixed,capacity,tick,hits,reuse,reads,bytes,evictions;
     uint64_t prefetched,useful,covered,ahead_bytes,direct_reads,fallback,overlap,immediate;
 
@@ -48,6 +48,7 @@ typedef struct nc_cache {
     nc_io_part job[NC_E*2];
 
     unsigned char *stage;
+    q36_gpu_tensor *staging;
     unsigned limit,n_guess,claimed,busy;
     nc_guess guess[NC_AHEAD];
 } nc_cache;
@@ -163,7 +164,8 @@ static void nc_cache_free(nc_cache *p) {
         for (unsigned j=0;j<b->size;j+=NC_BANK) q36_gpu_tensor_free(b->slot[j].bank);
         free(b->slot);
     }
-    free(p->stage);
+    if (p->staging) q36_gpu_tensor_free(p->staging);
+    else free(p->stage);
     free(p);
 }
 
@@ -263,6 +265,7 @@ static bool nc_gpu_open(q36_engine *e) {
         !q36_gpu_finish_model_cache()) return false;
     if (e->nc_draft) {
         if (!nc_head_stage(e->nc_draft)) return false;
+        q36_gpu_set_dense_prefill_exact(true);
         e->mtp_ready=true;
     }
     /* Read the router bias from the resident weights. Only token embeddings
@@ -359,7 +362,17 @@ static bool nc_gpu_open(q36_engine *e) {
         p->limit=p->size/16<NC_AHEAD ? p->size/16 : NC_AHEAD;
         unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
         if (p->limit>ahead) p->limit=ahead;
-        p->stage=malloc((size_t)p->limit*p->stride);
+        size_t bytes=(size_t)p->limit*p->stride;
+        if (bytes && e->nc_draft && !e->ssd_streaming_cache_bytes && !e->ssd_streaming_cache_experts &&
+            !p->shared && nc_flag("Q36_NC_SPARE",true)) {
+            p->staging=q36_gpu_tensor_alloc_uninitialized(bytes);
+            if (p->staging) p->stage=q36_gpu_tensor_contents(p->staging);
+        }
+        if (!p->stage) {
+            q36_gpu_tensor_free(p->staging);
+            p->staging=NULL;
+            p->stage=malloc(bytes);
+        }
         if (!p->stage) p->limit=0;
     }
     q36_gpu_nc_cache_stats(0,p->size,0,0,0,0);
@@ -375,8 +388,8 @@ static nc_io_part nc_part(const q36_tensor *t,unsigned id,unsigned char *dst) {
 
 /* Speculation never claims a cache slot. The next exact route cancels
  * unclaimed reads and imports only matches, retrying failures normally. */
-static void nc_finish_ahead(nc_cache *p,nc_guess **ready,unsigned il) {
-    if (!p->n_guess) return;
+static unsigned nc_finish_ahead(nc_cache *p,nc_guess **ready,unsigned il) {
+    if (!p->n_guess) return 0;
     pthread_mutex_lock(&p->lock);
     p->n_guess=p->claimed;
     while (p->busy) pthread_cond_wait(&p->done,&p->lock);
@@ -386,8 +399,10 @@ static void nc_finish_ahead(nc_cache *p,nc_guess **ready,unsigned il) {
         p->ahead_bytes+=g->up.bytes+g->down.bytes;
         if (g->ok && (g->key-1)/NC_E==il) ready[(g->key-1)%NC_E]=g;
     }
+    unsigned staged=p->claimed;
     p->n_guess=p->claimed=0;
     pthread_mutex_unlock(&p->lock);
+    return staged;
 }
 
 static void nc_predict(q36_engine *e,unsigned il,unsigned *votes) {

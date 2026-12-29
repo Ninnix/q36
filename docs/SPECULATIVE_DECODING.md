@@ -189,15 +189,24 @@ borrow unused prefill rows for decode. An explicit expert cache limit
 disables borrowing. Short or unpredictable requests can run faster
 with plain decode.
 
+For known prompt tokens the draft batches the input projection and
+fills its shifted attention cache without running the experts. During
+verification the target writes tentative recurrent state into a second
+bank. A fourth convolution slot preserves the last three committed
+inputs. Acceptance switches banks and a rejection leaves the committed
+bank selected. Greedy selection reads two IDs from Vulkan. Requesting
+the full logits still returns the complete FP32 vector.
+
 On the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
 `--mtp "$head" --mtp-draft 8` only to the 19-layer coordinator. While
 the worker finishes the current token, the coordinator drafts and runs
-the next prefix. The worker always sees confirmed tokens. A mismatch
-restores the coordinator's recurrent state and convolution history.
-An accepted guess allows another one-token lookahead, up to the block
-limit. The SSD confidence gate is unused in this mode.
+the next prefix. The worker always sees confirmed tokens. At a block
+limit the coordinator can keep one tentative prefix for the next call.
+It reuses the work only if the caller selects that token. The SSD
+confidence gate is unused in this mode.
 
-Use `Q36_MTP_PROFILE=1` for counts at session close. See
+Use `Q36_MTP_PROFILE=1` for counts at session close. The `reused`
+counter reports cross-block matches separately from in-block acceptance. See
 [live tests](TESTING.md#nemochonk-live-mtp) for acceptance, memory and
 throughput. Use temperature zero for greedy parity.
 

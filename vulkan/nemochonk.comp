@@ -140,23 +140,26 @@ void main() {
         float x=a[3*i],y=a[3*i+1],z=a[3*i+2];
         for(uint k=0;k<3;k++)
             a[3*i+k]=fma(c[3*k+2],z,fma(c[3*k+1],y,c[3*k]*x))+d[k]*b[i];
-    } else if (op==4) {
+    } else if (op==4 || op==22) {
+        // A fourth slot leaves the last three inputs intact on rejection.
+        uint ring=op==22 ? 4u : 3u;
         for(uint r=0;r<uint(weight);r++) {
             uint at=r*16896+i;
             float v=a[at]*c[4*i+3];
-            for(uint k=0;k<3;k++) v+=b[((n+r+k)%3)*16896+i]*c[4*i+k];
-            b[((n+r)%3)*16896+i]=a[at];
+            for(uint k=0;k<3;k++) v+=b[((n+r+k)%ring)*16896+i]*c[4*i+k];
+            b[((n+r+3)%ring)*16896+i]=a[at];
             a[at]=silu(v);
         }
     } else if (op==5) {
         uint at=i+(g/96)*4608;
         float v=a[at];
         a[at]=v*inversesqrt(sum(v*v)+1e-6);
-    } else if (op==6) {
+    } else if (op==6 || op==23) {
         // Carry the state in registers across adjacent prompt rows. The
         // decay and all three updates still execute in token order.
         uint h=g/64,idx=g*128+j;
-        float v=a[idx];
+        uint banks=op==23 ? uint(weight) : 0u;
+        float v=a[idx+(banks&1u)*1536u*128u];
         for(uint r=0;r<n;r++) {
             uint base=r*16896;
             float t=d[r*96+h]+e[h];
@@ -170,7 +173,7 @@ void main() {
             float y=sum(v*b[base+h*128+j])*inversesqrt(128.);
             if (j==0) b[base+12288+g]=y;
         }
-        a[idx]=v;
+        a[idx+(banks>>1u)*1536u*128u]=v;
     } else if (op==7) {
         uint k=g*64+j;
         float v=j<64 ? b[(g/24)*15360+12288+k]*silu(c[k]) : 0;

@@ -143,8 +143,12 @@ model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 Both boards keep all their transformer layers and experts resident.
 To enable [Nano MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
 add `--mtp "$head" --mtp-draft 8` on the coordinator alone and use the
-updated worker binary. Both boards keep the same layer ranges. Only a
-confirmed token's activations reach the worker.
+updated worker binary. Deploy `vulkan/nemochonk.spv` with the executable.
+Both boards keep the same layer ranges. Only a confirmed token's
+activations reach the worker.
+During MTP prefill the worker returns the normalized hidden rows for
+draft cache construction. Both ends request a 4 MiB TCP send buffer
+to queue these batches while the other board computes.
 
 Omit `--ssd-streaming` on both boards. The coordinator holds layers 0
 through 18 and the vocabulary projection. The worker holds layers 19

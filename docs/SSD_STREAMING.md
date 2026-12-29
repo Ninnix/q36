@@ -69,10 +69,12 @@ layer shares slots across layers. The [two-board pipeline](DISTRIBUTED.md#nemoch
 keeps all layers and experts resident and reads embeddings from the GGUF.
 
 With the [342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
-and a 262,144-token context, automatic sizing leaves 4,711 permanent
-slots. Pair verification uses just two rows of the 4,096-row prefill
-arena. The unused ranges hold 282 more experts during decode. A longer
-batch or session switch releases those slots before reusing the arena.
+and a 262,144-token context, automatic sizing on the test BC-250 leaves
+4,713 permanent slots. Pair verification uses just two rows of the
+4,096-row prefill arena. The unused ranges hold 282 more experts during
+decode. The 128 prediction slots use host-visible Vulkan memory and can
+also hold experts during decode, bringing the total to 5,123. A longer
+batch or session switch releases the borrowed slots before reuse.
 Set `Q36_NC_SPARE=0` to measure without borrowing. Explicit cache limits
 also disable it.
 
@@ -110,6 +112,14 @@ are more likely to stay resident for decode. When active experts exceed
 the available slots, the scheduler loads the lowest scoring misses first.
 Batches shorter than 64 rows give each request twice the ordinary prompt
 weight. Scores halve every 16 short batches, with age breaking ties.
+
+The automatic MTP cache uses a longer history after a batch of at least
+2,048 rows. The last 1,024 rows have weight 15, earlier rows have weight 1
+and short batches have weight 32. Scores halve every 32 short batches.
+When a warm prompt pins the layer's hot experts, the first reads can use
+unclaimed prediction slots. Once those reads finish and their results
+have been consumed, the scheduler recycles up to 32 slots per pass.
+This keeps a large group of cold misses from evicting the whole layer.
 
 Set `Q36_SSD_PROFILE=1` for per-batch prefill and shutdown counters.
 `hit` follows ds4 and includes repeated uses of an expert in the same
