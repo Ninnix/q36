@@ -334,6 +334,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--port N", "Bind port. Default: 8000");
     opt(fp, c, "--api-key KEY", "Require one of these comma-separated keys. Also Q36_API_KEY.");
     opt(fp, c, "--api-key-file FILE", "Read keys from FILE, one per line. Also Q36_API_KEY_FILE.");
+    opt(fp, c, "--queue-max N", "Requests that may wait for a session; more get HTTP 503. Default: 20");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");

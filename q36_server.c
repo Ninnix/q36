@@ -51,6 +51,8 @@ static bool g_enable_cors = false;
 /* Connections beyond the running and waiting requests, for uploads, health
  * checks and metrics. */
 #define Q36_SERVER_SPARE_CLIENTS 64
+/* Every waiting request also holds a connection and its parsed prompt. */
+enum { Q36_SERVER_QUEUE_DEFAULT = 20, Q36_SERVER_QUEUE_MAX = 512 };
 /* All request bodies being received or parsed. */
 #define Q36_SERVER_UPLOAD_BYTES (128u * 1024 * 1024)
 /* Slower uploads than this are cut off. */
@@ -6558,8 +6560,8 @@ typedef struct {
     pthread_mutex_t mu;
     uint64_t requests[ENDPOINT_COUNT][OUTCOME_COUNT];
     uint64_t prompt, cached, output, reasoning, steps;
-    uint64_t unauthorized;
-    int waiting, running;
+    uint64_t unauthorized, queue_full;
+    int waiting, running, queue_limit;
     metric_histogram queue, first_token, per_token, total;
     bool has_loop;
     struct {
@@ -6638,6 +6640,14 @@ static void metrics_finish(server_metrics *m, const request *r, double now) {
     pthread_mutex_unlock(&m->mu);
 }
 
+/* The client left before a session took its request. */
+static void metrics_abandon(server_metrics *m, request *r) {
+    r->metrics.started = now_sec();
+    r->metrics.outcome = "cancelled";
+    metrics_start(m);
+    metrics_finish(m, r, r->metrics.started);
+}
+
 static void append_metric_head(buf *b, const char *name, const char *type, const char *help) {
     buf_printf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
 }
@@ -6702,6 +6712,8 @@ static void append_metrics(buf *b, server_metrics *live, const char *model, int 
                   m.unauthorized);
     append_metric(b, "q36_requests_running", "gauge", "Requests using a session.", (uint64_t)m.running);
     append_metric(b, "q36_requests_waiting", "gauge", "Requests waiting for a session.", (uint64_t)m.waiting);
+    append_metric(b, "q36_queue_limit", "gauge", "Most requests that may wait.", (uint64_t)m.queue_limit);
+    append_metric(b, "q36_queue_full_total", "counter", "Requests refused because too many were waiting.", m.queue_full);
     append_metric(b, "q36_sessions", "gauge", "Resident sessions.", (uint64_t)slots);
     append_metric(b, "q36_context_tokens", "gauge", "Context size of each session.", (uint64_t)ctx);
     append_metric(b, "q36_prompt_tokens_total", "counter", "Prompt tokens, including cached ones.", m.prompt);
@@ -6766,6 +6778,8 @@ struct server {
     bool stopping;
     int clients;
     int max_clients;
+    int queue_max;
+    int admitted;       /* Requests being prepared, waiting or running. */
     size_t upload_bytes;
     double unauthorized_logged, busy_logged;
     FILE *trace;
@@ -6907,15 +6921,22 @@ struct job {
     job *next;
 };
 
+/* TCP reports a client that closed as end of input until something is sent.
+ * Half-closed clients count as gone too, as in llama.cpp. */
+static bool job_disconnected_locked(job *j) {
+    if (j->disconnected) return true;
+    struct pollfd p = {.fd = j->fd, .events = POLLIN};
+    if (poll(&p, 1, 0) <= 0) return false;
+    char c;
+    j->disconnected = (p.revents & (POLLHUP | POLLERR | POLLNVAL)) ||
+        ((p.revents & POLLIN) && recv(j->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+    return j->disconnected;
+}
+
 /* The client thread can ping even during a single slow GPU submission.
  * Serialize with the worker's cancellation checks until it takes the socket. */
 static bool job_cancelled_locked(job *j) {
-    if (g_stop_requested || j->disconnected) return true;
-    struct pollfd p = {.fd = j->fd};
-    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-        j->disconnected = true;
-        return true;
-    }
+    if (g_stop_requested || job_disconnected_locked(j)) return true;
     if (!j->req.stream) return false;
     double now = now_sec();
     if (now < j->next_ping) return false;
@@ -10734,6 +10755,41 @@ static bool enqueue(server *s, job *j) {
     return true;
 }
 
+/* Drop a request whose client left. False once a session has taken it. */
+static bool queue_remove(server *s, job *j) {
+    pthread_mutex_lock(&s->mu);
+    job *prev = NULL, *at = s->head;
+    while (at && at != j) { prev = at; at = at->next; }
+    if (at) {
+        if (prev) prev->next = j->next; else s->head = j->next;
+        if (s->tail == j) s->tail = prev;
+        j->next = NULL;
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (at) metrics_abandon(&s->metrics, &j->req);
+    return at != NULL;
+}
+
+/* A request takes its place before it is parsed: encoding its images already
+ * uses the GPU. The place covers the wait and the run. */
+static bool server_queue_full_locked(const server *s) {
+    return s->admitted >= s->slot_count + s->queue_max;
+}
+
+static bool server_queue_enter(server *s) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = !server_queue_full_locked(s);
+    if (ok) s->admitted++;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static void server_queue_leave(server *s) {
+    pthread_mutex_lock(&s->mu);
+    s->admitted--;
+    pthread_mutex_unlock(&s->mu);
+}
+
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
     while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
@@ -10758,9 +10814,9 @@ static void run_job(server *s, server_slot *slot, job *j) {
     q36_session_set_cancel(slot->session, NULL, NULL);
     if (!m->outcome || !strcmp(m->outcome, "error")) {
         /* A failed write can notice a closed socket before the cancel poll. */
-        struct pollfd p = {.fd = j->fd};
-        bool gone = j->disconnected ||
-            (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)));
+        pthread_mutex_lock(&j->mu);
+        bool gone = job_disconnected_locked(j);
+        pthread_mutex_unlock(&j->mu);
         m->outcome = gone && !g_stop_requested ? "cancelled" : "error";
     }
     metrics_finish(&s->metrics, &j->req, now_sec());
@@ -11169,6 +11225,15 @@ static void server_refuse_busy(server *s, int fd, const http_request *r, const c
                 "Retry-After: 5\r\n");
 }
 
+static void server_refuse_queue(server *s, int fd, const http_request *r) {
+    char why[64] = "all sessions are busy";
+    if (s->queue_max) snprintf(why, sizeof(why), "%d requests are already waiting", s->queue_max);
+    pthread_mutex_lock(&s->metrics.mu);
+    s->metrics.queue_full++;
+    pthread_mutex_unlock(&s->metrics.mu);
+    server_refuse_busy(s, fd, r, why);
+}
+
 /* Leave new connections in the kernel's queue while too many are open. */
 static void server_client_enter(server *s) {
     pthread_mutex_lock(&s->mu);
@@ -11182,6 +11247,23 @@ static void server_client_enter(server *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+static void server_wait_job_locked(server *s, job *j) {
+    while (!j->done) {
+        /* A tool-only vision continuation needs the slot's context check before
+         * committing a 200 response. Other streams have passed validation and
+         * get headers and pings from here until a session answers. */
+        if (!j->responding) {
+            if (j->req.stream && !j->req.continuation_count) job_cancelled_locked(j);
+            else job_disconnected_locked(j);
+            if (j->disconnected && queue_remove(s, j)) break;
+        }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;
+        pthread_cond_timedwait(&j->cv, &j->mu, &until);
+    }
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -11190,6 +11272,7 @@ static void *client_main(void *arg) {
 
     http_request hr = {0};
     size_t upload = 0;
+    bool admitted = false;
     int status = read_http_headers(fd, &hr);
     if (status) goto unreadable;
 
@@ -11237,6 +11320,14 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    pthread_mutex_lock(&s->mu);
+    bool full = server_queue_full_locked(s);
+    pthread_mutex_unlock(&s->mu);
+    if (full) {
+        server_refuse_queue(s, fd, &hr);
+        http_request_free(&hr);
+        goto done;
+    }
     if (!server_upload_begin(s, hr.body_len)) {
         server_refuse_busy(s, fd, &hr, "too many uploads at once");
         http_request_free(&hr);
@@ -11245,6 +11336,12 @@ static void *client_main(void *arg) {
     upload = hr.body_len;
     status = read_http_body(fd, &hr);
     if (status) goto unreadable;
+    admitted = server_queue_enter(s);
+    if (!admitted) {
+        server_refuse_queue(s, fd, &hr);
+        http_request_free(&hr);
+        goto done;
+    }
 
     request req;
     char err[160];
@@ -11296,16 +11393,7 @@ static void *client_main(void *arg) {
         request_free(&j.req);
         goto done;
     }
-    /* A tool-only vision continuation needs the slot's context check before
-     * committing a 200 response. Other requests have passed validation. */
-    while (j.req.stream && !j.req.continuation_count && !j.responding &&
-           !j.done && !job_cancelled_locked(&j)) {
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += Q36_SERVER_PING_SEC;
-        pthread_cond_timedwait(&j.cv, &j.mu, &until);
-    }
-    while (!j.done) pthread_cond_wait(&j.cv, &j.mu);
+    server_wait_job_locked(s, &j);
     pthread_mutex_unlock(&j.mu);
 
     pthread_cond_destroy(&j.cv);
@@ -11317,6 +11405,7 @@ unreadable:
     http_request_free(&hr);
 done:
     server_upload_end(s, &upload);
+    if (admitted) server_queue_leave(s);
     close(fd);
     client_done(s);
     return NULL;
@@ -11383,6 +11472,7 @@ typedef struct {
     int tool_memory_max_ids;
     bool enable_cors;
     int batched_sessions;
+    int queue_max;
     int mixed_prefill_quantum;
     int loop_passes, loop_switch_max;
 } server_config;
@@ -11556,6 +11646,8 @@ static void usage(FILE *fp) {
         "      Also read from Q36_API_KEY.\n"
         "  --api-key-file FILE\n"
         "      Require a key from FILE: one per line, # starts a comment. Also read from Q36_API_KEY_FILE.\n"
+        "  --queue-max N\n"
+        "      Requests that may wait for a session before new ones get HTTP 503. Default: 20\n"
         "  --cors\n"
         "      Add Access-Control-Allow-* headers and answer browser preflight requests.\n"
         "\n"
@@ -11654,6 +11746,7 @@ static server_config parse_options(int argc, char **argv) {
         .mixed_prefill_quantum = server_prefill_quantum_default(true),
         .loop_passes = 1,
         .loop_switch_max = Q36_LOOP_SWITCH_MAX,
+        .queue_max = Q36_SERVER_QUEUE_DEFAULT,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -11728,6 +11821,12 @@ static server_config parse_options(int argc, char **argv) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--queue-max")) {
+            c.queue_max = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+            if (c.queue_max > Q36_SERVER_QUEUE_MAX) {
+                server_log(Q36_LOG_DEFAULT, "q36-server: --queue-max must not exceed %d", Q36_SERVER_QUEUE_MAX);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
@@ -11903,7 +12002,8 @@ int main(int argc, char **argv) {
         memset(s.slot_threads, 0, (size_t)slot_count * sizeof(*s.slot_threads));
     }
     s.keys = cfg.keys;
-    s.max_clients = slot_count + Q36_SERVER_SPARE_CLIENTS;
+    s.queue_max = s.metrics.queue_limit = cfg.queue_max;
+    s.max_clients = slot_count + cfg.queue_max + Q36_SERVER_SPARE_CLIENTS;
     s.default_tokens = cfg.default_tokens;
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
@@ -14316,6 +14416,7 @@ static void test_http_request_read_errors(void) {
     };
     server s = {0};
     pthread_mutex_init(&s.mu, NULL);
+    s.slot_count = 1;
     pthread_cond_init(&s.clients_cv, NULL);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int sv[2] = {-1, -1};
@@ -14462,6 +14563,7 @@ static void test_connection_limits(void) {
     pthread_mutex_init(&s.mu, NULL);
     pthread_mutex_init(&s.metrics.mu, NULL);
     pthread_cond_init(&s.clients_cv, NULL);
+    s.slot_count = 1;
     /* Refused before any body arrives. The other uploads keep their share. */
     s.upload_bytes = Q36_SERVER_UPLOAD_BYTES - 100;
     static const struct { const char *path; const char *status; } cases[] = {
@@ -14499,6 +14601,131 @@ static void test_connection_limits(void) {
     double last = 0;
     TEST_ASSERT(log_due(&last) && !log_due(&last));
     pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.metrics.mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
+/* Run one stand-in session: it answers each request with its token limit. */
+typedef struct { server *s; bool hold; int order[64], count; } test_worker;
+
+static void *test_worker_main(void *arg) {
+    test_worker *w = arg;
+    for (;;) {
+        job *j = dequeue(w->s);
+        if (!j) return NULL;
+        metrics_start(&w->s->metrics);
+        pthread_mutex_lock(&w->s->mu);
+        w->order[w->count++] = j->req.max_tokens;
+        while (w->hold) pthread_cond_wait(&w->s->cv, &w->s->mu);
+        pthread_mutex_unlock(&w->s->mu);
+        pthread_mutex_lock(&j->mu);
+        j->responding = true;
+        pthread_mutex_unlock(&j->mu);
+        j->req.metrics.outcome = "stop";
+        http_response(j->fd, 200, "application/json", "{}");
+        metrics_finish(&w->s->metrics, &j->req, now_sec());
+        pthread_mutex_lock(&j->mu);
+        j->done = true;
+        pthread_cond_signal(&j->cv);
+        pthread_mutex_unlock(&j->mu);
+    }
+}
+
+typedef struct { server *s; job j; int fd; } test_client;
+
+/* The part of client_main() after parsing, which needs a model. */
+static bool test_queue_add(server *s, test_client *c, int id) {
+    int sv[2];
+    if (!server_queue_enter(s)) return false;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(c, 0, sizeof(*c));
+    c->s = s;
+    c->fd = sv[1];
+    c->j.fd = sv[0];
+    request_init(&c->j.req, REQ_COMPLETION, id);
+    pthread_mutex_init(&c->j.mu, NULL);
+    pthread_cond_init(&c->j.cv, NULL);
+    TEST_ASSERT(enqueue(s, &c->j));
+    return true;
+}
+
+static void test_queue_end(test_client *c) {
+    pthread_mutex_lock(&c->j.mu);
+    server_wait_job_locked(c->s, &c->j);
+    pthread_mutex_unlock(&c->j.mu);
+    server_queue_leave(c->s);
+    request_free(&c->j.req);
+    pthread_cond_destroy(&c->j.cv);
+    pthread_mutex_destroy(&c->j.mu);
+    close(c->j.fd);
+    close(c->fd);
+}
+
+static int test_queue_waiting(server *s) {
+    pthread_mutex_lock(&s->metrics.mu);
+    int n = s->metrics.waiting;
+    pthread_mutex_unlock(&s->metrics.mu);
+    return n;
+}
+
+static void test_request_queue(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.slot_count = 1;
+    s.queue_max = Q36_SERVER_QUEUE_DEFAULT;
+    test_worker w = {.s = &s, .hold = true};
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, test_worker_main, &w) == 0);
+    enum { N = Q36_SERVER_QUEUE_DEFAULT + 1 };
+    test_client *c = xmalloc((N + 1) * sizeof(*c));
+    for (int i = 0; i < N; i++) TEST_ASSERT(test_queue_add(&s, &c[i], i));
+    while (test_queue_waiting(&s) != N - 1) usleep(1000);
+    TEST_ASSERT(!test_queue_add(&s, &c[N], N));
+    /* Refused before the body, and other endpoints still answer. */
+    char *out = test_client_reply(&s, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 9\r\n\r\n");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 503 ") && strstr(out, "Server is overloaded: 20 requests are already waiting"));
+    free(out);
+    out = test_client_reply(&s, "GET /health HTTP/1.1\r\n\r\n");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200 "));
+    free(out);
+    TEST_ASSERT(s.metrics.queue_full == 1 && s.admitted == N);
+
+    /* Clients that leave free the first, a middle and the last place. */
+    static const int gone[] = {1, 7, N - 1};
+    for (int i = 0; i < 3; i++) {
+        close(c[gone[i]].fd);
+        c[gone[i]].fd = -1;
+        test_queue_end(&c[gone[i]]);
+    }
+    TEST_ASSERT(s.admitted == N - 3 && test_queue_waiting(&s) == N - 4);
+    TEST_ASSERT(s.metrics.requests[ENDPOINT_COMPLETIONS][OUTCOME_CANCELLED] == 3);
+    TEST_ASSERT(test_queue_add(&s, &c[N], N));
+
+    pthread_mutex_lock(&s.mu);
+    w.hold = false;
+    pthread_cond_broadcast(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    for (int i = 0; i <= N; i++) if (i != gone[0] && i != gone[1] && i != gone[2]) test_queue_end(&c[i]);
+    pthread_mutex_lock(&s.mu);
+    s.stopping = true;
+    pthread_cond_broadcast(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    pthread_join(th, NULL);
+    TEST_ASSERT(s.admitted == 0 && !s.head && !s.tail && w.count == N + 1 - 3);
+    for (int i = 1; i < w.count; i++) TEST_ASSERT(w.order[i] > w.order[i - 1]);
+    TEST_ASSERT(s.metrics.waiting == 0 && s.metrics.running == 0);
+
+    /* Bad requests give their place back. */
+    out = test_client_reply(&s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 400 ") && s.admitted == 0 && s.upload_bytes == 0);
+    free(out);
+    free(c);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_cond_destroy(&s.cv);
     pthread_mutex_destroy(&s.metrics.mu);
     pthread_mutex_destroy(&s.mu);
 }
@@ -16507,6 +16734,7 @@ static void test_server_image_embedding_cache(void) {
 static void q36_server_unit_tests_run(void) {
     test_api_keys();
     test_connection_limits();
+    test_request_queue();
     test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
