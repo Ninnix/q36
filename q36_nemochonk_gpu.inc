@@ -384,26 +384,26 @@ static void nc_copy_staged(void *arg,uint64_t start,uint64_t end) {
     }
 }
 
-/* The unused prediction buffer holds (expert,token*10+rank).
- * Keep groups of four at the front, singles at the back and
- * collect pairs in the next span. The rank fits in 16 bits
- * even for NC_MAX_BATCH tokens. Return the two boundaries. */
+/* Bucket routes by the number of tokens sharing one weight decode.
+ * The prediction buffer holds (expert,token*10+rank) so DOWN can
+ * scatter directly into the original summation order. */
 static void nc_order_routes(const nc_plan *d,const nc_row *r,uint32_t *order,
-                            unsigned *four,unsigned *two) {
-    unsigned count=d->n*NC_USED,full=0,end=count,np=0;
-    uint32_t *pairs=order+count;
+                            unsigned *count) {
+    unsigned size[NC_E]={0},at[NC_GROUP+1]={0};
     for (unsigned id=0;id<NC_E;id++) {
-        for (int k=d->head[id];k>=0;k=r[k/NC_USED].next[k%NC_USED])
-            order[full++]=(id<<16)|k;
-        if (full&1) order[--end]=order[--full];
-        if (full&2) {
-            pairs[np++]=order[--full];
-            pairs[np++]=order[--full];
+        for (int k=d->head[id];k>=0;k=r[k/NC_USED].next[k%NC_USED]) size[id]++;
+        unsigned tail=size[id]%NC_GROUP;
+        count[NC_GROUP]+=size[id]-tail;
+        count[tail]+=tail;
+    }
+    for (unsigned i=2;i<=NC_GROUP;i++) at[i]=at[i-1]+count[i-1];
+    for (unsigned id=0;id<NC_E;id++) {
+        unsigned tail=size[id]%NC_GROUP;
+        for (int k=d->head[id];k>=0;k=r[k/NC_USED].next[k%NC_USED]) {
+            unsigned group=size[id]-- > tail ? NC_GROUP : tail;
+            order[at[group]++]=(id<<16)|k;
         }
     }
-    memcpy(order+full,pairs,np*sizeof(*pairs));
-    *four=full;
-    *two=end;
 }
 
 /* Pin resident experts before reserving any misses. A prompt may use more
@@ -417,25 +417,26 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
     if (!p && q36_gpu_nc_grouped()) {
         const q36_tensor *u=l->ffn_up_exps,*v=l->ffn_down_exps;
         nc_row *r=g->row;
-        unsigned count=d->n*NC_USED,four=0,two=0;
+        unsigned count[NC_GROUP+1]={0};
         if (d->n>1) {
             uint32_t *order=q36_gpu_tensor_contents(r->predict);
             TRY(order);
-            nc_order_routes(d,r,order,&four,&two);
-        }
+            nc_order_routes(d,r,order,count);
+        } else count[1]=NC_USED;
         TRY(nc_mix_rows(s,d));
         /* Attention is done. Its scores hold 64 UP rows and the dense
          * intermediate holds those rows after activation and Q8 packing. */
         enum { batch=NC_TILE*NC_H*NC_TOP/NC_F };
-        for (unsigned i=0;i<count;) {
-            unsigned group=i<four ? 4 : i<two ? 2 : 1;
-            unsigned n=(i<four ? four : i<two ? two : count)-i;
-            if (n>batch) n=batch;
+        unsigned i=0;
+        for (unsigned group=1;group<=NC_GROUP;group++) while (count[group]) {
+            unsigned n=count[group];
+            if (n>batch) n=batch-batch%group;
             q36_gpu_nc_batch b={.n=n,.first=i,.group=group};
             TRY(q36_gpu_nc_expert(g->scores,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
             TRY(q36_gpu_nc_act_q8(g->mid,g->scores,n*NC_F,NULL));
             TRY(q36_gpu_nc_expert(r->outputs,g->mid,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
             i+=n;
+            count[group]-=n;
         }
         return true;
     }

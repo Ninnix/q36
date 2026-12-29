@@ -182,9 +182,11 @@ or after attention, with no change to the FP8 cache. Install
 Each resident stage groups the ten routes per token by expert across
 the whole chunk. The BC-250 handles up to 64 routes per UP, activation
 and DOWN pass. After the mixer, UP reuses the attention score buffer
-and the packed activations reuse the dense intermediate buffer. Groups
-of four or two tokens share the same expert weights. Single routes run
-in a separate pass.
+and the packed activations reuse the dense intermediate buffer. Up to
+six tokens share one expert weight decode. Each pass handles one group
+size and ends on a group boundary. For example, a pass of triples
+holds up to 63 routes and a pass of sixes holds up to 60.
+
 DOWN writes each result back to its original token and rank so the
 final sum follows the same order as single-board inference. The route
 list reuses the space reserved for SSD predictions.

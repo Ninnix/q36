@@ -437,7 +437,7 @@ void nc_iq2_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
 }
 
 // IQ2_XXS and IQ1_S have one scale per 32 codes. Decode each grid once
-// and take up to four exact integer dots before applying that scale.
+// and take one exact integer dot per token before applying that scale.
 void nc_dot(uint row,uint b,uint group,out float sums[N_TOKENS]) {
     const bool iq2=QTYPE==IQ2_XXS;
     uint base=(row*BLOCKS+b)*(iq2 ? 66 : 50);

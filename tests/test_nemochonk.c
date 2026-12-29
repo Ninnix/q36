@@ -55,28 +55,34 @@ static void test_index(void) {
 
 #ifndef Q36_NO_GPU
 static void test_route_order(void) {
-    const unsigned sizes[]={1,2,3,4,7,23,64,NC_MAX_BATCH};
+    const unsigned sizes[]={1,2,3,4,5,6,7,23,64,NC_MAX_BATCH};
     nc_row *r=xcalloc(NC_MAX_BATCH,sizeof(*r));
-    uint32_t *order=xmalloc(2*NC_MAX_BATCH*NC_USED*sizeof(*order));
+    uint32_t *order=xmalloc(NC_MAX_BATCH*NC_USED*sizeof(*order));
     for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
         nc_plan d={.n=sizes[i]};
         memset(d.head,-1,sizeof(d.head));
-        unsigned count=d.n*NC_USED,four,two;
+        unsigned count=d.n*NC_USED,bins[NC_GROUP+1]={0};
+        unsigned step=d.n<=NC_GROUP+1 ? 0 : 3;
         bool seen[NC_MAX_BATCH*NC_USED]={0};
         for (unsigned k=0;k<count;k++) {
-            unsigned id=(k/NC_USED*3+k%NC_USED)%NC_E;
+            unsigned id=(k/NC_USED*step+k%NC_USED)%NC_E;
             r[k/NC_USED].next[k%NC_USED]=d.head[id];
             d.head[id]=k;
         }
-        nc_order_routes(&d,r,order,&four,&two);
-        check(four<=two && two<=count && !(four%4) && !(two%2),"route group boundaries");
-        for (unsigned j=0;j<count;j++) {
-            unsigned id=order[j]>>16,k=order[j]&65535;
-            unsigned group=j<four ? 4 : j<two ? 2 : 1;
-            check(k<count && !seen[k] && id==(k/NC_USED*3+k%NC_USED)%NC_E,"route permutation");
-            check(id==order[j-j%group]>>16,"shared expert in group");
-            seen[k]=true;
+        nc_order_routes(&d,r,order,bins);
+        if (d.n<=NC_GROUP) check(bins[d.n]==count,"one group per expert");
+        unsigned first=0;
+        for (unsigned group=1;group<=NC_GROUP;group++) {
+            check(bins[group]%group==0 && first+bins[group]<=count,"route group boundaries");
+            for (unsigned j=0;j<bins[group];j++) {
+                unsigned id=order[first+j]>>16,k=order[first+j]&65535;
+                check(k<count && !seen[k] && id==(k/NC_USED*step+k%NC_USED)%NC_E,"route permutation");
+                check(id==order[first+j-j%group]>>16,"shared expert in group");
+                seen[k]=true;
+            }
+            first+=bins[group];
         }
+        check(first==count,"all routes scheduled");
     }
     free(order);
     free(r);
@@ -389,6 +395,48 @@ static void test_packed(q36_session *s) {
     free(tile);
 }
 
+/* Run the same expert with one through ten routes. Reverse the latent
+ * rows and scatter into nonconsecutive slots to exercise both offsets. */
+static void test_expert_groups(q36_session *s) {
+    nc_gpu *g=s->runtime;
+    if (!q36_gpu_nc_grouped() || g->cap<NC_USED) return;
+    q36_engine *e=s->engine;
+    const q36_layer_weights *l=e->weights.layer;
+    while (!l->ffn_up_exps) l++;
+    const q36_tensor *u=l->ffn_up_exps,*v=l->ffn_down_exps;
+    unsigned up=u->bytes/NC_E,down=v->bytes/NC_E;
+    q36_gpu_tensor *a=q36_gpu_tensor_alloc(up),*b=q36_gpu_tensor_alloc(down);
+    const uint8_t *map=e->model.map;
+    check(a && b && q36_gpu_tensor_write(a,0,map+u->abs_offset,up) &&
+          q36_gpu_tensor_write(b,0,map+v->abs_offset,down),"expert weights");
+    q36_gpu_nc_batch batch={0},one={.n=1};
+    float ref[NC_USED][NC_LATENT],x[NC_LATENT];
+    for (unsigned i=0;i<NC_USED;i++) {
+        batch.latent[i]=g->row[NC_USED-1-i].latentq;
+        batch.act[i]=g->row[i].up[i];
+        batch.out[i]=g->row[i].out[i];
+        for (unsigned j=0;j<NC_LATENT;j++) x[j]=sinf((i*NC_LATENT+j)*0.319f);
+        check(q36_gpu_tensor_write(g->latent,0,x,sizeof(x)) &&
+              q36_gpu_nc_latent_q8(batch.latent[i],g->latent,1,NC_LATENT_Q) &&
+              q36_gpu_nc_expert(g->mid,batch.latent[i],a,0,u->type,NC_LATENT,NC_F,NULL,1,&one) &&
+              q36_gpu_nc_act_q8(g->packed,g->mid,NC_F,NULL) &&
+              q36_gpu_nc_expert(g->sum,g->packed,b,0,v->type,NC_F,NC_LATENT,NULL,1,&one) &&
+              q36_gpu_tensor_read(g->sum,0,ref[i],sizeof(x)),"single expert");
+    }
+    for (batch.n=2;batch.n<=NC_USED;batch.n++) {
+        for (unsigned i=0;i<batch.n;i++) check(q36_gpu_tensor_zero(batch.out[i]),"clear route");
+        check(q36_gpu_nc_expert(g->mid,batch.latent[0],a,0,u->type,NC_LATENT,NC_F,NULL,1,&batch) &&
+              q36_gpu_nc_act_q8(batch.act[0],g->mid,NC_F,&batch) &&
+              q36_gpu_nc_expert(batch.out[0],batch.act[0],b,0,v->type,NC_F,NC_LATENT,NULL,1,&batch),
+              "grouped expert");
+        for (unsigned i=0;i<batch.n;i++)
+            check(q36_gpu_tensor_read(batch.out[i],0,x,sizeof(x)) &&
+                  !memcmp(x,ref[i],sizeof(x)),"grouped vs single expert");
+    }
+    q36_gpu_tensor_free(a);
+    q36_gpu_tensor_free(b);
+}
+
 /* FP8 can exchange nearly tied logits. Compare the entire distribution at
  * the same positions, including tokens after an argmax disagreement. */
 static void test_logits(const char *path,const char *listen,int port) {
@@ -413,7 +461,10 @@ static void test_logits(const char *path,const char *listen,int port) {
             check(m.raw_bytes==(uint64_t)Q36_CONTEXT_MAX*NC_FP8_ROW*(vk==1 ? 8 : 4) &&
                   m.compressed_bytes==NC_REC*4*(vk==1 ? 32 : 15),"local stage context bytes");
         }
-        if (vk==1) test_packed(s);
+        if (vk==1) {
+            test_packed(s);
+            test_expert_groups(s);
+        }
         unsigned rows=0;
         for (unsigned i=0;i<n;i++) {
             if (prompt[i]) {

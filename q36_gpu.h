@@ -68,6 +68,7 @@ enum {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e);
+enum { NC_GROUP=6 };
 typedef struct {
     unsigned n,first,group;
     q36_gpu_tensor *latent[10],*act[10],*out[10];
