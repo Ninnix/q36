@@ -180,12 +180,18 @@ or after attention, with no change to the FP8 cache. Install
 `vulkan/nemochonk_pair.spv` on both boards to use this kernel.
 
 Each resident stage groups the ten routes per token by expert across
-the whole chunk. The BC-250 handles up to 64 routes per UP, activation
-and DOWN pass. After the mixer, UP reuses the attention score buffer
-and the packed activations reuse the dense intermediate buffer. Up to
-six tokens share one expert weight decode. Each pass handles one group
-size and ends on a group boundary. For example, a pass of triples
-holds up to 63 routes and a pass of sixes holds up to 60.
+the whole chunk. Up to six tokens share one expert weight decode.
+The default 64-token chunk leaves room for 190 routes per UP,
+activation and DOWN pass. UP reuses the slots reserved for streamed
+activations. After attention, the scores buffer holds the packed
+rows for DOWN. Small arenas can use the scores buffer for UP and
+the dense intermediate for packed rows. Each pass ends on a group
+boundary, so a group size of six allows 186 routes at the default.
+
+On the BC-250, grouped UP uses eight lanes per row. Each set of
+lanes reduces three blocks of 256 inputs in sequence. Single routes
+keep the 32-lane reduction. Update `vulkan/nemochonk_expert.spv`
+together with the executable on both boards.
 
 DOWN writes each result back to its original token and rank so the
 final sum follows the same order as single-board inference. The route

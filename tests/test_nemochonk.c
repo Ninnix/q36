@@ -411,14 +411,16 @@ static void test_expert_groups(q36_session *s) {
           q36_gpu_tensor_write(b,0,map+v->abs_offset,down),"expert weights");
     q36_gpu_nc_batch batch={0},one={.n=1};
     float ref[NC_USED][NC_LATENT],x[NC_LATENT];
+    float *raw=xmalloc(NC_USED*NC_F*sizeof(float));
     for (unsigned i=0;i<NC_USED;i++) {
         batch.latent[i]=g->row[NC_USED-1-i].latentq;
         batch.act[i]=g->row[i].up[i];
         batch.out[i]=g->row[i].out[i];
-        for (unsigned j=0;j<NC_LATENT;j++) x[j]=sinf((i*NC_LATENT+j)*0.319f);
+        for (unsigned j=0;j<NC_LATENT;j++) x[j]=i ? sinf((i*NC_LATENT+j)*0.319f) : 0;
         check(q36_gpu_tensor_write(g->latent,0,x,sizeof(x)) &&
               q36_gpu_nc_latent_q8(batch.latent[i],g->latent,1,NC_LATENT_Q) &&
               q36_gpu_nc_expert(g->mid,batch.latent[i],a,0,u->type,NC_LATENT,NC_F,NULL,1,&one) &&
+              q36_gpu_tensor_read(g->mid,0,raw+i*NC_F,NC_F*sizeof(float)) &&
               q36_gpu_nc_act_q8(g->packed,g->mid,NC_F,NULL) &&
               q36_gpu_nc_expert(g->sum,g->packed,b,0,v->type,NC_F,NC_LATENT,NULL,1,&one) &&
               q36_gpu_tensor_read(g->sum,0,ref[i],sizeof(x)),"single expert");
@@ -429,10 +431,14 @@ static void test_expert_groups(q36_session *s) {
               q36_gpu_nc_act_q8(batch.act[0],g->mid,NC_F,&batch) &&
               q36_gpu_nc_expert(batch.out[0],batch.act[0],b,0,v->type,NC_F,NC_LATENT,NULL,1,&batch),
               "grouped expert");
+        /* Activation and quantization can hide rounding and signed zeros. */
+        const float *mid=q36_gpu_tensor_contents(g->mid);
+        check(mid && !memcmp(mid,raw,batch.n*NC_F*sizeof(float)),"grouped vs single UP");
         for (unsigned i=0;i<batch.n;i++)
             check(q36_gpu_tensor_read(batch.out[i],0,x,sizeof(x)) &&
                   !memcmp(x,ref[i],sizeof(x)),"grouped vs single expert");
     }
+    free(raw);
     q36_gpu_tensor_free(a);
     q36_gpu_tensor_free(b);
 }

@@ -11,7 +11,7 @@ typedef struct {
     q36_gpu_tensor *streams,*x,*y,*qkv,*k,*v,*gate,*ab,*beta,*att,*packed;
     q36_gpu_tensor *state[NC_L],*history[NC_L],*kv[NC_L];
     q36_gpu_tensor *key,*query,*weights,*selected,*scores;
-    q36_gpu_tensor *shortcut,*latent,*mid,*sum,*logits,*arena;
+    q36_gpu_tensor *shortcut,*latent,*mid,*sum,*logits,*arena,*expert;
     nc_row *row;
     unsigned cap;
     uint64_t bytes;
@@ -39,7 +39,7 @@ static void nc_gpu_free(nc_gpu *g) {
         }
     }
     free(g->row);
-    q36_gpu_tensor *buf[]={g->arena,g->x,g->k,g->v,g->qkv,g->gate,g->beta,g->ab,
+    q36_gpu_tensor *buf[]={g->expert,g->arena,g->x,g->k,g->v,g->qkv,g->gate,g->beta,g->ab,
         g->att,g->packed,g->key,g->query,g->weights,g->selected,g->scores,
         g->shortcut,g->latent,g->mid,g->sum,g->logits};
     for (unsigned i=0;i<sizeof(buf)/sizeof(*buf);i++) q36_gpu_tensor_free(buf[i]);
@@ -80,6 +80,10 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
         for (int j=0;j<NC_USED;j++) VIEW(out[j],NC_LATENT*4);
     }
     off=latent+cap*NC_LATENT_Q;
+    /* A resident stage can use the streamed activation slots as
+     * one contiguous UP buffer. */
+    g->expert=q36_gpu_tensor_view(g->arena,off,(uint64_t)cap*NC_USED*NC_UP_Q);
+    if (!g->expert) goto fail;
     for (unsigned i=0;i<cap;i++) {
         nc_row *r=g->row+i;
         for (int j=0;j<NC_USED;j++) VIEW(up[j],NC_UP_Q);
@@ -424,17 +428,22 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
             nc_order_routes(d,r,order,count);
         } else count[1]=NC_USED;
         TRY(nc_mix_rows(s,d));
-        /* Attention is done. Its scores hold 64 UP rows and the dense
-         * intermediate holds those rows after activation and Q8 packing. */
-        enum { batch=NC_TILE*NC_H*NC_TOP/NC_F };
+        /* Reuse the attention scores for the packed rows, or for UP
+         * itself when the session has a small prefill arena. */
+        bool wide=q36_gpu_tensor_bytes(g->expert)>q36_gpu_tensor_bytes(g->scores);
+        q36_gpu_tensor *up=wide ? g->expert : g->scores;
+        q36_gpu_tensor *act=wide ? g->scores : g->mid;
+        unsigned batch=q36_gpu_tensor_bytes(up)/(4*NC_F);
+        unsigned packed=q36_gpu_tensor_bytes(act)/(NC_F/256*Q36_VK_Q8_K_BYTES);
+        if (batch>packed) batch=packed;
         unsigned i=0;
         for (unsigned group=1;group<=NC_GROUP;group++) while (count[group]) {
             unsigned n=count[group];
             if (n>batch) n=batch-batch%group;
             q36_gpu_nc_batch b={.n=n,.first=i,.group=group};
-            TRY(q36_gpu_nc_expert(g->scores,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
-            TRY(q36_gpu_nc_act_q8(g->mid,g->scores,n*NC_F,NULL));
-            TRY(q36_gpu_nc_expert(r->outputs,g->mid,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_expert(up,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_act_q8(act,up,n*NC_F,NULL));
+            TRY(q36_gpu_nc_expert(r->outputs,act,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
             i+=n;
             count[group]-=n;
         }

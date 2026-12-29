@@ -9,7 +9,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #ifdef Q36_NC
 #extension GL_KHR_shader_subgroup_clustered : require
-#define ROW_SUM(v) (UP ? subgroupClusteredAdd(v,32) : subgroupAdd(v))
+#define ROW_SUM(v) (UP8 ? v : UP ? subgroupClusteredAdd(v,32) : subgroupAdd(v))
 #elif defined(Q36_ROUTED_DOWN)
 #extension GL_KHR_shader_subgroup_clustered : require
 #define ROW_SUM(v) subgroupClusteredAdd(v,16)
@@ -45,6 +45,7 @@ layout(set = 0, binding = 3) readonly buffer Tables { uint tables[]; };
 
 #ifdef Q36_NC
 const uint N_TOKENS=1+KEY/1024;
+const bool UP8=UP && N_TOKENS>1;
 uint src[N_TOKENS],dst[N_TOKENS];
 #elif Q36_TOKENS > 1
 layout(constant_id = 0) const uint N_TOKENS = Q36_TOKENS;
@@ -660,10 +661,12 @@ void main(void) {
     uint lid = gl_LocalInvocationID.x;
     uint first_row = gl_WorkGroupID.x * ROWS;
 #ifdef Q36_NC
-    // Three 256-element UP blocks need just 24 lanes.
+    // A single route uses 24 of 32 lanes. With shared weights, use
+    // eight lanes per row and visit the three blocks in order.
     if (UP) {
-        first_row=(2*gl_WorkGroupID.x+lid/32)*ROWS;
-        lid%=32;
+        const uint lanes=UP8 ? 8 : 32;
+        first_row=(64/lanes*gl_WorkGroupID.x+lid/lanes)*ROWS;
+        lid%=lanes;
     }
 #elif defined(Q36_ROUTED_DOWN)
     /* Two input blocks occupy sixteen lanes per row. */
@@ -675,18 +678,20 @@ void main(void) {
     UNROLL for (uint t = 0u; t < N_TOKENS; t++)
         UNROLL for (uint r = 0u; r < ROWS; r++) acc[t][r] = 0.0;
 
-    for (uint b = lid >> 3u; b < BLOCKS; b += 8u) {
 #ifdef Q36_NC
+    for (uint b=lid/8; b<BLOCKS; b+=UP8 ? 1 : 8) {
         UNROLL for(uint r=0;r<ROWS;r++) {
             float sums[N_TOKENS];
             if(QTYPE==IQ2_XXS || QTYPE==IQ1_S) nc_dot(first_row+r,b,lane8,sums);
             else nc_iq2_dot(first_row+r,b,lane8,sums);
             UNROLL for(uint t=0;t<N_TOKENS;t++) {
                 float yd=uintBitsToFloat(q8[src[t]+b*Q8K_WORDS]);
-                acc[t][r]=fma(yd,sums[t],acc[t][r]);
+                if(UP8) acc[t][r]+=subgroupClusteredAdd(yd*sums[t],8);
+                else acc[t][r]=fma(yd,sums[t],acc[t][r]);
             }
         }
 #else
+    for (uint b = lid >> 3u; b < BLOCKS; b += 8u) {
         UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
             uint token_offset = t * pc.blocks * Q8K_WORDS;
             uint qbase = b * Q8K_WORDS + 2u + 8u * lane8;
@@ -706,6 +711,10 @@ void main(void) {
     UNROLL for (uint t = 0u; t < N_TOKENS; t++) {
         UNROLL for (uint r = 0u; r < ROWS; r++) {
             float total = ROW_SUM(acc[t][r]);
+#ifdef Q36_NC
+            // The fourth, empty block in the 32-lane sum adds +0.
+            if (UP8 && floatBitsToUint(total)==0x80000000u) total=0;
+#endif
             uint row = first_row + r;
             if (lid == 0u && row < pc.out_dim) store_output(t,row,total * pc.scale);
         }

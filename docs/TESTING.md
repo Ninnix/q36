@@ -91,7 +91,9 @@ the same rows in GGUF layout. On the BC-250 it also checks every Q, K
 and V output of an eight-token recurrent projection against eight
 single-token projections, including a zero row. It compares a streamed
 expert on two through ten routes with separate single-route evaluations
-using reversed input rows and nonconsecutive output slots. It replays six fixed
+using reversed input rows and nonconsecutive output slots. It checks
+the raw UP values before activation, including the sign of zero, as
+well as the final DOWN output. It replays six fixed
 tokens with the minimum ten-slot expert cache, then checks that both a
 short batch and a full eight-token tile match incremental Vulkan logits
 bit for bit. The test requires KL divergence
@@ -184,6 +186,7 @@ chunks with three in flight. The faster board always runs layers
 | SSD with batched sparse attention and recent route weighting | 81.41 | 12.98 | 12.27 |
 | SSD with paired Q4_K and Q5_K projections | 82.55 | 13.42 | 12.27 |
 | SSD with up to six routes per expert group | 83.66 | 12.19 | 12.27 |
+| SSD with eight-lane grouped UP | 83.15 | 11.84 | 12.27 |
 | Resident 19/21 before grouping | 151.11 | 38.60 | 12.82 and 13.00 |
 | Resident 19/21 with grouped experts and parallel Q8_0 blocks, run 1 | 182.70 | 39.10 | 12.82 and 13.00 |
 | Same resident pair, run 2 | 183.66 | 42.23 | 12.82 and 13.00 |
@@ -192,6 +195,7 @@ chunks with three in flight. The faster board always runs layers
 | Same resident pair with 64 routes per dispatch | 188.33 | 46.24 | 12.82 and 13.00 |
 | Same resident pair with paired Q4_K and Q5_K projections | 223.39 | 45.45 | 12.82 and 13.00 |
 | Same resident pair with up to six routes per expert group | 239.53 | 46.82 | 12.82 and 13.00 |
+| Same resident pair with eight-lane grouped UP and up to 190 routes per dispatch | 254.35 | 47.04 | 12.82 and 13.00 |
 
 Separate capture runs compared all 262,144 prompt logits, 64 generated
 IDs and 16,777,216 decode logits against the original Vulkan output.
@@ -202,7 +206,9 @@ Before the paired projections, capture measured 195.27 prefill and
 With the paired projections, capture measured 233.28 and 44.14 on the
 pair, and 84.93 and 11.97 on one board. With the larger expert
 groups, capture measured 217.00 and 45.32 on the pair, and 84.62
-and 12.03 on one board. Both captures again matched bit for bit.
+and 12.03 on one board. With eight-lane grouped UP, capture measured
+233.21 and 45.85 on the pair, and 82.95 and 12.53 on one board.
+Both captures again matched bit for bit.
 
 Six consecutive runs in one resident session with the paired projections
 gave a median of 242.05 prefill and 45.86 decode tok/s. Prefill ranged
@@ -217,6 +223,13 @@ tok/s. The ranges were 242.22–260.85 and 45.26–47.18. All six
 prompt distributions matched. The prefill median rose 5.8%.
 The decode ranges overlap. The lowest available memory samples
 were 479 MiB on the coordinator and 1,491 MiB on the worker.
+
+With eight-lane grouped UP and up to 190 routes per dispatch, the
+six-run median reached 270.51 prefill and 46.95 decode tok/s. Prefill
+ranged from 254.15 to 276.54 and decode from 45.21 to 47.50. All
+six prompt distributions matched. This raised median prefill by 5.6%.
+The lowest available memory samples were 539 MiB on the coordinator
+and 1,501 MiB on the worker.
 
 The grouped kernels reuse IQ2_XXS, IQ1_S, IQ2_XS and IQ2_S grids.
 In a separate profile of 2,048 prompt tokens, the
@@ -271,6 +284,37 @@ new build measured 83.45 and 83.29 prefill tok/s, with 13.08 and
 12.28 decode tok/s. All four runs matched the saved prompt logits
 and missed 1,484 of 17,920 decode routes. Neither rate changed
 consistently on SSD.
+
+The next worker test varied the grouped UP kernel and the number
+of routes per dispatch separately. It used the same 640 routes and
+eight timings per configuration. Each entry is median time in ms
+for UP, activation and DOWN. All 491,520 outputs matched bit for bit.
+
+| DOWN format | 32 lanes, 64 routes | 8 lanes, 64 routes | 8 lanes, 190 routes |
+| --- | ---: | ---: | ---: |
+| IQ1_S | 6.100 | 5.394 | 5.357 |
+| IQ2_S | 5.997 | 5.287 | 5.239 |
+
+With one route, the original 32-lane UP was faster in the single-board
+SSD test. It remains in use for single routes. With two to six routes
+per group, the new kernel reduces each block with eight lanes and
+adds the three results in the same order as the BC-250's 32-lane sum.
+It preserves the positive zero contributed by the empty fourth block.
+
+On the worker's 2,048-token prefill, the eight-lane kernel and larger
+dispatches reduced UP and DOWN launches from 12,430 to 7,168. Expert
+GPU time fell 16.6%, from 2,552 to 2,128 ms. Activation launches fell
+from 6,215 to 3,584 for the same 4,915,200 blocks. Total worker GPU
+time fell from 7,017 to 6,600 ms. Paired Q4_K and Q5_K projections
+accounted for 37.5% and expert products for 32.2%. Single-token decode
+used the same 1,920 expert launches as before.
+
+Three SSD timing runs with eight-lane grouped UP measured 83.15,
+83.38 and 84.42 prefill tok/s and 11.84, 12.33 and 11.53 decode
+tok/s. The previous build's three-run medians were 83.45 prefill
+and 12.28 decode tok/s. The new medians were 83.38 and 11.84. The decode
+median was lower despite the unchanged single-route layout. All
+three runs matched the prompt logits and had 1,484 decode misses.
 
 The narrow Q8_0 kernel computes four blocks in parallel and adds the
 products in the same order as the single-row reference. In isolated
@@ -358,19 +402,20 @@ and three chunks in flight. The table shows the rate for each new
 interval of the same session, excluding weight loading. The first
 interval includes pipeline startup and uses dense attention only.
 
-| Tokens added | Before | Batched | Wider top-k | Shared IQ2 grids and GPU routing | 64 routes | Paired projections | Larger expert groups |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0–2,048 | 185.76 | 177.65 | 188.40 | 182.88 | 187.47 | 235.72 | 235.21 |
-| 2,048–4,096 | 154.92 | 187.91 | 188.15 | 193.22 | 193.57 | 237.28 | 245.02 |
-| 4,096–8,192 | 143.19 | 175.91 | 174.65 | 191.59 | 190.46 | 233.92 | 244.15 |
-| 8,192–16,384 | 123.44 | 156.21 | 157.08 | 170.23 | 168.07 | 207.90 | 221.40 |
-| 16,384–32,768 | 107.98 | 141.70 | 144.62 | 154.66 | 153.58 | 186.42 | 194.02 |
-| All 32,768 | 120.94 | 153.28 | 155.56 | 166.14 | 165.13 | 202.12 | 211.01 |
-| Decode next 64 | — | — | 33.91 | 39.21 | 37.73 | 35.24 | 37.23 |
+| Tokens added | Before | Batched | Wider top-k | Shared IQ2 grids and GPU routing | 64 routes | Paired projections | Larger expert groups | 8-lane UP and 190 routes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–2,048 | 185.76 | 177.65 | 188.40 | 182.88 | 187.47 | 235.72 | 235.21 | 246.27 |
+| 2,048–4,096 | 154.92 | 187.91 | 188.15 | 193.22 | 193.57 | 237.28 | 245.02 | 257.10 |
+| 4,096–8,192 | 143.19 | 175.91 | 174.65 | 191.59 | 190.46 | 233.92 | 244.15 | 256.88 |
+| 8,192–16,384 | 123.44 | 156.21 | 157.08 | 170.23 | 168.07 | 207.90 | 221.40 | 228.72 |
+| 16,384–32,768 | 107.98 | 141.70 | 144.62 | 154.66 | 153.58 | 186.42 | 194.02 | 199.56 |
+| All 32,768 | 120.94 | 153.28 | 155.56 | 166.14 | 165.13 | 202.12 | 211.01 | 218.24 |
+| Decode next 64 | — | — | 33.91 | 39.21 | 37.73 | 35.24 | 37.23 | 38.03 |
 
 Rates are in tokens per second. Each column includes the preceding
 changes. Paired projections cut prefill time from 198.43 to 162.12
-seconds. Larger expert groups cut it further to 155.29 seconds.
+seconds. Larger expert groups cut it to 155.29 seconds and eight-lane
+UP with larger dispatches brought it to 150.14 seconds.
 These are individual runs. All 262,144 FP32 logits
 matched the original Vulkan run at each of the five boundaries.
 With paired projections and the earlier group sizes, one continuous

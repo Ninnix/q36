@@ -4279,6 +4279,7 @@ int q36_gpu_init(void) {
              * reuse activation loads across more rows in each wave. */
             unsigned group=i ? i : 1;
             unsigned rows=!i ? 1 : i==1 && down && types[j]==19 ? 2 : 4;
+            if (!down && group>1) rows=2;
             k->tokens=types[j]+64*down+128*rows+1024*(group-1);
         }
     }
@@ -10814,7 +10815,7 @@ int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *ban
     const q36_gpu_tensor *buf[]={&weights,q8,out,q36_vk_iq_tables_unlocked(),routes ? routes : q8};
     q36_vk_kernel *kernel=fast ? &q36_vk.nc_expert[n==1 ? 0 : group][!up][idx] :
         type==Q36_VK_TENSOR_IQ2_S ? &q36_vk.dense_iq2_s_decode : &q36_vk.dense_extra_decode;
-    unsigned tile=fast ? kernel->tokens%1024/128*(up ? 2 : 1) : 4;
+    unsigned tile=fast ? kernel->tokens%1024/128*(up ? (group>1 ? 8 : 2) : 1) : 4;
     unsigned push=fast ? sizeof(p) : offsetof(q36_vk_nc_expert_push,src);
     int ok=buf[3] && q36_vk_run_unlocked("nc_expert",kernel,buf,&p,push,rows/tile,n/group,1);
     pthread_mutex_unlock(&q36_vk_mu);
