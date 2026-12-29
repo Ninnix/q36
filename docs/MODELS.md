@@ -14,7 +14,7 @@ Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for su
 | `q36-q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Two-board pipeline or SSD streaming |
 | `q38-27b` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Resident dense model with embedded MTP |
 | `q38-27b-q6` | Qwen3.8-27B UD-Q6_K | 20.5 GiB | [Two-board pipeline](DISTRIBUTED.md#qwen38-27b-q6_k) or CPU |
-| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
+| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 34.2 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
 | `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
@@ -156,8 +156,12 @@ Vulkan and CPU builds default to `gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.g
 For Q4, pass the first shard to `-m`. CPU and Vulkan read the engram rows from
 disk on demand. In a layer pipeline, the coordinator reads them at layer 1.
 
-An existing installation with the matching IQ4_NL second shard still works.
-When both files are present, the standalone Q8_0 engram takes precedence.
+On one BC-250 the UD-IQ2_XXS weights occupy 10.776 GiB in resident mode
+or 11.229 GiB with MTP, before context and scratch buffers. Resident mode
+keeps all routed experts in memory. [SSD streaming](SSD_STREAMING.md)
+can limit the expert cache at a substantial speed cost.
+
+The standalone Q8_0 engram takes precedence over a matching IQ4_NL shard.
 Set `Q36_QWEN4_ENGRAM` to an explicit file to use the 11.52 GB IQ4_NL table
 or to keep the shared Q8_0 file in a different directory.
 
@@ -166,9 +170,9 @@ Q36_QWEN4_ENGRAM=gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf \
   ./q36 --vulkan -m gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
 ```
 
-The original [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XXS)
+The Unsloth [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XXS)
 and [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
-directories contain the legacy IQ4_NL shards.
+directories contain the optional IQ4_NL shards.
 
 ## Vision
 

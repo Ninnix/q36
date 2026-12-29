@@ -1691,13 +1691,13 @@ static uint64_t q36_q4_index_bytes(uint32_t tokens, bool fp8) {
     return 3*128*sizeof(float)+(uint64_t)(tokens/4)*128*(fp8 ? 1 : sizeof(float));
 }
 
-enum { Q36_Q4_SPAN_BATCH = 256 };
+enum { Q36_Q4_SPAN = 128, Q36_Q4_SPAN_BATCH = 256 };
 
 static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool qwen4,
                                    uint32_t *score_stride, uint32_t *span_stride) {
     uint32_t selected=ctx<2051 ? ctx : 2051;
     uint32_t score=(ctx/4+1)*sizeof(float);
-    uint32_t span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+    uint32_t span=((selected+Q36_Q4_SPAN-1)/Q36_Q4_SPAN)*Q36_N_HEAD*258*sizeof(float);
     if (qwen4) {
         score=(score+15u)&~15u;
         uint32_t limit=score>span ? score : span;
@@ -1804,6 +1804,7 @@ q36_context_memory q36_context_memory_estimate_configured(
             uint32_t buffers=qwen4 && cap>1 ? 8 : 21;
             m.scratch_bytes=2ull*248320*sizeof(float)+(16u<<20)+(uint64_t)cap*buffers*65536+
                 q36_q4_score_bytes(ctx_size,cap,qwen4,NULL,NULL);
+            if (qwen4 && hybrid) m.scratch_bytes+=(Q36_N_LAYER/4)*2*Q36_Q4_SPAN*512*sizeof(uint16_t);
         }
         m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
         return m;
@@ -6427,7 +6428,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
         if (t->dim[0]==512 && t->dim[1]==2048 && q36_str_contains(t->name,".ffn_down_shexp.weight"))
             return true;
         /* The two-pass HC kernel for the FP16 pipeline reads GGUF blocks directly. */
-        if (pipeline_q4 && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
+        if ((!pipeline_q4 || e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
             t->dim[0]==256 && t->dim[1]==8192 && q36_str_contains(t->name,".hc_"))
             return true;
     }
@@ -6455,7 +6456,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
             (t->dim[1]==128 || t->dim[1]==512) && q36_gpu_inkling_tiled(0)) return true;
         if (!e->ssd_streaming && t->ndim==2 && t->dim[1]%8==0 && q36_gpu_qwen4_k_shape(t->type,t->dim[0])>=0)
             return true;
-        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==22))
+        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==21 || t->type==22))
             return q36_gpu_inkling_tiled(0);
     }
     return ink_vk_pack_weight(e,t);
@@ -14260,16 +14261,20 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (count>budget) count=budget;
     if (count>capacity) count=capacity;
     if (count>s->ctx_size-s->checkpoint.len) count=s->ctx_size-s->checkpoint.len;
+    /* A verifier batch must use the same KV precision as each target step. */
+    if (!s->dist && g->keep_prompt_kv && pos<Q36_Q4_SPAN && pos+count>Q36_Q4_SPAN)
+        count=Q36_Q4_SPAN-pos;
     if (count<2 || !s->checkpoint_valid || !pos || (uint32_t)first>=Q36_N_VOCAB ||
         first==eos || (boundary && boundary(ud,first))) goto single;
 
-    /* A matching passage supplies the entire draft. On fresh text the
+    /* Matching passages supply their shared continuation. On fresh text the
      * embedded predictor proposes just one token for the pair verifier. */
     int copied=0;
     if (batched && count>2 && s->engine->mtp_margin<=0 && !getenv("Q36_MTP_LOOKUP_OFF")) {
         int cap=s->dist ? q36_dist_session_verify_cap(s->dist) : (int)g->batch_cap;
         if (count>cap) count=cap;
         if (count>2) copied=q36_q4_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+        if (copied) count=copied;
     }
     /* A rejected pair costs more than a target step. After six misses
      * probe every fourth token, but always verify a matching passage. */

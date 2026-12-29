@@ -105,6 +105,12 @@ uses only spare space outside the summary budget. The agent keeps recent turns
 verbatim and prefers boundaries that keep tool calls with their results.
 Compaction messages and summaries stay out of redirected stdout.
 
+The agent leaves oversized messages out of the conversation. Before the
+next accepted request, it reminds Qwen4 how to call tools and that the
+rejected message was discarded. Repeated rejections share one reminder.
+The agent skips it if it would trigger compaction. Starting or loading a
+session clears any pending reminder.
+
 If a long tool call reaches the context reserve, the agent can compact earlier
 turns once and resume the same call with the original token limit. If this
 cannot free enough space, the agent discards the unfinished call before
@@ -124,6 +130,10 @@ and tool output. Prompts, replies, paths and short command previews can still
 contain secrets. Logs are private plaintext files under `~/.q36/chatlogs`
 or `$Q36_AGENT_CACHE_DIR/chatlogs` when the cache directory is overridden.
 They persist even if you decline to save a session or use `/del`.
+
+New Qwen4 sessions leave the timestamp out of the prompt so the same input
+produces the same prompt tokens at different times. The bash tool receives
+the session start time in `Q36_SESSION_START`. Run `date` for the current time.
 
 ## Terminal input
 

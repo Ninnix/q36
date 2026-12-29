@@ -1078,8 +1078,10 @@ static void test_bash_noninteractive(void) {
     test_worker_init(&w, &cfg);
     char err[160];
     w.chatlog.path = "/tmp/local session";
+    w.session_created_at = 1234567890;
     agent_bash_job *job = agent_bash_start(&w,
         "test \"$Q36_CHAT_LOG\" = '/tmp/local session' || exit 1; "
+        "test \"${Q36_SESSION_START%%-*}\" = 2009 || exit 1; "
         "printf stdout; printf stderr >&2; read value; test $? -ne 0", 5,
         err, sizeof(err));
     AGENT_TEST_ASSERT(job != NULL);
@@ -1239,6 +1241,16 @@ static void test_compaction_thinking(void) {
 }
 
 static void test_compaction_boundaries(void) {
+    /* A recovery notice must not push an otherwise valid request over
+     * the soft limit or into the space reserved for a summary. */
+    agent_config cfg = {.gen.ctx_size = 8192};
+    agent_worker w = {.cfg = &cfg, .compact_reserve = 1024, .transcript.len = 5680};
+    AGENT_TEST_ASSERT(!agent_worker_should_compact(&w, 32));
+    AGENT_TEST_ASSERT(agent_worker_should_compact(&w, 72));
+    w.compact_reserve = 8192 - 5680 - 128 - 32;
+    AGENT_TEST_ASSERT(!agent_worker_should_compact(&w, 31));
+    AGENT_TEST_ASSERT(agent_worker_should_compact(&w, 32));
+
     agent_qwen_tool_parser parser = {.state = AGENT_QWEN_TOOL_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));

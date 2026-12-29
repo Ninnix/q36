@@ -153,7 +153,7 @@ and hardware-specific setups:
 | [Metal on Apple Silicon](docs/METAL.md) | `make metal` |
 
 For a first run on the BC-250, download **Qwen4-35B-A3B UD-IQ2_XXS**.
-The weights and Q8_0 engram need 33.6 GB of disk space. The transformer
+The weights and Q8_0 engram need 34.2 GB of disk space. The transformer
 and experts stay resident while QuarkStar reads engram rows from SSD on demand.
 
 ```sh

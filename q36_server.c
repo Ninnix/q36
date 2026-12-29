@@ -1101,12 +1101,6 @@ bad:
     return true;
 }
 
-static void append_raw_json_line(buf *b, const char *json) {
-    if (!json || !json[0]) return;
-    if (b->len) buf_putc(b, '\n');
-    buf_puts(b, json);
-}
-
 static char *openai_function_schema_from_tool(const char *raw) {
     const char *p = raw;
     json_ws(&p);
@@ -1139,7 +1133,7 @@ static char *openai_function_schema_from_tool(const char *raw) {
 
 static char *qwen_tool_parameters(const char *schema);
 
-static char *anthropic_function_schema_from_tool(const char *raw) {
+static char *flat_function_schema_from_tool(const char *raw, bool qwen4) {
     const char *p = raw;
     json_ws(&p);
     if (*p != '{') return NULL;
@@ -1157,7 +1151,8 @@ static char *anthropic_function_schema_from_tool(const char *raw) {
         p++;
         char **field = !strcmp(key, "name") ? &name :
                        !strcmp(key, "description") ? &description :
-                       !strcmp(key, "input_schema") ? &parameters : NULL;
+                       (!strcmp(key, "input_schema") || (qwen4 && !strcmp(key, "parameters"))) ?
+                       &parameters : NULL;
         free(key);
         if (field ? !json_raw_value_replace(&p, field) : !json_skip_value(&p)) goto done;
         json_ws(&p);
@@ -1325,7 +1320,7 @@ done:
 
 /* Qwen expects name/description/parameters. API transport controls must not
  * change the function definition presented to the model. */
-static bool parse_tools_value(const char **p, char **out, tool_schema_orders *orders) {
+static bool parse_tools_value(const char **p, char **out, tool_schema_orders *orders, bool qwen4) {
     json_ws(p);
     if (json_lit(p, "null")) {
         *out = xstrdup("");
@@ -1340,9 +1335,11 @@ static bool parse_tools_value(const char **p, char **out, tool_schema_orders *or
         char *raw = NULL;
         if (!json_raw_value(p, &raw)) goto bad;
         char *function = openai_function_schema_from_tool(raw);
-        if (!function) function = anthropic_function_schema_from_tool(raw);
+        if (!function) function = flat_function_schema_from_tool(raw, qwen4);
         const char *schema = function ? function : raw;
-        append_raw_json_line(&schemas, schema);
+        if (schemas.len) buf_putc(&schemas, '\n');
+        if (qwen4) buf_printf(&schemas, "{\"type\": \"function\", \"function\": %s}", schema);
+        else buf_puts(&schemas, schema);
         tool_schema_orders_add_json(orders, schema);
         free(function);
         free(raw);
@@ -2721,7 +2718,11 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
             free(content);
             free(reasoning);
             if (!ok) return NULL;
-            for (int j = 0; j < m->calls.len; j++) {
+            /* Clients reserialize structured arguments. Keep the sampled
+             * whitespace for known calls so the image prefix stays usable. */
+            if (m->calls.raw_tool_text) {
+                q36_tokenize_rendered_chat(e,m->calls.raw_tool_text,&r->prompt);
+            } else for (int j = 0; j < m->calls.len; j++) {
                 const tool_call *tc = m->calls.v+j;
                 buf body = {0};
                 buf_printf(&body,"\n<function=%s>\n",tc->name ? tc->name : "");
@@ -3065,7 +3066,7 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -3376,7 +3377,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -3515,7 +3516,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -11289,7 +11290,7 @@ static void test_tool_schema_order_from_openai_tools(void) {
     const char *p = json;
     char *schemas = NULL;
     tool_schema_orders orders = {0};
-    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders));
+    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders, false));
     TEST_ASSERT(schemas && strstr(schemas, "\"name\":\"edit\""));
     const tool_schema_order *order = tool_schema_orders_find(&orders, "edit");
     TEST_ASSERT(order != NULL);
@@ -11311,7 +11312,7 @@ static void test_anthropic_tool_schema_uses_qwen_fields(void) {
         "\"cache_control\":{\"type\":\"boolean\"}}}}]";
     char *schemas = NULL;
     tool_schema_orders orders = {0};
-    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders));
+    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders, false));
     TEST_ASSERT(schemas && !strcmp(schemas,
         "{\"name\":\"write\",\"description\":\"Write input_schema text\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -11321,6 +11322,25 @@ static void test_anthropic_tool_schema_uses_qwen_fields(void) {
     TEST_ASSERT(!tool_schema_property_is_string(order, "cache_control"));
     free(schemas);
     tool_schema_orders_free(&orders);
+}
+
+static void test_qwen4_tool_signatures(void) {
+    const char *tools[] = {
+        "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{}}},\n"
+        " {\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":{}}}]",
+        "[{\"type\":\"function\",\"name\":\"read\",\"parameters\":{}},"
+        "{\"type\":\"function\",\"name\":\"write\",\"parameters\":{}}]",
+        "[{\"name\":\"read\",\"input_schema\":{}},{\"name\":\"write\",\"input_schema\":{}}]"
+    };
+    for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); i++) {
+        const char *p = tools[i];
+        char *schemas = NULL;
+        TEST_ASSERT(parse_tools_value(&p, &schemas, NULL, true));
+        TEST_ASSERT(!strcmp(schemas,
+            "{\"type\": \"function\", \"function\": {\"name\":\"read\",\"parameters\":{}}}\n"
+            "{\"type\": \"function\", \"function\": {\"name\":\"write\",\"parameters\":{}}}"));
+        free(schemas);
+    }
 }
 
 static void test_anthropic_prompt_matches_openai_tool_result(void) {
@@ -11336,8 +11356,8 @@ static void test_anthropic_prompt_matches_openai_tool_result(void) {
         "\"eager_input_streaming\":true,\"cache_control\":{\"type\":\"ephemeral\"}}]";
     tool_schema_orders a = {0}, b = {0};
     char *schema_a = NULL, *schema_b = NULL;
-    TEST_ASSERT(parse_tools_value(&openai, &schema_a, &a));
-    TEST_ASSERT(parse_tools_value(&anthropic, &schema_b, &b));
+    TEST_ASSERT(parse_tools_value(&openai, &schema_a, &a, false));
+    TEST_ASSERT(parse_tools_value(&anthropic, &schema_b, &b, false));
     TEST_ASSERT(schema_a && schema_b && !strcmp(schema_a, schema_b));
 
     const char *messages_a =
@@ -12494,7 +12514,7 @@ static void test_tool_arguments_preserve_schema_strings(void) {
         "{\"name\":\"typed\",\"input_schema\":{\"properties\":{"
         "\"content\":{\"type\":\"integer\"}}}}]";
     char *prompt_schemas = NULL;
-    TEST_ASSERT(parse_tools_value(&schemas, &prompt_schemas, &r.tool_orders));
+    TEST_ASSERT(parse_tools_value(&schemas, &prompt_schemas, &r.tool_orders, false));
     free(prompt_schemas);
     const char *values[] = {
         "119", "119\n", "true", "false", "null", "{}", "[1, 2]",
@@ -15291,6 +15311,7 @@ static void q36_server_unit_tests_run(void) {
     test_tool_schema_order_from_anthropic_schema();
     test_tool_schema_order_from_openai_tools();
     test_anthropic_tool_schema_uses_qwen_fields();
+    test_qwen4_tool_signatures();
     test_anthropic_prompt_matches_openai_tool_result();
     test_responses_input_parses_qwen_tool_continuation();
     test_responses_output_is_protocol_native();

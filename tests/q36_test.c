@@ -5370,6 +5370,29 @@ static void test_mtp_lookup(void) {
     TEST_ASSERT(q36_q4_mtp_lookup(history,27,11,draft,4)==4);
     TEST_ASSERT(!memcmp(draft,want,sizeof(want)));
 
+    /* A short suffix needs two agreeing continuations. A single
+     * occurrence or a disagreement must leave the predictor in charge. */
+    int twice[] = {1,2,3,4,5,6,7,8,9,10,11,0,1,2,3,4,5,6,7,8,9,10,11,99,1,2,3};
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,15,4,block,8));
+    TEST_ASSERT(q36_q4_mtp_lookup(twice,27,4,block,8)==8);
+    TEST_ASSERT(!memcmp(block,twice+3,sizeof(block)));
+    TEST_ASSERT(!q36_mtp_lookup(twice,27,4,block,8));
+    twice[22]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,27,4,block,8));
+
+    /* A longer passage can supply just the agreed prefix. The caller
+     * must verify only those rows, leaving the branch to the target. */
+    int branch[51];
+    for (int i=0;i<51;i++) branch[i]=i%20;
+    branch[39]=-1;
+    branch[36]=99;
+    block[5]=-1;
+    TEST_ASSERT(q36_q4_mtp_lookup(branch,51,11,block,8)==5);
+    TEST_ASSERT(!memcmp(block,branch+11,5*sizeof(int)) && block[5]==-1);
+    TEST_ASSERT(!q36_mtp_lookup(branch,51,11,block,8));
+    branch[34]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(branch,51,11,block,8));
+
     /* Two passages share the last 16 tokens, then branch in the draft.
      * An earlier token can disambiguate them for DSpark. */
     int passages[65];

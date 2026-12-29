@@ -31,6 +31,15 @@ float value(uint row, uint i) {
         uint q = (u8(b + 8 + s * 16 + i % 16) >> (i % 32 >= 16 ? 4 : 0)) & 15u;
         return h(b) * float(scale) * float(iq4[q]);
     }
+    if (t == 21) {
+        b += (i / 256) * 110; i %= 256;
+        uint group = i / 32;
+        uint entry = u8(b + 2 + i / 4) | ((u8(b + 66 + group) << (8 - i % 32 / 4)) & 256u);
+        uint grid = tab8(2592 * 4 + entry * 4 + i % 4);
+        uint signs = u8(b + 74 + i / 8);
+        uint sc = (u8(b + 106 + group / 2) >> (4 * (group % 2))) & 15u;
+        return h(b) * float(2 * sc + 1) * float(grid) * ((signs & (1u << (i % 8))) != 0 ? -1.0 : 1.0);
+    }
     if (t == 18) {
         b += (i / 256) * 98; i %= 256;
         uint group = i / 32, lane = (i % 32) / 8;

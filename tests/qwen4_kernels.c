@@ -374,15 +374,22 @@ static unsigned rounded(float x) {
 /* A block containing all E2M1 magnitudes has a unique zero-error scale.
  * Exercise every finite positive E4M3 scale, including subnormals. */
 static bool nvfp4_rows(void) {
-    enum { rows=4, width=512, stride=width+32 };
+    enum { rows=5, width=512, stride=width+32 };
     float x[rows*stride]={0};
     uint8_t want[rows*288]={0}, got[rows*288];
-    for (unsigned b=1;b<=126;b++) {
+    /* Two more exact blocks omit the largest E2M1 magnitude. For
+     * the first, max/6 rounds to zero. For the second, the exact
+     * scale lies five E4M3 steps above the rounded estimate. */
+    for (unsigned b=1;b<=128;b++) {
         unsigned row=b/32, block=b%32;
-        want[row*288+block]=b;
+        unsigned scale=b, codes=16;
+        if (b==127) { scale=1; codes=5; }
+        if (b==128) { scale=64; codes=7; }
+        want[row*288+block]=scale;
         for (unsigned j=0;j<16;j++) {
-            unsigned code=j==8 ? 0 : j;
-            x[row*stride+16*block+j]=q36_fp4[code]*qsa_fp8_decode(b)/16;
+            unsigned code=j%codes;
+            if (code==8) code=0;
+            x[row*stride+16*block+j]=q36_fp4[code]*qsa_fp8_decode(scale)/16;
             want[row*288+32+8*block+j/2]|=code<<(4*(j%2));
         }
     }
@@ -1039,6 +1046,12 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     for (uint32_t k=0; ok && k<nlayer; k++) {
         uint32_t il=layers[k]; engine.layer_start=engine.layer_end=il;
         if (nvfp4 && il%4!=3) continue;
+        /* Cross from the F16 prompt span to NVFP4 on the last decode.
+         * Layer 11 still exercises NVFP4 from the very first row. */
+        if (nvfp4) {
+            engine.routed_quant_bits=il==3 ? 2 : 0;
+            nt=il==3 ? Q36_Q4_SPAN+1 : Q36_GPU_QWEN4_BATCH_MAX+1;
+        }
         char prefix[64]; size_t len=snprintf(prefix,sizeof(prefix),"blk.%u.",il);
         for (uint64_t i=0; ok && i<m->n_tensors; i++) {
             const q36_tensor *t=m->tensors+i;
@@ -1079,9 +1092,9 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
 
 static bool batched_matrices(q36_model *m) {
     bool qwen4=g_q36_shape.variant==Q36_VARIANT_QWEN4_35B;
-    uint32_t tokens=qwen4 ? 2 : 8, mode=qwen4 ? Q36_GPU_MATMUL_QWEN4 : 0;
+    uint32_t mode=qwen4 ? Q36_GPU_MATMUL_QWEN4 : 0;
     bool seen[43][4] = {{0}};
-    q36_gpu_tensor *input = q36_gpu_tensor_alloc(524288), *output = q36_gpu_tensor_alloc(524288);
+    q36_gpu_tensor *input = q36_gpu_tensor_alloc(32*65536), *output = q36_gpu_tensor_alloc(32*65536);
     q36_gpu_tensor *single = q36_gpu_tensor_alloc(128);
     bool ok = input && output && single;
     for (uint64_t j = 0; ok && j < m->n_tensors; j++) {
@@ -1089,10 +1102,12 @@ static bool batched_matrices(q36_model *m) {
         if (t->ndim < 2 || t->type > 42 || t->dim[0] > 10240) continue;
         uint32_t group = t->dim[0] < 1024 ? 0 : t->dim[0] < 4096 ? 1 : t->dim[0] < 8192 ? 2 : 3;
         uint32_t width=t->dim[0], rows=t->dim[1]<32 ? t->dim[1] : 32;
-        if (qwen4 && (t->ndim!=2 || rows<32 || q36_gpu_qwen4_k_shape(t->type,width)<0)) continue;
+        bool hc=qwen4 && t->type==Q36_TENSOR_Q8_0 && width==256 && q36_gpu_qwen4_q8_pack_supported(width);
+        if (qwen4 && (t->ndim!=2 || rows<32 || (!hc && q36_gpu_qwen4_k_shape(t->type,width)<0))) continue;
+        uint32_t tokens=hc ? 32 : qwen4 ? 2 : 8;
         if (seen[t->type][group]) continue;
         seen[t->type][group] = true;
-        uint64_t stride=0; float reference[8][32], got[32];
+        uint64_t stride=0; float reference[32][32], got[32];
         float *x = xmalloc((uint64_t)width*4);
         ok = tensor_nbytes(t->type,width,&stride) && (qwen4 ?
             q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,rows*stride,t->type,width) :
@@ -1198,7 +1213,8 @@ static bool routed_experts(q36_model *m) {
             if (t && i<3 && q36_vulkan_pack_weight(&engine,t)) {
                 ok=q36_gpu_inkling_cache(m->map,m->size,t->abs_offset,t->bytes,t->type,t->dim[0]);
                 if (ok && qwen4 && (t->type==Q36_TENSOR_IQ2_XXS || t->type==Q36_TENSOR_IQ2_XS ||
-                                    t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ2_S))
+                                    t->type==Q36_TENSOR_IQ3_XXS || t->type==Q36_TENSOR_IQ2_S ||
+                                    t->type==Q36_TENSOR_IQ3_S))
                     ok=packed_expert_rows(m,g,t);
             } else ok=t && q36_gpu_cache_model_range(m->map,m->size,t->abs_offset,t->bytes,NULL);
         }
@@ -1254,7 +1270,8 @@ int main(int argc, char **argv) {
         uint32_t group = t->dim[0] < 1024 ? 0 : t->dim[0] < 4096 ? 1 : t->dim[0] < 8192 ? 2 : 3;
         if (seen[t->type][group]) continue;
         seen[t->type][group] = true;
-        bool tiled = t->type == Q36_TENSOR_IQ3_XXS || t->type == Q36_TENSOR_IQ4_XS || (t->type >= 10 && t->type <= 14);
+        bool tiled = t->type == Q36_TENSOR_IQ3_XXS || t->type == Q36_TENSOR_IQ3_S ||
+                     t->type == Q36_TENSOR_IQ4_XS || (t->type >= 10 && t->type <= 14);
         for (uint32_t pass = 0; pass < (tiled ? 2u : 1u); pass++) {
         uint32_t limit = pass ? 8 : 7;
         uint32_t n = t->dim[0], rows = t->dim[1] < limit ? t->dim[1] : limit;
@@ -1281,6 +1298,14 @@ int main(int argc, char **argv) {
             for (uint32_t i = 0; ok && i < rows; i++)
                 if (memcmp(gpu+i,cached+i,sizeof(float))) ok = false;
             q36_gpu_tensor_free(packed);
+        }
+        /* SSD slots keep the original GGUF layout even on the packed Qwen4 path. */
+        if (ok && pass && t->type==Q36_TENSOR_IQ3_S) {
+            ok=q36_gpu_cached_matmul(output,input,m.map,m.size,t->abs_offset,rows*stride,
+                0,t->type,n,rows,stride,1,rows*4,NULL,Q36_GPU_MATMUL_QWEN4) &&
+                q36_gpu_tensor_read(output,0,cached,rows*4);
+            for (uint32_t i=0;ok && i<rows;i++)
+                ok=isfinite(cached[i]) && fabsf(cpu[i]-cached[i])<=0.0003f+fabsf(cpu[i])*0.00001f;
         }
         FILE *frame = tmpfile();
         uint8_t header[16];

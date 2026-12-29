@@ -36,10 +36,15 @@ void main() {
     // limits changes to the query-key dot product after dequantization.
     float m=0;
     for (uint i=0;i<16;i++) m=max(m,values[first+i]);
+    // max/6 can round to zero even when smaller E2M1 codes are exact.
+    // Use all 16 lanes to try scales around it, including those that
+    // place the maximum near 4 or 3 instead of 6.
     uint s=e4m3(m*(8.0/6.0));
-    uint lo=uint(max(1,int(s)-3)), hi=min(126,s+(p.project!=0 ? 9u : 3u));
+    uint lo=uint(max(1,int(s)-5)), hi=min(126,lo+15);
+    // At the minimum step (1/512 times 1/8), a tie at 0.25 rounds to zero.
+    bool nonzero=m>0.25/4096.0;
     uint c=lo+(l%16);
-    if (s!=0 && c<=hi) {
+    if (nonzero && c<=hi) {
         const float lut[8]=float[](0,.5,1,1.5,2,3,4,6);
         float d=decode(c)*0.125;
         precise float loss=0,prod=0,norm=0;
@@ -56,7 +61,7 @@ void main() {
     barrier();
     if (l==first) {
         uint best=0;
-        if (s!=0) {
+        if (nonzero) {
             best=lo;
             for (uint i=lo+1;i<=hi;i++)
                 if (errors[first+i-lo]<errors[first+best-lo]) best=i;

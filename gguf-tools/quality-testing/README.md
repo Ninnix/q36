@@ -140,6 +140,36 @@ over the same bytes when evaluating a tokenizer change.
 
 ## OpenRouter Reference
 
+### Qwen4 35B-A3B against Alibaba
+
+On December 29, 2026 we replayed 100 saved Alibaba continuations for
+`qwen/qwen4-35b-a3b` on a BC-250. QuarkStar and
+[llama.cpp](https://github.com/ggml-org/llama.cpp/commit/333ab2e26dcde7a169f85dade54aa1de3845265d)
+used [Unsloth UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/d44f94284f70cc3d40d186a92cefa765ff3c0e0b/UD-IQ2_XXS)
+with the Q8_0 engram. Both ran on Vulkan with identical prompt and
+continuation IDs, a 4,096-token context and speculative decoding disabled.
+
+| Engine | K/V | Top-1 agreement with Alibaba | Perplexity |
+| --- | --- | ---: | ---: |
+| QuarkStar | F16/F16 | 89.03% | 1.43504 |
+| llama.cpp | F16/F16 | 88.60% | 1.43380 |
+| QuarkStar | Q8_0/Q4_0 | 88.77% | 1.44052 |
+| llama.cpp | Q8_0/Q4_0 | 88.86% | 1.44326 |
+
+Perplexity covers 2,312 visible targets. Top-1 agreement covers 2,289
+positions across 99 answers. One answer ended with an extra replacement
+character in the provider log, so we excluded that answer from agreement.
+All 100 rendered prompt lengths matched the provider's counts. The
+provider did not return prompt token IDs.
+
+With F16 caches the engines agreed with each other on 2,185 of 2,312
+predictions (94.51%). QuarkStar's default cache matched its F16 scores
+on these short answers. The longest case was 69 tokens including the answer.
+
+On the two [code excerpts](#raw-text-regression) with Q8_0/Q4_0,
+perplexity was 3.03652 in QuarkStar and 3.02300 in llama.cpp. Both
+engines scored the same 2,885 tokens after a 32-token prefix per file.
+
 ### Qwen3.8 27B against Alibaba
 
 On December 12, 2026, OpenRouter returned 100 answers to `prompts.jsonl`

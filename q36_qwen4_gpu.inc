@@ -27,7 +27,7 @@ typedef struct {
     q36_gpu_tensor *v[Q4_NBUF], *base[Q4_NBUF], *row[Q36_GPU_QWEN4_BATCH_MAX][Q4_NBUF];
     q36_gpu_tensor *state[48], *hist[48], *k[48], *value[48], *index[48];
     q36_gpu_tensor *ple_hist, *scores, *weight, *rope_positions;
-    q36_gpu_tensor *prompt_k, *prompt_v;
+    q36_gpu_tensor *prompt_k[48], *prompt_v[48];
     const q36_tensor *final_hc_ffn_up;
     struct q36_q4_ple_prefetch *ple_prefetch;
     struct q36_q4_ple_reader *ple_reader;
@@ -37,7 +37,7 @@ typedef struct {
     uint32_t prompt_pos;
     uint32_t cap, first, last, row_cap, tokens, batch_cap, score_stride, span_stride;
     q36_q4_cache cache;
-    bool qwen4, resident, input_q8, batch, cache_index, radix_select, refine_hc, prompt_kv;
+    bool qwen4, resident, input_q8, batch, cache_index, radix_select, refine_hc, prompt_kv, keep_prompt_kv;
     uint32_t matmul_mode;
 } q36_q4_gpu;
 
@@ -243,8 +243,7 @@ static bool q36_q4_gpu_hc(q36_q4_gpu *g, const q36_model *m, const q36_tensor *n
         (refine_attention || (q36_str_contains(up->name,"blk.") &&
                              q36_str_contains(up->name,".hc_ffn_up.weight")));
     /* Packed Q8 verifier rows share weight reads and keep independent decode sums. */
-    bool q8=up->type==Q36_TENSOR_Q8_0 && packed &&
-        (g->matmul_mode & Q36_GPU_MATMUL_WIDE_Q8) && !(g->matmul_mode & Q36_GPU_MATMUL_HC_RESIDUAL);
+    bool q8=up->type==Q36_TENSOR_Q8_0 && packed && !(g->matmul_mode & Q36_GPU_MATMUL_HC_RESIDUAL);
     /* Verification can fuse the ordinary Q4_K projection too. Its rows
      * use the same quantization and reduction as single-token decode. */
     bool q4=up->type==Q36_TENSOR_Q4_K && (g->batch ? packed && (refine || g->verify.mode) : packed || !inject);
@@ -543,23 +542,39 @@ static bool q36_q4_gpu_rotate(q36_q4_gpu *g, q36_gpu_tensor *t, uint32_t width, 
     return q36_q4_gpu_op(g,30,width,heads,t,t,NULL,NULL,NULL,NULL,0,0,0,0);
 }
 
-static bool q36_q4_gpu_store_kv(q36_q4_gpu *g, uint32_t il, uint32_t pos) {
+/* Short prompts start in F16. Keep that precision through the first
+ * attention span on the resident NVFP4 path. Other layouts only need
+ * one shared tile for the initial prefill batch. */
+static int q36_q4_gpu_prompt_slot(q36_q4_gpu *g, uint32_t il, uint32_t pos) {
+    if (!g->prompt_kv || il>=Q36_N_LAYER || pos+(g->batch ? g->tokens : 1)>Q36_Q4_SPAN) return -1;
+    if (g->keep_prompt_kv) return il;
+    return g->batch && pos==0 ? 0 : -1;
+}
+
+static bool q36_q4_gpu_store_kv(q36_q4_gpu *g, uint32_t il, uint32_t pos, int slot) {
+    q36_gpu_tensor **src=g->batch ? g->base : g->v;
+    uint32_t n=g->batch ? g->tokens : 1;
+    uint32_t stride=g->batch ? q36_q4_gpu_stride(Q4_TMP)/sizeof(float) : 512;
+    if (slot>=0) {
+        uint32_t bytes=Q36_Q4_SPAN*512*sizeof(uint16_t);
+        if (!g->prompt_k[slot]) g->prompt_k[slot]=q36_gpu_tensor_alloc_uninitialized(bytes);
+        if (!g->prompt_v[slot]) g->prompt_v[slot]=q36_gpu_tensor_alloc_uninitialized(bytes);
+        if (!g->prompt_k[slot] || !g->prompt_v[slot] ||
+            !q36_gpu_qwen4_kv_store(g->prompt_k[slot],g->prompt_v[slot],src[Q4_TMP],src[Q4_Z],
+                pos,Q36_Q4_SPAN,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,n,stride,false,false)) return false;
+    }
     if (g->cache.k!=Q36_KV_CACHE_F16 && !q36_q4_gpu_rotate(g,g->v[Q4_TMP],256,Q36_N_HEAD_KV)) return false;
     if (g->cache.v!=Q36_KV_CACHE_F16 && !q36_q4_gpu_rotate(g,g->v[Q4_Z],64,Q36_N_HEAD_KV)) return false;
-    q36_gpu_tensor **src=g->batch ? g->base : g->v;
     if (g->cache.nvfp4)
         return q36_gpu_qwen4_nvfp4(g->k[il],g->value[il],src[Q4_TMP],src[Q4_Z],
-            pos,g->cap,g->batch ? g->tokens : 1,
-            g->batch ? q36_q4_gpu_stride(Q4_TMP)/sizeof(float) : 512);
+            pos,g->cap,n,stride);
     return q36_gpu_qwen4_kv_store(g->k[il],g->value[il],src[Q4_TMP],src[Q4_Z],
-        pos,g->cap,g->cache.k,g->cache.v,g->batch ? g->tokens : 1,
-        g->batch ? q36_q4_gpu_stride(Q4_TMP)/sizeof(float) : 0,g->cache.aligned,
-        g->qwen4);
+        pos,g->cap,g->cache.k,g->cache.v,n,stride,g->cache.aligned,g->qwen4);
 }
 
 static bool q36_q4_gpu_attend_slices(q36_q4_gpu *g, uint32_t il,
                                     uint32_t count, uint32_t format, uint32_t mode) {
-    uint32_t heads=Q36_N_HEAD, spans=(count+127)/128;
+    uint32_t heads=Q36_N_HEAD, spans=(count+Q36_Q4_SPAN-1)/Q36_Q4_SPAN;
     uint32_t step=(g->tokens+1)/2, stride=g->span_stride/sizeof(float);
     uint32_t span_rows=1u|2u|32u|(1u<<16);
     uint32_t merge_rows=1u|2u|16u|(1u<<17);
@@ -589,13 +604,16 @@ static bool q36_q4_gpu_attend_slices(q36_q4_gpu *g, uint32_t il,
     return ok;
 }
 
-static bool q36_q4_gpu_attend(q36_q4_gpu *g, uint32_t il, uint32_t count, bool dense) {
+static bool q36_q4_gpu_attend(q36_q4_gpu *g, uint32_t il, uint32_t count, bool dense, int slot) {
     uint32_t format=g->cache.nvfp4 ? 10 : 1+g->cache.k+3*g->cache.v;
     uint32_t gqa=Q36_N_HEAD/Q36_N_HEAD_KV;
+    if (slot>=0)
+        return q36_q4_gpu_op(g,12,256,Q36_N_HEAD,g->v[Q4_O],g->v[Q4_Q],g->prompt_k[slot],g->prompt_v[slot],
+                             g->v[Q4_QKV],g->v[Q4_SEL],count,1,Q36_Q4_SPAN,256|gqa);
     if (g->cache.k!=Q36_KV_CACHE_F16 && !q36_q4_gpu_rotate(g,g->v[Q4_Q],256,Q36_N_HEAD)) return false;
     uint32_t mode=gqa | (dense ? 256u : 512u);
     if (g->cache.aligned) mode|=Q36_GPU_QWEN4_KV_ALIGNED;
-    uint32_t spans=(count+127)/128;
+    uint32_t spans=(count+Q36_Q4_SPAN-1)/Q36_Q4_SPAN;
     if (spans>1) {
         if (g->batch && g->tokens>Q36_Q4_SPAN_BATCH)
             return q36_q4_gpu_attend_slices(g,il,count,format,mode);
@@ -608,22 +626,23 @@ static bool q36_q4_gpu_attend(q36_q4_gpu *g, uint32_t il, uint32_t count, bool d
 }
 
 static bool q36_q4_gpu_attention_cache(q36_q4_gpu *g, const q36_model *m, const q36_layer_weights *l,
-                                       uint32_t il, uint32_t pos) {
+                                       uint32_t il, uint32_t pos, int slot) {
     if (!q36_q4_gpu_weight(g,m,l->attn_k_norm) ||
         !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1) ||
-        !q36_q4_gpu_store_kv(g,il,pos)) return false;
+        !q36_q4_gpu_store_kv(g,il,pos,slot)) return false;
     return Q4_MM(l->indexer_k_proj,Q4_TMP,Q4_X) && q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP);
 }
 
 static bool q36_q4_gpu_attention(q36_q4_gpu *g, const q36_model *m, const q36_layer_weights *l,
                                  uint32_t il, uint32_t pos, bool cache_only) {
     if (!q36_q4_gpu_prepare_input(g)) return false;
+    int slot=q36_q4_gpu_prompt_slot(g,il,pos);
     bool projected=(cache_only || Q4_MM(l->attn_q,Q4_QKV,Q4_X)) &&
         Q4_MM(l->attn_k,Q4_K,Q4_X) && Q4_MM(l->attn_v,Q4_Z,Q4_X);
     g->input_q8=false;
     if (!projected || (!cache_only && (!q36_q4_gpu_weight(g,m,l->attn_q_norm) ||
         !q36_q4_gpu_op(g,11,256,Q36_N_HEAD,g->v[Q4_Q],g->v[Q4_QKV],g->weight,NULL,NULL,NULL,0,pos,0,0))) ||
-        !q36_q4_gpu_attention_cache(g,m,l,il,pos)) return false;
+        !q36_q4_gpu_attention_cache(g,m,l,il,pos,slot)) return false;
     if (cache_only) return true;
     uint32_t count=pos+1, blocks=count/4;
     if (blocks>512) {
@@ -649,7 +668,7 @@ static bool q36_q4_gpu_attention(q36_q4_gpu *g, const q36_model *m, const q36_la
             if (!q36_gpu_tensor_write(g->v[Q4_SEL],0,selected,count*sizeof(*selected))) return false;
         }
     }
-    return q36_q4_gpu_attend(g,il,count,blocks<=512) &&
+    return q36_q4_gpu_attend(g,il,count,blocks<=512,slot) &&
         Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
 }
 
@@ -832,11 +851,11 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
         q36_gpu_tensor_free(g->base[i]);
     }
     for (uint32_t i = 0; i < 48; i++) {
+        q36_gpu_tensor_free(g->prompt_k[i]); q36_gpu_tensor_free(g->prompt_v[i]);
         q36_gpu_tensor_free(g->state[i]); q36_gpu_tensor_free(g->hist[i]);
         q36_gpu_tensor_free(g->k[i]); q36_gpu_tensor_free(g->value[i]); q36_gpu_tensor_free(g->index[i]);
     }
     q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
-    q36_gpu_tensor_free(g->prompt_k); q36_gpu_tensor_free(g->prompt_v);
     q36_gpu_tensor_free(g->rope_positions);
     q36_q4_free_checkpoint(&g->verify);
     q36_q4_free_checkpoint(&g->prompt);
@@ -868,7 +887,8 @@ static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
     bool iq4_engram=e->model.ngram.type==Q36_TENSOR_IQ4_NL;
     bool quality=g->qwen4 && g->resident && e->routed_quant_bits==2 &&
         (q8_engram || iq4_engram) && !q36_dist_enabled(&e->distributed);
-    g->prompt_kv=quality && g->cache.v==Q36_KV_CACHE_Q4_0 && g->cache.k!=Q36_KV_CACHE_F16;
+    g->prompt_kv=quality && g->cache.v!=Q36_KV_CACHE_F16 && g->cache.k!=Q36_KV_CACHE_F16;
+    g->keep_prompt_kv=g->prompt_kv && g->cache.nvfp4;
     q36_kv_cache_type ffn_cache=q8_engram ? Q36_KV_CACHE_F16 : Q36_KV_CACHE_Q8_0;
     g->refine_hc=g->prompt_kv || (quality && g->cache.k==ffn_cache && g->cache.v==ffn_cache);
     if (g->refine_hc) g->final_hc_ffn_up=e->weights.layer[Q36_N_LAYER-1].hc_ffn_up;

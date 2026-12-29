@@ -230,12 +230,13 @@ above and `--mtp` to the coordinator. The worker loads the embedded
 predictor from shard 1 and returns one draft activation row. The
 coordinator scores the full vocabulary with the target output weights.
 
-The usual block contains the seed and one prediction. When the latest
-12–16 tokens match a passage with a unique continuation, the coordinator
-can send up to eight tokens in one block. Both boards commit the prefix
-that agrees with the target. On a partial match each stage restores its
-own state and replays the accepted prefix locally. Use `--mtp-draft 2`
-on the coordinator for pairs only, or `--mtp-draft 4` to cap blocks at four.
+The usual block contains the seed and one prediction. With a
+[matching passage in history](SPECULATIVE_DECODING.md#qwen4-35b-a3b-on-vulkan),
+the coordinator can send up to eight tokens in one block. Both boards
+commit the prefix that agrees with the target. On a partial match each
+stage restores its own state and replays the accepted prefix locally.
+Use `--mtp-draft 2` on the coordinator for pairs only, or `--mtp-draft 4`
+to cap blocks at four.
 
 During prefill the worker builds the predictor cache and returns only the
 final normalized row. On the `0:22` / `23:output` split with a 4K context,
