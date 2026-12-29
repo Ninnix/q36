@@ -332,6 +332,8 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     para(fp, c, "ignore_eos=true requires explicit temperature=0 and generates to the output limit unless stopped.");
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--api-key KEY", "Require one of these comma-separated keys. Also Q36_API_KEY.");
+    opt(fp, c, "--api-key-file FILE", "Read keys from FILE, one per line. Also Q36_API_KEY_FILE.");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");

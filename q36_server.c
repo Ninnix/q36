@@ -4236,9 +4236,11 @@ static void append_tool_call_deltas_json(buf *b, const tool_calls *calls, const 
     buf_putc(b, ']');
 }
 
-static bool http_response(int fd, int code, const char *type, const char *body) {
+/* extra holds complete header lines, or is empty. */
+static bool http_response_with(int fd, int code, const char *type, const char *extra, const char *body) {
     const char *reason = code == 200 ? "OK" :
                          code == 400 ? "Bad Request" :
+                         code == 401 ? "Unauthorized" :
                          code == 408 ? "Request Timeout" :
                          code == 404 ? "Not Found" :
                          code == 500 ? "Internal Server Error" : "Error";
@@ -4246,18 +4248,22 @@ static bool http_response(int fd, int code, const char *type, const char *body) 
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n",
-        code, reason, type, strlen(body));
+        "Content-Length: %zu\r\n%s",
+        code, reason, type, strlen(body), extra);
     if (g_enable_cors) {
         buf_puts(&h,
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: *\r\n");
+            "Access-Control-Allow-Headers: *, Authorization\r\n");
     }
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len) && send_all(fd, body, strlen(body));
     buf_free(&h);
     return ok;
+}
+
+static bool http_response(int fd, int code, const char *type, const char *body) {
+    return http_response_with(fd, code, type, "", body);
 }
 
 static bool http_error(int fd, int code, const char *msg) {
@@ -4322,7 +4328,7 @@ static bool sse_headers(int fd) {
         buf_puts(&h,
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: *\r\n");
+            "Access-Control-Allow-Headers: *, Authorization\r\n");
     }
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
@@ -6543,6 +6549,7 @@ typedef struct {
     pthread_mutex_t mu;
     uint64_t requests[ENDPOINT_COUNT][OUTCOME_COUNT];
     uint64_t prompt, cached, output, reasoning, steps;
+    uint64_t unauthorized;
     int waiting, running;
     metric_histogram queue, first_token, per_token, total;
     bool has_loop;
@@ -6682,6 +6689,8 @@ static void append_metrics(buf *b, server_metrics *live, const char *model, int 
     for (int e = 0; e < ENDPOINT_COUNT; e++) for (int o = 0; o < OUTCOME_COUNT; o++)
         buf_printf(b, "q36_requests_total{endpoint=\"%s\",outcome=\"%s\"} %llu\n",
                    endpoint_paths[e], outcome_names[o], (unsigned long long)m.requests[e][o]);
+    append_metric(b, "q36_unauthorized_total", "counter", "Connections refused for a missing or wrong API key.",
+                  m.unauthorized);
     append_metric(b, "q36_requests_running", "gauge", "Requests using a session.", (uint64_t)m.running);
     append_metric(b, "q36_requests_waiting", "gauge", "Requests waiting for a session.", (uint64_t)m.waiting);
     append_metric(b, "q36_sessions", "gauge", "Resident sessions.", (uint64_t)slots);
@@ -6702,8 +6711,15 @@ static void append_metrics(buf *b, server_metrics *live, const char *model, int 
     if (m.has_loop) append_loop_metrics(b, &m);
 }
 
+/* Fixed after startup. No keys means that every client is accepted. */
+typedef struct {
+    char **v;
+    int len;
+} api_keys;
+
 struct server {
     server_metrics metrics;
+    api_keys keys;
     server_image_cache image_cache;
     q36_engine *engine;
     /* slots[0] remains the legacy session when batching is disabled. */
@@ -6740,6 +6756,7 @@ struct server {
     job *tail;
     bool stopping;
     int clients;
+    double unauthorized_logged;
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
@@ -10780,11 +10797,14 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    buf raw;            /* Headers, and any body bytes that came with them. */
+    size_t header_len;
     char *body;
-    size_t body_len;
+    size_t body_len;    /* Declared by the client; body is set once it is read. */
 } http_request;
 
 static void http_request_free(http_request *r) {
+    buf_free(&r->raw);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -10799,80 +10819,206 @@ static ssize_t header_end(const char *p, size_t n) {
     return -1;
 }
 
-static long content_length(const char *h, size_t n) {
+/* Return the trimmed value of the first header with this name, or NULL. */
+static const char *header_value(const char *h, size_t n, const char *name, size_t *len_out) {
+    const size_t name_len = strlen(name);
     const char *p = h, *end = h + n;
     while (p < end) {
         const char *line = p;
         while (p < end && *p != '\n') p++;
-        size_t len = (size_t)(p - line);
-        if (len && line[len - 1] == '\r') len--;
-        if (len >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
-            const char *v = line + 15;
-            while (v < line + len && isspace((unsigned char)*v)) v++;
-            return strtol(v, NULL, 10);
-        }
+        const char *stop = p;
         if (p < end) p++;
+        if ((size_t)(stop - line) <= name_len || line[name_len] != ':' ||
+            strncasecmp(line, name, name_len)) continue;
+        const char *v = line + name_len + 1;
+        while (v < stop && isspace((unsigned char)*v)) v++;
+        while (stop > v && isspace((unsigned char)stop[-1])) stop--;
+        *len_out = (size_t)(stop - v);
+        return v;
     }
-    return 0;
+    *len_out = 0;
+    return NULL;
 }
 
-/* Return zero on success or the HTTP error to send before queuing any work. */
-static int read_http_request(int fd, http_request *r) {
-    buf b = {0};
-    ssize_t hend = -1;
-    ssize_t n;
-    int error = 400;
+static long content_length(const char *h, size_t n) {
+    size_t len;
+    const char *v = header_value(h, n, "Content-Length", &len);
+    return v ? strtol(v, NULL, 10) : 0;
+}
+
+/* The socket is still blocking. An idle upload can be retried safely, while a
+ * malformed request or an early EOF remains a client error. */
+static int http_read_error(ssize_t n, size_t received) {
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT)) return 400;
+    if (received) server_log(Q36_LOG_DEFAULT,
+                             "q36-server: request timed out after %zu bytes", received);
+    return 408;
+}
+
+/* Both readers return zero on success or the HTTP error to send. The caller
+ * can refuse a request between them, before its body takes any memory. */
+static int read_http_headers(int fd, http_request *r) {
     const size_t max_header = 64 * 1024;
     const size_t max_body = 64 * 1024 * 1024;
+    buf *b = &r->raw;
+    ssize_t hend = -1;
 
-    while (hend < 0 && b.len < max_header) {
+    while (hend < 0 && b->len < max_header) {
         char tmp[4096];
-        n = recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-        hend = header_end(b.ptr, b.len);
+        if (n <= 0) return http_read_error(n, b->len);
+        buf_append(b, tmp, (size_t)n);
+        hend = header_end(b->ptr, b->len);
     }
-    if (hend < 0) goto fail;
+    if (hend < 0) return 400;
+    r->header_len = (size_t)hend;
 
     char line[512];
     size_t i = 0;
-    while (i < b.len && b.ptr[i] != '\n' && i + 1 < sizeof(line)) {
-        line[i] = b.ptr[i];
+    while (i < b->len && b->ptr[i] != '\n' && i + 1 < sizeof(line)) {
+        line[i] = b->ptr[i];
         i++;
     }
     line[i] = '\0';
-    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
+    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) return 400;
     char *q = strchr(r->path, '?');
     if (q) *q = '\0';
 
-    long clen = content_length(b.ptr, (size_t)hend);
-    if (clen < 0 || (size_t)clen > max_body) goto fail;
-    while (b.len < (size_t)hend + (size_t)clen) {
-        char tmp[8192];
-        n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-    }
-
+    long clen = content_length(b->ptr, r->header_len);
+    if (clen < 0 || (size_t)clen > max_body) return 400;
     r->body_len = (size_t)clen;
-    r->body = xmalloc(r->body_len + 1);
-    memcpy(r->body, b.ptr + hend, r->body_len);
-    r->body[r->body_len] = '\0';
-    buf_free(&b);
     return 0;
-read_failed:
-    /* The socket is still blocking. An idle upload can be retried safely,
-     * while a malformed request or an early EOF remains a client error. */
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-        error = 408;
-        if (b.len) server_log(Q36_LOG_DEFAULT,
-                              "q36-server: request timed out after %zu bytes", b.len);
+}
+
+static int read_http_body(int fd, http_request *r) {
+    size_t got = r->raw.len - r->header_len;
+    if (got > r->body_len) got = r->body_len;
+    r->body = xmalloc(r->body_len + 1);
+    memcpy(r->body, r->raw.ptr + r->header_len, got);
+    while (got < r->body_len) {
+        ssize_t n = recv(fd, r->body + got, r->body_len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return http_read_error(n, r->header_len + got);
+        got += (size_t)n;
     }
-fail:
+    r->body[r->body_len] = '\0';
+    buf_free(&r->raw);
+    return 0;
+}
+
+/* =========================================================================
+ * API Keys.
+ * =========================================================================
+ *
+ * Same options, headers and error as llama.cpp's server.
+ */
+
+static void api_keys_add(api_keys *k, const char *s, size_t n) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    if (!n) return;
+    k->v = xrealloc(k->v, (size_t)(k->len + 1) * sizeof(*k->v));
+    k->v[k->len++] = xstrndup(s, n);
+}
+
+static void api_keys_add_list(api_keys *k, const char *list) {
+    for (;;) {
+        size_t n = strcspn(list, ",");
+        api_keys_add(k, list, n);
+        if (!list[n]) return;
+        list += n + 1;
+    }
+}
+
+/* One key per line; # starts a comment line. */
+static bool api_keys_add_file(api_keys *k, const char *path, char *err, size_t errlen) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        snprintf(err, errlen, "cannot open API key file %s: %s", path, strerror(errno));
+        return false;
+    }
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO)))
+        server_log(Q36_LOG_DEFAULT, "q36-server: warning: other users may be able to read %s; run chmod 600 on it", path);
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    bool ok = true;
+    errno = 0;
+    while (ok && (n = getline(&line, &cap, fp)) >= 0) {
+        /* A UTF-16 file would otherwise yield one-letter keys. */
+        ok = !memchr(line, '\0', (size_t)n);
+        if (ok && line[0] != '#') api_keys_add(k, line, (size_t)n);
+    }
+    if (!ok) snprintf(err, errlen, "API key file %s is not plain text", path);
+    else if (ferror(fp)) {
+        snprintf(err, errlen, "cannot read API key file %s: %s", path, strerror(errno));
+        ok = false;
+    }
+    free(line);
+    fclose(fp);
+    return ok;
+}
+
+static void api_keys_free(api_keys *k) {
+    for (int i = 0; i < k->len; i++) free(k->v[i]);
+    free(k->v);
+    memset(k, 0, sizeof(*k));
+}
+
+/* The time taken depends on what the client sent, not on how much matches. */
+static bool api_keys_match(const api_keys *k, const char *given, size_t n) {
+    bool match = false;
+    for (int i = 0; i < k->len; i++) {
+        const char *key = k->v[i];
+        const size_t len = strlen(key);
+        volatile unsigned diff = len != n;
+        for (size_t j = 0; j < n; j++) diff |= (unsigned char)(given[j] ^ key[j < len ? j : 0]);
+        match |= diff == 0;
+    }
+    return match;
+}
+
+static bool http_request_authorized(const api_keys *k, const http_request *r) {
+    if (!k->len) return true;
+    size_t n;
+    const char *v = header_value(r->raw.ptr, r->header_len, "Authorization", &n);
+    if (!n) v = header_value(r->raw.ptr, r->header_len, "X-Api-Key", &n);
+    if (n > 7 && !strncasecmp(v, "Bearer ", 7)) {
+        v += 7;
+        n -= 7;
+        while (n && *v == ' ') { v++; n--; }
+    }
+    return n && api_keys_match(k, v, n);
+}
+
+/* Refuse a request whose body is still unread, in the API's own error format.
+ * Closing at once would reset the connection and could lose the reply, so
+ * discard what the client is still sending for a few seconds. */
+static void http_refuse(int fd, const http_request *r, int code, const char *type,
+                        const char *msg, const char *extra) {
+    buf b = {0};
+    const bool anthropic = !strcmp(r->path, "/v1/messages");
+    buf_puts(&b, anthropic ? "{\"type\":\"error\",\"error\":{\"message\":" : "{\"error\":{\"message\":");
+    json_escape(&b, msg);
+    buf_printf(&b, ",\"type\":\"%s\"", type);
+    if (!anthropic) buf_printf(&b, ",\"code\":%d", code);
+    buf_puts(&b, "}}\n");
+    bool ok = http_response_with(fd, code, "application/json", extra, b.ptr);
     buf_free(&b);
-    return error;
+    size_t got = r->raw.len - r->header_len;
+    if (!ok || shutdown(fd, SHUT_WR)) return;
+    const double deadline = now_sec() + 5;
+    while (got < r->body_len && !g_stop_requested) {
+        char tmp[8192];
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        double left = deadline - now_sec();
+        if (left <= 0 || poll(&p, 1, (int)(left * 1000) + 1) <= 0) return;
+        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return;
+        got += (size_t)n;
+    }
 }
 
 typedef struct {
@@ -10956,6 +11102,22 @@ static void client_done(server *s) {
 
 static void set_client_socket_nonblocking(int fd);
 
+/* Something a stranger can trigger at will must not fill the log. */
+static bool log_due(double *last) {
+    const double now = now_sec();
+    if (*last && now - *last < 10) return false;
+    *last = now;
+    return true;
+}
+
+static void server_unauthorized(server *s) {
+    pthread_mutex_lock(&s->metrics.mu);
+    unsigned long long total = ++s->metrics.unauthorized;
+    bool due = log_due(&s->unauthorized_logged);
+    pthread_mutex_unlock(&s->metrics.mu);
+    if (due) server_log(Q36_LOG_DEFAULT, "q36-server: unauthorized: invalid API key (%llu so far)", total);
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -10963,14 +11125,23 @@ static void *client_main(void *arg) {
     free(ca);
 
     http_request hr = {0};
-    int status = read_http_request(fd, &hr);
-    if (status) {
-        http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
-        goto done;
-    }
+    int status = read_http_headers(fd, &hr);
+    if (status) goto unreadable;
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, 200, "text/plain", "");
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && (!strcmp(hr.path, "/health") || !strcmp(hr.path, "/v1/health"))) {
+        http_response(fd, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!http_request_authorized(&s->keys, &hr)) {
+        server_unauthorized(s);
+        http_refuse(fd, &hr, 401, "authentication_error", "Invalid API Key",
+                    "WWW-Authenticate: Bearer\r\n");
         http_request_free(&hr);
         goto done;
     }
@@ -10994,30 +11165,33 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    int endpoint = 0;
+    while (endpoint < ENDPOINT_COUNT && strcmp(hr.path, endpoint_paths[endpoint])) endpoint++;
+    if (strcmp(hr.method, "POST") || endpoint == ENDPOINT_COUNT) {
+        http_refuse(fd, &hr, 404, "invalid_request_error", "unknown endpoint", "");
+        http_request_free(&hr);
+        goto done;
+    }
+    status = read_http_body(fd, &hr);
+    if (status) goto unreadable;
+
     request req;
     char err[160];
     bool ok = false;
     const int ctx_size = q36_session_ctx(s->session);
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    if (endpoint == ENDPOINT_MESSAGES) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
+    } else if (endpoint == ENDPOINT_RESPONSES) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
+    } else if (endpoint == ENDPOINT_CHAT) {
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/completions")) {
+    } else {
         ok = parse_completion_request(s->engine, hr.body, s->default_tokens,
                                       ctx_size, &req, err, sizeof(err));
-    } else {
-        http_error(fd, 404, "unknown endpoint");
-        http_request_free(&hr);
-        goto done;
     }
-    server_endpoint endpoint = ENDPOINT_CHAT;
-    for (int i = 0; i < ENDPOINT_COUNT; i++)
-        if (!strcmp(hr.path, endpoint_paths[i])) endpoint = (server_endpoint)i;
     if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
     if (!ok) {
@@ -11065,6 +11239,10 @@ static void *client_main(void *arg) {
     pthread_cond_destroy(&j.cv);
     pthread_mutex_destroy(&j.mu);
     request_free(&j.req);
+    goto done;
+unreadable:
+    http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
+    http_request_free(&hr);
 done:
     close(fd);
     client_done(s);
@@ -11118,6 +11296,7 @@ typedef struct {
     q36_engine_options engine;
     const char *host;
     int port;
+    api_keys keys;
     int ctx_size;
     int default_tokens;
     const char *trace_path;
@@ -11210,6 +11389,7 @@ static void server_close_resources(server *s) {
     }
     free(s->slot_threads);
     free(s->slots);
+    api_keys_free(&s->keys);
     pthread_mutex_destroy(&s->metrics.mu);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
@@ -11298,6 +11478,11 @@ static void usage(FILE *fp) {
         "      Keep N resident sessions and batch decode-ready GPU requests.\n"
         "  --mixed-prefill-quantum N\n"
         "      Prefill tokens per scheduling turn while generation is active. Default: 128\n"
+        "  --api-key KEY[,KEY...]\n"
+        "      Require one of these keys. Other users can see it in the process list; prefer a file.\n"
+        "      Also read from Q36_API_KEY.\n"
+        "  --api-key-file FILE\n"
+        "      Require a key from FILE: one per line, # starts a comment. Also read from Q36_API_KEY_FILE.\n"
         "  --cors\n"
         "      Add Access-Control-Allow-* headers and answer browser preflight requests.\n"
         "\n"
@@ -11373,6 +11558,13 @@ static q36_backend default_server_backend(void) {
 #endif
 }
 
+static void load_api_key_file(api_keys *k, const char *path) {
+    char err[512];
+    if (api_keys_add_file(k, path, err, sizeof(err))) return;
+    server_log(Q36_LOG_DEFAULT, "q36-server: %s", err);
+    exit(2);
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -11397,6 +11589,7 @@ static server_config parse_options(int argc, char **argv) {
     bool cache_type_v_set = false;
     bool mtp_embedded = false;
     int mtp_opportunistic = -1;
+    bool keys_expected = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         char dist_err[256] = {0};
@@ -11448,6 +11641,12 @@ static server_config parse_options(int argc, char **argv) {
                     need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--host")) {
             c.host = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--api-key")) {
+            keys_expected = true;
+            api_keys_add_list(&c.keys, need_arg(&i, argc, argv, arg));
+        } else if (!strcmp(arg, "--api-key-file")) {
+            keys_expected = true;
+            load_api_key_file(&c.keys, need_arg(&i, argc, argv, arg));
         } else if (!strcmp(arg, "--port")) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -11548,6 +11747,14 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    const char *env_keys = getenv("Q36_API_KEY"), *env_file = getenv("Q36_API_KEY_FILE");
+    if (env_keys) api_keys_add_list(&c.keys, env_keys);
+    if (env_file) load_api_key_file(&c.keys, env_file);
+    /* A typo here must not leave the server open to everyone. */
+    if ((keys_expected || env_keys || env_file) && !c.keys.len) {
+        server_log(Q36_LOG_DEFAULT, "q36-server: an API key option is set but holds no key");
+        exit(2);
+    }
     if (mtp_embedded) c.engine.mtp_path = c.engine.model_path;
     c.mtp_opportunistic = mtp_opportunistic < 0 ?
         c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 : mtp_opportunistic;
@@ -11622,6 +11829,7 @@ int main(int argc, char **argv) {
         s.slot_threads = xmalloc((size_t)slot_count * sizeof(*s.slot_threads));
         memset(s.slot_threads, 0, (size_t)slot_count * sizeof(*s.slot_threads));
     }
+    s.keys = cfg.keys;
     s.default_tokens = cfg.default_tokens;
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
@@ -11760,6 +11968,10 @@ int main(int argc, char **argv) {
     }
     g_listen_fd = lfd;
     server_log(Q36_LOG_DEFAULT, "q36-server: listening on http://%s:%d", cfg.host, cfg.port);
+    if (s.keys.len) server_log(Q36_LOG_DEFAULT, "q36-server: API key required (%d loaded)", s.keys.len);
+    else if (strncmp(cfg.host, "127.", 4) && strcmp(cfg.host, "localhost"))
+        server_log(Q36_LOG_DEFAULT, "q36-server: warning: anyone who can reach this address can use the server; "
+                   "set --api-key-file");
 
     while (!g_stop_requested) {
         int fd = accept(lfd, NULL, NULL);
@@ -14070,10 +14282,100 @@ static void test_http_request_read_errors(void) {
         http_request hr = {0};
         TEST_ASSERT(send_all(sv[1], body, strlen(body)));
         close(sv[1]);
-        TEST_ASSERT(read_http_request(sv[0], &hr) == 400);
+        TEST_ASSERT(read_http_headers(sv[0], &hr) == 0 && read_http_body(sv[0], &hr) == 400);
+        http_request_free(&hr);
         close(sv[0]);
     } else TEST_ASSERT(false);
     pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
+/* Send one request through client_main() and return the reply. */
+static char *test_client_reply(server *s, const char *request) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { TEST_ASSERT(false); return xstrdup(""); }
+    TEST_ASSERT(send_all(sv[1], request, strlen(request)));
+    TEST_ASSERT(shutdown(sv[1], SHUT_WR) == 0);
+    client_arg *ca = xmalloc(sizeof(*ca));
+    *ca = (client_arg){.srv = s, .fd = sv[0]};
+    client_main(ca);
+    char *out = read_socket_text(sv[1]);
+    close(sv[1]);
+    return out;
+}
+
+static void test_api_keys(void) {
+    api_keys k = {0};
+    char err[600];
+    api_keys_add_list(&k, " one ,,two,");
+    TEST_ASSERT(k.len == 2 && !strcmp(k.v[0], "one") && !strcmp(k.v[1], "two"));
+    char path[] = "/tmp/q36-keys-XXXXXX";
+    int fd = mkstemp(path);
+    static const char file[] = "# comment\n\nthree\r\n  four  \nfive";
+    TEST_ASSERT(fd >= 0 && write(fd, file, sizeof(file) - 1) == (ssize_t)sizeof(file) - 1);
+    TEST_ASSERT(api_keys_add_file(&k, path, err, sizeof(err)) && k.len == 5);
+    TEST_ASSERT(!strcmp(k.v[2], "three") && !strcmp(k.v[3], "four") && !strcmp(k.v[4], "five"));
+    static const char utf16[] = "s\0i\0x\0\n\0";
+    TEST_ASSERT(ftruncate(fd, 0) == 0 && pwrite(fd, utf16, sizeof(utf16) - 1, 0) == (ssize_t)sizeof(utf16) - 1);
+    TEST_ASSERT(!api_keys_add_file(&k, path, err, sizeof(err)) && k.len == 5);
+    close(fd);
+    unlink(path);
+    TEST_ASSERT(!api_keys_add_file(&k, path, err, sizeof(err)) && strstr(err, "cannot open"));
+
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.keys = k;
+    /* An unknown path answers 404 once the key is accepted, without a model. */
+    static const struct { const char *head; int status; } cases[] = {
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer one\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nauthorization:bearer two\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization: three\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nX-Api-Key: four\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization:\r\nX-API-KEY: five \r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer bad\r\nX-Api-Key: one\r\n", 401},
+        {"GET /nope HTTP/1.1\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer \r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer on\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer onee\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer one,two\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nX-Authorization: Bearer one\r\n", 401},
+        {"GET /nope?key=one HTTP/1.1\r\n", 401},
+        {"GET /v1/models HTTP/1.1\r\n", 401},
+        {"GET /metrics HTTP/1.1\r\n", 401},
+        {"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 60000000\r\n", 401},
+        {"POST /v1/messages HTTP/1.1\r\n", 401},
+        {"GET /health HTTP/1.1\r\n", 200},
+        {"GET /v1/health HTTP/1.1\r\n", 200},
+        {"OPTIONS /v1/chat/completions HTTP/1.1\r\n", 200},
+    };
+    unsigned refused = 0;
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        char req[256];
+        snprintf(req, sizeof(req), "%s\r\n", cases[i].head);
+        char *out = test_client_reply(&s, req);
+        int status = 0;
+        bool ok = sscanf(out, "HTTP/1.1 %d", &status) == 1 && status == cases[i].status;
+        if (status == 401) {
+            refused++;
+            ok = ok && strstr(out, "401 Unauthorized\r\n") && strstr(out, "\r\nWWW-Authenticate: Bearer\r\n") &&
+                 strstr(out, "\"Invalid API Key\"") && strstr(out, "\"authentication_error\"") &&
+                 !strstr(out, "{\"type\":\"error\",") == !strstr(cases[i].head, "/v1/messages");
+        }
+        if (!ok) fprintf(stderr, "API key case %zu: %s\n", i, out);
+        TEST_ASSERT(ok);
+        free(out);
+    }
+    TEST_ASSERT(s.metrics.unauthorized == refused && s.clients == 0);
+    api_keys_free(&s.keys);
+    TEST_ASSERT(s.keys.len == 0);
+    char *open = test_client_reply(&s, "GET /nope HTTP/1.1\r\n\r\n");
+    TEST_ASSERT(strstr(open, "HTTP/1.1 404 "));
+    free(open);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.metrics.mu);
     pthread_mutex_destroy(&s.mu);
 }
 
@@ -16079,6 +16381,7 @@ static void test_server_image_embedding_cache(void) {
 }
 
 static void q36_server_unit_tests_run(void) {
+    test_api_keys();
     test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
