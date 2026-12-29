@@ -99,8 +99,16 @@ processing the prompt. During long waits it sends SSE comments about every
 10 seconds. These keep the connection active without adding output tokens.
 An absolute client deadline still needs to cover the full request.
 
+Streams from `/v1/chat/completions` can set `return_progress: true`, a
+llama.cpp extension, to get chunks with an empty `delta` and a
+`prompt_progress` object instead of comments. `total`, `cache` and `processed`
+count prompt tokens, and `processed` includes the cached ones. They arrive up
+to once a second while the prompt is read, and every 10 seconds with
+`processed: 0` while the request waits for a session.
+
 While reading request headers or the body, the server allows 60 seconds
-of inactivity between reads. A stalled upload receives HTTP 408 with
+of inactivity between reads. Headers must arrive within 60 seconds in total,
+and a body must average 64 KiB/s after its first minute. A stalled upload receives HTTP 408 with
 error type `request_timeout` before it enters the inference queue. Malformed
 requests and premature EOF still receive HTTP 400.
 
@@ -124,6 +132,43 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "stream":true
   }'
 ```
+
+## API keys
+
+By default anyone who can reach the port can use the server. Before using
+`--host` with anything but the loopback address, put keys in a file, one per
+line, that only you can read:
+
+```sh
+mkdir -p ~/.config/q36
+(umask 077; openssl rand -hex 32 > ~/.config/q36/api-keys)
+./q36-server --host 0.0.0.0 --api-key-file ~/.config/q36/api-keys
+curl -H "Authorization: Bearer $(cat ~/.config/q36/api-keys)" http://127.0.0.1:8000/v1/models
+```
+
+Lines starting with `#` are comments. `--api-key KEY[,KEY...]`, `Q36_API_KEY`
+and `Q36_API_KEY_FILE` add keys too. Keys given on the command line show up in
+the process list. The options, headers and error match llama.cpp's server.
+
+Clients send `Authorization: Bearer KEY`, or `X-Api-Key: KEY` as Anthropic
+clients do. A missing or wrong key gets HTTP 401 before the body is read. Only
+`GET /health`, `GET /v1/health` and `OPTIONS` work without one. The server
+reads the keys at startup, so restart it after a change. It stops if the file
+is unreadable or has no key.
+
+Requests and keys travel unencrypted. On a network you do not trust, use a
+VPN or an HTTPS proxy in front of the server.
+
+## Request queue
+
+A request that finds every session busy waits, in arrival order. Up to 20 may
+wait; `--queue-max N` changes that, and 0 refuses requests at once when all
+sessions are busy. Further requests get HTTP 503 with `Retry-After: 5` and
+error type `overloaded_error`, or 529 on `/v1/messages`. A waiting request
+whose client disconnects is dropped within about a second.
+
+The server also accepts at most 64 connections beyond the running and waiting
+requests, and 128 MiB of request bodies at once.
 
 ## Usage and metrics
 
@@ -160,6 +205,8 @@ With `--loop-file`, `timings` also holds `loop_passes` and `loop_reason`, plus
 - `q36_decode_steps_total`: output tokens divided by steps shows the MTP gain.
 - `q36_requests_running`, `q36_requests_waiting`, `q36_sessions`,
   `q36_context_tokens`, `q36_info{model}`
+- `q36_queue_limit`, `q36_queue_full_total`: requests refused with a full queue.
+- `q36_unauthorized_total`: requests refused for a missing or wrong key.
 - Histograms: `q36_request_queue_seconds`, `q36_time_to_first_token_seconds`,
   `q36_time_per_output_token_seconds`, `q36_request_duration_seconds`
 - With `--loop-file`, `q36_loop_*_total{passes}`: requests, automatic choices,
@@ -167,12 +214,14 @@ With `--loop-file`, `timings` also holds `loop_passes` and `loop_reason`, plus
   reasoning tokens and decode time per request between pass counts.
 
 Requests are added when they end. An interrupted prefill counts as a request
-but adds no prompt tokens. The endpoint has no authentication, like the rest
-of the server; it exposes totals and the model name, never prompts or replies.
+but adds no prompt tokens. The endpoint exposes totals and the model name,
+never prompts or replies. With [API keys](#api-keys) it needs one too:
 
 ```yaml
 scrape_configs:
   - job_name: q36
+    authorization:              # only with API keys
+      credentials_file: /etc/prometheus/q36-key   # holds one key and nothing else
     static_configs:
       - targets: ["127.0.0.1:8000"]
 ```

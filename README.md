@@ -108,6 +108,18 @@ It is off by default because it was slower in our tests: 14 planning and
 bug-fixing tasks took 752 s with three passes and 450 s with one, without less
 thinking overall. See [looped layers](docs/MODELS.md#looped-layers).
 
+### API keys and a request queue
+
+- `--api-key-file FILE` makes `q36-server` require a key, like llama.cpp's
+  server. Set it before listening on a network address.
+- Up to 20 requests wait for a free session; more get HTTP 503.
+  `--queue-max N` changes the limit.
+- Streamed chats can report prompt progress with `return_progress`.
+- Slow uploads, open connections and upload memory are limited.
+
+See [API keys](docs/SERVER.md#api-keys) and
+[request queue](docs/SERVER.md#request-queue).
+
 ## Requirements
 
 QuarkStar has two native GPU backends:
