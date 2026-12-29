@@ -1,5 +1,6 @@
 #include "q36.h"
 #include "q36_distributed.h"
+#include "q36_kvstore.h"
 #include "q36_tool_text.h"
 #include "rax.h"
 
@@ -7657,11 +7658,15 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
     id_set_free(&wanted);
 }
 
-static double kv_entry_eviction_score(const kv_entry *e) {
+static double kv_entry_eviction_score(const kv_entry *e, uint64_t now) {
     /* Rank unused snapshots by age. Ranking them by tokens per byte
      * would evict a compacted prompt as soon as its reply is saved. */
     if (!e->hits || !e->file_size) return 0.0;
-    return ((double)e->hits + 1.0) * (double)e->tokens / (double)e->file_size;
+    uint64_t used = e->last_used ? e->last_used : e->created_at;
+    double hits = e->hits;
+    if (now > used) hits *= exp2(-(double)(now - used) / Q36_KVSTORE_HIT_HALF_LIFE_SECONDS);
+    if (hits < 0.5) return 0.0;
+    return (hits + 1.0) * e->tokens / e->file_size;
 }
 
 static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
@@ -7669,6 +7674,7 @@ static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
     kv_cache_refresh(kc);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
+    uint64_t now = (uint64_t)time(NULL);
     while (total > kc->budget_bytes && kc->len > 0) {
         int victim = -1;
         double victim_score = 0;
@@ -7680,7 +7686,7 @@ static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
             }
             /* Give the new checkpoint a chance even if every other entry has hits. */
             if (saved_sha && !strcmp(e->sha, saved_sha)) continue;
-            double score = kv_entry_eviction_score(e);
+            double score = kv_entry_eviction_score(e, now);
             if (victim < 0 || score < victim_score ||
                 (score == victim_score && e->last_used < kc->entry[victim].last_used))
             {
@@ -14264,6 +14270,22 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
     TEST_ASSERT(access(new_path, F_OK) == 0);
     TEST_ASSERT(kc.len == 2);
     char *reply_path = kv_path_for_sha(&kc, reply_sha);
+    unlink(reply_path);
+
+    /* A conversation saved minutes ago outlives one with hits from yesterday,
+     * also when a third one is stored right after it. */
+    const uint64_t now = (uint64_t)time(NULL);
+    kv_entry hot = {.tokens = 512, .hits = 8, .file_size = 512, .last_used = now};
+    double score = kv_entry_eviction_score(&hot, now);
+    hot.last_used -= Q36_KVSTORE_HIT_HALF_LIFE_SECONDS;
+    TEST_ASSERT(score == 9 && kv_entry_eviction_score(&hot, now) == 5);
+    test_kv_stub_file(dir, old_sha, KV_REASON_COLD, 8192, 3, now - 86400, 2048);
+    test_kv_stub_file(dir, new_sha, KV_REASON_COLD, 512, 0, now - 60, 2048);
+    test_kv_stub_file(dir, reply_sha, KV_REASON_EVICT, 544, 0, now, 2048);
+    kv_cache_evict(&kc, reply_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+    TEST_ASSERT(access(reply_path, F_OK) == 0);
     unlink(reply_path);
     free(reply_path);
 

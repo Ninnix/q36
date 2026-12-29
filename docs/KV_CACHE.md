@@ -359,8 +359,9 @@ When a new checkpoint fits the disk budget, the server makes room by
 evicting unused checkpoints first, oldest first. This lets a short prompt
 after compaction survive alongside its reply when there is room for both.
 Among previously reused checkpoints, the server considers token count,
-file size and cache hits. A checkpoint larger than the budget cannot be
-retained.
+file size and cache hits. The hit count used for eviction halves for every
+six hours since last use. Below half a hit, a checkpoint ranks with unused
+ones. A checkpoint larger than the budget cannot be retained.
 
 Cold saves intentionally trim a small token suffix and align down to a
 prefill chunk boundary. This avoids common BPE boundary retokenization
