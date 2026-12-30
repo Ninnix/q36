@@ -8,7 +8,7 @@ typedef struct {
     uint64_t age;
     q36_gpu_tensor *bank;
     unsigned char *ptr;
-    unsigned offset;
+    unsigned offset,bytes;
 } nc_slot;
 
 typedef struct {
@@ -185,11 +185,33 @@ static bool nc_memory_fits(const char *what,uint64_t need) {
     return false;
 }
 
+/* Shrink only an automatic SSD batch. The KV limit, the number of
+ * routes and any explicit chunk size are independent of this decision. */
+static uint64_t nc_trim_batch(q36_engine *e,unsigned ctx,uint64_t need,uint64_t room) {
+    if (!e->nc->auto_batch || need<=room) return need;
+    unsigned start=nc_batch(e->prefill_cap_override,ctx),cap=start;
+    while (need>room && cap>NC_ROUTE_TILE) {
+        unsigned next=cap/2;
+        if (next<NC_ROUTE_TILE) next=NC_ROUTE_TILE;
+        need-=(uint64_t)(cap-next)*NC_BATCH_BYTES;
+        cap=next;
+    }
+    if (start!=cap) {
+        fprintf(stderr,"q36: NemoChonk reducing SSD prefill from %u to %u rows for RAM (ctx=%u)\n",
+                start,cap,ctx);
+        e->prefill_cap_override=cap;
+    }
+    return need;
+}
+
 static bool nc_reserve_session(q36_engine *e,unsigned ctx,uint64_t *reserved) {
     nc_cache *p=e->nc->cache;
     *reserved=q36_engine_context_memory(e,ctx,0).total_bytes;
     if (!p) return nc_memory_fits("session",*reserved);
     if (*reserved>UINT64_MAX-e->session_bytes) return false;
+    uint64_t room=nc_uma_budget(q36_gpu_uma_available());
+    uint64_t queue=p->staging ? 0 : (uint64_t)p->limit*p->stride;
+    *reserved=nc_trim_batch(e,ctx,*reserved,room>queue ? room-queue : 0);
     uint64_t limit=q36_streaming_model_limit(e,e->session_bytes+*reserved);
     if (limit<p->fixed) return false;
     /* Additional sessions can return whole banks to the allocator. Never
@@ -197,8 +219,7 @@ static bool nc_reserve_session(q36_engine *e,unsigned ctx,uint64_t *reserved) {
     limit-=p->fixed;
     /* Charge host staging too. malloc may not have faulted those pages in
      * when the first session opens. The GPU queue is already resident. */
-    uint64_t need=*reserved+(p->staging ? 0 : (uint64_t)p->limit*p->stride);
-    uint64_t room=nc_uma_budget(q36_gpu_uma_available());
+    uint64_t need=*reserved+queue;
     if (need>room) {
         uint64_t reclaim=need-room;
         if (reclaim>p->capacity) return false;
@@ -301,9 +322,13 @@ static bool nc_gpu_open(q36_engine *e) {
         q36_tensor *t=e->model.tensors+i;
         if (!q36_vulkan_prewarm_skip_tensor(e,t)) fixed+=(t->bytes+255)&~255ull;
     }
+    e->nc->auto_batch=e->ssd_streaming && !e->prefill_cap_override && !e->activation_dump_prefix &&
+                       !getenv("Q36_VK_PREFILL_CHUNK");
     uint64_t ctx=nc_session_memory(e,e->context_size);
     uint64_t weights=fixed+(e->nc_draft ? e->mtp_model.size : 0);
     if (ctx>(UINT64_MAX-weights)/e->planned_sessions) return false;
+    uint64_t available=nc_uma_budget(q36_gpu_uma_available());
+    ctx=nc_trim_batch(e,e->context_size,ctx,available>weights ? (available-weights)/e->planned_sessions : 0);
     uint64_t sessions=ctx*e->planned_sessions;
     if (getenv("Q36_VK_MEMORY_REPORT"))
         fprintf(stderr,"q36: NemoChonk weights %.1f MiB, sessions=%u, %.1f MiB initially, "
@@ -355,18 +380,31 @@ static bool nc_gpu_open(q36_engine *e) {
     /* The fixed tensors and optional draft are now resident. Keep space
      * for the asynchronous read queue as well as all requested sessions. */
     uint64_t room=nc_uma_budget(q36_gpu_uma_available());
-    if (room<=sessions) return false;
-    room-=sessions;
     unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
     if (ahead>NC_AHEAD) ahead=NC_AHEAD;
     if (!nc_flag("Q36_SSD_ROUTE_PREFETCH",true) || !nc_flag("Q36_NC_ASYNC",true)) ahead=0;
     uint64_t staging=(uint64_t)p->stride*ahead;
-    if (room<=staging) return false;
-    if (budget>room-staging) budget=room-staging;
     if (e->ssd_streaming_cache_bytes && budget>e->ssd_streaming_cache_bytes)
         budget=e->ssd_streaming_cache_bytes;
     unsigned cap=e->ssd_streaming_cache_experts;
     if (!cap || cap>layers*NC_E) cap=layers*NC_E;
+    if (budget>(uint64_t)cap*p->stride) budget=(uint64_t)cap*p->stride;
+    if (room<=staging) return false;
+    room-=staging;
+    /* Keep a useful prefill batch before buying optional expert slots.
+     * Below that, give slots back first. A tight minimum cache can still
+     * trigger smaller batches for a session that would otherwise fail. */
+    unsigned cap_rows=nc_batch(e->prefill_cap_override,e->context_size);
+    uint64_t keep=ctx;
+    if (cap_rows>1024) keep-=(uint64_t)(cap_rows-1024)*NC_BATCH_BYTES;
+    uint64_t preferred=room>budget ? (room-budget)/e->planned_sessions : 0;
+    uint64_t minimum=(uint64_t)p->stride*NC_USED;
+    uint64_t maximum=room>minimum ? (room-minimum)/e->planned_sessions : 0;
+    if (preferred<keep) preferred=keep;
+    ctx=nc_trim_batch(e,e->context_size,ctx,preferred<maximum ? preferred : maximum);
+    sessions=ctx*e->planned_sessions;
+    if (room<=sessions) return false;
+    if (budget>room-sessions) budget=room-sessions;
     if (cap<NC_USED || budget<(uint64_t)p->stride*NC_USED) return false;
     p->shared=cap<layers*NC_USED || budget<round*NC_USED;
     if (p->shared) {
@@ -512,10 +550,10 @@ static void nc_cold_first(unsigned *ids,unsigned n,const uint16_t *freq) {
     }
 }
 
-static nc_slot *nc_cold_slot(nc_cache *p,nc_pool *b,nc_slot *best) {
+static nc_slot *nc_cold_slot(nc_cache *p,nc_pool *b,nc_slot *best,unsigned bytes) {
     for (unsigned i=0;i<b->size;i++) {
         nc_slot *s=b->slot+i;
-        if (s->age==p->tick) continue;
+        if (s->age==p->tick || s->bytes<bytes) continue;
         if (!s->key) return s;
         if (!best || p->freq[s->key]<p->freq[best->key] ||
             (p->freq[s->key]==p->freq[best->key] && s->age<best->age)) best=s;
@@ -524,9 +562,9 @@ static nc_slot *nc_cold_slot(nc_cache *p,nc_pool *b,nc_slot *best) {
 }
 
 static nc_slot *nc_victim(nc_cache *p,nc_pool *b,nc_pool *extra) {
-    nc_slot *best=nc_cold_slot(p,b,NULL);
+    nc_slot *best=nc_cold_slot(p,b,NULL,0);
     if (extra->size && (!best || best->key))
-        best=nc_cold_slot(p,extra,best);
+        best=nc_cold_slot(p,extra,best,b->stride);
     if (!best) return NULL;
     if (best->key) {
         p->map[best->key]=NULL;

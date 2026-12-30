@@ -111,10 +111,10 @@ const uint TAB_IQ1S = 3360u;
 const uint TAB_IQ2XS = 7456u;
 
 #ifdef Q36_NC
-// Single-token IQ2_XXS DOWN can recover the carry from each XOR mask.
+// Single-token IQ2_XXS can recover the carry from each XOR mask.
 // The grouped kernels reuse precomputed carries across tokens.
 const uint N_SIGNS=QTYPE==IQ2_S ? 256 : 128;
-const bool compact=QTYPE==IQ2_XXS && !UP && N_TOKENS==1;
+const bool compact=QTYPE==IQ2_XXS && N_TOKENS==1;
 shared uvec4 masks[compact ? 1 : N_SIGNS];
 shared uvec2 flips[compact ? N_SIGNS : 1];
 

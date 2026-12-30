@@ -37,6 +37,8 @@
 #define DIST_BANK 9u
 #define DIST_SAVE_PROMPT 10u
 #define DIST_RESTORE_PROMPT 11u
+#define DIST_SAVE_NANO 12u
+#define DIST_LOAD_NANO 13u
 #define DIST_RESET 1u
 #define DIST_LOGITS 2u
 #define DIST_ROWS 4u
@@ -479,6 +481,10 @@ static int dist_session_ready(q36_dist_session *s, q36_session *owner,
     return 0;
 }
 
+bool q36_dist_nano_worker_mtp(const q36_dist_engine *d) {
+    return d && d->opt.role==Q36_DISTRIBUTED_WORKER && d->info.nano && d->peer.mtp && d->peer.prompt;
+}
+
 bool q36_dist_enabled(const q36_dist_options *opt) {
     return opt && opt->role != Q36_DISTRIBUTED_NONE;
 }
@@ -560,6 +566,52 @@ done:
     free(data);
     pthread_mutex_unlock(&d->mutex);
     return ok;
+}
+
+/* An older worker can still run inference with token replay. */
+bool q36_dist_nano_ready(q36_dist_session *s) {
+    q36_dist_engine *d=s->engine;
+    pthread_mutex_lock(&d->mutex);
+    bool ready=d->fd>=0 && s->generation==d->generation && d->peer.prompt;
+    pthread_mutex_unlock(&d->mutex);
+    return ready;
+}
+
+/* Only the coordinator opens a file. The worker streams its own layers
+ * in model order. The receiver derives every size from the loaded model. */
+int q36_dist_nano_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                        uint64_t bytes,q36_state_io io,void *ud) {
+    q36_dist_engine *d=s->engine;
+    uint8_t req[8],block[65536];
+    int rc=1;
+    pthread_mutex_lock(&d->mutex);
+    if (!d->info.nano || (!load && (d->fd<0 || s->generation!=d->generation))) goto done;
+    if (dist_session_ready(s,owner,NULL,0)) goto fail;
+    if (!d->peer.prompt) goto done;
+    dist_put(req,s->id);
+    dist_put(req+4,pos);
+    if (dist_send(d->fd,load ? DIST_LOAD_NANO : DIST_SAVE_NANO,req,sizeof(req),owner)) goto fail;
+    while (bytes) {
+        size_t n=bytes<sizeof(block) ? bytes : sizeof(block);
+        if ((load && io(ud,block,n)) || dist_io(d->fd,block,n,load,owner) ||
+            (!load && io(ud,block,n))) goto fail;
+        bytes-=n;
+    }
+    if (dist_result(s,owner,pos,NULL,NULL,0)) goto fail;
+    rc=0;
+    goto done;
+fail:
+    dist_disconnect(d);
+done:
+    pthread_mutex_unlock(&d->mutex);
+    return rc;
+}
+
+typedef struct { int fd; bool load; } dist_state;
+
+static int dist_state_io(void *ud,void *data,size_t bytes) {
+    dist_state *st=ud;
+    return !data || dist_io(st->fd,data,bytes,!st->load,NULL);
 }
 
 void q36_dist_session_clear_vision(q36_dist_session *s) {
@@ -1162,6 +1214,13 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             q36_session_free(s->session);
             free(s);
             rc = dist_worker_result(fd, id, 0, NULL, 0);
+        } else if ((type==DIST_SAVE_NANO || type==DIST_LOAD_NANO) && bytes==8 &&
+                   s && !s->spec && d->info.nano && d->peer.prompt) {
+            uint32_t pos=dist_get(data+4);
+            dist_state st={fd,type==DIST_LOAD_NANO};
+            rc=!pos || pos>=s->ctx ||
+               q36_session_nano_state(s->session,pos,st.load,dist_state_io,&st);
+            if (!rc) rc=dist_worker_result(fd,id,pos,NULL,0);
         } else if ((type == DIST_SAVE_PROMPT || type == DIST_RESTORE_PROMPT) &&
                    bytes == 8 && s && !s->spec && d->info.prompt && d->peer.prompt) {
             uint32_t pos = dist_get(data + 4);

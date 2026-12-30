@@ -48,7 +48,15 @@ enum {
     Q36_VK_TENSOR_BF16    = 30,
 };
 
+typedef struct q36_vk_page {
+    VkDeviceMemory memory;
+    unsigned char *data;
+    uint64_t start,end;
+    struct q36_vk_page *next;
+} q36_vk_page;
+
 typedef struct q36_gpu_tensor {
+    q36_vk_page *pages;
     VkBuffer buffer;
     VkDeviceMemory memory;
     unsigned char *data;
@@ -181,6 +189,7 @@ typedef struct {
     bool ready;
     bool prof_ops;
     bool prof_kernel;
+    bool sparse_kv;
     bool have_f16;
     bool have_storage8;
     bool have_storage16;
@@ -220,7 +229,7 @@ typedef struct {
     uint32_t stream_bank;
     q36_vk_kernel matmul_f32;
     q36_vk_kernel matmul_f32_fast;
-    q36_vk_kernel matmul_f32_batch;
+    q36_vk_kernel matmul_f32_batch,matmul_f32_pair;
     q36_vk_kernel add;
     q36_vk_kernel directional_steering;
     q36_vk_kernel rms_norm;
@@ -329,8 +338,8 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_radix[4],nc_k[2][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
-    q36_vk_kernel nc_expert[NC_GROUP+1][2][4];
+    q36_vk_kernel nc[NC_OPS],nc_radix[4],nc_k[3][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
+    q36_vk_kernel nc_expert[NC_STREAM_GROUP+1][2][4];
     q36_vk_kernel nc_mtp[NC_MTP_WIDTHS][2];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
     q36_vk_kernel tensor_ops[Q36_GPU_INK_FORMATS][Q36_VK_INK_OPS];
@@ -1731,7 +1740,8 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         q36_vk.props.limits.maxComputeWorkGroupInvocations>=1024 &&
         q36_vk.props.limits.maxComputeWorkGroupSize[0]>=1024;
     bool nc_heads=q36_vk.subgroup_size==64 &&
-        (k==&q36_vk.nc[NC_INDEX] || k==&q36_vk.nc[NC_INDEX2] || k==&q36_vk.nc[NC_SCORE]);
+        (k==&q36_vk.nc[NC_INDEX] || k==&q36_vk.nc[NC_INDEX2] || k==&q36_vk.nc[NC_INDEX4] ||
+         k==&q36_vk.nc[NC_INDEX8] || k==&q36_vk.nc[NC_SCORE]);
     uint32_t spec[2]={k->tokens,nc_select ? 1024u : ink_flash || nc_heads ? 64u : 256u};
     VkSpecializationMapEntry entries[2]={token_entry,{.constantID=1,.offset=4,.size=4}};
     if (q36_vk.bc250 && (nc_select || nc_heads || ink_flash || k==&q36_vk.tensor_ops[0][0] || k==&q36_vk.tensor_ops[0][7] ||
@@ -1813,8 +1823,7 @@ static q36_gpu_tensor *q36_vk_tensor_alloc_dl_unlocked(uint64_t bytes) {
     return tensor;
 }
 
-static q36_gpu_tensor *q36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool device_pref,
-                                                         bool clear) {
+static bool q36_vk_have_room(uint64_t bytes) {
     /* A large upload can take tens of seconds. Another process may have
      * used the space we measured before the first block was staged. */
     if (q36_vk.uma_reserve && bytes>=(1u<<20)) {
@@ -1822,9 +1831,15 @@ static q36_gpu_tensor *q36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool de
         if (room<bytes || room-bytes<q36_vk.uma_reserve) {
             fprintf(stderr,"q36: Vulkan refusing %.1f MiB allocation, %.1f MiB available, "
                            "%.0f MiB reserved\n",bytes/1048576.,room/1048576.,q36_vk.uma_reserve/1048576.);
-            return NULL;
+            return false;
         }
     }
+    return true;
+}
+
+static q36_gpu_tensor *q36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool device_pref,
+                                                         bool clear) {
+    if (!q36_vk_have_room(bytes)) return NULL;
     q36_gpu_tensor *tensor = calloc(1, sizeof(*tensor));
     if (!tensor) return NULL;
     tensor->bytes = bytes;
@@ -1937,6 +1952,13 @@ static void q36_vk_tensor_free_unlocked(q36_gpu_tensor *tensor) {
         if (tensor->data) vkUnmapMemory(q36_vk.device, tensor->memory);
         if (tensor->memory) vkFreeMemory(q36_vk.device, tensor->memory, NULL);
         if (tensor->buffer) vkDestroyBuffer(q36_vk.device, tensor->buffer, NULL);
+        while (tensor->pages) {
+            q36_vk_page *p=tensor->pages;
+            tensor->pages=p->next;
+            vkUnmapMemory(q36_vk.device,p->memory);
+            vkFreeMemory(q36_vk.device,p->memory,NULL);
+            free(p);
+        }
     }
     free(tensor);
 }
@@ -3498,6 +3520,8 @@ int q36_gpu_init(void) {
     q36_vk.matmul_f32 = Q36_VK_KERNEL("vulkan/matmul_f32.spv", 3, 16, 1u << 2);
     q36_vk.matmul_f32_fast = Q36_VK_KERNEL("vulkan/matmul_f32_fast.spv", 3, 16, 1u << 2);
     q36_vk.matmul_f32_batch = Q36_VK_KERNEL("vulkan/matmul_f32_batch.spv", 3, 16, 1u << 2);
+    q36_vk.matmul_f32_pair=q36_vk.matmul_f32_batch;
+    q36_vk.matmul_f32_pair.tokens=2;
     q36_vk.add = Q36_VK_KERNEL("vulkan/add.spv", 3, 4, 1u << 2);
     q36_vk.directional_steering = Q36_VK_KERNEL("vulkan/directional_steering.spv", 2, 16, 1u << 0);
     q36_vk.rms_norm = Q36_VK_KERNEL("vulkan/rms_norm.spv", 3, 12, 1u << 2);
@@ -3789,6 +3813,8 @@ int q36_gpu_init(void) {
             uint32_t qi = use_ace ? ace : compute;
             q36_vk.physical = devs[di];
             q36_vk.queue_family = qi;
+            q36_vk.sparse_kv=bc250 && candidate_features.sparseBinding &&
+                candidate_features.sparseResidencyBuffer && (qprops[qi].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
             q36_vk.queue_count = qprops[qi].queueCount;
             q36_vk.timestamp_valid_bits = qprops[qi].timestampValidBits;
             q36_vk.ace_queue = use_ace;
@@ -3977,6 +4003,7 @@ int q36_gpu_init(void) {
         subgroup_size_props.minSubgroupSize <= 32u &&
         subgroup_size_props.maxSubgroupSize >= 32u;
     VkPhysicalDeviceFeatures enabled = {
+        .sparseBinding=q36_vk.sparse_kv, .sparseResidencyBuffer=q36_vk.sparse_kv,
         .shaderFloat64 = VK_TRUE, .shaderInt64 = VK_TRUE,
         .shaderInt16 = feat2.features.shaderInt16,
     };
@@ -4301,7 +4328,7 @@ int q36_gpu_init(void) {
     if (q36_vk.bc250 && q36_vk.subgroup_size==64 && q36_vk.subgroup_clustered &&
         q36_vk.have_int_dot && q36_vk.have_f16) {
         const unsigned types[]={16,17,19,22};
-        for (unsigned i=0;i<=NC_GROUP;i++) for (unsigned down=0;down<2;down++)
+        for (unsigned i=0;i<=NC_STREAM_GROUP;i++) for (unsigned down=0;down<2;down++)
         for (unsigned j=0;j<4;j++) {
             q36_vk_kernel *k=&q36_vk.nc_expert[i][down][j];
             *k=Q36_VK_KERNEL("vulkan/nemochonk_expert.spv",5,sizeof(q36_vk_nc_expert_push),4);
@@ -4310,6 +4337,7 @@ int q36_gpu_init(void) {
             unsigned group=i ? i : 1;
             unsigned rows=down ? (i==1 && types[j]==19 ? 3 : 4) : (group==1 ? 1 : 2);
             if (!i) rows=1;
+            if (i>NC_GROUP) rows=down ? 2 : 1;
             k->tokens=types[j]+64*down+128*rows+1024*(group-1);
         }
         /* The compact IQ2 heads specialize bits 13+ with the number
@@ -4327,6 +4355,8 @@ int q36_gpu_init(void) {
             k->tokens=(i ? 11+i : 8)+64*widths[j];
             q36_vk.nc_k[1][i][j]=*k;
             q36_vk.nc_k[1][i][j].tokens|=1u<<(i ? 20 : 21);
+            q36_vk.nc_k[2][i][j]=*k;
+            q36_vk.nc_k[2][i][j].tokens|=1u<<22;
         }
         if (q36_vk.bc250 && q36_vk.subgroup_size==64) {
             q36_vk.nc_narrow=q36_vk.nc_k[0][0][2];
@@ -4580,11 +4610,11 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.nc_narrow);
     for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_pair[i][j]);
     q36_vk_kernel_destroy(&q36_vk.nc_pair32);
-    for (unsigned i=0;i<=NC_GROUP;i++) for (unsigned d=0;d<2;d++)
+    for (unsigned i=0;i<=NC_STREAM_GROUP;i++) for (unsigned d=0;d<2;d++)
         for (unsigned j=0;j<4;j++) q36_vk_kernel_destroy(&q36_vk.nc_expert[i][d][j]);
     for (unsigned i=0;i<NC_MTP_WIDTHS;i++) for (unsigned d=0;d<2;d++)
         q36_vk_kernel_destroy(&q36_vk.nc_mtp[i][d]);
-    for (unsigned b=0;b<2;b++) for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++)
+    for (unsigned b=0;b<3;b++) for (unsigned i=0;i<4;i++) for (unsigned j=0;j<5;j++)
         q36_vk_kernel_destroy(&q36_vk.nc_k[b][i][j]);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.dflash[i]);
     for (unsigned i=0;i<7;i++) {
@@ -4729,6 +4759,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.matmul_f32);
     q36_vk_kernel_destroy(&q36_vk.matmul_f32_fast);
     q36_vk_kernel_destroy(&q36_vk.matmul_f32_batch);
+    q36_vk_kernel_destroy(&q36_vk.matmul_f32_pair);
     q36_vk_kernel_destroy(&q36_vk.matmul_f16);
     q36_vk_kernel_destroy(&q36_vk.matmul_bf16);
     q36_vk_kernel_destroy(&q36_vk.matmul_bf16_fast);
@@ -4866,6 +4897,102 @@ q36_gpu_tensor *q36_gpu_tensor_alloc(uint64_t bytes) {
 
 q36_gpu_tensor *q36_gpu_tensor_alloc_uninitialized(uint64_t bytes) {
     return q36_gpu_tensor_alloc_persistent(bytes, false);
+}
+
+/* Reserve one continuous shader address range. Bind only the new suffix
+ * when a resident KV grows, so the old prefix is never allocated twice. */
+static bool q36_vk_kv_extend(q36_gpu_tensor *t,uint64_t bytes) {
+    if (bytes>t->alloc_bytes) return false;
+    if (bytes<=t->bytes) return true;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(q36_vk.device,t->buffer,&req);
+    uint64_t start=t->pages ? t->pages->end : 0;
+    uint64_t end=q36_round_up_u64(bytes,req.alignment);
+    if (end>start) {
+        uint64_t size=end-start;
+        if (!q36_vk_have_room(size)) return false;
+        uint32_t type=q36_vk_find_memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type==UINT32_MAX) return false;
+        q36_vk_page *p=calloc(1,sizeof(*p));
+        if (!p) return false;
+        VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize=size,.memoryTypeIndex=type};
+        if (vkAllocateMemory(q36_vk.device,&ai,NULL,&p->memory)!=VK_SUCCESS ||
+            vkMapMemory(q36_vk.device,p->memory,0,size,0,(void **)&p->data)!=VK_SUCCESS) {
+            if (p->memory) vkFreeMemory(q36_vk.device,p->memory,NULL);
+            free(p);
+            return false;
+        }
+        VkSparseMemoryBind range={.resourceOffset=start,.size=size,.memory=p->memory};
+        VkSparseBufferMemoryBindInfo buffer={.buffer=t->buffer,.bindCount=1,.pBinds=&range};
+        VkBindSparseInfo bind={.sType=VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            .bufferBindCount=1,.pBufferBinds=&buffer};
+        if (vkQueueBindSparse(q36_vk.queue,1,&bind,VK_NULL_HANDLE)!=VK_SUCCESS) {
+            vkUnmapMemory(q36_vk.device,p->memory);
+            vkFreeMemory(q36_vk.device,p->memory,NULL);
+            free(p);
+            return false;
+        }
+        p->start=start;
+        p->end=end;
+        p->next=t->pages;
+        t->pages=p;
+        if (vkQueueWaitIdle(q36_vk.queue)!=VK_SUCCESS) return false;
+    }
+    q36_gpu_live_bytes+=bytes-t->bytes;
+    if (q36_gpu_live_bytes>q36_gpu_peak_bytes) q36_gpu_peak_bytes=q36_gpu_live_bytes;
+    t->bytes=bytes;
+    return true;
+}
+
+q36_gpu_tensor *q36_gpu_kv_alloc(uint64_t bytes,uint64_t limit) {
+    if (!q36_vk.sparse_kv || bytes>=limit) return q36_gpu_tensor_alloc(bytes);
+    q36_gpu_tensor *t=calloc(1,sizeof(*t));
+    if (!t) return NULL;
+    t->alloc_bytes=q36_round_up_u64(limit,65536);
+    VkBufferCreateInfo info={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .flags=VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+        .size=t->alloc_bytes,.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    pthread_mutex_lock(&q36_vk_mu);
+    if (vkCreateBuffer(q36_vk.device,&info,NULL,&t->buffer)!=VK_SUCCESS || !q36_vk_kv_extend(t,bytes)) {
+        q36_vk_tensor_free_unlocked(t);
+        t=NULL;
+    }
+    pthread_mutex_unlock(&q36_vk_mu);
+    return t ? t : q36_gpu_tensor_alloc(bytes);
+}
+
+bool q36_gpu_kv_paged(const q36_gpu_tensor *t) {
+    return t && t->pages;
+}
+
+bool q36_gpu_kv_extend(q36_gpu_tensor *t,uint64_t bytes) {
+    pthread_mutex_lock(&q36_vk_mu);
+    bool ok=t->pages && q36_vk_kv_extend(t,bytes);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+
+/* Vulkan sees contiguous addresses. Host checkpoints visit one mapped
+ * allocation at a time, in the same byte order as a flat buffer. */
+void *q36_gpu_kv_span(q36_gpu_tensor *t,uint64_t off,uint64_t *len) {
+    if (!t || off>=t->bytes) return NULL;
+    if (*len>t->bytes-off) *len=t->bytes-off;
+    if (!t->pages) {
+        unsigned char *ptr=q36_gpu_tensor_contents(t);
+        return ptr ? ptr+off : NULL;
+    }
+    pthread_mutex_lock(&q36_vk_mu);
+    bool ok=t->last_use_seq<=q36_vk_completed_seq || q36_vk_flush_reason_unlocked("submit_wait_kv");
+    pthread_mutex_unlock(&q36_vk_mu);
+    if (!ok) return NULL;
+    for (q36_vk_page *p=t->pages;p;p=p->next) if (off>=p->start) {
+        if (*len>p->end-off) *len=p->end-off;
+        return p->data+(off-p->start);
+    }
+    return NULL;
 }
 
 q36_gpu_tensor *q36_gpu_tensor_alloc_scratch(uint64_t bytes) {
@@ -5555,7 +5682,8 @@ static int q36_vk_matmul_dense(q36_vk_kernel *kernel,
     int ok = q36_vk_run_unlocked(op,
                                  kernel, bindings, &push, sizeof(push),
                                  (uint32_t)out_dim,
-                                 kernel == &q36_vk.matmul_f32_batch ? (uint32_t)((n_tok + 15u) / 16u) : (uint32_t)n_tok, 1);
+                                 kernel == &q36_vk.matmul_f32_batch ? (uint32_t)((n_tok + 15u) / 16u) :
+                                 kernel == &q36_vk.matmul_f32_pair ? (uint32_t)(n_tok/2) : (uint32_t)n_tok, 1);
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
 }
@@ -5746,9 +5874,16 @@ int q36_gpu_matmul_f32_scaled_tensor(q36_gpu_tensor *out,
      * here would force a flush now that nothing else reads activations back
      * during decode. The vec4 f32 kernel is the normal path;
      * Q36_VK_F32_FAST=0 retains the fp64 accumulation for exact routing. */
-    if (q36_vk_matmul_dense(q36_vk_use_f32_fast() && (in_dim & 3u) == 0u
-                                ? (!q36_gpu_dense_model && q36_vk.bc250 && q36_vk.subgroup_size == 64u && n_tok >= 32u && out_dim >= 64u ?
-                                   &q36_vk.matmul_f32_batch : &q36_vk.matmul_f32_fast) : &q36_vk.matmul_f32,
+    q36_vk_kernel *kernel=&q36_vk.matmul_f32;
+    if (q36_vk_use_f32_fast() && (in_dim&3u)==0) {
+        kernel=&q36_vk.matmul_f32_fast;
+        if (!q36_gpu_dense_model && q36_vk.bc250 && q36_vk.subgroup_size==64) {
+            if (n_tok>=32 && out_dim>=64) kernel=&q36_vk.matmul_f32_batch;
+            else if (in_dim==3072 && out_dim==512 && !(n_tok%2) && !getenv("Q36_NC_SINGLE_ROUTER"))
+                kernel=&q36_vk.matmul_f32_pair;
+        }
+    }
+    if (q36_vk_matmul_dense(kernel,
                             out, model_map, model_size, weight_offset,
                             elems * sizeof(float), in_dim, out_dim, x, n_tok, scale)) {
         return 1;
@@ -10746,7 +10881,7 @@ int q36_gpu_submit(void) {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e) {
-    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5,4};
+    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5,4,4,4,4};
     if (!op || op>=NC_OPS || !gx || !gy || !a) return 0;
     bool wave64=q36_vk.bc250 && q36_vk.subgroup_size==64;
     /* Reuse the projection buffer until NC_VALUE needs it again. Each
@@ -10770,11 +10905,16 @@ int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
     unsigned gz=1;
     if (op==NC_INDEX) {
         if (wave64 && !(gy%2) && !getenv("Q36_NC_SINGLE_INDEX")) {
-            op=NC_INDEX2;
-            gy/=2;
+            unsigned tile=gy%4 ? 2 : gy%8 ? 4 : 8;
+            op=tile==8 ? NC_INDEX8 : tile==4 ? NC_INDEX4 : NC_INDEX2;
+            gy/=tile;
         }
         gz=(gx+65534)/65535;
         gx=(gx+gz-1)/gz;
+    }
+    if (op==NC_VALUE && wave64 && gy>=4 && gx==32 && !getenv("Q36_NC_SINGLE_VALUE")) {
+        op=NC_VALUE4;
+        gx/=4;
     }
     if (op==NC_SCORE) {
         if (gy%4) return 0;
@@ -10860,12 +11000,12 @@ int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
     unsigned wi=width==768 ? 0 : width==1536 ? 1 : width==3072 ? 2 : width==4096 ? 3 : width==12288 ? 4 : 5;
     bool q8=type==Q36_VK_TENSOR_Q8_0;
     unsigned blocks=width/(q8 ? 32 : 256);
-    bool iq4=type==Q36_VK_TENSOR_IQ4_XS && tokens==8 && out_stride==rows;
+    bool iq4=type==Q36_VK_TENSOR_IQ4_XS && (tokens==8 || tokens==2) && out_stride==rows;
     bool paired=(type==12 || type==13) && nc_pairs(tokens);
     unsigned stride=blocks*(iq4 ? 136 : q36_vk_ink_block_bytes(type));
     if (wi>=5 || (!q8 && !iq4 && (type<12 || type>14)) || !weight || rows%(paired ? 16 : 8) ||
         q36_gpu_tensor_bytes(weight)!=(uint64_t)rows*stride ||
-        !tokens || out_stride<rows || (tokens!=1 && !q8 && tokens%4) ||
+        !tokens || out_stride<rows || (tokens!=1 && tokens!=2 && !q8 && tokens%4) ||
         q36_gpu_tensor_bytes(x)<(paired ? blocks*1096*4 : tokens*blocks*(q8 ? 36 : sizeof(q36_vk_block_q8_K))) ||
         q36_gpu_tensor_bytes(out)<((uint64_t)(tokens-1)*out_stride+rows)*4) return 0;
     const q36_gpu_tensor *b[]={weight,x,out};
@@ -10879,8 +11019,9 @@ int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
         q36_vk_kernel *k=wide ? &q36_vk.nc_pair32 : &q36_vk.nc_pair[type-12][wi];
         ok=q36_vk_run_unlocked("nc_pair",k,b,&out_stride,4,rows/(wide ? 32 : 16),1,1);
     } else if (q8 ? weight->qwen4_q8_packed : weight->interleaved_rows) {
-        bool batch=q8 ? q36_vk.bc250 && rows>=768 && tokens>=16 && tokens%4==0 : tokens!=1;
-        unsigned tile=batch ? 4 : 1;
+        bool two=tokens==2 && !(q8 && width==3072 && rows<=72);
+        unsigned batch=two ? 2 : q8 ? q36_vk.bc250 && rows>=768 && tokens>=16 && tokens%4==0 : tokens!=1;
+        unsigned tile=two ? 2 : batch ? 4 : 1;
         q36_vk_kernel *k=&q36_vk.nc_k[batch][q8 ? 0 : type-11][wi];
         bool narrow=q8 && width==3072 && q36_vk.nc_narrow.path &&
                     (rows<=72 || (tokens==1 && rows<=768));
@@ -10909,7 +11050,7 @@ int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *ban
     if (!batch || !tokens || tokens>4096 || (!routes && tokens!=1)) return 0;
     bool up=width==768,fast=q36_gpu_nc_grouped();
     unsigned idx=type==16 ? 0 : type==17 ? 1 : type==19 ? 2 : type==22 ? 3 : 4;
-    unsigned n=batch->n,group=routes ? batch->group : NC_GROUP;
+    unsigned n=batch->n,group=routes ? batch->group : NC_STREAM_GROUP;
     unsigned hidden=up ? rows : width;
     unsigned mtp=0;
     if (hidden!=4096) {
@@ -10917,13 +11058,15 @@ int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *ban
         while (mtp<NC_MTP_WIDTHS && hidden!=nc_mtp_width[mtp]) mtp++;
         if (mtp==NC_MTP_WIDTHS) return 0;
     }
+    /* Seven streamed rows would otherwise read the same weights in
+     * seven separate groups. Resident batches keep their six-row tiles. */
     if (!routes) while (n%group) group--;
     unsigned blocks=width/256,stride=blocks*q36_vk_iq_block_bytes(type);
     uint64_t bytes=(uint64_t)rows*stride*(routes ? 512 : 1);
     unsigned act=blocks*sizeof(q36_vk_block_q8_K);
     if (!n || (!routes && n>10) || ((n>1 || routes) && !fast) || idx==4 || !stride ||
         (!up && rows!=768) ||
-        !group || group>NC_GROUP || n%group ||
+        !group || group>(routes ? NC_GROUP : NC_STREAM_GROUP) || n%group ||
         (routes && (batch->first>tokens*10 || n>tokens*10-batch->first ||
                     q36_gpu_tensor_bytes(routes)<(batch->first+n)*4 ||
                     q36_gpu_tensor_bytes(q8)<(up ? tokens*1024 : n*act) ||

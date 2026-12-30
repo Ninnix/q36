@@ -222,12 +222,20 @@ bank selected. Greedy selection reads two IDs from Vulkan. Requesting
 the full logits still returns the complete FP32 vector.
 
 On the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
-`--mtp "$head" --mtp-draft 8` only to the 19-layer coordinator. While
+`--mtp "$head" --mtp-draft 8` only to the coordinator. Use 19/21 for
+speed or try 18/22 when the coordinator needs more room for KV. While
 the worker finishes the current token, the coordinator drafts and runs
 the next prefix. The worker always sees confirmed tokens. At a block
 limit the coordinator can keep one tentative prefix for the next call.
 It reuses the work only if the caller selects that token. The SSD
 confidence gate is unused in this mode.
+
+If an agent or server discards the last token of a multi-token acceptance,
+the engine can select the previous recurrent bank, move the FP8 frontier
+back one row and project the saved hidden vector. The next step overwrites
+the discarded row. On a resident pair the worker retains the previous
+state and the coordinator keeps a third bank for the tentative prefix.
+Longer rewrites still require replay.
 
 Use `Q36_MTP_PROFILE=1` for counts at session close. The `reused`
 counter reports cross-block matches separately from in-block acceptance. See

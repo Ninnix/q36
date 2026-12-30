@@ -149,9 +149,10 @@ void main() {
         for(uint k=0;k<3;k++)
             a[3*i+k]=fma(c[3*k+2],z,fma(c[3*k+1],y,c[3*k]*x))+d[k]*b[i];
     } else if (op==4 || op==22) {
-        // A fourth slot leaves the last three inputs intact on rejection.
-        uint ring=op==22 ? 4u : 3u;
-        for(uint r=0;r<uint(weight);r++) {
+        // The extra slots keep the three inputs preceding a tentative
+        // token and, on the coordinator, the previous committed token.
+        uint ring=op==22 ? 4u+uint(weight)/16u : 3u;
+        for(uint r=0;r<uint(weight)%16u;r++) {
             uint at=r*16896+i;
             float v=a[at]*c[4*i+3];
             for(uint k=0;k<3;k++) v+=b[((n+r+k)%ring)*16896+i]*c[4*i+k];
@@ -167,7 +168,7 @@ void main() {
         // decay and all three updates still execute in token order.
         uint h=g/64,idx=g*128+j;
         uint banks=op==23 ? uint(weight) : 0u;
-        float v=a[idx+(banks&1u)*1536u*128u];
+        float v=a[idx+(banks&3u)*1536u*128u];
         for(uint r=0;r<n;r++) {
             uint base=r*16896;
             float t=d[r*96+h]+e[h];
@@ -180,8 +181,10 @@ void main() {
             }
             float y=sum(v*b[base+h*128+j])*inversesqrt(128.);
             if (j==0) b[base+12288+g]=y;
+            // Keep the seed state if the second token fails verification.
+            if ((banks&16u)!=0 && r==0) a[idx+(banks&3u)*1536u*128u]=v;
         }
-        a[idx+(banks>>1u)*1536u*128u]=v;
+        a[idx+((banks>>2u)&3u)*1536u*128u]=v;
     } else if (op==7) {
         uint k=g*64+j;
         float v=j<64 ? b[(g/24)*15360+12288+k]*silu(c[k]) : 0;
@@ -207,9 +210,9 @@ void main() {
     } else if (op==10) {
         float v=a[i],s=scale(v,true);
         a[i]=decode(encode(v/s))*s;
-    } else if (op==11 || op==24) {
-        // Paired prefill queries share both FP8 loads and the scale.
-        uint batch=op==24 ? 2 : 1,row=gl_WorkGroupID.y*batch;
+    } else if (op==11 || op==24 || op==25 || op==26) {
+        // Reuse a decoded key across causal queries in the same tile.
+        uint batch=op==11 ? 1 : 2u<<(op-24),row=gl_WorkGroupID.y*batch;
         uint t=g+gl_WorkGroupID.z*gl_NumWorkGroups.x;
         if (t>=n+row+batch-1) return;
         float v=cached(t,512+j),w=0;
@@ -282,6 +285,29 @@ void main() {
         }
         for(;t<len;t++) v=fma(b[base+t],cached(pos(row,t),256+i%256),v);
         a[row*4096+i]=v;
+    } else if (op==27) {
+        // Four heads walk the same positions. Decode each FP8 value once
+        // and preserve the original accumulation order within each head.
+        uint row=gl_WorkGroupID.y,len=min(n+row,2048),t=0;
+        uint base=2048*(row*16+i/256*4);
+        const uint STEP=24;
+        vec4 v=vec4(0);
+        for(;t+STEP<=len;t+=STEP) {
+            uint rows[STEP];
+            float vals[STEP];
+            vec4 scores[STEP];
+            [[unroll]] for(uint k=0;k<STEP;k++) rows[k]=pos(row,t+k);
+            [[unroll]] for(uint k=0;k<STEP;k++) {
+                vals[k]=cached(rows[k],256+i%256);
+                for(uint h=0;h<4;h++) scores[k][h]=b[base+2048*h+t+k];
+            }
+            [[unroll]] for(uint k=0;k<STEP;k++) v=fma(scores[k],vec4(vals[k]),v);
+        }
+        for(;t<len;t++) {
+            float x=cached(pos(row,t),256+i%256);
+            for(uint h=0;h<4;h++) v[h]=fma(b[base+2048*h+t],x,v[h]);
+        }
+        for(uint h=0;h<4;h++) a[row*4096+(i/256*4+h)*256+i%256]=v[h];
     } else if (op==16) {
         float v=16*tanh(max(a[i],0)/16);
         a[i]=v*v;

@@ -923,6 +923,7 @@ enum {
     Q36_PAYLOAD_VERSION_INK_VULKAN = 6,
     Q36_PAYLOAD_VERSION_INK_STATE = 7,
     Q36_PAYLOAD_VERSION_MUSE = 8,
+    Q36_PAYLOAD_VERSION_NANO = 9,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
 };
@@ -1900,6 +1901,13 @@ q36_context_memory q36_context_memory_estimate_configured(
     return m;
 }
 
+/* The worker keeps one previous state. The coordinator can also have
+ * an unconfirmed prefix in flight while the worker commits a token. */
+static unsigned nc_banks(const q36_engine *e) {
+    if (e->nc_draft) return e->ssd_streaming ? 2 : 3;
+    return q36_dist_nano_worker_mtp(e->dist) ? 2 : 1;
+}
+
 /* A resident NemoChonk stage allocates history only for its own layers.
  * Both stages have their own scratch buffers and sparse selection workspace. */
 q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, uint32_t prefill_chunk) {
@@ -1913,11 +1921,11 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
         if (e->weights.layer[i].kind==Q36_LAYER_RECURRENT) m.compressed_bytes+=NC_REC*4;
         else m.raw_bytes+=(uint64_t)ctx_size*NC_FP8_ROW;
     }
+    uint64_t recurrent=m.compressed_bytes/(NC_REC*4);
+    m.scratch_bytes+=recurrent*(nc_banks(e)-1)*(NC_INNER*NC_K+NC_CONV)*4;
     if (e->nc_draft) {
         q36_context_memory draft=q36_engine_context_memory(e->nc_draft,ctx_size,NC_TILE);
-        uint64_t recurrent=m.compressed_bytes/(NC_REC*4);
-        m.scratch_bytes+=draft.scratch_bytes+recurrent*(NC_INNER*NC_K+NC_CONV)*4+
-                         (e->ssd_streaming ? 1 : 4)*NC_D*4;
+        m.scratch_bytes+=draft.scratch_bytes+(e->ssd_streaming ? 2 : 5)*NC_D*4;
         m.raw_bytes+=draft.raw_bytes;
     }
     m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
@@ -13119,8 +13127,11 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     s->gpu_top2_valid = false;
     if (e->nc) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-        if (s->engine->backend==Q36_BACKEND_VULKAN) s->runtime=nc_gpu_create(e,ctx_size);
-        else
+        if (s->engine->backend==Q36_BACKEND_VULKAN) {
+            s->runtime=nc_gpu_create(e,ctx_size);
+            if (s->runtime && reserved && e->nc->auto_batch)
+                s->reserved_context_bytes=reserved=nc_session_memory(e,ctx_size);
+        } else
 #endif
         s->runtime=xcalloc(1,sizeof(nc_state));
     } else if (e->variant==Q36_VARIANT_MUSE) {
@@ -13615,6 +13626,11 @@ q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
         return m;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,keep)) {
+        m.reusable=keep;
+        m.window="mtp";
+        return m;
+    }
     int saved=session_saved_prompt(s);
     if (saved && saved<=keep) {
         m.reusable=saved;
@@ -13657,6 +13673,13 @@ static int session_begin_sync(q36_session *s, int keep, int len, char *err, size
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,keep)) {
+        if (nc_rewind_one(s,keep)) return 0;
+        q36_session_invalidate(s);
+        if (s->dist) return 0; /* The pipeline restarts from the empty checkpoint. */
+        if (err && errlen) snprintf(err,errlen,"could not rewind NemoChonk MTP");
+        return 1;
+    }
     if (session_saved_prompt(s)) {
         bool rewind=keep!=s->checkpoint.len;
         if (rewind && s->dist) {
@@ -13939,6 +13962,12 @@ q36_session_rewrite_result q36_session_rewrite_from_common(q36_session *s, const
         if (err && errlen) snprintf(err, errlen, "invalid rewrite arguments");
         return Q36_SESSION_REWRITE_ERROR;
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,common) && !nc_rewind_one(s,common)) {
+        q36_session_invalidate(s);
+        return Q36_SESSION_REWRITE_REBUILD_NEEDED;
+    }
+#endif
     if (q36_session_rewrite_requires_rebuild(s->checkpoint.len, prompt->len, common)) {
         if (err && errlen) snprintf(err, errlen, "checkpoint suffix cannot be rewound");
         return Q36_SESSION_REWRITE_REBUILD_NEEDED;
@@ -15165,7 +15194,7 @@ static void q36_session_reset_runtime(q36_session *s) {
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
             nc_gpu *g=s->runtime;
             g->reset=true;
-            g->frontier=g->trial=g->pending=0;
+            g->frontier=g->trial=g->pending=g->undo=0;
         }
         else
 #endif
@@ -15293,6 +15322,9 @@ static void ink_encode_prefix(const q36_session *s,int *ids,int n) {
 void q36_session_rewind(q36_session *s, int pos) {
     q36_tokens prefix = {0};
     if (!s) return;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (pos>0 && nc_can_rewind(s,pos) && nc_rewind_one(s,pos)) return;
+#endif
     if (s->vision_state) {
         q36_session_invalidate(s);
         return;
@@ -16068,8 +16100,12 @@ bool q36_session_enable_muse_disk_cache(q36_session *s) {
     return false;
 }
 
+#include "q36_nemochonk_state.inc"
+
 uint64_t q36_session_payload_bytes(q36_session *s) {
     if (!s || s->vision_state) return 0;
+    uint64_t nano=nc_save_size(s);
+    if (nano) return nano;
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
@@ -16210,6 +16246,8 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
         q36_payload_set_err(err, errlen, "image-conditioned checkpoints are not persistent");
         return 1;
     }
+    uint64_t nano=nc_save_size(s);
+    if (nano) return nc_snapshot_save(s,(nc_stream){.fp=fp,.left=nano},err,errlen);
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
@@ -16405,6 +16443,8 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         if (err && errlen) snprintf(err, errlen, "unsupported session payload format");
         return 1;
     }
+    if (version==Q36_PAYLOAD_VERSION_NANO)
+        return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (version == Q36_PAYLOAD_VERSION_MUSE)
         return muse_disk_load(s, fp, third, remaining, err, errlen);
@@ -16612,6 +16652,23 @@ int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *
         if (err && errlen) snprintf(err, errlen, "invalid snapshot save arguments");
         return 1;
     }
+    /* RAM snapshots are optional. Keep the token fallback when copying a
+     * long cache would crowd out inference. Disk payloads stream directly. */
+    uint64_t native=nc_save_size(s);
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (native>snap->cap && s->engine->backend==Q36_BACKEND_VULKAN &&
+        native>nc_uma_budget(q36_gpu_uma_available())) native=0;
+#endif
+    if (native && native<=(128ull<<20)) {
+        if (snap->cap<native) {
+            snap->ptr=xrealloc(snap->ptr,native);
+            snap->cap=native;
+        }
+        snap->len=0;
+        if (nc_snapshot_save(s,(nc_stream){.ptr=snap->ptr,.left=native},err,errlen)) return 1;
+        snap->len=native;
+        return 0;
+    }
     bytes = sizeof(hdr) + (uint64_t)s->checkpoint.len * sizeof(int32_t);
     if (snap->cap < bytes) {
         snap->ptr = xrealloc(snap->ptr, (size_t)bytes);
@@ -16638,6 +16695,9 @@ int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, 
         return 1;
     }
     hdr = (const q36_payload_header *)snap->ptr;
+    if (hdr->magic==Q36_PAYLOAD_MAGIC && hdr->version==Q36_PAYLOAD_VERSION_NANO)
+        return nc_snapshot_load(s,hdr->n_tokens,(nc_stream){.ptr=snap->ptr+sizeof(*hdr),
+            .left=snap->len-sizeof(*hdr),.load=true},err,errlen);
     if (hdr->magic != Q36_PAYLOAD_MAGIC ||
         (hdr->version != Q36_PAYLOAD_VERSION_TOKEN_ONLY && hdr->version != Q36_PAYLOAD_VERSION_INK_BATCHES))
     {
@@ -16754,6 +16814,7 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
         (e->distributed.role == Q36_DISTRIBUTED_WORKER ?
             e->variant != Q36_VARIANT_FLASH_NEXT : e->vision_ready);
     info->nano = e->nc != NULL;
+    if (info->nano) info->prompt=true;
     info->speculation = (info->nano || q36_engine_uses_vulkan_runtime(e)) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
     if (q36_variant_is_qwen4(e->variant)) {
@@ -16769,7 +16830,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
             (e->distributed.role==Q36_DISTRIBUTED_WORKER || (info->mtp && e->mtp_draft_tokens>2));
 #endif
     }
-    info->fingerprint = q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
+    info->fingerprint = e->nc ? nc_model_key(e) :
+        q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
 }
 
 q36_dist_engine *q36_engine_distributed(q36_engine *e) { return e ? e->dist : NULL; }
@@ -16794,6 +16856,8 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
 
 bool q36_session_layer_slice_prompt(q36_session *s, uint32_t pos, bool restore) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->nc && s->engine->backend==Q36_BACKEND_VULKAN)
+        return restore && nc_restore_one(s,pos);
     if (!q36_engine_is_qwen4(s->engine) || s->engine->backend!=Q36_BACKEND_VULKAN ||
         s->slice_spec_active || !pos || pos>s->slice_pos) return false;
     q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;

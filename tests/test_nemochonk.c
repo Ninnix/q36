@@ -270,14 +270,17 @@ static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor
      * the final key of each row and batches with a nonzero offset. */
     for (unsigned i=0;i<NC_TILE*NC_IH*NC_ID;i++) q[i]=sinf(i*0.37f);
     for (unsigned i=0;i<NC_TILE*NC_IH;i++) weights[i]=cosf(i*0.17f);
-    unsigned paired=NC_TILE-2,stride=start+NC_TILE;
-    float *tile=xmalloc(paired*stride*sizeof(float));
-    check(q36_gpu_nc_op(NC_INDEX,stride,paired,start+3,2,rank,x,kv,w,NULL) &&
-          q36_gpu_tensor_read(rank,0,tile,paired*stride*4),"multi-query index");
-    for (unsigned i=0;i<paired;i++) {
-        unsigned len=start+3+i;
-        check(q36_gpu_nc_op(NC_INDEX,len,1,len,i+2,rank,x,kv,w,NULL) &&
-              !memcmp(q36_gpu_tensor_contents(rank),tile+i*stride,len*4),"paired vs scalar index");
+    unsigned stride=start+NC_TILE;
+    float *tile=xmalloc(NC_TILE*stride*sizeof(float));
+    for (unsigned offset=0;offset<NC_TILE;offset+=2) {
+        unsigned rows=NC_TILE-offset;
+        check(q36_gpu_nc_op(NC_INDEX,stride,rows,start+offset+1,offset,rank,x,kv,w,NULL) &&
+              q36_gpu_tensor_read(rank,0,tile,rows*stride*4),"multi-query index");
+        for (unsigned i=0;i<rows;i++) {
+            unsigned len=start+offset+1+i;
+            check(q36_gpu_nc_op(NC_INDEX,len,1,len,i+offset,rank,x,kv,w,NULL) &&
+                  !memcmp(q36_gpu_tensor_contents(rank),tile+i*stride,len*4),"tiled vs scalar index");
+        }
     }
     free(tile);
     memset(q,0,NC_TILE*NC_IH*NC_ID*4);
@@ -500,6 +503,7 @@ static void test_spare(void) {
     g.kv[7]=q36_gpu_tensor_alloc(3*p->stride);
     check(g.kv[2] && g.kv[7],"KV tail allocations");
     p->pool[3].size=p->pool[7].size=1;
+    p->pool[3].stride=p->pool[7].stride=p->stride;
     p->size=2;
     nc_spare(&g,64,64);
     check(!p->arena && p->size==2,"disabled KV borrowing keeps the original prefill budget");
@@ -541,12 +545,31 @@ static void test_spare(void) {
           "switching sessions unmaps the old prefix");
     nc_release_spare(p);
     check(p->size==2,"return all borrowed slots");
+    p->pool[3].stride=p->stride/2;
+    nc_spare(&g,64,64);
+    a=nc_layer_spare(p,3);
+    b=nc_layer_spare(p,7);
+    check(a.size==6 && b.size==2 && p->size==10 && a.slot[5].offset==3*p->stride/2 &&
+          b.slot[0].offset==p->stride/2,"pack each layer at its own stride");
+    nc_spare(&g,2,rows);
+    check(p->size==n+9 && p->spare.slot[n].bytes==p->stride/2,"trim wide slots and pack staging");
+    nc_pool wide={.stride=p->stride};
+    p->tick++;
+    check(!nc_victim(p,&wide,&a),"never overwrite a smaller slot");
+    wide.stride/=2;
+    check(nc_victim(p,&wide,&a)==a.slot,"reuse a matching slot");
+    nc_release_spare(p);
     q36_gpu_tensor_free(other.arena);
     q36_gpu_tensor_free(g.kv[2]);
     q36_gpu_tensor_free(g.kv[7]);
     q36_gpu_tensor_free(g.arena);
     q36_gpu_tensor_free(p->staging);
     free(p);
+}
+
+static bool copy_kv(q36_gpu_tensor *kv,unsigned rows,void *data,bool load) {
+    nc_stream st={.ptr=data,.left=(uint64_t)rows*NC_FP8_ROW,.load=load};
+    return !nc_transfer_kv(kv,rows,nc_transfer,&st) && !st.left;
 }
 
 static void test_kv_growth(void) {
@@ -561,14 +584,36 @@ static void test_kv_growth(void) {
     e->weights.layer[0].kind=e->nc_draft->weights.layer[0].kind=Q36_LAYER_FULL_ATTN;
     e->nc=xcalloc(1,sizeof(*e->nc));
     e->nc_draft->nc=xcalloc(1,sizeof(*e->nc));
+    e->prefill_cap_override=NC_MAX_BATCH;
+    uint64_t full=(uint64_t)NC_MAX_BATCH*NC_BATCH_BYTES;
+    check(nc_trim_batch(e,Q36_CONTEXT_MAX,full,0)==full,"respect explicit batch");
+    e->nc->auto_batch=true;
+    check(nc_trim_batch(e,Q36_CONTEXT_MAX,full,full)==full &&
+          nc_trim_batch(e,Q36_CONTEXT_MAX,full,full-1)==full/2 &&
+          e->prefill_cap_override==NC_MAX_BATCH/2,"automatic batch fallback");
+    check(nc_trim_batch(e,Q36_CONTEXT_MAX,full/2,1)==NC_ROUTE_TILE*NC_BATCH_BYTES &&
+          e->prefill_cap_override==NC_ROUTE_TILE,"minimum automatic batch");
+    uint64_t available=q36_gpu_uma_available();
+    if (available!=UINT64_MAX && available>(1ull<<30)) {
+        /* Refuse the first arena without consuming the machine's RAM. */
+        e->prefill_cap_override=1024;
+        q36_gpu_set_uma_reserve(available-768ull*NC_BATCH_BYTES);
+        nc_gpu *small=nc_gpu_create(e,Q36_CONTEXT_MAX);
+        q36_gpu_set_uma_reserve(0);
+        check(small && small->cap<=512 && small->cap>=NC_ROUTE_TILE &&
+              small->draft && small->kv_rows==4096,"retry smaller arena");
+        nc_gpu_free(small);
+    }
+    e->nc->auto_batch=false;
+    e->prefill_cap_override=NC_TILE;
     nc_gpu *g=nc_gpu_create(e,Q36_CONTEXT_MAX);
     check(g && g->kv_rows==4096 && g->draft->kv_rows==4096,"resident KV initial rows");
     unsigned bytes=4096*NC_FP8_ROW;
     check(g->bytes==2*bytes,"resident KV initial bytes");
     unsigned char *data=xmalloc(bytes);
     for (unsigned i=0;i<bytes;i++) data[i]=(unsigned char)(i*17+3);
-    check(q36_gpu_tensor_write(g->kv[0],0,data,bytes) &&
-          q36_gpu_tensor_write(g->draft->kv[0],0,data,bytes),"seed packed rows");
+    check(copy_kv(g->kv[0],4096,data,true) && copy_kv(g->draft->kv[0],4096,data,true),
+          "seed packed rows");
     /* Simulate RAM disappearing between the preflight and allocation. */
     uint64_t room=q36_gpu_uma_available();
     q36_gpu_set_uma_reserve(room==UINT64_MAX ? room : room+(1ull<<30));
@@ -578,8 +623,16 @@ static void test_kv_growth(void) {
     check(nc_grow_kv(g,4097,17001) && g->kv_rows==16384 && nc_grow_kv(g,16385,17001) &&
           g->kv_rows==17001 && g->draft->kv_rows==17001 && g->bytes==2*17001*NC_FP8_ROW &&
           !nc_grow_kv(g,17002,17001),"incremental KV and limit");
-    check(!memcmp(q36_gpu_tensor_contents(g->kv[0]),data,bytes) &&
-          !memcmp(q36_gpu_tensor_contents(g->draft->kv[0]),data,bytes),"FP8 rows survive growth");
+    unsigned char *copy=xmalloc(17001*NC_FP8_ROW);
+    check(copy_kv(g->kv[0],4096,copy,false) && !memcmp(copy,data,bytes) &&
+          copy_kv(g->draft->kv[0],4096,copy,false) && !memcmp(copy,data,bytes),"FP8 rows survive growth");
+    for (unsigned i=0;i<17001*NC_FP8_ROW;i++) copy[i]=(unsigned char)(i*13+i/1031);
+    check(copy_kv(g->kv[0],17001,copy,true),"load across KV allocations");
+    memset(copy,0,17001*NC_FP8_ROW);
+    check(copy_kv(g->kv[0],17001,copy,false),"save across KV allocations");
+    for (unsigned i=0;i<17001*NC_FP8_ROW;i++)
+        check(copy[i]==(unsigned char)(i*13+i/1031),"paged KV byte order");
+    free(copy);
     free(data);
     nc_gpu_free(g);
     free(e->nc);
@@ -706,12 +759,27 @@ static void test_fp8(void) {
     q36_gpu_tensor_free(kv);
     q36_gpu_tensor_free(rank);
     n=Q36_CONTEXT_MAX;
-    kv=q36_gpu_tensor_alloc((uint64_t)n*NC_FP8_ROW);
+    uint64_t limit=(uint64_t)n*NC_FP8_ROW;
+    kv=q36_gpu_kv_alloc(4096*NC_FP8_ROW,limit);
     rank=q36_gpu_tensor_alloc(n*4);
-    p=q36_gpu_tensor_contents(kv);
-    check(p && rank,"long sparse cache");
-    memset(p,0,(uint64_t)n*NC_FP8_ROW);
-    p+=(uint64_t)(n-1)*NC_FP8_ROW;
+    if (q36_gpu_kv_paged(kv)) {
+        for (unsigned end=16384;end<=n;end+=16384)
+            check(q36_gpu_kv_extend(kv,(uint64_t)end*NC_FP8_ROW),"extend sparse KV");
+    } else {
+        q36_gpu_tensor_free(kv);
+        kv=q36_gpu_tensor_alloc(limit);
+    }
+    check(kv && rank,"long sparse cache");
+    for (uint64_t off=0;off<limit;) {
+        uint64_t len=limit-off;
+        p=q36_gpu_kv_span(kv,off,&len);
+        check(p && len,"mapped KV pages");
+        memset(p,0,len);
+        off+=len;
+    }
+    uint64_t last=NC_FP8_ROW;
+    p=q36_gpu_kv_span(kv,limit-last,&last);
+    check(p && last==NC_FP8_ROW,"last KV row");
     p[512]=p[256]=56;
     ((float *)(p+640))[4]=((float *)(p+640))[2]=1;
     /* Offset the pair and put a better key just outside row zero. */
@@ -867,6 +935,12 @@ static void test_expert_groups(q36_session *s) {
 
 /* FP8 can exchange nearly tied logits. Compare the entire distribution at
  * the same positions, including tokens after an argmax disagreement. */
+static unsigned test_prefix_end(void) {
+    unsigned n=q36_parse_env_u32("Q36_NC_TEST_PREFIX",19);
+    check(n && n<NC_L,"resident test split");
+    return n-1;
+}
+
 static void test_logits(const char *path,const char *listen,int port) {
     int tokens[15]={1,12345,12345,4321,1024,32768};
     const char *prompt[15]={[6]="short_italian_fact",[10]="short_code_completion",
@@ -878,7 +952,7 @@ static void test_logits(const char *path,const char *listen,int port) {
             .backend=vk ? Q36_BACKEND_VULKAN : Q36_BACKEND_CPU,.ssd_streaming=vk==1,
             .ssd_streaming_cache_experts=vk==1 ? NC_USED : 0,.context_size=128};
         if (vk==2) opt.distributed=(q36_distributed_options){
-            .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=18,.set=true},
+            .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=test_prefix_end(),.set=true},
             .listen_host=listen,.listen_port=port};
         q36_engine *e;
         q36_session *s;
@@ -886,8 +960,15 @@ static void test_logits(const char *path,const char *listen,int port) {
         check(!q36_engine_open(&e,&opt) && !q36_session_create(&s,e,128),"comparison session");
         if (vk) {
             q36_context_memory m=q36_engine_context_memory(e,Q36_CONTEXT_MAX,0);
-            check(m.raw_bytes==(uint64_t)Q36_CONTEXT_MAX*NC_FP8_ROW*(vk==1 ? 8 : 4) &&
-                  m.compressed_bytes==NC_REC*4*(vk==1 ? 32 : 15),"local stage context bytes");
+            nc_gpu *g=s->runtime;
+            unsigned sparse=0,recurrent=0;
+            for (int i=0;i<NC_L;i++) {
+                sparse+=g->kv[i]!=NULL;
+                recurrent+=g->state[i]!=NULL;
+            }
+            check(sparse+recurrent==(vk==1 ? NC_L : opt.distributed.layers.end+1) &&
+                  m.raw_bytes==(uint64_t)Q36_CONTEXT_MAX*NC_FP8_ROW*sparse &&
+                  m.compressed_bytes==NC_REC*4*recurrent,"local stage context bytes");
         }
         if (vk==1) {
             test_packed(s);
@@ -992,8 +1073,9 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
     q36_engine_options opt={.model_path=path,.n_threads=12,.backend=Q36_BACKEND_VULKAN,
         .ssd_streaming=!listen,.context_size=Q36_CONTEXT_MAX,.mtp_path=head,.mtp_draft_tokens=8,
         .mtp_margin=0.001f};
+    if (!listen) opt.ssd_streaming_cache_experts=q36_parse_env_u32("Q36_NC_TEST_EXPERTS",0);
     if (listen) opt.distributed=(q36_distributed_options){
-        .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=18,.set=true},
+        .role=Q36_DISTRIBUTED_COORDINATOR,.layers={.end=test_prefix_end(),.set=true},
         .listen_host=listen,.listen_port=port};
     q36_engine *e;
     q36_session *s;
@@ -1011,12 +1093,14 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
      * packed keys, values, index keys and scales against scalar catchup. */
     size_t cache_bytes=(t.len-1)*NC_FP8_ROW;
     unsigned char *cache=xmalloc(cache_bytes);
-    check(q36_gpu_tensor_read(g->draft->kv[0],0,cache,cache_bytes),"batched MTP cache");
+    check(copy_kv(g->draft->kv[0],t.len-1,cache,false),"batched MTP cache");
     q36_session_invalidate(s);
     for (int i=0;i<t.len;i++)
         check(!q36_session_eval(s,t.v[i],err,sizeof(err)),"scalar prompt");
-    const void *scalar=q36_gpu_tensor_contents(g->draft->kv[0]);
-    check(scalar && !memcmp(cache,scalar,cache_bytes),"batched vs scalar MTP cache");
+    void *scalar=xmalloc(cache_bytes);
+    check(copy_kv(g->draft->kv[0],t.len-1,scalar,false) &&
+          !memcmp(cache,scalar,cache_bytes),"batched vs scalar MTP cache");
+    free(scalar);
     free(cache);
     /* Cross the first growth boundary during ordinary decode. Replay
      * the same prefix into the larger buffers before speculative decode. */
@@ -1044,6 +1128,7 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
     if (grow) check(g->kv_rows==16384 && g->draft->kv_rows==16384,"target and MTP KV grew");
     q36_session_invalidate(s);
     check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP replay");
+    bool rewound=false;
     for (int i=0;i<N;) {
         int first=q36_session_argmax_excluding(s,eos);
         int cap=i<N/2 ? 2 : 8;
@@ -1052,8 +1137,34 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
         i+=n;
         const float *z=q36_session_logits(s,NULL);
         check(z && q36_session_pos(s)==t.len+i && !memcmp(ref+(i-1)*NC_VOCAB,z,bytes),"MTP logits");
+        if (n>1 && !rewound) {
+            unsigned before=g->bank;
+            q36_tokens prefix=s->checkpoint;
+            prefix.len--;
+            check(nc_can_rewind(s,prefix.len) && q36_session_reusable_prefix(s,&prefix)==prefix.len,
+                  "saved seed after verification");
+            q36_session_rewind(s,t.len+i-1);
+            z=q36_session_logits(s,NULL);
+            check(g->bank==(before+g->banks-1)%g->banks && !g->undo && !g->pending &&
+                  z && !memcmp(ref+(i-2)*NC_VOCAB,z,bytes),"one-token rewind logits");
+            check(!q36_session_eval(s,ids[i-1],err,sizeof(err)) &&
+                  !memcmp(ref+(i-1)*NC_VOCAB,q36_session_logits(s,NULL),bytes),"rewind continuation");
+            uint64_t size=q36_session_payload_bytes(s);
+            FILE *file=tmpfile();
+            check(file && size==nc_snapshot_size(t.len+i,true,true) &&
+                  !q36_session_save_payload(s,file,err,sizeof(err)) &&
+                  ftello(file)==(off_t)size,"save target and shifted draft");
+            check(!q36_session_eval(s,12345,err,sizeof(err)),"advance before restore");
+            rewind(file);
+            check(!q36_session_load_payload(s,file,size,err,sizeof(err)) &&
+                  ftello(file)==(off_t)size && g->frontier==(unsigned)(t.len+i) &&
+                  !g->undo && !g->pending && !memcmp(ref+(i-1)*NC_VOCAB,s->logits,bytes),
+                  "restore target and shifted draft");
+            fclose(file);
+            rewound=true;
+        }
     }
-    check(g->accepted && g->proposed>g->accepted,"exercise acceptance and rollback");
+    check(rewound && g->accepted && g->proposed>g->accepted,"exercise acceptance and rollback");
     if (listen) check(g->reused && !g->pending,"reuse across blocks and stop at the token limit");
     free(ref);
     q36_tokens_free(&t);
@@ -1126,7 +1237,14 @@ static void test_session(const char *path) {
           q36_session_pos(s)==2,"interrupted prefill");
     q36_session_set_cancel(s,NULL,NULL);
     check(!q36_session_sync(s,&t,err,sizeof(err)),"resume");
-    check(!q36_session_save_snapshot(s,&snap,err,sizeof(err)),"snapshot");
+    check(!q36_session_save_snapshot(s,&snap,err,sizeof(err)) &&
+          snap.len==nc_snapshot_size(t.len,opt.backend==Q36_BACKEND_VULKAN,false),"native snapshot");
+    snap.len--;
+    check(q36_session_load_snapshot(s,&snap,err,sizeof(err)),"reject truncated state");
+    snap.len++;
+    snap.ptr[sizeof(q36_payload_header)]^=1;
+    check(q36_session_load_snapshot(s,&snap,err,sizeof(err)),"reject wrong model");
+    snap.ptr[sizeof(q36_payload_header)]^=1;
     t.len=5;
     check(!q36_session_sync(other,&t,err,sizeof(err)) &&
           !q36_session_eval(other,tokens[5],err,sizeof(err)),"split prefill and decode");
@@ -1134,8 +1252,10 @@ static void test_session(const char *path) {
     tokens[1]++;
     check(!q36_session_sync(s,&t,err,sizeof(err)),"divergence");
     check(!q36_session_load_snapshot(s,&snap,err,sizeof(err)) &&
-          !memcmp(s->logits,other->logits,NC_VOCAB*sizeof(float)),"reset and replay");
+          !memcmp(s->logits,other->logits,NC_VOCAB*sizeof(float)),"native restore");
     q36_session_snapshot_free(&snap);
+    check(!q36_session_eval(s,402,err,sizeof(err)) && !q36_session_eval(other,402,err,sizeof(err)) &&
+          !memcmp(s->logits,other->logits,NC_VOCAB*sizeof(float)),"native continuation");
     q36_session_free(other);
     q36_session_free(s);
     q36_engine_close(e);

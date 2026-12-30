@@ -13,7 +13,7 @@ typedef struct nc_gpu {
     struct nc_gpu *draft;
     nc_cache *cache;
     float *last,*prefix;
-    unsigned bank,pending,reused;
+    unsigned banks,bank,pending,reused,undo;
     unsigned frontier,trial,proposed,accepted,skipped;
     q36_gpu_tensor *state[NC_L],*history[NC_L],*kv[NC_L];
     q36_gpu_tensor *key,*query,*weights,*selected,*scores;
@@ -21,7 +21,7 @@ typedef struct nc_gpu {
     nc_row *row;
     unsigned cap,kv_rows;
     uint64_t bytes;
-    bool reset;
+    bool reset,rolling;
 } nc_gpu;
 
 /* KV slots follow the scratch slots in descending offset order. Remove
@@ -63,17 +63,22 @@ static nc_pool nc_layer_spare(nc_cache *p,unsigned il) {
 static void nc_init_spare(nc_gpu *g,unsigned live,bool prefill) {
     nc_cache *p=g->cache;
     unsigned char *kv[NC_L]={0};
-    unsigned count=(uint64_t)g->cap*NC_BATCH_BYTES/p->stride+p->limit;
-    unsigned extent=0,layers=0,skip=(live+p->stride-1)/p->stride;
-    if (p->tail) for (unsigned i=0;i<NC_L;i++) {
-        if (p->pool[i].size) layers++;
-        if (!g->kv[i]) continue;
-        unsigned slots=q36_gpu_tensor_bytes(g->kv[i])/p->stride;
-        if (slots<=skip || !(kv[i]=q36_gpu_tensor_contents(g->kv[i]))) continue;
-        count+=slots-skip;
-        if (slots>extent) extent=slots;
+    unsigned narrow=p->stride,extent=0,layers=0,banks=0;
+    for (unsigned i=0;i<NC_L;i++) {
+        nc_pool *b=p->pool+i;
+        if (b->size) {
+            layers++;
+            if (b->stride<narrow) narrow=b->stride;
+        }
+        if (!p->tail || !g->kv[i] || !(kv[i]=q36_gpu_tensor_contents(g->kv[i]))) continue;
+        unsigned bytes=q36_gpu_tensor_bytes(g->kv[i]) & ~255u;
+        if (!banks || bytes<extent) extent=bytes;
+        banks++;
     }
-    if (prefill && (!extent || !layers)) return;
+    unsigned space=extent>live ? extent-live : 0;
+    if (prefill && (!layers || space<narrow)) return;
+    unsigned staging=p->limit*p->stride;
+    unsigned count=(uint64_t)g->cap*NC_BATCH_BYTES/p->stride+staging/narrow+banks*(space/narrow);
     unsigned char *ptr=q36_gpu_tensor_contents(g->arena);
     if (!ptr) return;
     unsigned width[]={3*NC_D*4,NC_D*4,NC_E*4,NC_E*4,NC_LATENT_Q,NC_USED*NC_UP_Q,NC_USED*NC_LATENT*4};
@@ -83,34 +88,33 @@ static void nc_init_spare(nc_gpu *g,unsigned live,bool prefill) {
     for (unsigned i=0;i<sizeof(width)/sizeof(*width);i++) {
         unsigned end=start+g->cap*width[i];
         for (unsigned off=start+2*width[i];off+p->stride<=end;off+=p->stride)
-            p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->arena,.ptr=ptr+off,.offset=off};
+            p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->arena,.ptr=ptr+off,.offset=off,.bytes=p->stride};
         start=end;
     }
-    /* Layer prediction is idle for decode pairs. Its host-visible staging
-     * rows can serve as regular slots until the next prompt. */
-    if (p->staging) for (unsigned i=0;i<p->limit;i++) {
-        unsigned off=i*p->stride;
-        p->spare.slot[p->spare.size++]=(nc_slot){.bank=p->staging,.ptr=p->stage+off,.offset=off};
-    }
-    unsigned scratch=p->spare.size;
-    while (extent>skip) {
-        unsigned off=--extent*p->stride;
-        for (unsigned i=0;i<NC_L;i++) {
-            if (!kv[i] || off+p->stride>q36_gpu_tensor_bytes(g->kv[i])) continue;
-            p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->kv[i],.ptr=kv[i]+off,.offset=off};
+    /* Leave the arena usable by every layer. Pack the idle prediction
+     * buffer with the smallest experts during decode. */
+    if (p->staging) for (unsigned off=0;off+narrow<=staging;off+=narrow)
+        p->spare.slot[p->spare.size++]=(nc_slot){.bank=p->staging,.ptr=p->stage+off,.offset=off,.bytes=narrow};
+
+    /* Divide bytes evenly across layers, rounding each boundary to the
+     * nearest complete expert. Walk all KV banks at the same offset so
+     * the directory can still shrink by popping slots from the end. */
+    p->first[0]=p->spare.size;
+    unsigned layer=0,off=extent;
+    for (unsigned i=0;i<NC_L;i++) {
+        if (p->pool[i].size && space) {
+            unsigned stride=p->pool[i].stride;
+            unsigned end=extent-(uint64_t)space*++layer/layers;
+            while (off>=live+stride && off>=end+stride/2) {
+                off-=stride;
+                for (unsigned j=0;j<NC_L;j++) if (kv[j])
+                    p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->kv[j],.ptr=kv[j]+off,.offset=off,.bytes=stride};
+            }
         }
+        p->first[i+1]=p->spare.size;
     }
-    p->size+=p->spare.size;
-    if (prefill) {
-        unsigned layer=0,available=p->spare.size-scratch;
-        p->prefill=true;
-        p->first[0]=scratch;
-        for (unsigned i=0;i<NC_L;i++) {
-            if (p->pool[i].size) layer++;
-            p->first[i+1]=scratch+available*layer/layers;
-        }
-        p->size-=scratch;
-    }
+    p->prefill=prefill;
+    p->size+=p->spare.size-(prefill ? p->first[0] : 0);
 }
 
 static void nc_spare(nc_gpu *g,unsigned n,unsigned rows) {
@@ -167,15 +171,19 @@ static void nc_gpu_free(nc_gpu *g) {
     free(g);
 }
 
-static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
+static nc_gpu *nc_gpu_new(q36_engine *e,unsigned ctx,unsigned rows) {
     nc_gpu *g=xcalloc(1,sizeof(*g));
 #define ALLOC(t,n) if (!(g->t=q36_gpu_tensor_alloc((uint64_t)(n)*4))) goto fail
     unsigned cap=nc_batch(e->prefill_cap_override,ctx);
     if (e->activation_dump_prefix) cap=1;
-    g->arena=q36_gpu_tensor_alloc_uninitialized((uint64_t)cap*NC_BATCH_BYTES);
-    if (!g->arena) goto fail;
+    while (!(g->arena=q36_gpu_tensor_alloc_uninitialized((uint64_t)cap*NC_BATCH_BYTES))) {
+        if (!e->nc->auto_batch || cap<=NC_ROUTE_TILE) goto fail;
+        nc_trim_batch(e,ctx,(uint64_t)cap*NC_BATCH_BYTES,(uint64_t)(cap-1)*NC_BATCH_BYTES);
+        cap=e->prefill_cap_override;
+    }
     g->cap=cap;
-    g->kv_rows=nc_initial_rows(e,ctx);
+    g->banks=nc_banks(e);
+    g->kv_rows=rows;
     g->row=xcalloc(cap,sizeof(nc_row));
     uint64_t off=0;
 #define VIEW(t,n) do { \
@@ -233,11 +241,12 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
     ALLOC(logits,NC_VOCAB);
     for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
         if (e->weights.layer[i].kind==Q36_LAYER_RECURRENT) {
-            ALLOC(state[i],(e->nc_draft ? 2 : 1)*NC_INNER*NC_K);
-            ALLOC(history[i],(e->nc_draft ? 4 : 3)*NC_CONV);
+            ALLOC(state[i],g->banks*NC_INNER*NC_K);
+            ALLOC(history[i],(g->banks+2)*NC_CONV);
             g->bytes+=NC_REC*4;
         } else {
-            ALLOC(kv[i],g->kv_rows*NC_FP8_ROW/4);
+            g->kv[i]=q36_gpu_kv_alloc((uint64_t)rows*NC_FP8_ROW,(uint64_t)ctx*NC_FP8_ROW);
+            if (!g->kv[i]) goto fail;
             g->bytes+=(uint64_t)g->kv_rows*NC_FP8_ROW;
         }
     }
@@ -246,10 +255,10 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
         !e->ssd_streaming_cache_experts && nc_flag("Q36_NC_SPARE",true))
         g->cache=e->nc->cache;
     if (e->nc_draft) {
-        g->draft=nc_gpu_create(e->nc_draft,g->kv_rows);
+        g->draft=nc_gpu_new(e->nc_draft,ctx,rows);
         if (!g->draft) goto fail;
         g->draft->y=g->draft->row->y;
-        g->last=xcalloc(NC_D,sizeof(float));
+        g->last=xcalloc(2*NC_D,sizeof(float));
         if (!e->ssd_streaming) g->prefix=xmalloc(3*NC_D*sizeof(float));
         g->bytes+=g->draft->bytes;
     }
@@ -259,9 +268,12 @@ fail:
     return NULL;
 }
 
-/* Each attention layer expects one contiguous FP8 array. Replace one
- * buffer at a time between batches, accounting for the temporary copy.
- * A failed allocation leaves all old rows usable, even on a retry. */
+static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
+    return nc_gpu_new(e,ctx,nc_initial_rows(e,ctx));
+}
+
+/* Bound pages keep their addresses. A flat fallback needs one temporary
+ * layer copy. A partial failure leaves every old row usable on retry. */
 static bool nc_grow_kv(nc_gpu *g,unsigned need,unsigned ctx) {
     if (need>ctx) return false;
     if (need<=g->kv_rows) return true;
@@ -272,8 +284,9 @@ static bool nc_grow_kv(nc_gpu *g,unsigned need,unsigned ctx) {
         for (int i=0;i<NC_L;i++) {
             uint64_t old=q36_gpu_tensor_bytes(p->kv[i]);
             if (!old || old>=size) continue;
-            if (peak<extra+size) peak=extra+size;
             extra+=size-old;
+            uint64_t required=extra+(q36_gpu_kv_paged(p->kv[i]) ? 0 : old);
+            if (peak<required) peak=required;
         }
     }
     if (!nc_memory_fits("KV growth",peak)) return false;
@@ -282,13 +295,17 @@ static bool nc_grow_kv(nc_gpu *g,unsigned need,unsigned ctx) {
             q36_gpu_tensor *before=p->kv[i];
             uint64_t old=q36_gpu_tensor_bytes(before);
             if (!old || old>=size) continue;
-            q36_gpu_tensor *after=q36_gpu_tensor_alloc_uninitialized(size);
-            if (!after || !q36_gpu_tensor_copy(after,0,before,0,old) || !q36_gpu_synchronize()) {
-                q36_gpu_tensor_free(after);
-                return false;
+            if (q36_gpu_kv_paged(before)) {
+                if (!q36_gpu_kv_extend(before,size)) return false;
+            } else {
+                q36_gpu_tensor *after=q36_gpu_tensor_alloc_uninitialized(size);
+                if (!after || !q36_gpu_tensor_copy(after,0,before,0,old) || !q36_gpu_synchronize()) {
+                    q36_gpu_tensor_free(after);
+                    return false;
+                }
+                p->kv[i]=after;
+                q36_gpu_tensor_free(before);
             }
-            p->kv[i]=after;
-            q36_gpu_tensor_free(before);
             p->bytes+=size-old;
             if (p!=g) g->bytes+=size-old;
         }
@@ -325,7 +342,7 @@ static bool nc_gpu_mm(const q36_engine *e,nc_gpu *g,const q36_tensor *t,
         q36_gpu_tensor *p=q36_gpu_nc_panel(g->scores,g->packed,w,n);
         return p && q36_gpu_nc_k(out,p,nc_weight(e,t),t->type,w,h,n,h);
     }
-    if (t->type==Q36_TENSOR_Q6_K || (n==NC_TILE && t->type==Q36_TENSOR_IQ4_XS))
+    if (t->type==Q36_TENSOR_Q6_K || ((n==NC_TILE || n==2) && t->type==Q36_TENSOR_IQ4_XS))
         return q36_gpu_nc_k(out,g->packed,nc_weight(e,t),t->type,w,h,n,h);
     return q36_gpu_tensor_matmul_q8_scaled(&e->model,t,g->packed,out,w,h,n,1);
 }
@@ -360,11 +377,13 @@ static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     TRY(q36_gpu_nc_k(g->beta,g->packed,W(l->ssm_beta),Q36_TENSOR_Q8_0,NC_D,3*NC_G,n,4*NC_G));
     /* A trial reads the committed bank and writes the other one. The
      * convolution ring and attention KV both append outside the live span. */
-    unsigned dst=g->bank^(g->trial && pos==g->trial);
-    TRY(q36_gpu_nc_op(g->draft ? NC_CONVOLVE4 : NC_CONVOLVE,NC_CONV/128,1,pos,n,
+    bool pair=g->trial && pos+1==g->trial && n==2;
+    bool step=pair || (g->trial && pos==g->trial) || g->rolling;
+    unsigned dst=step ? (g->bank+1)%g->banks : g->bank;
+    TRY(q36_gpu_nc_op(g->banks>1 ? NC_CONVOLVE4 : NC_CONVOLVE,NC_CONV/128,1,pos,n+16*(g->banks==3),
                       g->qkv,g->history[il],W(l->ssm_conv1d),NULL,NULL));
     OP(NC_L2,n*4*NC_G,0,g->qkv,NULL,NULL,NULL,NULL);
-    TRY(q36_gpu_nc_op(g->draft ? NC_DELTA2 : NC_DELTA,NC_INNER,1,n,g->bank+2*dst,
+    TRY(q36_gpu_nc_op(g->banks>1 ? NC_DELTA2 : NC_DELTA,NC_INNER,1,n,g->bank+4*dst+16*pair,
                       g->state[il],g->qkv,W(l->ssm_a),g->ab,W(l->ssm_dt)));
     OP(NC_GATE,n*NC_G,0,g->att,g->qkv,g->gate,W(l->ssm_norm),NULL);
     TRY(nc_gpu_mm(e,g,l->attn_output,g->att,g->y,n));
@@ -459,6 +478,8 @@ static bool nc_mix_rows(q36_session *s,nc_plan *d) {
         unsigned pos=d->pos+t;
         bool crosses=l->kind==Q36_LAYER_FULL_ATTN && pos<NC_TOP && pos+NC_TILE>NC_TOP;
         unsigned n=tile && !crosses && d->n-t>=NC_TILE ? NC_TILE : 1;
+        if (tile && d->n==2 && !t && (l->kind!=Q36_LAYER_FULL_ATTN || pos+1!=NC_TOP) &&
+            !getenv("Q36_NC_SINGLE_MIX")) n=2;
         nc_select_row(s->runtime,t);
         TRY(nc_gpu_mix(s,d->il,d->pos+t,n));
         t+=n;
@@ -661,7 +682,12 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
     nc_pool *b=p->pool+(p->shared ? 0 : il);
     if (!p->early) TRY(nc_mix_rows(s,d) && q36_gpu_synchronize());
     nc_pool extra=nc_layer_spare(p,il);
-    unsigned start=0,room=b->size+extra.size-nh;
+    /* Only small pools can need a second decode wave. The shared
+     * slots that cannot fit this layer do not count towards its room. */
+    unsigned wave=b->size+extra.size;
+    if (!p->prefill && b->size<nh+nm)
+        for (unsigned i=0;i<extra.size;i++) wave-=extra.slot[i].bytes<b->stride;
+    unsigned start=0,room=wave-nh;
     if (nm>room && p->frequency) nc_cold_first(miss,nm,p->freq+il*NC_E+1);
     /* A cold prompt can exceed one layer's pool. Borrow empty slots from
      * later layers for the coldest experts. The next route fences this
@@ -674,7 +700,6 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
         for (unsigned j=0;j<spare;j++) d->slot[miss[j]]=temp+j;
         room+=spare;
     }
-    unsigned wave=b->size+extra.size;
     if (p->long_prompt && d->n>=64 && nh && room<nm && wave>NC_BANK) {
         /* Warm batches can pin every hot slot. Start cold reads in the
          * unused prediction rows. Leave a final wave so the fence below
@@ -815,7 +840,8 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
     nc_gpu *g=s->runtime;
     if (!n || n>g->cap || pos>(unsigned)s->ctx_size || n>(unsigned)s->ctx_size-pos ||
         !nc_grow_kv(g,pos+n,s->ctx_size)) return false;
-    g->pending=0;
+    g->pending=g->undo=0;
+    g->rolling=!g->draft && g->banks==2 && n==1;
     if (g->cache) nc_spare(g,n,pos+n);
     if (g->reset) {
         TRY(nc_gpu_reset(g));
@@ -862,6 +888,10 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
             TRY(q36_dump_activation_gpu(s,Q36_DUMP_FFN_OUT,i,g->y));
             OP(NC_WRITE,rows*NC_D/128,0,g->streams,g->y,W(a->ffn.mix),W(a->ffn.write),NULL);
         }
+    }
+    if (g->rolling) {
+        g->bank^=1;
+        g->undo=pos;
     }
     /* The head (including the remote stage's head) reads the last row. */
     nc_select_row(g,n-1);

@@ -252,6 +252,8 @@ static int nc_verify_ssd(q36_session *s,int *tokens,int excluded) {
     g->frontier++;
     if (!verify) return 1;
     if (nc_target_top(s,tokens,1,excluded)!=tokens[1]) return 1;
+    memcpy(g->last+NC_D,g->last,NC_D*4);
+    g->undo=g->frontier;
     g->bank^=1;
     nc_select_row(g,1);
     if (!nc_gpu_final(s) || !nc_gpu_project(s,s->logits) ||
@@ -263,7 +265,7 @@ static int nc_verify_ssd(q36_session *s,int *tokens,int excluded) {
 typedef struct { int token,excluded,guess; } nc_lookahead;
 
 /* The worker is evaluating the seed. Spend that time on the next prefix.
- * The worker never sees a rejected guess and needs no rollback buffers. */
+ * Only committed tokens reach the worker. */
 static bool nc_next_prefix(q36_session *s,float *prefix,void *arg) {
     nc_lookahead *a=arg;
     nc_gpu *g=s->runtime;
@@ -281,8 +283,8 @@ static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int exclude
     float hidden[NC_D];
     if (g->frontier!=s->slice_pos) return -1;
     if (g->pending && g->pending==(unsigned)tokens[0]+1 && !g->reset) {
-        g->pending=0;
-        g->bank^=1;
+        g->pending=g->undo=0;
+        g->bank=(g->bank+1)%g->banks;
         g->reused++;
     } else if (!nc_gpu_forward(s,tokens,1,g->frontier,NULL,g->prefix,NULL)) return -1;
     for (int i=0;i<cap;i++) {
@@ -292,6 +294,10 @@ static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int exclude
                                         more ? nc_next_prefix : NULL,&a,err,errlen);
         if (rc<=0) return rc;
         s->slice_pos++;
+        if (i) {
+            g->undo=g->frontier;
+            memcpy(g->last+NC_D,g->last,NC_D*4);
+        }
         if (!more)
             return nc_catchup(s,tokens+i,1,g->frontier,hidden) ? i+1 : -1;
         /* Proposing already appended the seed's shifted KV. */
@@ -305,9 +311,39 @@ static int nc_verify_dual(q36_session *s,int *tokens,int cap,int eos,int exclude
         }
         g->proposed++;
         if (nc_target_top(s,tokens,i+1,excluded)!=a.guess) return i+1;
-        g->bank^=1;
+        g->bank=(g->bank+1)%g->banks;
         tokens[i+1]=a.guess;
         g->accepted++;
     }
     return -1;
+}
+
+/* The draft stores shifted keys. Its next proposal overwrites the
+ * discarded row. Only the small normalized seed needs to be saved. */
+static bool nc_can_rewind(const q36_session *s,int pos) {
+    if (!s->engine->nc_draft || !s->checkpoint_valid || pos<=0 ||
+        pos!=s->checkpoint.len-1) return false;
+    const nc_gpu *g=s->runtime;
+    return g->undo==(unsigned)pos && g->frontier==(unsigned)pos+1 &&
+           (!s->dist || q36_dist_nano_ready(s->dist));
+}
+
+static bool nc_restore_one(q36_session *s,unsigned pos) {
+    nc_gpu *g=s->runtime;
+    if (!pos || g->undo!=pos || g->banks<2) return false;
+    if (g->draft) {
+        memcpy(g->last,g->last+NC_D,NC_D*4);
+        if (!q36_gpu_tensor_write(g->x,0,g->last,NC_D*4) || !nc_gpu_project(s,s->logits)) return false;
+        g->frontier=pos;
+    }
+    g->bank=(g->bank+g->banks-1)%g->banks;
+    g->undo=g->pending=0;
+    if (!s->engine->ssd_streaming) s->slice_pos=pos;
+    return true;
+}
+
+static bool nc_rewind_one(q36_session *s,int pos) {
+    if (s->dist ? !q36_dist_session_prompt(s->dist,s,pos,true) : !nc_restore_one(s,pos)) return false;
+    s->checkpoint.len=pos;
+    return true;
 }

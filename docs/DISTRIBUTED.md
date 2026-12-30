@@ -124,8 +124,9 @@ decoding with the same prompt and context. See [speculative decoding](SPECULATIV
 ## NemoChonk Nano 95B-A7B
 
 Build the Vulkan binaries and run `./download_model.sh nemochonk` on
-both boards. Use the 19/21 split to leave the most room for context.
-The benchmark runs the 19-layer coordinator on the faster BC-250.
+both boards. Use 19/21 for plain decode or the highest measured MTP
+decode rate. With the 350M MTP head and a desktop on the coordinator,
+18/22 gave more room for context on the [tested pair](TESTING.md#nemochonk-resident-capacity).
 Replace the sample address with the coordinator's address on the
 trusted link and start the worker first.
 
@@ -147,15 +148,17 @@ Both boards keep all their transformer layers and experts resident.
 To enable [Nano MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
 add `--mtp "$head" --mtp-draft 8` on the coordinator alone and use the
 updated worker binary. Deploy `vulkan/nemochonk.spv` and `vulkan/nemochonk_select.spv` with the executable on both boards.
-Both boards keep the same layer ranges. Only a confirmed token's
-activations reach the worker.
+For the long-context MTP split, change the coordinator to
+`--layers 0:17` and the worker to `--layers 18:output`. Keep the same
+`--ctx 262144` on both boards. Only a confirmed token's activations
+reach the worker.
 During MTP prefill the worker returns the normalized hidden rows for
 draft cache construction. Both ends request a 4 MiB TCP send buffer
 to queue these batches while the other board computes.
 
-Omit `--ssd-streaming` on both boards. The coordinator holds layers 0
-through 18 and the vocabulary projection. The worker holds layers 19
-through 39 and final normalization. The coordinator reads token rows
+Omit `--ssd-streaming` on both boards. In the 19/21 example the
+coordinator holds layers 0 through 18 and the vocabulary projection.
+The worker holds layers 19 through 39 and final normalization. The coordinator reads token rows
 from the mapped GGUF, saving a 432 MiB Q4_K embedding allocation.
 Unsloth varies the expert quantization by layer. The 19/21 split places
 12.15 GiB of weights on the coordinator and 12.33 GiB on the worker.
@@ -176,15 +179,22 @@ The recurrent states have a fixed size. The example uses QuarkStar's
 current context limit. The earlier full allocation used [12.82 and 13.00
 GiB](TESTING.md#nemochonk-long-prefill) for one session.
 
-Resident Nano stages now start with up to 4,096 KV rows. They grow the
-same FP8 buffers in 16,384-row steps up to the configured context. At
-262,144 tokens this defers about 650 MiB per board and another 162 MiB
-for an enabled draft on the coordinator. All stage weights stay resident.
+Resident Nano stages start with up to 4,096 KV rows and grow to
+16,384-row boundaries. Each board stores KV for its own four sparse
+layers. MTP adds one distinct 165 MiB draft cache on the coordinator
+at 262,144 positions. The two boards never duplicate the target KV.
+
+On BC-250 queues supporting Vulkan sparse binding and buffer residency,
+each layer has a continuous GPU address range. New pages extend the
+mapped prefix without copying it. The final growth step adds 41.25 MiB
+per board plus 10.31 MiB for MTP. With flat allocations the final step
+also needs space for a 154.69 MiB old layer. Both paths use identical
+FP8 bytes, shaders and checkpoint layout.
 
 On Linux UMA devices QuarkStar checks available system RAM before staging
 weights, creating a session and growing KV. It checks again at each new
 Vulkan allocation of 1 MiB or more. It budgets 512 MiB for the driver
-and other activity, plus space for the largest temporary KV copy.
+and other activity, plus the largest temporary KV copy on the flat path.
 Swap cannot back pinned GPU buffers. A launch or growth request can fail
 on a busy board. The configured context and layer split stay unchanged.
 
@@ -196,8 +206,18 @@ includes the 350M draft. Leave additional space for the OS and applications.
 | Stage | Weights | Initial session | Session at 262,144 tokens |
 | --- | ---: | ---: | ---: |
 | Coordinator | 12,444.3 | 38.5 | 688.2 |
-| Coordinator with MTP | 12,770.4 | 60.3 | 872.4 |
+| Coordinator with MTP | 12,770.4 | 72.5 | 884.6 |
 | Worker | 12,625.8 | 40.4 | 690.1 |
+
+The worker reports its base size before the handshake. Enabling MTP on
+the coordinator adds 13.8 MiB per worker session for one-token rewind
+at this split. Only the coordinator loads the draft.
+
+For 18/22 with MTP, the coordinator reported 11,816.5 MiB of weights and
+882.1 MiB per full session. The worker reported 13,579.7 MiB of weights
+and 691.0 MiB per full session before negotiating MTP. Moving that layer
+frees 953.9 MiB of weights on the coordinator and costs the worker the
+same amount. Check available memory on the worker before switching.
 
 The coordinator sends 9,216 FP32 values per token. For logits, the worker
 collapses the three streams and returns 3,072 normalized FP32 values.
@@ -523,8 +543,20 @@ fails the current operation. The next session operation reconnects and
 replays its token checkpoint across both stages. Failed or cancelled work
 does not commit a partial checkpoint.
 
-Pipeline snapshots and disk checkpoints contain tokens, so restoring them
-requires prefill. Single-machine KV payloads cannot be loaded into a pipeline.
+NemoChonk text checkpoints store the committed recurrent states, convolution
+windows, sparse attention rows, logits and tokens. With MTP they also store
+the shifted draft cache and final hidden row. The coordinator streams the
+worker's layers through a 64 KiB buffer. Only the coordinator needs file
+access. Both binaries must support the new checkpoint commands.
+
+The same Vulkan checkpoint can move between SSD and resident pipelines.
+A changed backend or draft uses token replay. A different target model is
+rejected. Legacy token checkpoints remain readable. In-memory snapshots
+fall back to tokens above 128 MiB or when Vulkan has insufficient RAM.
+Disk checkpoints stream the full live prefix. The agent still saves
+image sessions with their original image data.
+
+Other pipelines use token replay for snapshots and disk checkpoints.
 Replay uses the session's current steering strengths. After a fade or a live
 `/steer` change, replaying the same tokens can produce different logits.
 

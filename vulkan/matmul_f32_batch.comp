@@ -1,7 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#define TOKENS 16
+layout(constant_id=0) const uint TOKENS=16;
 /* Reuse each router weight across token rows; each lane keeps the original
  * strided dot chain and the same 64-lane reduction. */
 layout(local_size_x=64) in;

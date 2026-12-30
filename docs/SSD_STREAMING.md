@@ -62,6 +62,13 @@ configured KV capacity so unused rows can hold borrowed expert slots.
 Opening another session checks the current budget again. If needed, it
 releases whole expert banks and keeps at least one bank per active pool.
 
+Automatic SSD prefill starts at up to 4,096 rows. Under memory pressure
+the engine halves the batch and reports the change. It keeps at least
+1,024 rows when the only alternative is trimming optional expert slots.
+Tighter budgets or an arena allocation failure can reduce it to 32 rows.
+An explicit `--prefill-chunk` or `Q36_VK_PREFILL_CHUNK` disables these
+retries. The context limit and FP8 cache format stay the same.
+
 The [NemoChonk](MODELS.md#nemochonk-nano-95b-a7b) single-board Vulkan path uses
 84% of the device working set on a BC-250, including static weights,
 context buffers and a 256 MiB staging margin. Devices with less than
@@ -80,15 +87,15 @@ With a 262,144-token context, automatic sizing on the test BC-250 leaves
 [342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
 Plain decode and pair verification need at most two rows of the
 4,096-row prefill arena. The unused ranges hold 282 more experts.
-The 128 prediction slots use host-visible Vulkan memory and can also
-hold experts during decode, bringing the totals to 5,461 and 5,123
-before borrowing unused context memory.
+The prediction buffer holds 128 of the largest experts during prefill.
+During decode it fits 172 of the smallest experts, bringing the totals
+to 5,505 and 5,167 before borrowing unused context memory.
 
-The eight target attention buffers can hold whole expert pairs beyond
-the current prefix. For a 2,049-token prompt this adds 712 slots, for
-6,173 in plain decode or 5,835 with MTP. Prefill divides this space among
-routed layers so the earliest layers cannot fill it all. Decode shares
-the surviving slots across layers. Before writing new FP8 rows the
+Prefill divides the unused bytes of the eight target attention buffers
+among routed layers. Each partition holds whole UP and DOWN pairs at
+that layer's quantized size. For a 2,049-token prompt this adds 848 slots,
+for 6,353 in plain decode or 6,015 with MTP. During decode any layer can
+reuse a slot large enough for its pair. Before writing new FP8 rows the
 engine removes any overlapping experts, including those in the path of a
 second verification row. All 262,144 positions remain available.
 
@@ -107,9 +114,10 @@ direct reads fall back to buffered reads if needed.
 
 Prefill groups all rows for the same expert and loads it once per batch.
 The BC-250 issues up to ten rows per expert dispatch. Each workgroup
-shares weight decoding across the largest group of up to six rows that
-divides the dispatch evenly. For example, nine rows use three groups
-of three and ten use two groups of five. This applies to IQ2_XXS,
+shares weight decoding across the largest group of up to seven rows that
+divides the dispatch evenly. Seven rows share a single pass over the
+weights, nine use three groups of three and ten use two groups of five.
+The resident pipeline keeps its six-row groups. This applies to IQ2_XXS,
 IQ1_S, IQ2_XS and IQ2_S. Row offsets point
 into the session arena, so an early UP result stays with its token until
 DOWN arrives. On a cold prompt, the scheduler borrows empty space in

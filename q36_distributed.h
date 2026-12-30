@@ -30,6 +30,7 @@ typedef struct {
     const float *embeddings;
 } q36_dist_vision;
 
+bool q36_dist_nano_worker_mtp(const q36_dist_engine *d);
 bool q36_dist_enabled(const q36_dist_options *opt);
 void q36_dist_usage(FILE *fp);
 q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
@@ -44,6 +45,11 @@ int q36_dist_session_create(q36_dist_session **out, q36_dist_engine *engine, int
 void q36_dist_session_free(q36_dist_session *d);
 void q36_dist_session_lock(q36_dist_session *d);
 void q36_dist_session_unlock(q36_dist_session *d);
+bool q36_dist_nano_ready(q36_dist_session *s);
+typedef int (*q36_state_io)(void *ud,void *data,size_t bytes);
+int q36_session_nano_state(q36_session *s,unsigned pos,bool load,q36_state_io io,void *ud);
+int q36_dist_nano_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                        uint64_t bytes,q36_state_io io,void *ud);
 bool q36_dist_session_prompt(q36_dist_session *d, q36_session *owner, uint32_t pos, bool restore);
 int q36_dist_session_set_vision(q36_dist_session *d, const q36_vision_span *images,
         size_t count, char *err, size_t errlen);

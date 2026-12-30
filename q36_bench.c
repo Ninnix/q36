@@ -715,7 +715,11 @@ int main(int argc, char **argv) {
             break;
         }
 
-        if (cfg.gen_tokens > 0 &&
+        /* A native Nano snapshot can hold both stages. The final decode
+         * has no following prefix to restore. */
+        if (frontier == cfg.ctx_max && q36_engine_is_nemochonk(engine))
+            q36_session_snapshot_free(&snap);
+        else if (cfg.gen_tokens > 0 &&
             q36_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
             fprintf(stderr, "q36-bench: snapshot at %d failed: %s\n", frontier, err);
             rc = 1;

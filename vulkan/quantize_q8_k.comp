@@ -5,10 +5,12 @@
  * matches q36_vk_block_q8_K exactly: d, dmin=0, 64 packed q bytes, 8 packed
  * bsum word pairs. The host quantizer is the reference for numeric tests. */
 
-#ifdef Q36_QWEN4_HC
-#extension GL_GOOGLE_include_directive : require
+#if defined(Q36_QWEN4_HC) || defined(Q36_NC_ACT)
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#ifdef Q36_QWEN4_HC
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #ifdef Q36_QWEN4_HC_Q8
 #include "reference_math.glsl"
@@ -179,7 +181,13 @@ void main(void) {
     }
 
     float maxv;
-#ifdef Q36_QWEN4_HC
+#ifdef Q36_NC_ACT
+    // The squared expert activation is nonnegative. Only latent rows
+    // need the first signed maximum in the event of a tie.
+    if (gl_SubgroupSize==64 && pc.in_dim!=768) {
+        maxv=subgroupMax(best_abs);
+    } else
+#elif defined(Q36_QWEN4_HC)
     if (gl_SubgroupSize==64) {
         float m=subgroupMax(best_abs);
         uint first=subgroupMin(best_abs==m ? best_idx : ~0u);

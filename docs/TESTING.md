@@ -250,6 +250,40 @@ cache. The 500M and smaller heads were timed and measured together.
 The larger heads retain the original timings with peak allocations
 remeasured on 80 rows.
 
+### NemoChonk resident capacity
+
+The BC-250 pair used the Unsloth UD-IQ2_XXS model, 64-row prefill
+chunks and native FP8 K, V and index rows. MTP used the 350M head
+and `--mtp-draft 8` on the coordinator. Each timing used 8,192
+story tokens and 64 greedy output tokens. All generated IDs and full
+pre-decode logit dumps matched. Both MTP splits accepted 54 of 57
+in-block proposals and reused six prefixes across calls.
+
+| Resident layers | Prefill tok/s | Decode tok/s | Coordinator KV rows | Worker KV rows |
+| --- | ---: | ---: | ---: | ---: |
+| 19/21 plain, paged | 288.74 | 46.62 | 262,144 | 262,144 |
+| 19/21 MTP, flat | 288.25 | 80.01 | 147,456 | 262,144 |
+| 19/21 MTP, paged | 288.93 | 80.15 | 163,840 | 262,144 |
+| 18/22 MTP, paged | 282.49 | 74.88 | 262,144 | 262,144 |
+
+After timing, a temporary probe extended each live stage to successive
+16,384-row boundaries, writing every new page. The table shows the last
+successful allocation with the engine's 512 MiB reserve. Capacity depends
+on desktop activity. Rates above are for the measured prompt length.
+In another 18/22 MTP run, a test harness allocated and wrote all
+262,144 rows on both boards **before** timing the same 8,192-token
+prompt. With all nine buffers resident it measured 283.06 tok/s
+prefill and 76.60 tok/s decode, with identical prompt logits and 64
+output IDs. Immediately after allocation, the coordinator reported
+1,063 MiB available and the worker 553 MiB. The worker had little
+margin for other applications. A separate Vulkan test checks index
+selection and value gathering at the last position using a synthetic
+cache. Throughput on a 262,144-token prompt was not measured.
+
+The last decode in a NemoChonk benchmark needs no snapshot because
+there is no following prefix to restore. Its CSV row reports zero
+snapshot bytes. Earlier steps in a sweep still save and restore state.
+
 ### NemoChonk live MTP
 
 The Vulkan test first compares the draft's FP8 cache after batched
@@ -259,6 +293,47 @@ It compares all token IDs and all 262,144 FP32 logits byte for byte at
 each block end. Both acceptance and rejection must occur. The SSD test
 uses a low confidence threshold to exercise rejections. The resident
 test also checks prefix reuse across blocks and stops at the token limit.
+The first accepted pair exercises one-token rewind, regeneration, a disk
+checkpoint, a divergent token and native restore. The remaining blocks
+check continuation against ordinary decode. Use `Q36_NC_TEST_EXPERTS=N`
+to cap the test's SSD expert count without reducing the context.
+
+The model-free Vulkan tests compare two, four, six and eight causal index
+queries against scalar scores. They also check the shared value gather,
+a simulated arena allocation failure and KV growth. For kernel comparisons
+set one of `Q36_NC_SINGLE_VALUE`, `Q36_NC_SINGLE_INDEX`, `Q36_NC_SINGLE_MIX`
+or `Q36_NC_SINGLE_ROUTER` to 1. Unset the variable to restore automatic
+dispatch.
+
+On one BC-250 a 3,072-token story prefill and 96 greedy MTP tokens used
+the 350M head, a margin of 3, 4,713 permanent SSD expert slots and a
+262,144-token context. The comparison used the same build with the
+previous two-query indexer and single-row dispatches as the baseline.
+The run order was baseline, tiled, tiled, baseline.
+
+| Dispatch | Prefill tok/s | MTP decode tok/s |
+| --- | ---: | ---: |
+| Previous | 91.08, 91.51 | 13.54, 13.38 |
+| Tiled | 91.52, 91.32 | 13.72, 13.88 |
+
+All four runs matched the complete frontier logits and 96 token IDs.
+Each accepted 44 proposals and skipped eight. The prefill difference
+was smaller than the variation between baseline runs.
+
+The resident 19/21 pair used the same dispatch comparison with MTP off,
+8,192 prompt tokens, 64 greedy tokens and a 262,144-token context. The
+four runs matched all prompt logits and generated IDs. The order of the
+two dispatches reversed in the second comparison.
+
+| Dispatch | Prefill tok/s | Plain decode tok/s |
+| --- | ---: | ---: |
+| Previous | 282.44, 273.78 | 44.71, 44.47 |
+| Tiled | 277.43, 279.44 | 44.66, 44.72 |
+
+Neither dual-board rate showed a repeatable improvement. In a separate
+MTP growth run with native checkpoint restore and one-token rewind, the
+coordinator reached 792 MiB available. The worker's peak Vulkan allocation
+was 12.41 GiB. Keep a RAM monitor active when testing on a desktop.
 
 ```sh
 make tests/test_nemochonk_vk q36-bench
@@ -270,7 +345,9 @@ Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head"
 Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head" 192.168.1.10 9911
 ```
 
-Set `Q36_NC_TEST_GROW=1` on the coordinator for a 4,088-token prompt.
+The default test prefix is 19 layers. For the 18/22 split, start the
+worker with `--layers 18:output` and set `Q36_NC_TEST_PREFIX=18` on the
+coordinator. Set `Q36_NC_TEST_GROW=1` for a 4,088-token prompt.
 Ordinary decode then crosses the initial 4,096-row boundary. Speculative
 replay uses the enlarged buffers and checks token IDs and full logits
 against the ordinary run.
@@ -504,6 +581,32 @@ To time a longer decode without writing logit traces, run the standard
 917 proposals. The short-run slowdown did not repeat in this test.
 
 ### NemoChonk SSD comparisons
+
+With the Unsloth UD-IQ2_XXS GGUF, a BC-250 ran the same story prompt
+before and after packing borrowed expert slots by weight size and tuning
+the Vulkan expert kernels. Both release builds used 12 threads, automatic
+SSD sizing, 262,144 context positions and FP8 E4M3 K, V and index rows.
+MTP used the 350M head with draft length 2 and margin 3. Each row is a
+single paired run. Compare within rows because the prompt lengths differ.
+
+| Prompt / generated tokens | Decode expert loads | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| 2,049 / 160 plain | 2,392 → 2,234 | 66.40 → 66.94 | 13.85 → 14.39 |
+| 3,072 / 192 MTP | 3,043 → 2,822 | 91.02 → 90.65 | 14.89 → 15.51 |
+
+All generated IDs and complete pre-decode logit dumps matched within
+each pair. Both MTP runs accepted 89 drafts. For these single-batch
+prompts, subtract prefill `demand` from shutdown `reads` in
+`Q36_SSD_PROFILE=1` output to count decode loads. One expert load
+covers both UP and DOWN. Including prefill and prediction, requested
+expert data fell from 21.04 to 20.80 GB for plain decode and from 23.02
+to 22.69 GB with MTP. Prefill throughput was within 1% either way.
+
+A separate BC-250 profile with 2,048 story tokens, eight generated
+tokens and a fixed 2,048-expert cache disabled borrowing to isolate
+the kernels. With `Q36_VK_PROF_KERNEL=1`, expert projections used
+57,690,560 workgroups instead of 61,402,240 and took 3,358 ms
+instead of 3,384 ms. This fixed cache is for the profile only.
 
 Run the switches sequentially on one BC-250 with the Unsloth UD-IQ2_XXS GGUF.
 
@@ -875,7 +978,7 @@ projections took 9.83 and 9.71 microseconds, down from 20.97 and 18.96.
 The Q8_0 tensors in the GGUF and the FP8 cache format are unchanged.
 
 The [19/21 split](DISTRIBUTED.md#nemochonk-nano-95b-a7b) minimizes
-peak stage memory across all 39 layer boundaries. The faster board
+peak model weight size across all 39 layer boundaries without MTP. The faster board
 used an ACE compute queue and ran the shorter prefix. The worker used
 the graphics queue fallback. Across the two grouped timing runs, the
 lowest samples of available system memory were 462 MiB on the coordinator

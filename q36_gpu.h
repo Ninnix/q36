@@ -63,12 +63,12 @@ int q36_gpu_dspark_supported(void);
 enum {
     NC_EXPAND=1,NC_READ,NC_WRITE,NC_CONVOLVE,NC_L2,NC_DELTA,NC_GATE,NC_NORM,
     NC_PACK,NC_ROUND,NC_INDEX,NC_SELECT,NC_SCORE,NC_SOFTMAX,NC_VALUE,NC_ACT,NC_ADD,
-    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_INDEX2,NC_OPS
+    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_INDEX2,NC_INDEX4,NC_INDEX8,NC_VALUE4,NC_OPS
 };
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e);
-enum { NC_GROUP=6 };
+enum { NC_GROUP=6,NC_STREAM_GROUP=7 };
 typedef struct {
     unsigned n,first,group;
     q36_gpu_tensor *latent[10],*act[10],*out[10];
@@ -166,6 +166,10 @@ float q36_gpu_host_softplus(float x);
 q36_gpu_tensor *q36_gpu_tensor_alloc(uint64_t bytes);
 /* Persistent storage whose rows are written before use. */
 q36_gpu_tensor *q36_gpu_tensor_alloc_uninitialized(uint64_t bytes);
+q36_gpu_tensor *q36_gpu_kv_alloc(uint64_t bytes, uint64_t limit);
+bool q36_gpu_kv_paged(const q36_gpu_tensor *t);
+bool q36_gpu_kv_extend(q36_gpu_tensor *t, uint64_t bytes);
+void *q36_gpu_kv_span(q36_gpu_tensor *t, uint64_t off, uint64_t *len);
 /* Output-only scratch. Contents are undefined until a GPU command writes it. */
 q36_gpu_tensor *q36_gpu_tensor_alloc_scratch(uint64_t bytes);
 q36_gpu_tensor *q36_gpu_tensor_view(const q36_gpu_tensor *base, uint64_t offset, uint64_t bytes);

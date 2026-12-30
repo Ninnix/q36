@@ -10,6 +10,8 @@ typedef struct {
 
 typedef struct nc_weights {
     struct nc_cache *cache;
+    uint64_t key;
+    bool auto_batch;
     q36_tensor *eh,*enorm,*hnorm;
     const float *router_bias[NC_L];
     q36_tensor *head;
