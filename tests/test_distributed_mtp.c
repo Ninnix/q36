@@ -34,12 +34,43 @@ static bool boundary(void *ud, int token) {
     (void)token;
     return ++*(int *)ud > 1;
 }
+
+/* The next greedy token can break the pattern. Require the selector to
+ * commit the entire matching prefix and stop at the first disagreement. */
+static int repeat_block(q36_engine *e, q36_session *spec, q36_session *plain,
+                        const char *pattern, int eos) {
+    q36_tokens repeat = {0};
+    q36_tokenize_text(e, pattern, &repeat);
+    int period = repeat.len;
+    assert(period >= 8);
+    while (repeat.len < 256) q36_tokens_push(&repeat, repeat.v[repeat.len % period]);
+    q36_session_invalidate(spec); q36_session_invalidate(plain);
+    check(q36_session_sync(spec, &repeat, error, sizeof(error)));
+    check(q36_session_sync(plain, &repeat, error, sizeof(error)));
+    same(spec, plain);
+    int accepted[8], seed = top(plain, eos);
+    int n = q36_session_eval_speculative_argmax_excluding(spec, seed, 8, eos,
+        accepted, 8, error, sizeof(error));
+    if (n < 1) check(1);
+    assert(n <= 8);
+    for (int j = 0; j < n; j++) {
+        assert(accepted[j] == repeat.v[(repeat.len + j) % period]);
+        assert(accepted[j] == top(plain, eos));
+        check(q36_session_eval(plain, accepted[j], error, sizeof(error)));
+    }
+    if (n < 8) assert(top(plain, eos) != repeat.v[(repeat.len + n) % period]);
+    same(spec, plain);
+    q36_tokens_free(&repeat);
+    fprintf(stderr, "pipeline MTP adaptive %d/8: exact\n", n);
+    return n;
+}
+
 int main(int argc, char **argv) {
     q36_engine_options opt = {.backend=Q36_BACKEND_VULKAN, .context_size=1024,
         .session_count=2, .prefill_chunk=32, .mtp_draft_tokens=4, .mtp_margin=0,
         .cache_type_k=Q36_KV_CACHE_Q8_0, .cache_type_v=Q36_KV_CACHE_Q4_0};
     int fill = 0;
-    bool qwen4 = false, compact = false;
+    bool qwen4 = false, compact = false, hybrid = false;
     for (int i = 1; i < argc; i++) {
         int rc = q36_dist_parse_cli_arg(argv[i], &i, argc, argv, &opt.distributed, error, sizeof(error));
         if (rc < 0) check(1);
@@ -57,13 +88,17 @@ int main(int argc, char **argv) {
             qwen4 = true;
         else if (!strcmp(argv[i], "--compact"))
             compact = true;
+        else if (!strcmp(argv[i], "--hybrid"))
+            hybrid = true;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     assert(opt.model_path && opt.distributed.role == Q36_DISTRIBUTED_COORDINATOR);
     assert(fill >= 0 && fill < opt.context_size);
+    assert(!hybrid || (qwen4 && !compact));
     if (qwen4) {
         opt.mtp_draft_tokens = Q36_DIST_VERIFY_MAX;
-        if (!compact) opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_F16;
+        if (hybrid) opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_AUTO;
+        else if (!compact) opt.cache_type_k = opt.cache_type_v = Q36_KV_CACHE_F16;
     }
     opt.mtp_path = opt.model_path;
     q36_engine *e = NULL;
@@ -154,26 +189,9 @@ int main(int argc, char **argv) {
     same(spec, plain);
     if (qwen4) {
         /* Verify that the normal selector can reach eight on a Q8_0 output head. */
-        q36_tokens repeat = {0};
-        q36_tokenize_text(e, " a b c d e f g h i j k l m n o p", &repeat);
-        int period = repeat.len;
-        assert(period >= 8);
-        while (repeat.len < 256) q36_tokens_push(&repeat, repeat.v[repeat.len % period]);
-        q36_session_invalidate(spec); q36_session_invalidate(plain);
-        check(q36_session_sync(spec, &repeat, error, sizeof(error)));
-        check(q36_session_sync(plain, &repeat, error, sizeof(error)));
-        seed = top(plain, eos);
-        n = q36_session_eval_speculative_argmax_excluding(spec, seed, 8, eos,
-            accepted, 16, error, sizeof(error));
-        if (n < 1) check(1);
-        assert(n == 8);
-        for (int j = 0; j < n; j++) {
-            assert(accepted[j] == top(plain, eos));
-            check(q36_session_eval(plain, accepted[j], error, sizeof(error)));
-        }
-        same(spec, plain);
-        q36_tokens_free(&repeat);
-        fprintf(stderr, "pipeline MTP adaptive 8/8: exact\n");
+        int first = repeat_block(e, spec, plain, " a b c d e f g h i j k l m n o p", eos);
+        int second = repeat_block(e, spec, plain, " a b c d e f g h i j k l m n o p q r s t u v w x y z", eos);
+        assert(first == 8 || second == 8);
     }
     assert(multi > 0);
     fprintf(stderr, "pipeline MTP blocks=%d multi=%d; rejection, snapshot, payload, boundary: exact\n", blocks, multi);

@@ -54,8 +54,7 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     if (!projected ||
         !q36_q4_gpu_weight(g,m,l->attn_k_norm) ||
         !q36_q4_gpu_op(g,11,256,2,g->v[Q4_TMP],g->v[Q4_K],g->weight,NULL,NULL,NULL,0,pos,0,1)) return false;
-    int slot=q36_q4_gpu_prompt_slot(g,il,pos);
-    if (!q36_q4_gpu_store_kv(g,il,pos,slot) ||
+    if (!q36_q4_gpu_store_kv(g,il,pos) ||
         !q36_q4_gpu_index(g,m,l,il,pos,Q4_TMP2)) return false;
     if (g->verify.mode==Q4_VERIFY_PAIR && g->cache_index && pos%4==2) {
         /* The proposal closed this group. Keep the seed's raw key in
@@ -124,7 +123,7 @@ static bool q36_q4_gpu_attention_batch(q36_q4_gpu *g, const q36_model *m,
     }
     uint32_t count=pos+n;
     if (sparse) count=g->batch ? (count>2051 ? 2051 : count) : 2048+count%4;
-    return q36_q4_gpu_attend(g,il,count,!sparse,slot) && Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
+    return q36_q4_gpu_attend(g,il,count,!sparse) && Q4_MM(l->attn_output,Q4_BLOCK,Q4_O);
 }
 
 static bool q36_q4_gpu_moe_batch(q36_q4_gpu *g, const q36_model *m,

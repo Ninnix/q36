@@ -412,6 +412,10 @@ compares full logits across prefill, decode, isolated sessions, divergent
 prompts, snapshots, checkpoint replay, and prefix extension.
 [tests/test_distributed_mtp.c](../tests/test_distributed_mtp.c) compares
 speculation with ordinary target decoding, including rejection and replay.
+For Qwen4, pass `--qwen4 --hybrid` and leave both worker cache flags
+unset to exercise the default encoder. The repeated sequences check that
+verification stops at the first greedy disagreement and accepts a full
+eight-token block when the target follows the pattern.
 Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 ## Current limits

@@ -1804,7 +1804,6 @@ q36_context_memory q36_context_memory_estimate_configured(
             uint32_t buffers=qwen4 && cap>1 ? 8 : 21;
             m.scratch_bytes=2ull*248320*sizeof(float)+(16u<<20)+(uint64_t)cap*buffers*65536+
                 q36_q4_score_bytes(ctx_size,cap,qwen4,NULL,NULL);
-            if (qwen4 && hybrid) m.scratch_bytes+=(Q36_N_LAYER/4)*2*Q36_Q4_SPAN*512*sizeof(uint16_t);
         }
         m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
         return m;
@@ -14261,9 +14260,6 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (count>budget) count=budget;
     if (count>capacity) count=capacity;
     if (count>s->ctx_size-s->checkpoint.len) count=s->ctx_size-s->checkpoint.len;
-    /* A verifier batch must use the same KV precision as each target step. */
-    if (!s->dist && g->keep_prompt_kv && pos<Q36_Q4_SPAN && pos+count>Q36_Q4_SPAN)
-        count=Q36_Q4_SPAN-pos;
     if (count<2 || !s->checkpoint_valid || !pos || (uint32_t)first>=Q36_N_VOCAB ||
         first==eos || (boundary && boundary(ud,first))) goto single;
 

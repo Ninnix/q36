@@ -413,6 +413,15 @@ static bool nvfp4_rows(void) {
         hadamard(x+t*stride,width,64);
         for (unsigned j=0;ok && j<width;j++) ok=out[j]==0.5f*x[t*stride+j];
     }
+    /* Least squares picks step 5. The key fit picks 5.5 to limit
+     * attenuation and the value fit picks 6 to preserve energy. */
+    const float sample[]={2,-3,17,-20};
+    for (unsigned j=0;j<16;j++) x[j]=sample[j%4];
+    ok=ok && q36_gpu_tensor_write(src,0,x,width*sizeof(float)) &&
+        q36_gpu_qwen4_nvfp4(k,v,src,src,0,rows,1,stride);
+    for (int i=0;ok && i<2;i++)
+        ok=q36_gpu_tensor_read(i ? v : k,0,got,288) &&
+            got[0]==99+i && got[32]==0x91 && got[33]==(i ? 0xd5 : 0xe5);
     q36_gpu_tensor_free(id);
     q36_gpu_tensor_free(z);
     q36_gpu_tensor_free(k);
@@ -1046,8 +1055,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     for (uint32_t k=0; ok && k<nlayer; k++) {
         uint32_t il=layers[k]; engine.layer_start=engine.layer_end=il;
         if (nvfp4 && il%4!=3) continue;
-        /* Cross from the F16 prompt span to NVFP4 on the last decode.
-         * Layer 11 still exercises NVFP4 from the very first row. */
+        /* Compare prefill and decode on both sides of the 128-row attention span. */
         if (nvfp4) {
             engine.routed_quant_bits=il==3 ? 2 : 0;
             nt=il==3 ? Q36_Q4_SPAN+1 : Q36_GPU_QWEN4_BATCH_MAX+1;

@@ -206,13 +206,16 @@ def main():
                 print('PASS Muse spatial, OCR, image identity, interleaved images, embedding reuse and tool results')
                 return
             qwen4 = model == 'qwen4-35b-a3b'
+            # Inkling counts its private reasoning against the output limit.
+            inkling = model == 'inkling-2-mini'
+            answer_tokens = 512 if inkling else 16
             question = 'Name the dominant color of the most recent image. Answer with one lowercase word.'
             for api, endpoint, key, limit in [('chat', '/v1/chat/completions', 'messages', 'max_tokens'),
                                                ('responses', '/v1/responses', 'input', 'max_output_tokens'),
                                                ('anthropic', '/v1/messages', 'messages', 'max_tokens')]:
                 text_type = 'input_text' if api == 'responses' else 'text'
                 messages = [{'role': 'user', 'content': [image_part('red', api), {'type': text_type, 'text': question}]}]
-                body = {key: messages, limit: 16, 'temperature': 0, 'think': False,
+                body = {key: messages, limit: answer_tokens, 'temperature': 0, 'think': False,
                         'model': model + '-nothink'}
                 first = request(endpoint, body)
                 assert 'red' in visible(first).lower(), (api, visible(first))
@@ -263,7 +266,7 @@ def main():
                 else:
                     messages = [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'image-test', 'name': 'read', 'input': {}}]},
                                 {'content': [{'type': 'tool_result', 'tool_use_id': 'image-test', 'content': [image_part('blue', api), text]}], 'role': 'user'}]
-                response = request(endpoint, {key: messages, limit: 16, 'temperature': 0, 'think': False})
+                response = request(endpoint, {key: messages, limit: answer_tokens, 'temperature': 0, 'think': False})
                 assert 'blue' in visible(response).lower(), (api, visible(response))
                 print('PASS', api, 'image tool result', flush=True)
             # A complete pending call-ID set authenticates a tool-only continuation.
@@ -290,7 +293,7 @@ def main():
                                   'Use the image from the checkpoint tool if it provides an image, otherwise use my image.')
                     body = {key: [{'role': 'user', 'content': [image_part('red', api),
                                                                {'type': text_type, 'text': prompt}]}],
-                            'tools': [tool], limit: 128, 'temperature': 0, 'think': qwen4}
+                            'tools': [tool], limit: 512 if inkling else 128, 'temperature': 0, 'think': qwen4}
                     first = request(endpoint, body)
                     if api == 'chat':
                         calls = first['choices'][0]['message'].get('tool_calls', [])

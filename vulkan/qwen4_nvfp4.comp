@@ -2,7 +2,7 @@
 layout(local_size_x=64) in;
 layout(binding=0) writeonly buffer Cache { uint dst[]; };
 layout(binding=1) readonly buffer Source { float src[]; };
-layout(push_constant) uniform Params { uint pos, stride, project; } p;
+layout(push_constant) uniform Params { uint pos, stride, key; } p;
 shared float values[64], errors[64], step_size[4];
 shared uint code[64], scale[4];
 
@@ -32,8 +32,6 @@ void main() {
     values[l]=abs(a);
     barrier();
 
-    // Evaluate one scale per lane. Penalizing error along the key direction
-    // limits changes to the query-key dot product after dequantization.
     float m=0;
     for (uint i=0;i<16;i++) m=max(m,values[first+i]);
     // max/6 can round to zero even when smaller E2M1 codes are exact.
@@ -55,7 +53,12 @@ void main() {
             prod+=y*e;
             norm+=y*y;
         }
-        if (p.project!=0) loss+=4*prod*prod/norm;
+        // Penalize attenuation along the key direction. For values,
+        // penalize changes in energy in either direction. With e=x-y,
+        // dot(x,e)-dot(e,e)/2 is half the difference of squared norms.
+        precise float bias=p.key!=0 ? max(prod,0.0) : prod-0.5*loss;
+        float weight=p.key!=0 ? 3.0 : 16.0;
+        loss+=weight*bias*bias/norm;
         errors[l]=loss;
     }
     barrier();
