@@ -207,25 +207,27 @@ void main() {
     } else if (op==10) {
         float v=a[i],s=scale(v,true);
         a[i]=decode(encode(v/s))*s;
-    } else if (op==11) {
-        uint row=gl_WorkGroupID.y,q=uint(weight)+row;
+    } else if (op==11 || op==24) {
+        // Paired prefill queries share both FP8 loads and the scale.
+        uint batch=op==24 ? 2 : 1,row=gl_WorkGroupID.y*batch;
         uint t=g+gl_WorkGroupID.z*gl_NumWorkGroups.x;
-        if (t>=n+row) return;
-        float v=cached(t,512+j);
-        vec4 dots;
-        for(uint k=0;k<4;k++) dots[k]=b[q*512+128*k+j]*v;
-        // On a wave64 board, one wave computes both original subgroup
-        // sums independently. Add them in the same order without a barrier.
-        if(gl_WorkGroupSize.x==64) {
-            float w=cached(t,576+j);
-            vec4 hi;
-            for(uint k=0;k<4;k++) hi[k]=b[q*512+128*k+64+j]*w;
-            dots=subgroupAdd(dots)+subgroupAdd(hi);
-        } else dots=sum_heads(dots);
-        if (j==0) {
-            float score=0;
-            for(uint k=0;k<4;k++) score+=max(0,dots[k])*d[q*4+k];
-            a[row*(n+gl_NumWorkGroups.y-1)+t]=score*inversesqrt(512.);
+        if (t>=n+row+batch-1) return;
+        float v=cached(t,512+j),w=0;
+        if (gl_WorkGroupSize.x==64) w=cached(t,576+j);
+        [[unroll]] for (uint r=0;r<batch;r++) {
+            uint q=uint(weight)+row+r;
+            vec4 dots;
+            for(uint k=0;k<4;k++) dots[k]=b[q*512+128*k+j]*v;
+            if(gl_WorkGroupSize.x==64) {
+                vec4 hi;
+                for(uint k=0;k<4;k++) hi[k]=b[q*512+128*k+64+j]*w;
+                dots=subgroupAdd(dots)+subgroupAdd(hi);
+            } else dots=sum_heads(dots);
+            if (j==0 && t<n+row+r) {
+                float score=0;
+                for(uint k=0;k<4;k++) score+=max(0,dots[k])*d[q*4+k];
+                a[(row+r)*(n+gl_NumWorkGroups.y*batch-1)+t]=score*inversesqrt(512.);
+            }
         }
     } else if (op==12) {
         select_keys();

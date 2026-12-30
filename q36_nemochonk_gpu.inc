@@ -19,7 +19,7 @@ typedef struct nc_gpu {
     q36_gpu_tensor *key,*query,*weights,*selected,*scores;
     q36_gpu_tensor *shortcut,*latent,*mid,*sum,*logits,*arena,*expert;
     nc_row *row;
-    unsigned cap;
+    unsigned cap,kv_rows;
     uint64_t bytes;
     bool reset;
 } nc_gpu;
@@ -175,6 +175,7 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
     g->arena=q36_gpu_tensor_alloc_uninitialized((uint64_t)cap*NC_BATCH_BYTES);
     if (!g->arena) goto fail;
     g->cap=cap;
+    g->kv_rows=nc_initial_rows(e,ctx);
     g->row=xcalloc(cap,sizeof(nc_row));
     uint64_t off=0;
 #define VIEW(t,n) do { \
@@ -236,8 +237,8 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
             ALLOC(history[i],(e->nc_draft ? 4 : 3)*NC_CONV);
             g->bytes+=NC_REC*4;
         } else {
-            ALLOC(kv[i],ctx*NC_FP8_ROW/4);
-            g->bytes+=(uint64_t)ctx*NC_FP8_ROW;
+            ALLOC(kv[i],g->kv_rows*NC_FP8_ROW/4);
+            g->bytes+=(uint64_t)g->kv_rows*NC_FP8_ROW;
         }
     }
 #undef ALLOC
@@ -245,7 +246,7 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
         !e->ssd_streaming_cache_experts && nc_flag("Q36_NC_SPARE",true))
         g->cache=e->nc->cache;
     if (e->nc_draft) {
-        g->draft=nc_gpu_create(e->nc_draft,ctx);
+        g->draft=nc_gpu_create(e->nc_draft,g->kv_rows);
         if (!g->draft) goto fail;
         g->draft->y=g->draft->row->y;
         g->last=xcalloc(NC_D,sizeof(float));
@@ -256,6 +257,45 @@ static nc_gpu *nc_gpu_create(q36_engine *e,unsigned ctx) {
 fail:
     nc_gpu_free(g);
     return NULL;
+}
+
+/* Each attention layer expects one contiguous FP8 array. Replace one
+ * buffer at a time between batches, accounting for the temporary copy.
+ * A failed allocation leaves all old rows usable, even on a retry. */
+static bool nc_grow_kv(nc_gpu *g,unsigned need,unsigned ctx) {
+    if (need>ctx) return false;
+    if (need<=g->kv_rows) return true;
+    unsigned rows=(need+16383u)&~16383u;
+    if (rows>ctx) rows=ctx;
+    uint64_t size=(uint64_t)rows*NC_FP8_ROW,extra=0,peak=0;
+    for (nc_gpu *p=g;p;p=p->draft) {
+        for (int i=0;i<NC_L;i++) {
+            uint64_t old=q36_gpu_tensor_bytes(p->kv[i]);
+            if (!old || old>=size) continue;
+            if (peak<extra+size) peak=extra+size;
+            extra+=size-old;
+        }
+    }
+    if (!nc_memory_fits("KV growth",peak)) return false;
+    for (nc_gpu *p=g;p;p=p->draft) {
+        for (int i=0;i<NC_L;i++) {
+            q36_gpu_tensor *before=p->kv[i];
+            uint64_t old=q36_gpu_tensor_bytes(before);
+            if (!old || old>=size) continue;
+            q36_gpu_tensor *after=q36_gpu_tensor_alloc_uninitialized(size);
+            if (!after || !q36_gpu_tensor_copy(after,0,before,0,old) || !q36_gpu_synchronize()) {
+                q36_gpu_tensor_free(after);
+                return false;
+            }
+            p->kv[i]=after;
+            q36_gpu_tensor_free(before);
+            p->bytes+=size-old;
+            if (p!=g) g->bytes+=size-old;
+        }
+    }
+    if (g->draft) g->draft->kv_rows=rows;
+    g->kv_rows=rows;
+    return true;
 }
 
 static bool nc_gpu_reset(nc_gpu *g) {
@@ -332,6 +372,7 @@ static bool nc_gpu_gdp(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
 }
 
 static bool nc_gpu_kv(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,unsigned rows) {
+    if (pos>g->kv_rows || rows>g->kv_rows-pos) return false;
     const q36_layer_weights *l=&e->weights.layer[il];
     const nc_layer *a=&e->nc->layer[il];
     q36_gpu_tensor *kv=g->kv[il];
@@ -367,7 +408,7 @@ static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
         for (unsigned t=0;t<rows;t+=step) {
             unsigned m=rows-t<step ? rows-t : step;
             TRY(q36_gpu_nc_op(NC_INDEX,pos+t+m,m,n+t,t,g->scores,g->query,kv,g->weights,NULL));
-            TRY(q36_gpu_nc_op(NC_SELECT,m,1,n+t,t,g->selected,g->scores,NULL,NULL,NULL));
+            TRY(q36_gpu_nc_op(NC_SELECT,m,1,n+t,t,g->selected,g->scores,g->mid,NULL,NULL));
         }
     }
     /* Each tile is entirely dense or entirely sparse. */
@@ -772,7 +813,8 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
                            const float *input,float *output,float *logits) {
     q36_engine *e=s->engine;
     nc_gpu *g=s->runtime;
-    if (!n || n>g->cap || pos+n>(unsigned)s->ctx_size) return false;
+    if (!n || n>g->cap || pos>(unsigned)s->ctx_size || n>(unsigned)s->ctx_size-pos ||
+        !nc_grow_kv(g,pos+n,s->ctx_size)) return false;
     g->pending=0;
     if (g->cache) nc_spare(g,n,pos+n);
     if (g->reset) {

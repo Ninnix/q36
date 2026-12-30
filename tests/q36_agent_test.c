@@ -36,6 +36,9 @@ static void test_inkling_tool_loop(void) {
     recent[5] = read;
     AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
     recent[4] = read;
+    agent_tool_step changed = read;
+    strcpy(changed.reply,"different reasoning");
+    AGENT_TEST_ASSERT(!agent_tool_loop(recent,&changed));
     AGENT_TEST_ASSERT(agent_tool_loop(recent, &read));
     agent_tool_step_result(&recent[5], "Release code: XS10");
     AGENT_TEST_ASSERT(!agent_tool_loop(recent, &read));
@@ -1324,9 +1327,10 @@ static void test_compaction_boundaries(void) {
     build_status_text(&status, text, sizeof(text));
     AGENT_TEST_ASSERT(strstr(text, "COMPACTING prefill 512/1024"));
     status.prefill_done = status.prefill_total;
-    status.generated = 12;
+    status.generated = 19;
+    status.compact_hidden = 7;
     build_status_text(&status, text, sizeof(text));
-    AGENT_TEST_ASSERT(strstr(text, "COMPACTING summary 12 tokens"));
+    AGENT_TEST_ASSERT(strstr(text, "COMPACTING thinking 7 summary 12 tokens"));
 }
 
 static void test_tool_preamble(void) {
@@ -1468,7 +1472,130 @@ static void test_mtp_boundaries(void) {
     AGENT_TEST_ASSERT(agent_mtp_block_limit(&cfg, &stream, false, 0, 8, false) == 1);
 }
 
+static void test_nano_agent(const char *path) {
+    q36_engine *e = NULL;
+    q36_engine_options opt = {.model_path=path, .backend=Q36_BACKEND_CPU, .n_threads=1};
+    AGENT_TEST_ASSERT(!q36_engine_open(&e,&opt) && q36_engine_is_nemochonk(e));
+    if (!e) return;
+    char *args[] = {"q36-agent",NULL};
+    agent_config cfg = parse_options(1,args);
+    agent_worker w = {.cfg=&cfg, .engine=e, .thinking_enabled=true, .session_created_at=12345678};
+    q36_tokens *t = &w.transcript, saved = {0}, suffix = {0};
+    agent_worker_build_system_tokens(&w,t,true);
+    int sys = t->len;
+    q36_tokens_copy(&saved,t);
+    agent_worker_maybe_append_datetime_context(&w);
+    agent_worker_maybe_append_datetime_context(&w);
+    agent_session_context(&w,&saved);
+    AGENT_TEST_ASSERT(agent_tokens_equal(t,&saved));
+    q36_chat_append_message(e,t,"user","Hello");
+    q36_chat_append_assistant_prefix(e,t,Q36_THINK_HIGH);
+    char *text = q36_kvstore_render_tokens_text(e,t,NULL);
+    char *clock = strstr(text,"Current local date");
+    char *tools = strstr(text,"[AVAILABLE_TOOLS]");
+    char *settings = strstr(text,"[MODEL_SETTINGS]");
+    AGENT_TEST_ASSERT(clock && tools && settings && clock < tools && tools < settings);
+    free(text);
+    q36_chat_append_message(e,&suffix,"user","Summarize");
+    int n = suffix.len;
+    agent_summary_prefix(e,&suffix);
+    AGENT_TEST_ASSERT(n == suffix.len);
+    q36_tokens_free(&suffix);
+    q36_tokens_free(&saved);
+    const char *controls[]={"[THINK]","[/THINK]","[TOOL_CALLS]","[ARGS]","}"};
+    for (size_t i=0;i<sizeof(controls)/sizeof(*controls);i++) {
+        int id=agent_special_token_id(e,controls[i]);
+        AGENT_TEST_ASSERT(id>=0 && agent_mtp_boundary(e,id));
+    }
+    int inst = agent_special_token_id(e,"[INST]");
+    while (t->len < sys + 51000)
+        q36_tokenize_rendered_chat(e,"Done.</s>[INST]Question[/INST]",t);
+    int start = agent_compact_tail_start(&w,t,sys,t->len);
+    AGENT_TEST_ASSERT(t->v[start] == inst);
+    t->len = 0;
+    q36_tokenize_rendered_chat(e,"[INST]Keep[/INST][THINK]old[/THINK]Visible[TOOL_CALLS]read[ARGS]{}"
+        "</s>[TOOL_RESULTS][THINK]payload[/THINK]",t);
+    q36_vision_span span = {.token_start=t->len};
+    q36_tokenize_rendered_chat(e,"[IMG][IMG_END][/TOOL_RESULTS][THINK]another[/THINK]Done.</s>[INST]Next[/INST]",t);
+    int open = t->len;
+    q36_tokenize_rendered_chat(e,"[THINK]live[/THINK][TOOL_CALLS]write[ARGS]{",t);
+    size_t len;
+    text=agent_history_text(&w,t,&len);
+    AGENT_TEST_ASSERT(len==strlen(text) && strstr(text,"user\nKeep<|im_end|>") &&
+                      strstr(text,"assistant\nVisible<tool_call>") && strstr(text,"<tool_result>") &&
+                      strstr(text,"assistant\nDone.") && !strstr(text,"old") && !strstr(text,"live"));
+    free(text);
+    int removed = agent_nano_clean_tail(e,t,0,open,&span,1);
+    AGENT_TEST_ASSERT(removed > 0 && t->v[span.token_start] == agent_special_token_id(e,"[IMG]"));
+    AGENT_TEST_ASSERT(t->v[open-removed] == q36_token_think_start(e));
+    text = q36_kvstore_render_tokens_text(e,t,NULL);
+    AGENT_TEST_ASSERT(!strcmp(text,"[INST]Keep[/INST]Visible[TOOL_CALLS]read[ARGS]{}"
+        "</s>[TOOL_RESULTS][THINK]payload[/THINK][IMG][IMG_END][/TOOL_RESULTS]Done.</s>"
+        "[INST]Next[/INST][THINK]live[/THINK][TOOL_CALLS]write[ARGS]{"));
+    free(text);
+    q36_tokens_free(t);
+    q36_engine_close(e);
+}
+
+static int test_agent_images(char **args) {
+    char dir[]="/tmp/q36-images-XXXXXX", err[256]={0}, sha[41];
+    q36_engine_options opt={.model_path=args[0],.vision_path=args[1],.backend=Q36_BACKEND_VULKAN,
+        .ssd_streaming=true,.ssd_streaming_cache_experts=2048,.n_threads=12};
+    agent_worker w={.cache_dir=dir};
+    if (!mkdtemp(dir) || q36_engine_open(&w.engine,&opt) ||
+        q36_session_create(&w.session,w.engine,4096)) return 1;
+    q36_tokens *t=&w.transcript;
+    q36_chat_begin(w.engine,t);
+    for (int i=0;i<2;i++) {
+        agent_image_file file={0};
+        q36_vision_embedding image={0};
+        q36_vision_span span={0};
+        if (!q36_image_read_file(args[2+i],&file.data,&file.len,err,sizeof(err)) ||
+            !q36_engine_vision_encode_memory(w.engine,file.data,file.len,&image,err,sizeof(err)) ||
+            !q36_chat_append_vision_message(w.engine,t,"user","Color?",&span,&image,err,sizeof(err))) goto fail;
+        agent_worker_images_append(&w,&span,&file,1);
+        int shift=q36_chat_append_assistant_prefix(w.engine,t,Q36_THINK_HIGH);
+        for (size_t j=0;j<w.image_count;j++) w.images[j].token_start+=shift;
+        if (!i) q36_chat_append_message(w.engine,t,"assistant","Red.");
+    }
+    if (q36_session_sync_vision(w.session,t,w.images,w.image_count,err,sizeof(err))) goto fail;
+    size_t bytes=q36_engine_vocab_size(w.engine)*sizeof(float);
+    float *scores=xmalloc(bytes);
+    memcpy(scores,q36_session_logits(w.session,NULL),bytes);
+    agent_session_identity_sha("test",100,sha);
+    char *path=agent_kv_path_for_sha(dir,sha);
+    if (!agent_kv_save_path(&w,path,t,"agent-session",sha,"test",100,err,sizeof(err)) ||
+        !agent_worker_strip_session(&w,sha,NULL,NULL,err,sizeof(err))) goto fail;
+    agent_worker_images_clear(&w);
+    q36_session_free(w.session);
+    if (q36_session_create(&w.session,w.engine,4096)) goto fail;
+    agent_kv_session_meta meta={0};
+    q36_tokens restored={0};
+    if (!agent_kv_load_path(&w,path,sha,NULL,0,&restored,&meta,err,sizeof(err))) goto fail;
+    AGENT_TEST_ASSERT(agent_tokens_equal(t,&restored) && meta.count==2);
+    AGENT_TEST_ASSERT(!memcmp(scores,q36_session_logits(w.session,NULL),bytes));
+    agent_kv_session_meta_free(&meta);
+    struct stat st;
+    AGENT_TEST_ASSERT(!stat(path,&st) && !truncate(path,st.st_size/2));
+    AGENT_TEST_ASSERT(!agent_kv_load_path(&w,path,sha,NULL,0,&restored,&meta,err,sizeof(err)));
+    agent_kv_session_meta_free(&meta);
+    q36_tokens_free(&restored);
+    q36_tokens_free(t);
+    free(scores);
+    unlink(path);
+    free(path);
+    rmdir(dir);
+    q36_session_free(w.session);
+    q36_engine_close(w.engine);
+    if (!agent_test_failures) puts("Two images, stripped session replay and exact logits: OK");
+    return agent_test_failures!=0;
+fail:
+    fprintf(stderr,"image replay failed: %s\n",err);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1],"--image-replay")) return test_agent_images(argv+2);
     if (argc > 1 && !strcmp(argv[1], "--loop-model")) return test_loop_model(argc-1, argv+1);
     if (argc == 2 && !strcmp(argv[1], "--password-child")) return password_child();
     if (argc == 4 && !strcmp(argv[1], "--password-driver"))
@@ -1505,6 +1632,7 @@ int main(int argc, char **argv) {
     test_footer_only_updates();
     test_chatlog();
     test_bash_noninteractive();
+    if (argc == 3 && !strcmp(argv[1],"--nano")) test_nano_agent(argv[2]);
     if (agent_test_failures) {
         fprintf(stderr, "q36-agent tests: %d failure(s)\n",
                 agent_test_failures);

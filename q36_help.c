@@ -281,6 +281,7 @@ static void print_cli_commands(FILE *fp, const help_colors *c) {
 
 static void print_agent_specific(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Options");
+    opt(fp, c, "--api BASE_URL -m MODEL_ID", "Use a Chat Completions endpoint with optional Q36_API_KEY. Tools run locally.");
     opt(fp, c, "--prefix-file FILE", "Prepend complete user/assistant pairs; retain them after reset and compaction.");
     opt(fp, c, "--vision FILE", "Enable view_image with a disk-streamed vision sidecar (Vulkan).");
     opt(fp, c, "-p, --prompt TEXT", "Submit an initial prompt after startup.");
@@ -301,6 +302,8 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
 
 static void print_agent_sessions(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Runtime Commands");
+    opt(fp, c, "/connect [BASE_URL MODEL [@Q36_API_KEY]]", "Send the current chat to this endpoint on the next request. No arguments reuses it.");
+    opt(fp, c, "/local [GGUF]", "Resume local inference with this chat.");
     opt(fp, c, "/loop-escaping [on|off]", "Show or change thinking loop recovery, even during generation.");
     opt(fp, c, "/hints on|off", "Enable or disable brief programming hints for this run.");
     opt(fp, c, "/save", "Save the current session in ~/.q36/kvcache.");

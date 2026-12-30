@@ -16,6 +16,18 @@ NATIVE_CPU_FLAG ?= -march=native
 DARWIN_MIN_FLAG :=
 endif
 
+# Only the optional Chat Completions client in q36-agent needs libcurl.
+# Leave local inference buildable on machines without its development files.
+ifeq ($(UNAME_S),Darwin)
+AGENT_CURL_LIBS ?= -lcurl
+else
+AGENT_CURL_LIBS ?= $(shell pkg-config --libs libcurl 2>/dev/null)
+AGENT_CURL_CFLAGS ?= $(shell pkg-config --cflags libcurl 2>/dev/null)
+endif
+ifneq ($(strip $(AGENT_CURL_LIBS)),)
+AGENT_API_FLAGS := -DQ36_AGENT_CURL $(AGENT_CURL_CFLAGS)
+endif
+
 CFLAGS ?= -O3 -ffast-math $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99
 LLAMA_CPP_DIR ?= llama.cpp
 LLAMA_BUILD_DIR ?= $(LLAMA_CPP_DIR)/build
@@ -79,7 +91,7 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
-	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv \
+	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv vulkan/nemochonk_select.spv vulkan/nemochonk_route.spv \
 	vulkan/muse_q4k_verify.spv vulkan/muse_iq2_s_verify.spv vulkan/muse_iq3_s_verify.spv \
 	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \
@@ -849,7 +861,7 @@ metal: q36_cli_metal.o q36_server.o q36_bench.o q36_agent.o q36_eval.o q36_eval_
 	$(CC) $(METAL_LDFLAGS) -o q36 q36_cli_metal.o q36_ssd.o q36_prompt_prefix.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36-server q36_server.o rax.o q36_ssd.o q36_prompt_prefix.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36-bench q36_bench.o q36_ssd.o q36_prompt_prefix.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
-	$(CC) $(METAL_LDFLAGS) -o q36-agent q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
+	$(CC) $(METAL_LDFLAGS) -o q36-agent q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS) $(AGENT_CURL_LIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36-eval q36_eval.o q36_eval_cases.o q36_help.o q36_ssd.o q36_prompt_prefix.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
 	$(CC) $(METAL_LDFLAGS) -o q36_test q36_test_metal.o rax.o q36_ssd.o q36_prompt_prefix.o q36_image.o q36_gpu_core_metal_test.o q36_metal.o $(METAL_LDLIBS)
 
@@ -866,7 +878,7 @@ speed-bench/session_concurrency_bench: speed-bench/session_concurrency_bench.c q
 	$(CC) $(GPU_CFLAGS) -I. -o $@ $< q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
 
 q36-agent: q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS)
-	$(CC) $(GPU_CFLAGS) -o $@ q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
+	$(CC) $(GPU_CFLAGS) -o $@ q36_agent.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS) $(AGENT_CURL_LIBS)
 
 q36-eval: q36_eval.o q36_eval_cases.o q36_help.o q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS)
 	$(CC) $(GPU_CFLAGS) -o $@ q36_eval.o q36_eval_cases.o q36_help.o q36_ssd.o q36_prompt_prefix.o $(CORE_OBJS) $(GPU_LDLIBS)
@@ -884,7 +896,7 @@ cpu: q36_cli_cpu.o linenoise_cpu.o q36_server_cpu.o rax_cpu.o q36_bench_cpu.o q3
 	$(CC) $(CPU_CFLAGS) -o q36 q36_cli_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o q36-server q36_server_cpu.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o q36-bench q36_bench_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
-	$(CC) $(CPU_CFLAGS) -o q36-agent q36_agent_cpu.o q36_help_cpu.o q36_kvstore_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o q36_web_cpu.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
+	$(CC) $(CPU_CFLAGS) -o q36-agent q36_agent_cpu.o q36_help_cpu.o q36_kvstore_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o q36_web_cpu.o linenoise_cpu.o $(CPU_CORE_OBJS) $(LDLIBS) $(AGENT_CURL_LIBS)
 	$(CC) $(CPU_CFLAGS) -o q36-eval q36_eval_cpu.o q36_eval_cases.o q36_help_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CPU_CFLAGS) -o q36_test q36_test_cpu.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
@@ -920,8 +932,8 @@ q36_server.o: q36_server.c q36.h rax.h q36_tool_text.h q36_tool_json.h
 q36_bench.o: q36_bench.c q36.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ q36_bench.c
 
-q36_agent.o: q36_prompt_prefix.h q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h
-	$(CC) $(GPU_CFLAGS) -c -o $@ q36_agent.c
+q36_agent.o: q36_prompt_prefix.h q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h q36_agent_api.h q36_image.h
+	$(CC) $(GPU_CFLAGS) $(AGENT_API_FLAGS) -c -o $@ q36_agent.c
 
 q36_eval.o: q36_eval_cases.h q36_eval.c q36.h q36_help.h q36_ssd.h
 	$(CC) $(GPU_CFLAGS) -c -o $@ q36_eval.c
@@ -984,7 +996,7 @@ vulkan/quant_matmul_tile.spv: vulkan/quant_matvec.comp
 vulkan/quant_matvec_dot.spv: vulkan/quant_matvec.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -DINK_DOT=1 -o $@ $<
 
-vulkan/nemochonk.spv: vulkan/nemochonk.comp vulkan/reference_math.glsl
+vulkan/nemochonk.spv vulkan/nemochonk_select.spv: vulkan/%.spv: vulkan/%.comp vulkan/reference_math.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<
 
 vulkan/nemochonk_route.spv: vulkan/nemochonk_route.comp vulkan/expf.glsl
@@ -1078,8 +1090,8 @@ q36_server_cpu.o: q36_server.c q36.h rax.h q36_tool_text.h q36_tool_json.h
 q36_bench_cpu.o: q36_bench.c q36.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_bench.c
 
-q36_agent_cpu.o: q36_prompt_prefix.h q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h
-	$(CC) $(CPU_CFLAGS) -c -o $@ q36_agent.c
+q36_agent_cpu.o: q36_prompt_prefix.h q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h q36_agent_api.h q36_image.h
+	$(CC) $(CPU_CFLAGS) $(AGENT_API_FLAGS) -c -o $@ q36_agent.c
 
 q36_eval_cpu.o: q36_eval_cases.h q36_eval.c q36.h q36_help.h q36_ssd.h
 	$(CC) $(CPU_CFLAGS) -c -o $@ q36_eval.c
@@ -1117,7 +1129,7 @@ rax_cpu.o: rax.c rax.h rax_malloc.h
 # Some glslang versions return success even when --spirv-val reports an
 # invalid specialization expression. Validate the shared prefill shaders directly.
 .PHONY: test-tensor-ops
-test-tensor-ops: vulkan/muse_vision_mm.spv vulkan/muse_vision_attn.spv vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_route.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_pair.spv vulkan/nemochonk_expert.spv
+test-tensor-ops: vulkan/muse_vision_mm.spv vulkan/muse_vision_attn.spv vulkan/tensor_ops.spv vulkan/tensor_ops_fma.spv vulkan/inkling_situ_i16.spv vulkan/nemochonk.spv vulkan/nemochonk_select.spv vulkan/nemochonk_route.spv vulkan/nemochonk_act_q8.spv vulkan/nemochonk_mm.spv vulkan/nemochonk_pair.spv vulkan/nemochonk_expert.spv
 	@if command -v spirv-val >/dev/null; then \
 		for shader in $^; do echo "Validating $$shader"; spirv-val --target-env vulkan1.1 "$$shader" || exit 1; done; \
 	else echo "test-tensor-ops: SKIP (spirv-val not installed)"; fi
@@ -1130,6 +1142,10 @@ test: all q36_agent_test $(SAMPLING_TEST) test-quality test-distributed test-qwe
 	python3 tests/test_agent_terminal.py ./q36_agent_test
 	./tests/test_sampling
 	./q36_test --mtp-lookup --quant-primitives --muse-image --routed-q4-quants --ssd-cache-shrink --qwen-tool-call-format --vector-fixtures --server
+
+.PHONY: test-agent-api
+test-agent-api: q36-agent
+	python3 tests/test_agent_api.py
 
 .PHONY: test-download
 test-download:
@@ -1411,17 +1427,17 @@ q36_llama_test: q36_llama_test.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(C
 q36_reference_test: q36_test_cpu.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS)
 	$(CC) $(CPU_CFLAGS) -o $@ q36_test_cpu.o rax_cpu.o q36_ssd_cpu.o q36_prompt_prefix.o $(CPU_CORE_OBJS) $(LDLIBS)
 
-q36_agent_test.o: q36_prompt_prefix.h tests/q36_agent_test.c q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h
-	$(CC) $(GPU_CFLAGS) -Wno-unused-function -c -o $@ tests/q36_agent_test.c
+q36_agent_test.o: q36_prompt_prefix.h tests/q36_agent_test.c q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h q36_agent_api.h q36_image.h
+	$(CC) $(GPU_CFLAGS) $(AGENT_API_FLAGS) -Wno-unused-function -c -o $@ tests/q36_agent_test.c
 
 q36_agent_test: q36_agent_test.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS)
-	$(CC) $(GPU_CFLAGS) -o $@ q36_agent_test.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS)
+	$(CC) $(GPU_CFLAGS) -o $@ q36_agent_test.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(CORE_OBJS) $(GPU_LDLIBS) $(AGENT_CURL_LIBS)
 
-q36_agent_test_metal.o: q36_prompt_prefix.h tests/q36_agent_test.c q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h
-	$(CC) $(GPU_CFLAGS) -DQ36_METAL -Wno-unused-function -c -o $@ tests/q36_agent_test.c
+q36_agent_test_metal.o: q36_prompt_prefix.h tests/q36_agent_test.c q36_agent.c q36.h q36_help.h q36_kvstore.h q36_ssd.h q36_web.h linenoise.h q36_tool_text.h q36_tool_json.h q36_agent_api.h q36_image.h
+	$(CC) $(GPU_CFLAGS) -DQ36_METAL $(AGENT_API_FLAGS) -Wno-unused-function -c -o $@ tests/q36_agent_test.c
 
 q36_agent_test_metal: q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS)
-	$(CC) $(METAL_LDFLAGS) -o $@ q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS)
+	$(CC) $(METAL_LDFLAGS) -o $@ q36_agent_test_metal.o q36_help.o q36_kvstore.o q36_ssd.o q36_prompt_prefix.o q36_web.o linenoise.o $(METAL_CORE_OBJS) $(METAL_LDLIBS) $(AGENT_CURL_LIBS)
 
 clean:
 	rm -f tests/test_perplexity

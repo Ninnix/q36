@@ -28,6 +28,32 @@ another [supported model](MODELS.md). For a single task:
 For [Muse Glimmer](MODELS.md#muse-glimmer-15-30b) on Vulkan, pass `--vision FILE`
 to enable `view_image` and `--mtp FILE` to use the DFlash2 head.
 
+## Optional Chat Completions endpoint
+
+Local inference is the default. When libcurl is available at build time,
+the agent can also use an OpenAI-compatible Chat Completions base URL.
+Set `AGENT_CURL_LIBS=` at build time to omit this client.
+
+```sh
+./q36-agent --api http://127.0.0.1:8080/v1 -m MODEL_ID
+```
+
+With `--api`, the agent reads an optional bearer token from `Q36_API_KEY`.
+Use HTTPS for authenticated remote connections. At an idle prompt, switch
+with `/connect BASE_URL MODEL_ID` or `/connect HOST PORT`. Add
+`@Q36_API_KEY` to the URL form to use the environment key. A bare
+`/connect` reuses the last endpoint. Keep secrets out of the command line.
+
+**Only connect to a trusted service.** The next request sends the retained
+conversation, including tool results and images. Tools still read files,
+write files and run shell commands on this computer. The API prompt shows
+`[API]`. Use `/new` before the next request to start a fresh chat.
+
+Use `/local` to resume the loaded model, or `/local FILE.gguf` if you
+started with `--api`. The agent imports new messages without executing past
+tool calls. Use `/compact` if the conversation exceeds the local context.
+Saving requires a local model. An API-only chat ends when the process exits.
+
 ## Generation and thinking
 
 `--mtp` uses the same Vulkan verifier as the CLI and server. The agent streams
@@ -55,6 +81,11 @@ Replies and tool arguments are excluded.
 Use `/loop-escaping` to check the setting or `/loop-escaping on` and
 `/loop-escaping off` to change it while the agent is working. Recovery
 starts enabled unless you pass `--no-loop-escaping`.
+
+The agent also compares consecutive rounds of one to three tool calls.
+When the assistant repeats a cycle twice with identical replies and results,
+the next matching call is skipped. Another immediate repeat stops the turn.
+Image reads, running jobs, job control and paginated output are exempt.
 
 Press **Tab** at an empty idle prompt to cycle the model's supported thinking levels.
 The footer shows the selected level and, while thinking is on, the budget.
@@ -114,7 +145,11 @@ The agent normally compacts at 70% context use or when it needs space for
 the next operation. Use `/compact` to request it sooner. The summary starts
 with the current objective, latest evidence and next step. Hidden reasoning
 uses only spare space outside the summary budget. The agent keeps recent turns
-verbatim and prefers boundaries that keep tool calls with their results.
+and prefers boundaries that keep tool calls with their results.
+On NemoChonk the agent keeps a single settings block and places the
+session clock before the native tool list. It drops completed assistant
+reasoning from the retained history and preserves unfinished calls.
+There is no periodic system prompt reminder.
 Compaction messages and summaries stay out of redirected stdout.
 
 The agent leaves oversized messages out of the conversation. Before the
@@ -192,5 +227,8 @@ on their original branch. For older saves or missing logs, the agent rebuilds
 what it can from the saved transcript and marks the gap.
 
 Exiting during generation stops the worker before asking whether to save.
-Sessions containing images cannot be saved yet; declining to exit after a save
-failure returns to the current chat.
+Image sessions save the original image bytes and exact token positions.
+The save file contains a copy of each retained image, including after
+`/strip`. Reopen with the same model and `--vision FILE`. The agent
+re-encodes the images and rebuilds the KV cache even if the original paths
+are gone. Declining to exit after a save failure returns to the current chat.

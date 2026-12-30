@@ -329,7 +329,7 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_k[2][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
+    q36_vk_kernel nc[NC_OPS],nc_radix[4],nc_k[2][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
     q36_vk_kernel nc_expert[NC_GROUP+1][2][4];
     q36_vk_kernel nc_mtp[NC_MTP_WIDTHS][2];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
@@ -417,6 +417,7 @@ typedef struct {
     q36_vk_arena_block *arena;
     q36_vk_arena_block *arena_plan;
     uint64_t *arena_plan_sizes;
+    uint64_t uma_reserve;
     uint32_t arena_plan_count;
     uint32_t arena_plan_next;
     q36_gpu_tensor *iq_tables, *ink_tables;
@@ -1730,7 +1731,7 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
         q36_vk.props.limits.maxComputeWorkGroupInvocations>=1024 &&
         q36_vk.props.limits.maxComputeWorkGroupSize[0]>=1024;
     bool nc_heads=q36_vk.subgroup_size==64 &&
-        (k==&q36_vk.nc[NC_INDEX] || k==&q36_vk.nc[NC_SCORE]);
+        (k==&q36_vk.nc[NC_INDEX] || k==&q36_vk.nc[NC_INDEX2] || k==&q36_vk.nc[NC_SCORE]);
     uint32_t spec[2]={k->tokens,nc_select ? 1024u : ink_flash || nc_heads ? 64u : 256u};
     VkSpecializationMapEntry entries[2]={token_entry,{.constantID=1,.offset=4,.size=4}};
     if (q36_vk.bc250 && (nc_select || nc_heads || ink_flash || k==&q36_vk.tensor_ops[0][0] || k==&q36_vk.tensor_ops[0][7] ||
@@ -1814,6 +1815,16 @@ static q36_gpu_tensor *q36_vk_tensor_alloc_dl_unlocked(uint64_t bytes) {
 
 static q36_gpu_tensor *q36_vk_tensor_alloc_kind_unlocked(uint64_t bytes, bool device_pref,
                                                          bool clear) {
+    /* A large upload can take tens of seconds. Another process may have
+     * used the space we measured before the first block was staged. */
+    if (q36_vk.uma_reserve && bytes>=(1u<<20)) {
+        uint64_t room=q36_gpu_uma_available();
+        if (room<bytes || room-bytes<q36_vk.uma_reserve) {
+            fprintf(stderr,"q36: Vulkan refusing %.1f MiB allocation, %.1f MiB available, "
+                           "%.0f MiB reserved\n",bytes/1048576.,room/1048576.,q36_vk.uma_reserve/1048576.);
+            return NULL;
+        }
+    }
     q36_gpu_tensor *tensor = calloc(1, sizeof(*tensor));
     if (!tensor) return NULL;
     tensor->bytes = bytes;
@@ -2328,6 +2339,7 @@ static q36_gpu_tensor *q36_vk_arena_alloc_unlocked(uint64_t bytes) {
             q36_vk.arena_plan = planned;
         } else {
             q36_vk_tensor_free_unlocked(base);
+            if (q36_vk.uma_reserve) return NULL;
             free(q36_vk.arena_plan_sizes);
             q36_vk.arena_plan_sizes = NULL;
             q36_vk.arena_plan_count = 0;
@@ -4105,6 +4117,10 @@ int q36_gpu_init(void) {
         q36_vk.muse_verify[i]=Q36_VK_KERNEL("vulkan/muse_verify.spv",5,32,1);
         q36_vk.muse_verify[i].tokens=i ? 18 : 5;
     }
+    for (unsigned i=0;i<4;i++) {
+        q36_vk.nc_radix[i]=Q36_VK_KERNEL("vulkan/nemochonk_select.spv",3,16,i==3 ? 1 : 4);
+        q36_vk.nc_radix[i].tokens=i+1;
+    }
     for (unsigned i=1;i<NC_OPS;i++) {
         if (i==NC_ROUTE) {
             q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk_route.spv",3,8,3);
@@ -4560,6 +4576,7 @@ void q36_gpu_cleanup(void) {
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.muse_verify[i]);
     for (unsigned i=0;i<24;i++) q36_vk_kernel_destroy(&q36_vk.muse_gqa[i]);
     for (unsigned i=1;i<NC_OPS;i++) q36_vk_kernel_destroy(&q36_vk.nc[i]);
+    for (unsigned i=0;i<4;i++) q36_vk_kernel_destroy(&q36_vk.nc_radix[i]);
     q36_vk_kernel_destroy(&q36_vk.nc_narrow);
     for (unsigned i=0;i<2;i++) for (unsigned j=0;j<5;j++) q36_vk_kernel_destroy(&q36_vk.nc_pair[i][j]);
     q36_vk_kernel_destroy(&q36_vk.nc_pair32);
@@ -5270,6 +5287,38 @@ void q36_gpu_set_streaming_expert_cache_layout(uint64_t gate, uint64_t up, uint6
 
 void q36_gpu_qwen4_stream_cache_layout(uint64_t gate, uint64_t up, uint64_t down) {
     q36_vk_stream_cache_layout(gate,up,down,true);
+}
+
+void q36_gpu_set_uma_reserve(uint64_t bytes) {
+    pthread_mutex_lock(&q36_vk_mu);
+    q36_vk.uma_reserve=bytes;
+    pthread_mutex_unlock(&q36_vk_mu);
+}
+
+/* UMA device memory competes with the desktop. Swap and reclaimable
+ * kernel slabs cannot be relied on to back a pinned Vulkan allocation. */
+uint64_t q36_gpu_uma_available(void) {
+#ifdef __linux__
+    if (q36_vk.bc250 || q36_vk.props.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+        FILE *fp=fopen("/proc/meminfo","r");
+        if (!fp) return 0;
+        unsigned long long avail=0,unused=0,cached=0,shared=0,dirty=0,writeback=0;
+        char line[128];
+        while (fgets(line,sizeof(line),fp)) {
+            if (sscanf(line,"MemAvailable: %llu",&avail)==1 ||
+                sscanf(line,"MemFree: %llu",&unused)==1 ||
+                sscanf(line,"Cached: %llu",&cached)==1 ||
+                sscanf(line,"Dirty: %llu",&dirty)==1 ||
+                sscanf(line,"Writeback: %llu",&writeback)==1) continue;
+            if (sscanf(line,"Shmem: %llu",&shared)==1) break;
+        }
+        fclose(fp);
+        shared+=dirty+writeback;
+        uint64_t pages=unused+(cached>shared ? cached-shared : 0);
+        return (avail<pages ? avail : pages)*1024;
+    }
+#endif
+    return UINT64_MAX;
 }
 
 uint64_t q36_gpu_recommended_working_set_size(void) {
@@ -10697,10 +10746,33 @@ int q36_gpu_submit(void) {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e) {
-    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5};
+    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5,4};
     if (!op || op>=NC_OPS || !gx || !gy || !a) return 0;
+    bool wave64=q36_vk.bc250 && q36_vk.subgroup_size==64;
+    /* Reuse the projection buffer until NC_VALUE needs it again. Each
+     * row has 32 histograms of 256 bins, a cutoff and a remaining rank. */
+    if (op==NC_SELECT && wave64 && b && c && n>=16384 &&
+        q36_gpu_tensor_bytes(c)>=(uint64_t)gx*8194*4 && !getenv("Q36_NC_SERIAL_SELECT")) {
+        const q36_gpu_tensor *buf[]={a,b,c};
+        struct { unsigned n,rows,offset,shift; } p={n,gx,(unsigned)weight,0};
+        int ok=1;
+        pthread_mutex_lock(&q36_vk_mu);
+        for (int shift=24;ok && shift>=0;shift-=8) {
+            p.shift=shift;
+            ok=q36_vk_run_unlocked("nc_hist",&q36_vk.nc_radix[0],buf,&p,sizeof(p),32,gx,1) &&
+               q36_vk_run_unlocked("nc_cut",&q36_vk.nc_radix[1],buf,&p,sizeof(p),1,gx,1);
+        }
+        if (ok) ok=q36_vk_run_unlocked("nc_count",&q36_vk.nc_radix[2],buf,&p,sizeof(p),32,gx,1) &&
+                   q36_vk_run_unlocked("nc_scatter",&q36_vk.nc_radix[3],buf,&p,sizeof(p),32,gx,1);
+        pthread_mutex_unlock(&q36_vk_mu);
+        return ok;
+    }
     unsigned gz=1;
     if (op==NC_INDEX) {
+        if (wave64 && !(gy%2) && !getenv("Q36_NC_SINGLE_INDEX")) {
+            op=NC_INDEX2;
+            gy/=2;
+        }
         gz=(gx+65534)/65535;
         gx=(gx+gz-1)/gz;
     }

@@ -29,6 +29,8 @@ typedef struct {
 
 int q36_image_decode_memory(q36_image *out, const uint8_t *encoded,
                             size_t encoded_len, char *error, size_t error_cap);
+int q36_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap);
 int q36_image_decode_file(q36_image *out, const char *path,
                           char *error, size_t error_cap);
 void q36_image_free(q36_image *image);

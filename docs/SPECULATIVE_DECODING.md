@@ -20,7 +20,7 @@ these defaults regardless of argument order. The embedding and output weights
 remain shared. With `--mtp` omitted, the runtime excludes the extra block from
 the resident GPU weight cache.
 
-The server uses ordinary decoding for requests that include tools. A tool call
+The Qwen server path uses ordinary decoding for requests that include tools. A tool call
 can end or change sampling inside a speculative block, and restoring that
 boundary currently requires replaying the context. Other server requests can
 still use MTP.
@@ -174,6 +174,13 @@ It commits the accepted prefix on both boards.
 
 ## NemoChonk Nano on the BC-250
 
+Nano tool requests can use MTP in the agent and on the non-batched server
+path. Verification stops at native thinking and tool controls, possible
+JSON endings and EOS. This allows the parser to finish a call before
+another draft is accepted. Server requests with tools and `ignore_eos`
+or a frequency penalty use ordinary decoding. Use `--temp 0` for greedy
+parity tests.
+
 Download the [350M draft](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF)
 or [build it locally](../gguf-tools/README.md#nemochonk-nano-mtp).
 QuarkStar pairs this 341,986,656-byte head with the Unsloth UD-IQ2_XXS target.
@@ -244,7 +251,8 @@ have no effect on later samples. Accepting greedy tails changes the sampling
 distribution. The next block samples again from the last committed target
 state. Target logits, KV updates and rejection rollback use the same
 verifier as greedy MTP. This also works in `q36-agent` and in `q36-server`
-for non-batched text requests without tools or a frequency penalty.
+for non-batched text requests without a frequency penalty. Tool requests
+are supported on the Nano path described above.
 Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.

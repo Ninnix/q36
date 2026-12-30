@@ -23,10 +23,13 @@ parser.add_argument('--binary', type=Path, default=ROOT / 'q36-agent')
 parser.add_argument('--model', type=Path, default=ROOT / 'gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf')
 parser.add_argument('--vision', type=Path)
 parser.add_argument('--mtp', action='store_true', help='Enable the embedded MTP head')
+parser.add_argument('--compact', action='store_true', help='Compact the restored Nano image chat before continuing')
 parser.add_argument('--resident', action='store_true', help='Keep the model resident instead of SSD streaming')
 parser.add_argument('--web', action='store_true', help='Also test Google search and page visits; permits browser startup')
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
+if args.compact and (not args.vision or 'nemochonk' not in args.model.resolve().name.lower()):
+    parser.error('--compact requires a NemoChonk model and --vision')
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 
@@ -195,7 +198,9 @@ try:
     agent.ready()
     model = args.model.resolve().name.lower()
     levels = ()
-    if 'qwen4-35b' in model:
+    if 'nemochonk' in model:
+        levels = ('low 50k', 'high 50k', 'max 50k', 'low 50k')
+    elif 'qwen4-35b' in model:
         levels = ('low 50k', 'high 50k', 'xhigh 50k', 'off')
     elif 'muse-glimmer' in model:
         levels = ('low 50k', 'medium 50k', 'high 50k', 'xhigh 50k', 'low 50k', 'medium 50k')
@@ -250,7 +255,9 @@ try:
         part = agent.turn('Use your image tool to inspect ' + str(ROOT / 'tests/vision-fixtures/text.png') +
                           '. Report the ticket code, seat, and gate.', 'image chat after enabling vision')
         model = args.model.name.lower()
-        if 'inkling' in model:
+        if 'nemochonk' in model:
+            invocation = '[TOOL_CALLS]view_image[ARGS]'
+        elif 'inkling' in model:
             invocation = '<|message_model|>view_image<|content_invoke_tool_json|>'
         elif 'muse-glimmer' in model:
             invocation = '<atem:invoke name="view_image">'
@@ -258,16 +265,29 @@ try:
             invocation = '<function=view_image>'
         assert invocation in decode_trace(part, True)
         assert all(word in decode_trace(part, True) for word in ('MINT', '731', '14A', 'C7'))
-        start = agent.exit_prompt()
-        os.write(agent.master, b'y\r')
-        agent.wait(lambda: b'Continue anyway?' in agent.raw[start:], 'image save limitation')
-        assert b'sessions containing images cannot be saved yet' in agent.raw[start:]
-        assert b'model is busy' not in agent.raw[start:]
-        agent.quiet_cpu('after image save failure')
+        assert agent.save() == sha
         start = len(agent.raw)
-        os.write(agent.master, b'n\r')
-        agent.wait(lambda: b'q36-agent>' in agent.raw[start:] and agent.idle(), 'cancel exit')
-        agent.turn('Without tools, reply with exactly CONTINUED.', 'continue image chat')
+        agent.send('/strip ' + sha)
+        agent.wait(lambda: b'stripped session ' in agent.raw[start:], 'strip image session')
+        start = len(agent.raw)
+        agent.send('/switch ' + sha)
+        agent.wait(lambda: b'--- end history ---' in agent.raw[start:] and agent.idle(), 'restore images')
+        if args.compact:
+            offset = len(agent.trace())
+            agent.send('/compact')
+            agent.wait(lambda: 'compacted reason=' in agent.trace()[offset:] and agent.idle(),
+                       'compact image session', 900)
+            transcript = decode_trace(agent.trace()[offset:].split('tokens label=compacted_transcript')[-1])
+            for marker in ('[MODEL_SETTINGS]', '[/MODEL_SETTINGS]', '[AVAILABLE_TOOLS]', 'Current local date'):
+                assert transcript.count(marker) == 1, marker
+            assert transcript.count('[INST]') == transcript.count('[/INST]')
+            assert '[THINK]' not in transcript and '[/THINK]' not in transcript
+            assert '[IMG]' in transcript
+            part = agent.turn('From the ticket image, reply with only the seat and gate. No tools.',
+                              'compacted continuation')
+            assert all(word in decode_trace(part, True) for word in ('14A', 'C7'))
+        else:
+            agent.turn('Without tools, reply with exactly CONTINUED.', 'continue image chat')
         start = len(agent.raw)
         agent.send('/new')
         agent.wait(lambda: b'Save current session?' in agent.raw[start:], 'new session prompt')
@@ -280,5 +300,5 @@ try:
     assert agent.proc.returncode == 0
 finally:
     agent.close()
-print('PASS: save, restore, interrupted exit, idle CPU' + (', image exit cancellation' if args.vision else '') +
+print('PASS: save, restore, interrupted exit, idle CPU' + (', image save, strip and replay' if args.vision else '') +
       (', web search and visit' if args.web else ''), flush=True)

@@ -171,15 +171,39 @@ static void nc_cache_free(nc_cache *p) {
     free(p);
 }
 
+enum { NC_UMA_RESERVE=512u<<20 };
+
+static uint64_t nc_uma_budget(uint64_t available) {
+    return available>NC_UMA_RESERVE ? available-NC_UMA_RESERVE : 0;
+}
+
+static bool nc_memory_fits(const char *what,uint64_t need) {
+    uint64_t available=q36_gpu_uma_available();
+    if (need<=nc_uma_budget(available)) return true;
+    fprintf(stderr,"q36: NemoChonk %s needs %.0f MiB plus 512 MiB headroom, "
+                   "%.0f MiB available on this UMA device\n",what,need/1048576.,available/1048576.);
+    return false;
+}
+
 static bool nc_reserve_session(q36_engine *e,unsigned ctx,uint64_t *reserved) {
     nc_cache *p=e->nc->cache;
-    if (!p) return true;
     *reserved=q36_engine_context_memory(e,ctx,0).total_bytes;
+    if (!p) return nc_memory_fits("session",*reserved);
+    if (*reserved>UINT64_MAX-e->session_bytes) return false;
     uint64_t limit=q36_streaming_model_limit(e,e->session_bytes+*reserved);
     if (limit<p->fixed) return false;
     /* Additional sessions can return whole banks to the allocator. Never
      * recycle their mappings while a previous command still uses the bank. */
     limit-=p->fixed;
+    /* Charge host staging too. malloc may not have faulted those pages in
+     * when the first session opens. The GPU queue is already resident. */
+    uint64_t need=*reserved+(p->staging ? 0 : (uint64_t)p->limit*p->stride);
+    uint64_t room=nc_uma_budget(q36_gpu_uma_available());
+    if (need>room) {
+        uint64_t reclaim=need-room;
+        if (reclaim>p->capacity) return false;
+        if (limit>p->capacity-reclaim) limit=p->capacity-reclaim;
+    }
     if (p->capacity<=limit) return true;
     uint64_t minimum=0;
     for (unsigned i=0;i<NC_L;i++) {
@@ -205,7 +229,7 @@ static bool nc_reserve_session(q36_engine *e,unsigned ctx,uint64_t *reserved) {
         }
     }
     fprintf(stderr,"q36: NemoChonk SSD cache reduced to %u experts for live sessions\n",p->size);
-    return true;
+    return nc_memory_fits("session",need);
 }
 
 static void nc_pool_sizes(nc_cache *p,unsigned layers,uint64_t round,unsigned cap,
@@ -261,7 +285,33 @@ static unsigned nc_borrow(nc_pool *q,nc_slot *temp,unsigned n,unsigned stride) {
     return used;
 }
 
+/* SSD decoding borrows unused KV rows for expert retention. A resident
+ * stage needs only a short initial prefix and grows it before each write. */
+static unsigned nc_initial_rows(const q36_engine *e,unsigned ctx) {
+    return q36_dist_enabled(&e->distributed) && ctx>4096 ? 4096 : ctx;
+}
+
+static uint64_t nc_session_memory(q36_engine *e,unsigned ctx) {
+    return q36_engine_context_memory(e,nc_initial_rows(e,ctx),0).total_bytes;
+}
+
 static bool nc_gpu_open(q36_engine *e) {
+    uint64_t fixed=0;
+    for (uint64_t i=0;i<e->model.n_tensors;i++) {
+        q36_tensor *t=e->model.tensors+i;
+        if (!q36_vulkan_prewarm_skip_tensor(e,t)) fixed+=(t->bytes+255)&~255ull;
+    }
+    uint64_t ctx=nc_session_memory(e,e->context_size);
+    uint64_t weights=fixed+(e->nc_draft ? e->mtp_model.size : 0);
+    if (ctx>(UINT64_MAX-weights)/e->planned_sessions) return false;
+    uint64_t sessions=ctx*e->planned_sessions;
+    if (getenv("Q36_VK_MEMORY_REPORT"))
+        fprintf(stderr,"q36: NemoChonk weights %.1f MiB, sessions=%u, %.1f MiB initially, "
+                       "%.1f MiB each at ctx=%u\n",weights/1048576.,e->planned_sessions,
+                sessions/1048576.,q36_engine_context_memory(e,e->context_size,0).total_bytes/1048576.,
+                e->context_size);
+    if (!nc_memory_fits("startup",weights+sessions)) return false;
+    if (q36_gpu_uma_available()!=UINT64_MAX) q36_gpu_set_uma_reserve(NC_UMA_RESERVE);
     q36_gpu_set_ssd_streaming(e->ssd_streaming);
     if (!q36_vulkan_set_model_spans(e) || !q36_vulkan_prewarm_weights(e) ||
         !q36_gpu_finish_model_cache()) return false;
@@ -297,16 +347,22 @@ static bool nc_gpu_open(q36_engine *e) {
         round+=bytes;
         layers++;
     }
-    for (uint64_t i=0;i<e->model.n_tensors;i++) {
-        q36_tensor *t=e->model.tensors+i;
-        if (!q36_vulkan_prewarm_skip_tensor(e,t)) p->fixed+=(t->bytes+255)&~255ull;
-    }
+    p->fixed=fixed;
     if (!layers) return true;
-    uint64_t ctx=q36_engine_context_memory(e,e->context_size,0).total_bytes;
-    if (ctx>UINT64_MAX/e->planned_sessions) return false;
-    uint64_t budget=q36_streaming_model_limit(e,ctx*e->planned_sessions);
+    uint64_t budget=q36_streaming_model_limit(e,sessions);
     if (budget<=p->fixed) return false;
     budget-=p->fixed;
+    /* The fixed tensors and optional draft are now resident. Keep space
+     * for the asynchronous read queue as well as all requested sessions. */
+    uint64_t room=nc_uma_budget(q36_gpu_uma_available());
+    if (room<=sessions) return false;
+    room-=sessions;
+    unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
+    if (ahead>NC_AHEAD) ahead=NC_AHEAD;
+    if (!nc_flag("Q36_SSD_ROUTE_PREFETCH",true) || !nc_flag("Q36_NC_ASYNC",true)) ahead=0;
+    uint64_t staging=(uint64_t)p->stride*ahead;
+    if (room<=staging) return false;
+    if (budget>room-staging) budget=room-staging;
     if (e->ssd_streaming_cache_bytes && budget>e->ssd_streaming_cache_bytes)
         budget=e->ssd_streaming_cache_bytes;
     unsigned cap=e->ssd_streaming_cache_experts;
@@ -361,10 +417,8 @@ static bool nc_gpu_open(q36_engine *e) {
             p->workers++;
         }
     }
-    if (p->workers && p->size>=2*NC_E && nc_flag("Q36_SSD_ROUTE_PREFETCH",true)) {
-        p->limit=p->size/16<NC_AHEAD ? p->size/16 : NC_AHEAD;
-        unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
-        if (p->limit>ahead) p->limit=ahead;
+    if (p->workers && p->size>=2*NC_E && ahead) {
+        p->limit=p->size/16<ahead ? p->size/16 : ahead;
         size_t bytes=(size_t)p->limit*p->stride;
         if (bytes && !e->ssd_streaming_cache_bytes && !e->ssd_streaming_cache_experts &&
             !p->shared && nc_flag("Q36_NC_SPARE",true)) {

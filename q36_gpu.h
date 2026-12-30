@@ -63,7 +63,7 @@ int q36_gpu_dspark_supported(void);
 enum {
     NC_EXPAND=1,NC_READ,NC_WRITE,NC_CONVOLVE,NC_L2,NC_DELTA,NC_GATE,NC_NORM,
     NC_PACK,NC_ROUND,NC_INDEX,NC_SELECT,NC_SCORE,NC_SOFTMAX,NC_VALUE,NC_ACT,NC_ADD,
-    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_OPS
+    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_INDEX2,NC_OPS
 };
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
@@ -229,6 +229,8 @@ void q36_gpu_set_streaming_expert_cache_layout(uint64_t gate_bytes,
                                                uint64_t down_bytes);
 #ifndef Q36_METAL
 void q36_gpu_qwen4_stream_cache_layout(uint64_t gate, uint64_t up, uint64_t down);
+uint64_t q36_gpu_uma_available(void);
+void q36_gpu_set_uma_reserve(uint64_t bytes);
 #endif
 uint64_t q36_gpu_recommended_working_set_size(void);
 uint32_t q36_gpu_stream_expert_cache_configured_count(void);

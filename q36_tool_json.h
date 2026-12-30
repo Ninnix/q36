@@ -512,7 +512,7 @@ static inline buf native_tool_list(const char *schemas,bool muse) {
 
 /* The server supplies a sequence of function schemas. The agent already
  * wraps each schema in the OpenAI function object used by Tekken. */
-static inline void nano_append_tools(q36_engine *e,q36_tokens *tokens,const char *schemas) {
+static inline buf function_tool_list(const char *schemas) {
     const char *p=schemas ? schemas : "";
     buf list={0};
     json_ws(&p);
@@ -528,6 +528,11 @@ static inline void nano_append_tools(q36_engine *e,q36_tokens *tokens,const char
         free(raw);
         json_ws(&p);
     }
+    return list;
+}
+
+static inline void nano_append_tools(q36_engine *e,q36_tokens *tokens,const char *schemas) {
+    buf list=function_tool_list(schemas);
     if (list.len) {
         q36_tokenize_rendered_chat(e,"[AVAILABLE_TOOLS][",tokens);
         q36_tokenize_text(e,list.ptr,tokens);
@@ -570,6 +575,19 @@ static inline void native_tool_reset(native_tool_stream *s) {
     buf_free(&s->header);
     buf_free(&s->body);
     s->in_header = s->in_body = false;
+}
+
+/* Stop a verifier block on the token that can finish a native call or
+ * change channel. This keeps both recurrent stages at the parser frontier. */
+static inline bool nano_mtp_boundary(void *arg, int token) {
+    q36_engine *e = arg;
+    if (token == q36_token_eos(e) || token == q36_token_think_start(e) ||
+        token == q36_token_think_end(e)) return true;
+    size_t n;
+    char *s = q36_token_text(e,token,&n);
+    bool stop = memchr(s,'}',n) || memchr(s,']',n) || memchr(s,'<',n) || memchr(s,'>',n);
+    free(s);
+    return stop;
 }
 
 /* Tekken has no closing tool marker. A complete argument object ends

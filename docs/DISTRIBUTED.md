@@ -146,7 +146,7 @@ model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 Both boards keep all their transformer layers and experts resident.
 To enable [Nano MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
 add `--mtp "$head" --mtp-draft 8` on the coordinator alone and use the
-updated worker binary. Deploy `vulkan/nemochonk.spv` with the executable.
+updated worker binary. Deploy `vulkan/nemochonk.spv` and `vulkan/nemochonk_select.spv` with the executable on both boards.
 Both boards keep the same layer ranges. Only a confirmed token's
 activations reach the worker.
 During MTP prefill the worker returns the normalized hidden rows for
@@ -173,9 +173,31 @@ the larger stage's weight and context requirements.
 Each sparse layer stores 660 bytes per token including scales for K,
 V and the index. Four layers need 660 MiB per board at 262,144 tokens.
 The recurrent states have a fixed size. The example uses QuarkStar's
-current context limit. Peak Vulkan allocations were [12.82 and 13.00
-GiB](TESTING.md#nemochonk-long-prefill) for one session. Leave room
-for the driver and OS. On a busy board, lower `--ctx` on both sides.
+current context limit. The earlier full allocation used [12.82 and 13.00
+GiB](TESTING.md#nemochonk-long-prefill) for one session.
+
+Resident Nano stages now start with up to 4,096 KV rows. They grow the
+same FP8 buffers in 16,384-row steps up to the configured context. At
+262,144 tokens this defers about 650 MiB per board and another 162 MiB
+for an enabled draft on the coordinator. All stage weights stay resident.
+
+On Linux UMA devices QuarkStar checks available system RAM before staging
+weights, creating a session and growing KV. It checks again at each new
+Vulkan allocation of 1 MiB or more. It budgets 512 MiB for the driver
+and other activity, plus space for the largest temporary KV copy.
+Swap cannot back pinned GPU buffers. A launch or growth request can fail
+on a busy board. The configured context and layer split stay unchanged.
+
+Set `Q36_VK_MEMORY_REPORT=1` to see the initial allocation and the estimate
+at the configured limit. For one session with 64-token prefill chunks the
+19/21 pair reported the following sizes in MiB. The coordinator's MTP row
+includes the 350M draft. Leave additional space for the OS and applications.
+
+| Stage | Weights | Initial session | Session at 262,144 tokens |
+| --- | ---: | ---: | ---: |
+| Coordinator | 12,444.3 | 38.5 | 688.2 |
+| Coordinator with MTP | 12,770.4 | 60.3 | 872.4 |
+| Worker | 12,625.8 | 40.4 | 690.1 |
 
 The coordinator sends 9,216 FP32 values per token. For logits, the worker
 collapses the three streams and returns 3,072 normalized FP32 values.

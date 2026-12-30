@@ -279,12 +279,18 @@ int q36_image_decode_memory(
     return 0;
 }
 
-int q36_image_decode_file(
-        q36_image *out,
-        const char *path,
-        char *error,
-        size_t error_cap) {
-    if (!out || !path || !path[0]) {
+int q36_image_decode_file(q36_image *out, const char *path, char *error, size_t error_cap) {
+    uint8_t *data;
+    size_t len;
+    if (!out || !q36_image_read_file(path, &data, &len, error, error_cap)) return 0;
+    int ok = q36_image_decode_memory(out, data, len, error, error_cap);
+    free(data);
+    return ok;
+}
+
+int q36_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap) {
+    if (!bytes || !size || !path || !path[0]) {
         q36_image_error(error, error_cap, "image path is empty");
         return 0;
     }
@@ -313,9 +319,9 @@ int q36_image_decode_file(
         goto io_error;
     }
     fclose(fp);
-    int ok = q36_image_decode_memory(out, data, len, error, error_cap);
-    free(data);
-    return ok;
+    *bytes = data;
+    *size = len;
+    return 1;
 
 io_error:
     if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
@@ -628,6 +634,41 @@ int q36_image_preprocess_muse(q36_image_patches *out, const q36_image *image,
     return 1;
 }
 
+/* One output pixel covers a run of source pixels. Only the two edges
+ * can be partially covered. */
+typedef struct {
+    uint32_t first, last;
+    float left, right, interior;
+} nc_area_span;
+
+static nc_area_span nc_area(uint32_t src, uint32_t dst, uint32_t i, bool grow) {
+    const double ratio = (double)dst / src;
+    const double scale = 1.0 / ratio;
+    const double start = i * scale;
+    const uint32_t first = (uint32_t)start;
+
+    /* mistral-common uses OpenCV INTER_AREA. If either axis grows, it
+     * interpolates two neighbours on BOTH axes using the pixel edges. */
+    if (grow) {
+        float f = (float)((i + 1) - (first + 1) * ratio);
+        f = f > 0 ? f - floorf(f) : 0;
+        if (first + 1 >= src) return (nc_area_span){first, first, 1, 0, 0};
+        return (nc_area_span){first, first + 1, 1 - f, f, 0};
+    }
+
+    /* When reducing, average over the whole footprint. The reference
+     * discards slivers smaller than 0.001 of a source pixel. */
+    const double end = fmin(start + scale, src);
+    const uint32_t last = (uint32_t)ceil(end) - 1;
+    const double a = first + 1 - start, b = end - last;
+    return (nc_area_span){first, last, a > 1e-3 ? a * ratio : 0,
+                           b > 1e-3 ? b * ratio : 0, ratio};
+}
+
+static float nc_area_weight(nc_area_span span, uint32_t i) {
+    return i == span.first ? span.left : i == span.last ? span.right : span.interior;
+}
+
 int q36_image_preprocess_nemochonk(q36_image_patches *out, const q36_image *image,
                                    char *error, size_t error_cap) {
     if (!out) return 0;
@@ -637,10 +678,15 @@ int q36_image_preprocess_nemochonk(q36_image_patches *out, const q36_image *imag
         q36_image_error(error,error_cap,"invalid NemoChonk image parameters");
         return 0;
     }
+    /* The older llama.cpp Pixtral path truncates before alignment and
+     * rounds the result to bytes. Keep it available for parity checks. */
+    const char *legacy=getenv("Q36_NC_VISION_CUBIC");
+    bool cubic=legacy && !strcmp(legacy,"1");
     unsigned w=image->width, h=image->height, longest=w>h ? w : h;
     if (longest>1540) {
-        w=w*1540/longest;
-        h=h*1540/longest;
+        double ratio=longest/1540.0;
+        w=cubic ? w*1540/longest : (unsigned)nearbyint(w/ratio);
+        h=cubic ? h*1540/longest : (unsigned)nearbyint(h/ratio);
     }
     w=((w ? w : 1)+27)/28*28;
     h=((h ? h : 1)+27)/28*28;
@@ -649,30 +695,52 @@ int q36_image_preprocess_nemochonk(q36_image_patches *out, const q36_image *imag
         q36_image_error(error,error_cap,"unable to allocate NemoChonk vision patches");
         return 0;
     }
-    /* The Pixtral projector uses OpenCV cubic interpolation with replicated
-     * borders. Write directly to channel-first 14x14 convolution rows. */
     const float mean[]={0.48145466f,0.45782750f,0.40821073f};
     const float std[]={0.26862954f,0.26130258f,0.27577711f};
-    for (unsigned y=0;y<h;y++) {
-        double sy=(y+0.5)*image->height/h-0.5;
-        int iy=floor(sy);
-        for (unsigned x=0;x<w;x++) {
-            double sx=(x+0.5)*image->width/w-0.5;
-            int ix=floor(sx);
-            double rgb[3]={0};
-            for (int j=iy-1;j<=iy+2;j++) {
-                int row=j<0 ? 0 : j>=(int)image->height ? (int)image->height-1 : j;
-                double wy=q36_cubic(sy-j,-0.75);
-                for (int i=ix-1;i<=ix+2;i++) {
-                    int col=i<0 ? 0 : i>=(int)image->width ? (int)image->width-1 : i;
-                    double a=wy*q36_cubic(sx-i,-0.75);
-                    const uint8_t *p=image->rgb+3*(row*image->width+col);
-                    for (int c=0;c<3;c++) rgb[c]+=a*p[c];
+    if (!cubic) {
+        bool grow=w>image->width || h>image->height;
+        nc_area_span cols[1540];
+        for (unsigned x=0;x<w;x++) cols[x]=nc_area(image->width,w,x,grow);
+        for (unsigned y=0;y<h;y++) {
+            nc_area_span rows=nc_area(image->height,h,y,grow);
+            for (unsigned x=0;x<w;x++) {
+                nc_area_span col=cols[x];
+                float rgb[3]={0};
+                for (unsigned j=rows.first;j<=rows.last;j++) {
+                    float line[3]={0};
+                    for (unsigned i=col.first;i<=col.last;i++) {
+                        const uint8_t *p=image->rgb+3*((size_t)j*image->width+i);
+                        for (int c=0;c<3;c++) line[c]+=p[c]*nc_area_weight(col,i);
+                    }
+                    for (int c=0;c<3;c++) rgb[c]+=line[c]*nc_area_weight(rows,j);
                 }
+                unsigned base=(y/14*(w/14)+x/14)*588+(y%14)*14+x%14;
+                for (int c=0;c<3;c++)
+                    patches[base+c*196]=(rgb[c]/255.0f-mean[c])/std[c];
             }
-            unsigned base=(y/14*(w/14)+x/14)*588+(y%14)*14+x%14;
-            for (int c=0;c<3;c++)
-                patches[base+c*196]=(fmin(255,fmax(0,round(rgb[c])))/255.0f-mean[c])/std[c];
+        }
+    } else {
+        for (unsigned y=0;y<h;y++) {
+            double sy=(y+0.5)*image->height/h-0.5;
+            int iy=floor(sy);
+            for (unsigned x=0;x<w;x++) {
+                double sx=(x+0.5)*image->width/w-0.5;
+                int ix=floor(sx);
+                double rgb[3]={0};
+                for (int j=iy-1;j<=iy+2;j++) {
+                    int row=j<0 ? 0 : j>=(int)image->height ? (int)image->height-1 : j;
+                    double wy=q36_cubic(sy-j,-0.75);
+                    for (int i=ix-1;i<=ix+2;i++) {
+                        int col=i<0 ? 0 : i>=(int)image->width ? (int)image->width-1 : i;
+                        double a=wy*q36_cubic(sx-i,-0.75);
+                        const uint8_t *p=image->rgb+3*(row*image->width+col);
+                        for (int c=0;c<3;c++) rgb[c]+=a*p[c];
+                    }
+                }
+                unsigned base=(y/14*(w/14)+x/14)*588+(y%14)*14+x%14;
+                for (int c=0;c<3;c++)
+                    patches[base+c*196]=(fmin(255,fmax(0,round(rgb[c])))/255.0f-mean[c])/std[c];
+            }
         }
     }
     *out=(q36_image_patches){

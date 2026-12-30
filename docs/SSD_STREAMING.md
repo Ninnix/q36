@@ -55,6 +55,13 @@ For Apple Silicon commands and cache behavior, see [Metal](METAL.md#memory).
 
 ## NemoChonk Nano
 
+On Linux UMA devices the initial expert cache also respects currently
+available RAM after accounting for the requested sessions, the prefetch
+queue and 512 MiB of headroom. The streaming path still allocates the
+configured KV capacity so unused rows can hold borrowed expert slots.
+Opening another session checks the current budget again. If needed, it
+releases whole expert banks and keeps at least one bank per active pool.
+
 The [NemoChonk](MODELS.md#nemochonk-nano-95b-a7b) single-board Vulkan path uses
 84% of the device working set on a BC-250, including static weights,
 context buffers and a 256 MiB staging margin. Devices with less than

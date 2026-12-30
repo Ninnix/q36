@@ -6586,6 +6586,10 @@ static void *q36_prewarm_reader_main(void *arg) {
                    read_bytes - staged > window) {
                 usleep(2000);
             }
+            if (staged==UINT64_MAX) {
+                free(buf);
+                return NULL;
+            }
             size_t n = t->bytes - off < chunk ? (size_t)(t->bytes - off) : chunk;
             if (pread(e->model.fd, buf, n, (off_t)(t->abs_offset + off)) < 0) break;
             read_bytes += n;
@@ -6643,7 +6647,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
             resident_tensors++;
         } else {
             complete = false;
-            if (input_fd >= 0) break;
+            if (input_fd >= 0 || e->nc) break;
         }
         __atomic_add_fetch(&reader.staged, t->bytes, __ATOMIC_RELAXED);
     }
@@ -13089,6 +13093,8 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     uint64_t reserved = 0;
 #ifndef Q36_NO_GPU
 #ifndef Q36_METAL
+    if (e->nc && e->backend==Q36_BACKEND_VULKAN && !e->ssd_streaming &&
+        !nc_memory_fits("session",nc_session_memory(e,ctx_size))) return 1;
     if (e->nc && e->ssd_streaming && !nc_reserve_session(e,ctx_size,&reserved)) {
         fprintf(stderr,"q36: insufficient memory for NemoChonk context and expert cache\n");
         return 1;

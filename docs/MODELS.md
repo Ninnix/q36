@@ -237,6 +237,10 @@ the CLI with the UD-IQ2_XXS model.
 ```
 
 Try `/read tests/vision-fixtures/text.png What is the access code?`.
+Nano rounds the target dimensions before patch alignment and uses
+Mistral-compatible float32 area resampling. For comparison with the older
+llama.cpp cubic resize, set `Q36_NC_VISION_CUBIC=1` before starting the process.
+Use the same preprocessing mode when restoring an image session.
 Startup reads the GGUF metadata and keeps only tensor offsets and an open
 file descriptor. Image encoding reads at most 16 MiB of weights at a time
 and releases the staging buffer and activations after each image. The

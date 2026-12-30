@@ -9653,24 +9653,28 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[17];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
+        bool native_tools_mtp = nano && j->req.has_tools && !j->req.ignore_eos;
+        int block_limit = max_tokens - completion;
+        if (native_tools_mtp && in_think && j->req.thinking_budget > 0) {
+            int left = j->req.thinking_budget - completion;
+            if (left < block_limit) block_limit = left > 0 ? left : 1;
+        }
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
         if ((!multimodal || (image_in_prompt && j->req.kind==REQ_CHAT && !j->req.ignore_eos)) &&
             !s->batched_mode && !period && excluded_token < 0 &&
-            !j->req.has_tools &&
+            (!j->req.has_tools || native_tools_mtp) &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
             frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL)
         {
-            ntok = q36_session_eval_speculative_argmax(slot->session,
-                                                       token,
-                                                       max_tokens - completion,
-                                                       q36_token_eos(s->engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
+            ntok = q36_session_eval_speculative_argmax_with_boundary(slot->session,
+                token, block_limit, q36_token_eos(s->engine), toks,
+                (int)(sizeof(toks) / sizeof(toks[0])),
+                native_tools_mtp ? nano_mtp_boundary : NULL, s->engine, err, sizeof(err));
+            if (native_tools_mtp && ntok > 1)
+                trace_event(s,trace_id,"native tool MTP block=%d",ntok);
             if (ntok < 0) {
                 finish = "error";
                 break;

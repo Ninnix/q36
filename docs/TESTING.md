@@ -76,6 +76,22 @@ python3 tests/test_server_vision.py --model "$base-UD-IQ2_XXS.gguf" \
   --ctx 262144 --output misc/nemochonk-vision
 ```
 
+Test native chat boundaries, tools and image session replay with
+
+```sh
+make q36_agent_test q36-agent
+./q36_agent_test --nano "$base-UD-IQ2_XXS.gguf"
+python3 tests/test_agent_sessions.py --model "$base-UD-IQ2_XXS.gguf" \
+  --vision "$base-mmproj-F16.gguf" --output misc/nemochonk-sessions
+make test-agent-api
+```
+
+Add `--compact` to the session test to summarize the restored chat and
+check the image and native message boundaries again after compaction.
+The API suite uses a loopback mock server, fake credentials and temporary
+files. With libcurl enabled, set `Q36_AGENT_LOCAL_MODEL` to the GGUF path
+to include a real API → local → API round trip.
+
 The CPU comparison loads the Unsloth UD-IQ2_XXS GGUF in both engines.
 It checks tokenization, then compares the full vocabulary at each step.
 The fixed token IDs are
@@ -99,6 +115,13 @@ batch selects one code from each of the eight scale groups. It checks
 16- and 32-row Q4_K projections and Q5_K against CPU dequantization
 with a padded output stride. The test also checks Q8_0 activation rounding, E4M3
 storage, sparse selection and attention over 4,099 synthetic rows.
+It checks that target and draft FP8 bytes survive a refused allocation,
+a retry and two buffer growth steps. It also checks the context limit.
+It compares paired index scores with scalar queries bit for bit and checks
+causal ties across stripes at long context. On wave64 BC-250 boards,
+`Q36_NC_SINGLE_INDEX=1` runs one query at a time and
+`Q36_NC_SERIAL_SELECT=1` restores the single-workgroup selector for comparisons.
+The parallel selector starts at 16,384 keys and reuses the projection buffer.
 A 262,144-row test
 places the only positive key in the final row, checks the selected
 positions and reads the corresponding value. An eight-row test
@@ -246,6 +269,24 @@ Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head"
 # With a resident worker already running, use the coordinator's address.
 Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head" 192.168.1.10 9911
 ```
+
+Set `Q36_NC_TEST_GROW=1` on the coordinator for a 4,088-token prompt.
+Ordinary decode then crosses the initial 4,096-row boundary. Speculative
+replay uses the enlarged buffers and checks token IDs and full logits
+against the ordinary run.
+
+On the BC-250 pair, the growth test passed all 48 IDs and every block's
+logits. The worker's live Vulkan allocation grew by 30.94 MiB, the size
+of 12,288 additional FP8 rows in four layers. The single-board run with
+the default SSD cache held 4,713 experts and passed the same checks on
+the short prompt. Both used the 350M head and a 262,144-token limit.
+
+The minimum available RAM sampled on the local board was 838 MiB in
+the growth test and 942 MiB in the SSD test. These are observations
+from individual runs. An external monitor was configured to stop the
+local process below 768 MiB, independently of the engine's 512 MiB reserve.
+Neither run reached that threshold. A separate model-free test grew
+both stage layouts through all 16 steps to 262,144 rows.
 
 For throughput comparisons, use the same arguments with and without the
 last line. For the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b),

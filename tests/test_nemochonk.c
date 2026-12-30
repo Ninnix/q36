@@ -21,6 +21,17 @@ static void test_image(void) {
               fabsf(row[587]-(128/255.f-0.40821073f)/0.27577711f)<1e-5f,"RGB patch layout");
     }
     q36_image_patches_free(&p);
+    uint8_t bars[]={0,255,0, 0,0,255, 255,0,0};
+    image=(q36_image){.width=3,.height=1,.rgb=bars};
+    check(q36_image_preprocess_nemochonk(&p,&image,err,sizeof(err)),"area enlargement");
+    check(fabsf(p.patches[392+9]-(2.0f/3-0.40821073f)/0.27577711f)<1e-5f,"area partial pixel");
+    q36_image_patches_free(&p);
+    image=(q36_image){.width=2048,.height=1118,.rgb=xcalloc(2048*1118,3)};
+    check(q36_image_preprocess_nemochonk(&p,&image,err,sizeof(err)) &&
+          p.content_width==1540 && p.content_height==868 && p.image_token_count==1705,
+          "round before merging patches");
+    q36_image_free(&image);
+    q36_image_patches_free(&p);
     check(q36_image_decode_file(&image,"tests/vision-fixtures/spatial.png",err,sizeof(err)),"fixture");
     check(q36_image_preprocess_nemochonk(&p,&image,err,sizeof(err)),"resize");
     check(p.grid_width==72 && p.grid_height==58 && p.image_token_count==1044,"merged grid");
@@ -255,6 +266,20 @@ static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor
         p[512]=p[256]=i<start ? 56 : 64;
         ((float *)(p+640))[4]=((float *)(p+640))[2]=1;
     }
+    /* Pairing must leave every causal score bit-identical, including
+     * the final key of each row and batches with a nonzero offset. */
+    for (unsigned i=0;i<NC_TILE*NC_IH*NC_ID;i++) q[i]=sinf(i*0.37f);
+    for (unsigned i=0;i<NC_TILE*NC_IH;i++) weights[i]=cosf(i*0.17f);
+    unsigned paired=NC_TILE-2,stride=start+NC_TILE;
+    float *tile=xmalloc(paired*stride*sizeof(float));
+    check(q36_gpu_nc_op(NC_INDEX,stride,paired,start+3,2,rank,x,kv,w,NULL) &&
+          q36_gpu_tensor_read(rank,0,tile,paired*stride*4),"multi-query index");
+    for (unsigned i=0;i<paired;i++) {
+        unsigned len=start+3+i;
+        check(q36_gpu_nc_op(NC_INDEX,len,1,len,i+2,rank,x,kv,w,NULL) &&
+              !memcmp(q36_gpu_tensor_contents(rank),tile+i*stride,len*4),"paired vs scalar index");
+    }
+    free(tile);
     memset(q,0,NC_TILE*NC_IH*NC_ID*4);
     memset(weights,0,NC_TILE*NC_IH*4);
     for (unsigned i=0;i<NC_TILE;i++) {
@@ -524,8 +549,48 @@ static void test_spare(void) {
     free(p);
 }
 
+static void test_kv_growth(void) {
+    check(nc_uma_budget(256ull<<20)==0 && nc_uma_budget(640ull<<20)==128ull<<20,
+          "UMA headroom");
+    q36_engine *e=xcalloc(1,sizeof(*e));
+    e->distributed.role=Q36_DISTRIBUTED_COORDINATOR;
+    e->prefill_cap_override=NC_TILE;
+    e->nc_draft=xcalloc(1,sizeof(*e));
+    e->nc_draft->prefill_cap_override=NC_TILE;
+    /* Use the real target and draft allocators with one sparse layer each. */
+    e->weights.layer[0].kind=e->nc_draft->weights.layer[0].kind=Q36_LAYER_FULL_ATTN;
+    e->nc=xcalloc(1,sizeof(*e->nc));
+    e->nc_draft->nc=xcalloc(1,sizeof(*e->nc));
+    nc_gpu *g=nc_gpu_create(e,Q36_CONTEXT_MAX);
+    check(g && g->kv_rows==4096 && g->draft->kv_rows==4096,"resident KV initial rows");
+    unsigned bytes=4096*NC_FP8_ROW;
+    check(g->bytes==2*bytes,"resident KV initial bytes");
+    unsigned char *data=xmalloc(bytes);
+    for (unsigned i=0;i<bytes;i++) data[i]=(unsigned char)(i*17+3);
+    check(q36_gpu_tensor_write(g->kv[0],0,data,bytes) &&
+          q36_gpu_tensor_write(g->draft->kv[0],0,data,bytes),"seed packed rows");
+    /* Simulate RAM disappearing between the preflight and allocation. */
+    uint64_t room=q36_gpu_uma_available();
+    q36_gpu_set_uma_reserve(room==UINT64_MAX ? room : room+(1ull<<30));
+    check(!nc_grow_kv(g,4097,17001) && g->kv_rows==4096 && g->draft->kv_rows==4096 &&
+          g->bytes==2*bytes,"allocation refusal keeps both KV prefixes");
+    q36_gpu_set_uma_reserve(0);
+    check(nc_grow_kv(g,4097,17001) && g->kv_rows==16384 && nc_grow_kv(g,16385,17001) &&
+          g->kv_rows==17001 && g->draft->kv_rows==17001 && g->bytes==2*17001*NC_FP8_ROW &&
+          !nc_grow_kv(g,17002,17001),"incremental KV and limit");
+    check(!memcmp(q36_gpu_tensor_contents(g->kv[0]),data,bytes) &&
+          !memcmp(q36_gpu_tensor_contents(g->draft->kv[0]),data,bytes),"FP8 rows survive growth");
+    free(data);
+    nc_gpu_free(g);
+    free(e->nc);
+    free(e->nc_draft->nc);
+    free(e->nc_draft);
+    free(e);
+}
+
 static void test_fp8(void) {
     check(q36_gpu_init(),"Vulkan initialization");
+    test_kv_growth();
     test_spare();
     test_gpu_route();
     test_expert_signs();
@@ -645,11 +710,29 @@ static void test_fp8(void) {
     rank=q36_gpu_tensor_alloc(n*4);
     p=q36_gpu_tensor_contents(kv);
     check(p && rank,"long sparse cache");
+    memset(p,0,(uint64_t)n*NC_FP8_ROW);
     p+=(uint64_t)(n-1)*NC_FP8_ROW;
     p[512]=p[256]=56;
     ((float *)(p+640))[4]=((float *)(p+640))[2]=1;
+    /* Offset the pair and put a better key just outside row zero. */
+    unsigned stride=n/2;
+    float *pair=q36_gpu_tensor_contents(rank);
+    for (unsigned r=0;r<2;r++) {
+        float *a=pair+r*stride;
+        for (unsigned i=0;i<stride;i++) a[i]=i%2 ? -0.0f : 0;
+        a[17]=-1;
+        a[stride-1]=1;
+    }
+    check(q36_gpu_nc_op(NC_SELECT,2,1,stride-1,2,ids,rank,y,NULL,NULL),"long pair select");
+    for (unsigned r=0;r<2;r++) {
+        check(q36_gpu_tensor_read(ids,(r+2)*sizeof(sel),sel,sizeof(sel)),"long pair read");
+        for (int i=0;i<NC_TOP;i++) {
+            int want=r && i==NC_TOP-1 ? (int)stride-1 : i+(i>=17);
+            check(sel[i]==want,"long causal ties");
+        }
+    }
     check(q36_gpu_nc_op(NC_INDEX,n,1,n,0,rank,x,kv,w,NULL) &&
-          q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,NULL,NULL,NULL) &&
+          q36_gpu_nc_op(NC_SELECT,1,1,n,0,ids,rank,y,NULL,NULL) &&
           q36_gpu_tensor_read(ids,0,sel,sizeof(sel)),"long sparse index");
     for (int i=0;i<NC_TOP-1;i++) check(sel[i]==i,"long sparse ties");
     check(sel[NC_TOP-1]==(int)n-1 &&
@@ -935,6 +1018,22 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
     const void *scalar=q36_gpu_tensor_contents(g->draft->kv[0]);
     check(scalar && !memcmp(cache,scalar,cache_bytes),"batched vs scalar MTP cache");
     free(cache);
+    /* Cross the first growth boundary during ordinary decode. Replay
+     * the same prefix into the larger buffers before speculative decode. */
+    bool grow=listen && getenv("Q36_NC_TEST_GROW");
+    if (grow) {
+        q36_tokens long_prompt={0},padding={0};
+        q36_tokenize_text(e," The two lists are already sorted in ascending order.",&padding);
+        check(padding.len && t.len<4088 && g->kv_rows==4096,"short initial KV");
+        for (int i=0;i<2;i++) q36_tokens_push(&long_prompt,t.v[i]);
+        for (int i=0;i<4088-t.len;i++) q36_tokens_push(&long_prompt,padding.v[i%padding.len]);
+        for (int i=2;i<t.len;i++) q36_tokens_push(&long_prompt,t.v[i]);
+        q36_tokens_free(&padding);
+        q36_tokens_free(&t);
+        t=long_prompt;
+        q36_session_invalidate(s);
+        check(!q36_session_sync(s,&t,err,sizeof(err)) && g->kv_rows==4096,"prefill before growth");
+    }
     for (int i=0;i<N;i++) {
         ids[i]=q36_session_argmax_excluding(s,eos);
         check(!q36_session_eval(s,ids[i],err,sizeof(err)),"ordinary decode");
@@ -942,6 +1041,7 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
         check(z!=NULL,"ordinary logits");
         memcpy(ref+i*NC_VOCAB,z,bytes);
     }
+    if (grow) check(g->kv_rows==16384 && g->draft->kv_rows==16384,"target and MTP KV grew");
     q36_session_invalidate(s);
     check(!q36_session_sync(s,&t,err,sizeof(err)),"MTP replay");
     for (int i=0;i<N;) {

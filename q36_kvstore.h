@@ -15,6 +15,7 @@
 #define Q36_KVSTORE_EXT_TOOL_MAP          (1u << 0)
 #define Q36_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define Q36_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
+#define Q36_KVSTORE_EXT_SESSION_IMAGES    (1u << 4)
 #define Q36_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
 
 typedef enum {
