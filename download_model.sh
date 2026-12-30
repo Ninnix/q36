@@ -10,6 +10,7 @@ MUSE_DFLASH2_REPO="Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF"
 INKLING_2_REPO="ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
 INKLING_DSPARK_REPO="Ninnix96/Inkling-2-Mini-DSpark-GGUF"
 NEMOCHONK_REPO="unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+NEMOCHONK_MTP_REPO="Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF"
 
 Q2_FILE="Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf"
 Q4_FILE="Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf"
@@ -25,6 +26,7 @@ INKLING_DSPARK_FILE="Inkling-2-Mini-DSpark-333M.gguf"
 MUSE_FILE="Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf"
 MUSE_DFLASH2_FILE="Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf"
 NEMOCHONK_FILE="NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"
+NEMOCHONK_MTP_FILE="NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-350M.gguf"
 
 INKLING_VISION_REPO="unsloth/Inkling-2-Mini-GGUF"
 Q36_VISION_REPO="unsloth/Qwen3.6-35B-A3B-GGUF"
@@ -64,6 +66,7 @@ Usage:
   ./download_model.sh inkling2-mini-dspark [--token TOKEN]
   ./download_model.sh inkling2-mini-vision [--token TOKEN]
   ./download_model.sh nemochonk [--token TOKEN]
+  ./download_model.sh nemochonk-mtp [--token TOKEN]
   ./download_model.sh qwen36-vision [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
 
@@ -136,6 +139,11 @@ Targets:
   nemochonk
        NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS from
        $NEMOCHONK_REPO, about 24.9 GiB.
+
+  nemochonk-mtp
+       QuarkStar's default 350M speculative decoding head (342 MB)
+       from $NEMOCHONK_MTP_REPO. Use it with the nemochonk target
+       on Vulkan. On two boards, pass --mtp only on the coordinator.
 
   qwen36-vision
        Qwen3.6 35B A3B F16 vision projector from $Q36_VISION_REPO.
@@ -223,6 +231,11 @@ case "$MODEL" in
         ;;
     inkling2-mini) MODEL_REPO=$INKLING_2_REPO; MODEL_FILE=$INKLING_FILE ;;
     nemochonk) MODEL_REPO=$NEMOCHONK_REPO; MODEL_FILE=$NEMOCHONK_FILE ;;
+    nemochonk-mtp)
+        MODEL_REPO=$NEMOCHONK_MTP_REPO
+        MODEL_FILE=$NEMOCHONK_MTP_FILE
+        LINK_MODEL=0
+        ;;
     inkling2-mini-dspark)
         MODEL_REPO=$INKLING_DSPARK_REPO
         MODEL_FILE=$INKLING_DSPARK_FILE
@@ -343,6 +356,10 @@ artifact_identity() {
         "$NEMOCHONK_FILE")
             expected_bytes=26760020512
             expected_sha=72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839
+            ;;
+        "$NEMOCHONK_MTP_FILE")
+            expected_bytes=341986656
+            expected_sha=52196ae8cec47eb156e6f642c6656d94b14dd69ba8818045d0de8f7b4ddb5baa
             ;;
         "$INKLING_FILE")
             expected_bytes=11425259648
@@ -476,6 +493,10 @@ elif [ "$MODEL_FILE" = "$INKLING_VISION_FILE" ]; then
 elif [ "$MODEL_FILE" = "$INKLING_DSPARK_FILE" ]; then
     echo
     echo "  ./q36 --vulkan -m \"$OUT_DIR/$INKLING_FILE\" --mtp \"$OUT_DIR/$INKLING_DSPARK_FILE\""
+elif [ "$MODEL_FILE" = "$NEMOCHONK_MTP_FILE" ]; then
+    echo
+    echo "  ./q36 --vulkan --ssd-streaming -m \"$OUT_DIR/$NEMOCHONK_FILE\" --mtp \"$OUT_DIR/$NEMOCHONK_MTP_FILE\" --mtp-draft 2 --mtp-margin 3"
+    echo "For two resident boards, use --mtp \"$OUT_DIR/$NEMOCHONK_MTP_FILE\" --mtp-draft 8 on the coordinator only."
 elif [ "$LINK_MODEL" -eq 1 ]; then
     cd "$ROOT"
     ln -sfn "$OUT_DIR/$MODEL_FILE" q36moe.gguf
@@ -487,6 +508,9 @@ elif [ "$LINK_MODEL" -eq 1 ]; then
             ;;
         "$DENSE_Q6_FILE")
             echo "For two BC-250s, see docs/DISTRIBUTED.md and enable --mtp on the coordinator."
+            ;;
+        "$NEMOCHONK_FILE")
+            echo "Download the optional 350M head with ./download_model.sh nemochonk-mtp"
             ;;
         "$FLASH_FILE")
             echo "Both GGUF shards are required. Run using the first shard:"

@@ -29,6 +29,7 @@ TARGETS = {
     'inkling2-mini-dspark': ['INKLING_DSPARK_FILE'],
     'inkling2-mini-vision': ['INKLING_VISION_FILE'],
     'nemochonk': ['NEMOCHONK_FILE'],
+    'nemochonk-mtp': ['NEMOCHONK_MTP_FILE'],
     'qwen36-vision': ['VISION_FILE'],
     'qwen38-vision': ['DENSE_VISION_FILE'],
 }
@@ -141,6 +142,13 @@ with out.open('ab') as dst:
                     self.assertEqual(self.log.read_text().splitlines()[-1],
                                      'https://huggingface.co/Ninnix96/Inkling-2-Mini-DSpark-GGUF'
                                      '/resolve/main/Inkling-2-Mini-DSpark-333M.gguf')
+                elif target == 'nemochonk-mtp':
+                    self.assertFalse(self.link.is_symlink())
+                    self.assertEqual(self.log.read_text().splitlines()[-1],
+                                     'https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF'
+                                     '/resolve/main/NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-350M.gguf')
+                    self.assertIn('--mtp-draft 2 --mtp-margin 3', result.stdout)
+                    self.assertIn('--mtp-draft 8 on the coordinator only', result.stdout)
                 else:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
                     if target in ('q36-q2', 'q36-q4'):
@@ -187,6 +195,7 @@ with out.open('ab') as dst:
     def test_companions_keep_link_and_show_matching_model(self):
         self.link.symlink_to('previous.gguf')
         for target, model in [('qwen38-vision', 'DENSE_FILE'),
+                              ('nemochonk-mtp', 'NEMOCHONK_FILE'),
                               ('inkling2-mini-vision', 'INKLING_FILE'),
                               ('inkling2-mini-dspark', 'INKLING_FILE')]:
             with self.subTest(target=target):

@@ -174,13 +174,16 @@ It commits the accepted prefix on both boards.
 
 ## NemoChonk Nano on the BC-250
 
-Build the [shared-table draft](../gguf-tools/README.md#nemochonk-nano-mtp)
-and use the Unsloth UD-IQ2_XXS target. The 350M file is 341,986,656 bytes.
+Download the [350M draft](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF)
+or [build it locally](../gguf-tools/README.md#nemochonk-nano-mtp).
+QuarkStar pairs this 341,986,656-byte head with the Unsloth UD-IQ2_XXS target.
 The draft shares the target's disk-backed embedding and resident output
 matrix. Its extra attention layer stores K, V and index keys in E4M3FN
 with the same scales as the target.
 
 ```sh
+./download_model.sh nemochonk
+./download_model.sh nemochonk-mtp
 base=gguf/NemoChonk-Nano-95B-A7B-Preview
 head=$base-MTP-IQ2_XXS-350M.gguf
 ./q36 --vulkan --ssd-streaming -t 12 -m "$base-UD-IQ2_XXS.gguf" \

@@ -19,6 +19,7 @@ Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Nano GGUFs. Use the download targ
 | `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
 | `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
 | `nemochonk` | [NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS](#nemochonk-nano-95b-a7b) | 24.92 GiB | CPU, streamed Vulkan or two resident BC-250 stages |
+| `nemochonk-mtp` | [NemoChonk Nano MTP IQ2_XXS 350M](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF) | 342 MB | [Default Vulkan draft head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) |
 | `glimmer15` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
 | `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
