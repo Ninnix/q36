@@ -1464,7 +1464,7 @@ const char *q36_think_mode_name(q36_think_mode mode) {
     case Q36_THINK_MINIMAL: return "minimal";
     case Q36_THINK_NONE: return "none";
     case Q36_THINK_HIGH: return "high";
-    case Q36_THINK_MAX: return "max";
+    case Q36_THINK_MAX: case Q36_THINK_NATIVE_MAX: return "max";
     case Q36_THINK_LOW: return "low";
     case Q36_THINK_MEDIUM: return "medium";
     case Q36_THINK_XHIGH: return "xhigh";
@@ -1488,6 +1488,11 @@ bool q36_parse_think_option(const char *name, q36_think_mode *mode) {
 
 /* Resolve native aliases before applying the long-context Think Max limit. */
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode) {
+    if (mode == Q36_THINK_NATIVE_MAX) mode = Q36_THINK_MAX;
+    if (q36_engine_is_nemochonk(e)) {
+        if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
+        if (mode == Q36_THINK_MAX || mode == Q36_THINK_XHIGH) return Q36_THINK_NATIVE_MAX;
+    }
     if (q36_engine_is_qwen4(e)) {
         if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
         if (mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
@@ -11278,24 +11283,33 @@ static int qwen4_default_instruction(q36_engine *e, const q36_tokens *chat,
 
 int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
     if (e->nc) {
-        int at=0, settings=vocab_lookup(&e->vocab,"[MODEL_SETTINGS]");
-        while (at<tokens->len && tokens->v[at]!=e->vocab.im_start_id) {
-            if (tokens->v[at++]==settings) return 0;
-        }
+        /* One settings block governs the whole conversation. A Tab change
+         * must update it before the session checks the cached prefix. */
+        int at=0;
+        while (at<tokens->len && tokens->v[at]!=e->vocab.im_start_id) at++;
         if (at==tokens->len) return 0;
-        const char *level=think_mode==Q36_THINK_MAX || think_mode==Q36_THINK_XHIGH ? "max" :
-                          think_mode==Q36_THINK_NONE || think_mode==Q36_THINK_MINIMAL ||
-                          think_mode==Q36_THINK_LOW ? "low" : "high";
+        int start=at;
+        if (at && tokens->v[at-1]==vocab_lookup(&e->vocab,"[/MODEL_SETTINGS]")) {
+            int open=vocab_lookup(&e->vocab,"[MODEL_SETTINGS]");
+            while (start && tokens->v[start-1]!=open) start--;
+            if (!start) return 0;
+            start--;
+        }
+        q36_think_mode mode=q36_model_think_mode(e,think_mode);
+        const char *level=mode==Q36_THINK_NONE ? "low" : q36_think_mode_name(mode);
         char text[96];
         snprintf(text,sizeof(text),"[MODEL_SETTINGS]{\"reasoning_effort\": \"%s\"}[/MODEL_SETTINGS]",level);
         q36_tokens prefix={0};
         q36_tokenize_rendered_chat(e,text,&prefix);
-        int n=tokens->len;
-        for (int j=0;j<prefix.len;j++) q36_tokens_push(tokens,0);
-        memmove(tokens->v+at+prefix.len,tokens->v+at,(n-at)*sizeof(int));
-        memcpy(tokens->v+at,prefix.v,prefix.len*sizeof(int));
+        int n=tokens->len, shift=prefix.len-(at-start);
+        if (shift) {
+            for (int j=0;j<shift;j++) q36_tokens_push(tokens,0);
+            memmove(tokens->v+at+shift,tokens->v+at,(n-at)*sizeof(int));
+            tokens->len=n+shift;
+        }
+        memcpy(tokens->v+start,prefix.v,prefix.len*sizeof(int));
         q36_tokens_free(&prefix);
-        return tokens->len-n;
+        return shift;
     }
     if (e->variant==Q36_VARIANT_MUSE) {
         int shift=q36_muse_prepare_system(e,tokens,think_mode,NULL);

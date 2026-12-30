@@ -991,6 +991,26 @@ static void test_session(const char *path) {
         "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
         "[INST]Ciao![/INST]Salve!</s>[INST]1234567[/INST]",&expected);
     check(t.len==expected.len && !memcmp(t.v,expected.v,t.len*sizeof(int)),"chat follow-up");
+    const struct { q36_think_mode mode; const char *level; } cases[]={
+        {Q36_THINK_MAX,"max"}, {Q36_THINK_LOW,"low"}, {Q36_THINK_HIGH,"high"},
+        {Q36_THINK_XHIGH,"max"}, {Q36_THINK_MEDIUM,"high"}, {Q36_THINK_MINIMAL,"low"},
+        {Q36_THINK_NONE,"low"}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        q36_think_mode mode=q36_think_mode_for_context(q36_model_think_mode(e,cases[i].mode),4096);
+        check(!strcmp(q36_think_mode_name(mode),cases[i].mode==Q36_THINK_NONE ? "none" : cases[i].level),
+              "resolved effort");
+        int n=t.len;
+        int shift=q36_chat_append_assistant_prefix(e,&t,mode);
+        char text[256];
+        snprintf(text,sizeof(text),"<s>[SYSTEM_PROMPT]Hello[/SYSTEM_PROMPT]"
+            "[MODEL_SETTINGS]{\"reasoning_effort\": \"%s\"}[/MODEL_SETTINGS]"
+            "[INST]Ciao![/INST]Salve!</s>[INST]1234567[/INST]",cases[i].level);
+        expected.len=0;
+        q36_tokenize_rendered_chat(e,text,&expected);
+        check(n+shift==expected.len && t.len==expected.len &&
+              !memcmp(t.v,expected.v,t.len*sizeof(int)),"switch effort in existing chat");
+    }
     q36_tokens_free(&t);
     q36_tokens_free(&expected);
     int tokens[]={1,12345,12345,4321,1024,32768};

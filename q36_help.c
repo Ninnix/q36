@@ -205,8 +205,8 @@ static void print_sampling(FILE *fp, const help_colors *c, q36_help_tool tool, b
         opt(fp, c, "--presence-penalty F", "Subtract F once per distinct output token, from -2 to 2.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
-    opt(fp, c, "--think-max", "Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
-    opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
+    opt(fp, c, "--think-max", "Use max on NemoChonk, xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
+    opt(fp, c, "--nothink", "Request direct replies. NemoChonk uses low effort and hides reasoning.");
     if (tool == Q36_HELP_EVAL)
         para(fp, c, "All models use temp=1, top-k=0, top-p=1 and min-p=0.05 by default.");
     else
@@ -332,6 +332,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
 static void print_server_thinking(FILE *fp, const help_colors *c) {
     title(fp, c, "Server Thinking Defaults");
     para(fp, c, "Qwen4 supports none, low, high (default) and xhigh. Qwen3.8 defaults to xhigh. Qwen3.6 uses thinking on/off.");
+    para(fp, c, "NemoChonk supports low, high (default) and max. Off hides reasoning at low effort.");
     para(fp, c, "Set reasoning_effort or reasoning.effort. On Qwen4 and Inkling, max selects xhigh. Qwen3.x Think Max requires --ctx >= 98304.");
     para(fp, c, "thinking.budget_tokens starts adaptive thinking closure. Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
     para(fp, c, "Disable thinking with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled or chat_template_kwargs.enable_thinking=false.");

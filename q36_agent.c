@@ -106,6 +106,7 @@ typedef enum {
     AGENT_THINK_FOUR_LEVELS,
     AGENT_THINK_QWEN4,
     AGENT_THINK_INKLING,
+    AGENT_THINK_NEMOCHONK,
 } agent_think_profile;
 
 typedef struct {
@@ -948,6 +949,11 @@ static void agent_resolve_thinking_config(agent_config *cfg, bool qwen38) {
 static q36_think_mode agent_next_think_mode(q36_think_mode mode, agent_think_profile profile) {
     if (profile == AGENT_THINK_TOGGLE)
         return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
+    if (profile == AGENT_THINK_NEMOCHONK) {
+        if (mode == Q36_THINK_LOW) return Q36_THINK_HIGH;
+        if (mode == Q36_THINK_HIGH) return Q36_THINK_NATIVE_MAX;
+        return Q36_THINK_LOW;
+    }
     switch (mode) {
     case Q36_THINK_NONE: return profile == AGENT_THINK_INKLING ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
     case Q36_THINK_XHIGH: return profile == AGENT_THINK_FOUR_LEVELS ? Q36_THINK_LOW : Q36_THINK_NONE;
@@ -7908,6 +7914,17 @@ static void test_agent_thinking_budget_modes(void) {
     q36_chat_apply_thinking_control("<|think_off|>", &w.thinking_enabled);
     agent_cycle_think_mode(&w);
     AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_LOW);
+
+    cfg.gen.ctx_size = 4096;
+    cfg.gen.think_mode = Q36_THINK_HIGH;
+    w.status.think_profile = AGENT_THINK_NEMOCHONK;
+    const char *nano[] = {"max", "low", "high"};
+    for (size_t i = 0; i < sizeof(nano)/sizeof(*nano); i++) {
+        agent_cycle_think_mode(&w);
+        AGENT_TEST_ASSERT(!strcmp(q36_think_mode_name(agent_worker_think_mode(&w)), nano[i]));
+        AGENT_TEST_ASSERT(w.status.think_mode == agent_worker_think_mode(&w));
+        AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 8000);
+    }
 }
 
 static void test_agent_mtp_options(void) {
@@ -12922,6 +12939,7 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     w->engine = engine;
     w->cfg = cfg;
     w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
+                              q36_engine_is_nemochonk(engine) ? AGENT_THINK_NEMOCHONK :
                               q36_engine_is_qwen38(engine) || q36_engine_is_muse(engine) ? AGENT_THINK_FOUR_LEVELS :
                               q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
     w->status.think_mode = effective_think_mode(cfg);

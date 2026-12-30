@@ -10771,6 +10771,7 @@ static void usage(FILE *fp) {
         "Thinking and sampling:\n"
         "  ignore_eos=true requires explicit temperature=0; stop strings and context limits still apply.\n"
         "  Set reasoning_effort or reasoning.effort. Qwen4 supports none, low, high (default) and xhigh.\n"
+        "  NemoChonk supports low, high (default) and max. Off hides reasoning at low effort.\n"
         "  Qwen3.8 defaults to xhigh. Inkling also supports minimal and medium.\n"
         "  Numeric reasoning_effort strings: 0 off; 1..33 low; 34..66 medium; 67..100 xhigh.\n"
         "  thinking.budget_tokens starts adaptive thinking closure and selects dense effort at 8k/16k/24k.\n"
@@ -12180,10 +12181,12 @@ static void test_api_thinking_controls_parse(void) {
         {"reasoning_effort", "\"off\"", Q36_THINK_NONE},
         {"reasoning_effort", "\"none\"", Q36_THINK_NONE},
         {"reasoning_effort", "\"low\"", Q36_THINK_LOW},
+        {"reasoning_effort", "\"max\"", Q36_THINK_MAX},
         {"reasoning_effort", "\"xhigh\"", Q36_THINK_XHIGH},
         {"reasoning_effort", "\"50\"", Q36_THINK_MEDIUM},
         {"reasoning_effort", "\"0\"", Q36_THINK_NONE},
         {"reasoning", "{\"effort\":\"none\"}", Q36_THINK_NONE},
+        {"reasoning", "{\"effort\":\"max\"}", Q36_THINK_MAX},
         {"reasoning", "{\"effort\":\"100\"}", Q36_THINK_XHIGH},
         {"reasoning", "{\"enabled\":false,\"effort\":\"high\"}", Q36_THINK_NONE},
         {"chat_template_kwargs", "{\"reasoning_effort\":\"low\"}", Q36_THINK_LOW},

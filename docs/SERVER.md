@@ -266,6 +266,7 @@ thinking controls. A switch between modes keeps explicit settings.
 | All Qwen models, thinking disabled | 0.7 | 0.8 | 20 | 0 | 1.5 |
 | Inkling 2 Mini | 1 | 1 | 0 | 0 | 0 |
 | Muse Glimmer 1.5 | 1 | 0.95 | 64 | 0 | 0 |
+| [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#usage-guidelines) | 1 | 1 | 0 | 0.005 | 0 |
 
 Presence penalty subtracts a fixed amount from each token's logit once it
 appears in the current reply. The CLI and agent accept `--presence-penalty`
@@ -291,6 +292,12 @@ and Responses also accept `reasoning.effort` and
 | Qwen3.8 | xhigh | low, medium. Minimal maps to low and high to xhigh. |
 | Qwen3.6-35B-A3B | on | Positive efforts enable thinking. |
 | Inkling 2 Mini | high | minimal, low, medium, xhigh. Max maps to xhigh. |
+| NemoChonk Nano | high | low, max. Minimal maps to low, medium to high and xhigh to max. |
+
+NemoChonk accepts `"reasoning_effort":"max"` even at short contexts.
+QuarkStar sets the native `[MODEL_SETTINGS]` block before the first user
+message. Changing effort can require a new prefill. The model has no native
+off level, so disabling thinking requests `low` and hides the reasoning.
 
 All models accept `none` and `off`. Clients can also disable thinking with
 `enable_thinking: false`, `think: false`, `thinking: false`,

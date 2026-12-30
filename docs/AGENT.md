@@ -65,7 +65,14 @@ Tab leaves `--thinking-budget` unchanged.
 | Qwen4-35B-A3B | off → low → high → xhigh → off |
 | Qwen3.8, Muse Glimmer 1.5 | low → medium → high → xhigh → low |
 | Inkling 2 Mini | off → minimal → low → medium → high → xhigh → off |
+| NemoChonk Nano | low → high → max → low |
 | Qwen3.6 | off ↔ on |
+
+NemoChonk starts at `high`. Select `--think-low`, `--think` or `--think-max`
+at startup. Its native `max` works at any context size. `--nothink` hides
+reasoning and requests `low` because the model has no native off level.
+Tab updates the settings before the first user message on the next turn,
+so changing effort can require another prefill of the conversation.
 
 Qwen4 starts at `high`. Use `--nothink`, `--think-low`, `--think` or
 `--think-xhigh` to choose the initial level. Qwen4 maps `--think-minimal`

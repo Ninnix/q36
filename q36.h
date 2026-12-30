@@ -43,6 +43,7 @@ typedef enum {
     Q36_THINK_MEDIUM,
     Q36_THINK_XHIGH,
     Q36_THINK_MINIMAL,
+    Q36_THINK_NATIVE_MAX, /* Model setting without Qwen's long-context prefix. */
 } q36_think_mode;
 
 typedef enum {
