@@ -7,6 +7,11 @@ keeps the transcript and live model state together, shows prefill progress,
 and uses the loaded model's native tool format. Built-in tools cover files,
 search, shell commands, processes, and the web.
 
+The `write` tool preserves `content` byte for byte by default. Set
+`final_newline` to `true` to add a line feed if the content lacks one.
+This keeps the file ending independent of the line break that separates
+a tool argument from its closing tag.
+
 Start the agent in your project:
 
 ```sh
@@ -105,10 +110,21 @@ uses only spare space outside the summary budget. The agent keeps recent turns
 verbatim and prefers boundaries that keep tool calls with their results.
 Compaction messages and summaries stay out of redirected stdout.
 
+The agent leaves oversized messages out of the conversation. Before the
+next accepted request, it reminds Qwen4 how to call tools and that the
+rejected message was discarded. Repeated rejections share one reminder.
+The agent skips it if it would trigger compaction. Starting or loading a
+session clears any pending reminder.
+
 If a long tool call reaches the context reserve, the agent can compact earlier
 turns once and resume the same call with the original token limit. If this
 cannot free enough space, the agent discards the unfinished call before
 asking the model to retry. Only complete calls can run.
+
+After Qwen4 opens a tool call, the agent supplies the newline and
+`<function` prefix. If the model closes the call directly after a complete
+parameter, the agent can insert the missing `</function>` tag. These tokens
+count toward the generation limit. An unfinished parameter still fails.
 
 The agent's bash tool receives `Q36_CHAT_LOG`, the absolute path to the
 current conversation log. The agent can look up an earlier request after
@@ -124,6 +140,10 @@ and tool output. Prompts, replies, paths and short command previews can still
 contain secrets. Logs are private plaintext files under `~/.q36/chatlogs`
 or `$Q36_AGENT_CACHE_DIR/chatlogs` when the cache directory is overridden.
 They persist even if you decline to save a session or use `/del`.
+
+New Qwen4 sessions leave the timestamp out of the prompt so the same input
+produces the same prompt tokens at different times. The bash tool receives
+the session start time in `Q36_SESSION_START`. Run `date` for the current time.
 
 ## Terminal input
 

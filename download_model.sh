@@ -91,7 +91,7 @@ Targets:
 
   qwen4-35b
        Qwen4-35B-A3B UD-IQ2_XXS from $Q4_35B_REPO.
-       Downloads the model and shared Q8_0 engram (33.6 GB total).
+       Downloads the model and shared Q8_0 engram (34.2 GB total).
        Default for Vulkan and CPU builds. Keep both files together.
 
   qwen4-35b-q4
@@ -309,8 +309,8 @@ artifact_identity() {
             expected_sha=6cac55f876015d6d4b94b1656d23f79f424ac9b583652aedf0633dba116576a8
             ;;
         "$QWEN4_FILE")
-            expected_bytes=11876524128
-            expected_sha=a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b
+            expected_bytes=12396617824
+            expected_sha=ec9685f94d5e0340e5a13c1064d6aaaf0b595fc7720ac4c2bc808fc5a5d5fa80
             ;;
         "$QWEN4_Q4_FILE")
             expected_bytes=23664328800
@@ -375,6 +375,15 @@ artifact_identity() {
     esac
 }
 
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum < "$1")
+    else
+        sum=$(shasum -a 256 < "$1")
+    fi
+    printf '%s\n' "${sum%% *}"
+}
+
 verify_download() {
     artifact_identity "$1"
     if [ "$(wc -c < "$2")" -ne "$expected_bytes" ]; then
@@ -382,13 +391,7 @@ verify_download() {
         exit 1
     fi
     echo "Verifying SHA-256: $2"
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual_sha=$(sha256sum < "$2")
-    else
-        actual_sha=$(shasum -a 256 < "$2")
-    fi
-    actual_sha=${actual_sha%% *}
-    if [ "$actual_sha" != "$expected_sha" ]; then
+    if [ "$(file_sha256 "$2")" != "$expected_sha" ]; then
         echo "Checksum mismatch: $2. Move the file aside and retry; it was not accepted." >&2
         exit 1
     fi
@@ -417,7 +420,15 @@ download_one() {
         exit 1
     fi
 
-    if [ -e "$out" ]; then
+    # Unsloth replaced the first shard in place. Only upgrade a known
+    # predecessor and keep it usable until the new file verifies.
+    previous_bytes=11876524128
+    previous_sha=a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b
+    if [ "$file" = "$QWEN4_FILE" ] && [ -f "$out" ] &&
+       [ "$(wc -c < "$out")" -eq "$previous_bytes" ] &&
+       [ "$(file_sha256 "$out")" = "$previous_sha" ]; then
+        echo "Updating $file"
+    elif [ -e "$out" ]; then
         verify_download "$file" "$out"
         echo "Already downloaded: $out"
         return

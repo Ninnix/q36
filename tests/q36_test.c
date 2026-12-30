@@ -5370,6 +5370,29 @@ static void test_mtp_lookup(void) {
     TEST_ASSERT(q36_q4_mtp_lookup(history,27,11,draft,4)==4);
     TEST_ASSERT(!memcmp(draft,want,sizeof(want)));
 
+    /* A short suffix needs two agreeing continuations. A single
+     * occurrence or a disagreement must leave the predictor in charge. */
+    int twice[] = {1,2,3,4,5,6,7,8,9,10,11,0,1,2,3,4,5,6,7,8,9,10,11,99,1,2,3};
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,15,4,block,8));
+    TEST_ASSERT(q36_q4_mtp_lookup(twice,27,4,block,8)==8);
+    TEST_ASSERT(!memcmp(block,twice+3,sizeof(block)));
+    TEST_ASSERT(!q36_mtp_lookup(twice,27,4,block,8));
+    twice[22]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,27,4,block,8));
+
+    /* A longer passage can supply just the agreed prefix. The caller
+     * must verify only those rows, leaving the branch to the target. */
+    int branch[51];
+    for (int i=0;i<51;i++) branch[i]=i%20;
+    branch[39]=-1;
+    branch[36]=99;
+    block[5]=-1;
+    TEST_ASSERT(q36_q4_mtp_lookup(branch,51,11,block,8)==5);
+    TEST_ASSERT(!memcmp(block,branch+11,5*sizeof(int)) && block[5]==-1);
+    TEST_ASSERT(!q36_mtp_lookup(branch,51,11,block,8));
+    branch[34]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(branch,51,11,block,8));
+
     /* Two passages share the last 16 tokens, then branch in the draft.
      * An earlier token can disambiguate them for DSpark. */
     int passages[65];
@@ -7527,6 +7550,37 @@ static void test_tool_call_quality(void) {
 }
 
 static void test_qwen4_thinking(q36_engine *engine) {
+    const char *call = "<tool_call>\n<function=read>";
+    size_t pos = strlen("<tool_call>");
+    for (int i = 0; i < 10; i++) {
+        int token = q36_qwen4_function_token(engine, call, pos);
+        if (token < 0) break;
+        size_t n = 0;
+        char *piece = q36_token_text(engine, token, &n);
+        TEST_ASSERT(n && !strncmp(piece, call+pos, n));
+        free(piece);
+        pos += n;
+    }
+    TEST_ASSERT(pos == strlen("<tool_call>\n<function"));
+    TEST_ASSERT(q36_qwen4_function_token(engine, call, strlen(call)) < 0);
+
+    q36_tokens custom = {0};
+    q36_encode_chat_prompt(engine, "Keep this instruction.", "Hello", Q36_THINK_HIGH, &custom);
+    char *text = render_tokens_text(engine, &custom, NULL);
+    TEST_ASSERT(!strcmp(text, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                              "<|im_start|>system\nKeep this instruction.<|im_end|>\n"
+                              "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"));
+    free(text);
+    q36_tokens_free(&custom);
+
+    q36_chat_begin_mode(engine, &custom, Q36_THINK_HIGH);
+    q36_chat_append_message(engine, &custom, "user", "First");
+    q36_chat_append_message(engine, &custom, "assistant", "Second");
+    q36_chat_append_message(engine, &custom, "developer", "Keep this instruction.");
+    q36_chat_append_message(engine, &custom, "user", "Third");
+    TEST_ASSERT(q36_chat_append_assistant_prefix(engine, &custom, Q36_THINK_HIGH) == 0);
+    q36_tokens_free(&custom);
+
     static const struct {
         const char *option;
         q36_think_mode mode;
@@ -7561,6 +7615,10 @@ static void test_qwen4_thinking(q36_engine *engine) {
         int start = chat.len;
         start += q36_chat_append_assistant_prefix(engine, &chat, cases[i].mode);
         TEST_ASSERT(chat.len == r.prompt.len && !memcmp(chat.v, r.prompt.v, chat.len * sizeof(int)));
+        text = render_tokens_text(engine, &chat, NULL);
+        TEST_ASSERT((strstr(text, "You are a helpful assistant.") != NULL) ==
+                    (cases[i].mode != Q36_THINK_NONE));
+        free(text);
         chat.len = start;
         request_free(&r);
     }

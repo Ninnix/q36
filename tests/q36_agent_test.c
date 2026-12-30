@@ -121,6 +121,22 @@ static void test_atomic_file_tools(void) {
     AGENT_TEST_ASSERT(test_write_file(path, "bad", 3, err, sizeof(err)) == -1);
     AGENT_TEST_ASSERT(strstr(err, "hard-linked") != NULL);
     unlink(linkpath);
+    const char *input[] = {"x", "x", "x", "x\n", "x\n\n", ""};
+    const char *flag[] = {NULL, "false", "true", "true", "true", "true"};
+    const char *want[] = {"x", "x", "x\n", "x\n", "x\n\n", "\n"};
+    for (size_t i = 0; i < sizeof(input)/sizeof(*input); i++) {
+        agent_tool_call call = {0};
+        test_tool_arg(&call, "path", path);
+        if (flag[i]) test_tool_arg(&call, "final_newline", flag[i]);
+        test_tool_arg(&call, "content", input[i]);
+        char *result = agent_tool_write(NULL, &call);
+        AGENT_TEST_ASSERT(!strncmp(result, "Wrote ", 6));
+        free(result);
+        agent_tool_call_free(&call);
+        AGENT_TEST_ASSERT(agent_read_file_bytes(path, &data, &len, err, sizeof(err)) == 0);
+        AGENT_TEST_ASSERT(len == strlen(want[i]) && !memcmp(data, want[i], len));
+        free(data);
+    }
     unlink(path);
     /* Failed replacements must not leave temporary files behind. */
     AGENT_TEST_ASSERT(rmdir(dir) == 0);
@@ -663,6 +679,19 @@ static char *test_hint_capture(const char *text, size_t split, bool markdown,
     return agent_tail_capture_take(&capture, NULL);
 }
 
+static void test_qwen_function_end(void) {
+    agent_qwen_tool_parser p = {0};
+    const char *parts[] = {"<tool_call>\n<function=read>\n", "<parameter=path>\na",
+                           "\n</parameter>\n", "</fun", "ction>\n", "</tool_call>"};
+    for (size_t i = 0; i < sizeof(parts)/sizeof(*parts); i++) {
+        agent_qwen_tool_feed(&p, parts[i], strlen(parts[i]));
+        AGENT_TEST_ASSERT(agent_qwen_missing_function_end(&p, "</tool_call>", 12) == (i == 2));
+        AGENT_TEST_ASSERT(!agent_qwen_missing_function_end(&p, "</tool", 6));
+    }
+    AGENT_TEST_ASSERT(p.state == AGENT_QWEN_TOOL_DONE && p.calls.len == 1);
+    agent_qwen_tool_parser_free(&p);
+}
+
 static void test_tool_markup_in_text(void) {
     const char *literal[] = {
         "</parameter>",
@@ -1078,8 +1107,10 @@ static void test_bash_noninteractive(void) {
     test_worker_init(&w, &cfg);
     char err[160];
     w.chatlog.path = "/tmp/local session";
+    w.session_created_at = 1234567890;
     agent_bash_job *job = agent_bash_start(&w,
         "test \"$Q36_CHAT_LOG\" = '/tmp/local session' || exit 1; "
+        "test \"${Q36_SESSION_START%%-*}\" = 2009 || exit 1; "
         "printf stdout; printf stderr >&2; read value; test $? -ne 0", 5,
         err, sizeof(err));
     AGENT_TEST_ASSERT(job != NULL);
@@ -1239,6 +1270,16 @@ static void test_compaction_thinking(void) {
 }
 
 static void test_compaction_boundaries(void) {
+    /* A recovery notice must not push an otherwise valid request over
+     * the soft limit or into the space reserved for a summary. */
+    agent_config cfg = {.gen.ctx_size = 8192};
+    agent_worker w = {.cfg = &cfg, .compact_reserve = 1024, .transcript.len = 5680};
+    AGENT_TEST_ASSERT(!agent_worker_should_compact(&w, 32));
+    AGENT_TEST_ASSERT(agent_worker_should_compact(&w, 72));
+    w.compact_reserve = 8192 - 5680 - 128 - 32;
+    AGENT_TEST_ASSERT(!agent_worker_should_compact(&w, 31));
+    AGENT_TEST_ASSERT(agent_worker_should_compact(&w, 32));
+
     agent_qwen_tool_parser parser = {.state = AGENT_QWEN_TOOL_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));
@@ -1456,6 +1497,7 @@ int main(int argc, char **argv) {
     test_shell_terminal_controls();
     test_fragmented_terminal_input();
     test_markdown_literals();
+    test_qwen_function_end();
     test_tool_markup_in_text();
     test_tool_markup_blocks();
     test_hint_rendering();

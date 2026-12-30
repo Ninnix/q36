@@ -1710,13 +1710,13 @@ static uint64_t q36_q4_index_bytes(uint32_t tokens, bool fp8) {
     return 3*128*sizeof(float)+(uint64_t)(tokens/4)*128*(fp8 ? 1 : sizeof(float));
 }
 
-enum { Q36_Q4_SPAN_BATCH = 256 };
+enum { Q36_Q4_SPAN = 128, Q36_Q4_SPAN_BATCH = 256 };
 
 static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool qwen4,
                                    uint32_t *score_stride, uint32_t *span_stride) {
     uint32_t selected=ctx<2051 ? ctx : 2051;
     uint32_t score=(ctx/4+1)*sizeof(float);
-    uint32_t span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+    uint32_t span=((selected+Q36_Q4_SPAN-1)/Q36_Q4_SPAN)*Q36_N_HEAD*258*sizeof(float);
     if (qwen4) {
         score=(score+15u)&~15u;
         uint32_t limit=score>span ? score : span;
@@ -6485,7 +6485,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
         if (t->dim[0]==512 && t->dim[1]==2048 && q36_str_contains(t->name,".ffn_down_shexp.weight"))
             return true;
         /* The two-pass HC kernel for the FP16 pipeline reads GGUF blocks directly. */
-        if (pipeline_q4 && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
+        if ((!pipeline_q4 || e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
             t->dim[0]==256 && t->dim[1]==8192 && q36_str_contains(t->name,".hc_"))
             return true;
     }
@@ -6513,7 +6513,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
             (t->dim[1]==128 || t->dim[1]==512) && q36_gpu_inkling_tiled(0)) return true;
         if (!e->ssd_streaming && t->ndim==2 && t->dim[1]%8==0 && q36_gpu_qwen4_k_shape(t->type,t->dim[0])>=0)
             return true;
-        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==22))
+        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==21 || t->type==22))
             return q36_gpu_inkling_tiled(0);
     }
     return ink_vk_pack_weight(e,t);
@@ -11232,6 +11232,33 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
     return 1;
 }
 
+/* Keep the effort header intact. Supply a default only for plain text
+ * reasoning chats without instructions from the caller. */
+static int qwen4_default_instruction(q36_engine *e, const q36_tokens *chat,
+                                     int old, q36_tokens *prefix, bool thinking) {
+    if (chat->len <= old+1 || chat->v[old] != e->vocab.im_start_id) return old;
+    if (thinking) {
+        int user = vocab_lookup(&e->vocab,"user");
+        int assistant = vocab_lookup(&e->vocab,"assistant");
+        if (chat->v[old+1] != user) return old;
+        for (int i = old+2; i < chat->len; i++) {
+            if (chat->v[i] == e->vocab.vision_start_id) return old;
+            if (chat->v[i] == e->vocab.im_start_id && i+1 < chat->len &&
+                chat->v[i+1] != user && chat->v[i+1] != assistant) return old;
+        }
+    } else if (chat->v[old+1] != vocab_lookup(&e->vocab,"system")) return old;
+    int start = prefix->len;
+    q36_chat_append_message(e, prefix, "system",
+        "You are a helpful assistant. Prefer the simplest interpretation supported by the user’s message.");
+    if (!thinking) {
+        /* Changing back to direct answers also drops the implicit message. */
+        int n = prefix->len-start;
+        if (old+n <= chat->len && !memcmp(chat->v+old,prefix->v+start,n*sizeof(int))) old += n;
+        prefix->len = start;
+    }
+    return old;
+}
+
 int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
     if (e->nc) {
         int at=0, settings=vocab_lookup(&e->vocab,"[MODEL_SETTINGS]");
@@ -11268,9 +11295,14 @@ int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thin
             qwen4_effort_message(e,&prefix,efforts[i]);
             int old = prefix.len;
             if (tokens->len < old || memcmp(tokens->v,prefix.v,old*sizeof(int))) continue;
-            if (!strcmp(efforts[i],effort)) break;
-            prefix.len = 0;
-            qwen4_effort_message(e,&prefix,effort);
+            bool same = !strcmp(efforts[i],effort);
+            if (same && think_mode == Q36_THINK_NONE) break;
+            if (!same) {
+                prefix.len = 0;
+                qwen4_effort_message(e,&prefix,effort);
+            }
+            old = qwen4_default_instruction(e,tokens,old,&prefix,think_mode != Q36_THINK_NONE);
+            if (same && old == prefix.len) break;
             shift = prefix.len-old;
             int len = tokens->len;
             for (int j = old; j < prefix.len; j++) q36_tokens_push(tokens,0);
@@ -14489,13 +14521,14 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (count<2 || !s->checkpoint_valid || !pos || (uint32_t)first>=Q36_N_VOCAB ||
         first==eos || (boundary && boundary(ud,first))) goto single;
 
-    /* A matching passage supplies the entire draft. On fresh text the
+    /* Matching passages supply their shared continuation. On fresh text the
      * embedded predictor proposes just one token for the pair verifier. */
     int copied=0;
     if (batched && count>2 && s->engine->mtp_margin<=0 && !getenv("Q36_MTP_LOOKUP_OFF")) {
         int cap=s->dist ? q36_dist_session_verify_cap(s->dist) : (int)g->batch_cap;
         if (count>cap) count=cap;
         if (count>2) copied=q36_q4_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+        if (copied) count=copied;
     }
     /* A rejected pair costs more than a target step. After six misses
      * probe every fourth token, but always verify a matching passage. */

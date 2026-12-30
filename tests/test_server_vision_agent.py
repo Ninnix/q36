@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import urllib.request
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--url", default="http://127.0.0.1:8080")
 parser.add_argument("--pi", type=Path, required=True)
@@ -16,6 +18,8 @@ parser.add_argument("--api", action="append", choices=[
     "openai-completions", "openai-responses", "anthropic-messages"])
 args = parser.parse_args()
 base = args.url.rstrip("/")
+with urllib.request.urlopen(base + "/v1/models", timeout=10) as response:
+    model = json.load(response)["data"][0]["id"]
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
 root = Path(__file__).resolve().parent.parent
@@ -29,11 +33,13 @@ for api in args.api or ["openai-completions", "openai-responses", "anthropic-mes
     (settings / "settings.json").write_text(json.dumps({"compaction": {"enabled": False}}))
     provider = {"baseUrl": base + ("" if api == "anthropic-messages" else "/v1"),
                 "api": api, "apiKey": "local-test",
-                "models": [{"id": "qwen3.6-35b-a3b-nothink", "name": "Vision QA", "reasoning": True,
+                "models": [{"id": model, "name": "Vision QA", "reasoning": True,
+                            "thinkingLevelMap": {"off": "none"},
                             "input": ["text", "image"], "contextWindow": 16384, "maxTokens": 1536,
                             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}
     if api == "openai-completions":
-        provider["compat"] = {"supportsDeveloperRole": False}
+        provider["compat"] = {"supportsDeveloperRole": False, "supportsReasoningEffort": True,
+                              "thinkingFormat": "openai"}
     (settings / "models.json").write_text(json.dumps({"providers": {provider_name: provider}}))
     for name in ["text.png", "spatial.png"]:
         shutil.copyfile(root / "tests/vision-fixtures" / name, project / name)
@@ -41,7 +47,7 @@ for api in args.api or ["openai-completions", "openai-responses", "anthropic-mes
     (project / "CONTEXT.txt").write_text("\n".join(
         "Archive record %d: the build passed with no warnings." % i for i in range(200)))
     cmd = [str(args.pi.resolve()),
-           "--print", "--mode", "json", "--provider", provider_name, "--model", "qwen3.6-35b-a3b-nothink",
+           "--print", "--mode", "json", "--provider", provider_name, "--model", model,
            "--thinking", "off", "--no-session", "--no-extensions", "--no-skills",
            "--no-context-files", "--no-prompt-templates",
            "Read CONTEXT.txt for background, then read ticket.py. Use the read tool to inspect "
@@ -54,8 +60,9 @@ for api in args.api or ["openai-completions", "openai-responses", "anthropic-mes
     (project / "command.json").write_text(json.dumps(cmd))
     with (project / "pi.jsonl").open("w") as log:
         subprocess.run(cmd, cwd=project, stdout=log, stderr=subprocess.STDOUT,
-                       env=dict(os.environ, PI_CODING_AGENT_DIR=str(settings),
-                                PATH=os.environ.get("PATH", "")),
+                       env=dict(PI_CODING_AGENT_DIR=str(settings), HOME=str(project),
+                                PI_SKIP_VERSION_CHECK="1", PATH=os.environ["PATH"],
+                                LANG="C.UTF-8", NO_PROXY="localhost,127.0.0.1"),
                        timeout=600, check=True)
     events = []
     saw_image = False

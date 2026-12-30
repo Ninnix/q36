@@ -297,6 +297,12 @@ Qwen4 puts the effort in the first system message and closes the opening
 `<think>` immediately when off. Changing the level can require a fresh prefill.
 OpenAI chat returns reasoning in `reasoning_content` and the answer in `content`.
 
+For Qwen4 reasoning chats that start with a user message and have no tools
+or images, QuarkStar supplies a short system instruction to prefer the
+simplest interpretation supported by the message. Supply a system message
+to set your own instructions. Direct answers use the original effort header
+without this default.
+
 Numeric effort strings map `"0"` to off, `"1"`–`"33"` to low, `"34"`–`"66"`
 to medium, and `"67"`–`"100"` to xhigh. On Qwen3.6 and Qwen3.8, `max`
 requests Think Max at `--ctx` of at least 98304 and falls back to high below it.
@@ -369,14 +375,11 @@ the response. If changing the checkpoint requires a full rebuild, the server
 waits for the next request and uses its actual history to select a live or
 disk prefix. This avoids an extra prefill before the client gets the result.
 
-During generation, the server also treats native Qwen syntax differently from
-payload. When the model is emitting stable protocol structure — tool,
-function, and parameter tags — sampling is forced to `temperature=0` so
-the tool call stays parseable. This greedy mode does **not** apply to
-argument values: string contents inside the arguments JSON, including file
-contents and edit text, use the request's normal sampling settings. That
-separation is important: deterministic decoding is helpful for syntax, but
-can create repeated text when applied to long code or file bodies.
+The server decodes native Qwen tool tags at `temperature=0`. Once Qwen4
+emits `<tool_call>` in a chat with tools enabled, the server supplies the
+newline and `<function` prefix. The model chooses the function and its
+arguments. String values, including file contents and edit text, use the
+request's normal sampling settings.
 
 ## Disk KV cache
 

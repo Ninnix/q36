@@ -131,11 +131,18 @@ See [calibration](../gguf-tools/README.md#muse-glimmer-15-dflash2) and
 
 On resident Vulkan, `--mtp` in the CLI, server and agent
 sets an eight-token maximum. The GGUF's one-layer predictor normally
-proposes one token alongside the seed. When the last 12–16 tokens,
-including the seed, match an earlier passage with an unambiguous
-continuation, the engine can copy a longer draft from history. When a
-16-token match overlaps the current position, the engine extends the
-repeating pattern through the draft.
+proposes one token alongside the seed. With zero margin the engine can
+also copy a draft from history. It looks for the longest matching suffix,
+counting the seed as part of both the match and the draft.
+
+- A 4–11-token suffix needs at least two earlier matches. All equally
+  long matches must agree on the entire draft.
+- For 12–16 matching tokens, one occurrence suffices. If equally long
+  matches diverge, the engine can use their shared prefix when it covers
+  at least four draft tokens.
+- If a 16-token match overlaps the current position, the engine extends
+  the repeating pattern through the draft.
+
 The target verifies every proposed token and stops at the first mismatch.
 
 The pair verifier retains the seed's recurrent state. For longer drafts

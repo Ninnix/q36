@@ -11,6 +11,7 @@ import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / 'download_model.sh').read_text()
 PAYLOAD = b'GGUF test weights\n'
+PREVIOUS = b'GGUF previous weights\n'
 FILES = dict(re.findall(r'^(\w+_FILE)="([^"]+)"$', SOURCE, re.M))
 TARGETS = {
     'q36-q2': ['Q2_FILE'],
@@ -51,6 +52,9 @@ class DownloadModel(unittest.TestCase):
         source = re.sub(r'expected_bytes=\d+', f'expected_bytes={len(PAYLOAD)}', SOURCE)
         source = re.sub(r'expected_sha=[0-9a-f]{64}',
                         f'expected_sha={hashlib.sha256(PAYLOAD).hexdigest()}', source)
+        source = re.sub(r'previous_bytes=\d+', f'previous_bytes={len(PREVIOUS)}', source)
+        source = re.sub(r'previous_sha=[0-9a-f]{64}',
+                        f'previous_sha={hashlib.sha256(PREVIOUS).hexdigest()}', source)
         self.script.write_text(source)
         curl = self.bin / 'curl'
         curl.write_text(f'#!{sys.executable}\n' + '''import os
@@ -199,6 +203,22 @@ with out.open('ab') as dst:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.log.read_text().splitlines()), len(first) + 1)
         self.assertEqual(self.link.resolve(), self.out / FILES['QWEN4_Q4_FILE'])
+
+    def test_qwen4_upgrade(self):
+        model = self.out / FILES['QWEN4_FILE']
+        (self.out / FILES['QWEN4_ENGRAM_FILE']).write_bytes(PAYLOAD)
+        model.write_bytes(b'X' + PREVIOUS[1:])
+        self.assert_rejected(self.run_model('qwen4-35b'), 'Incorrect file size')
+        self.assertFalse(self.log.exists())
+        model.write_bytes(PREVIOUS)
+        self.env['CURL_MODE'] = 'interrupt'
+        self.assertEqual(self.run_model('qwen4-35b').returncode, 18)
+        self.assertEqual(model.read_bytes(), PREVIOUS)
+        del self.env['CURL_MODE']
+        self.assertEqual(self.run_model('qwen4-35b').returncode, 0)
+        self.assertEqual(model.read_bytes(), PAYLOAD)
+        self.assertEqual(self.link.resolve(), model)
+        self.assertEqual([Path(url).name for url in self.log.read_text().splitlines()], [model.name]*2)
 
     def test_bad_existing_files(self):
         out = self.out / FILES['Q2_FILE']

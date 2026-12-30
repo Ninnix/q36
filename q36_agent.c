@@ -213,6 +213,7 @@ typedef struct {
     bool queued_user_drain_answered;
     char *queued_user_drain_text;
     bool datetime_context_injected;
+    bool input_rejected;
     agent_hints hints;
     bool thinking_enabled;
     char more_path[PATH_MAX];
@@ -1301,6 +1302,7 @@ static const char agent_tools_prompt_after_edit[] =
     "      \"type\": \"object\",\n"
     "      \"properties\": {\n"
     "        \"path\": {\"type\": \"string\"},\n"
+    "        \"final_newline\": {\"type\": \"boolean\", \"description\": \"If true, append a newline if missing.\"},\n"
     "        \"content\": {\"type\": \"string\"}\n"
     "      },\n"
     "      \"required\": [\"path\", \"content\"]\n"
@@ -1548,11 +1550,20 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
                                              q36_engine_has_vision(engine));
     q36_chat_append_message(engine, tokens, "system", prompt);
     free(prompt);
+    /* Only the built-in example contains trusted control tokens. */
+    if (q36_engine_is_qwen4(engine))
+        q36_tokenize_rendered_chat(engine,
+            "<|im_start|>system\nPerform requested actions with tools before reporting success. "
+            "Check the tool result first. For example, to write a file ending in a newline, use\n"
+            "<tool_call>\n<function=write>\n<parameter=path>\nexample.txt\n</parameter>\n"
+            "<parameter=final_newline>\ntrue\n</parameter>\n"
+            "<parameter=content>\nHello\n</parameter>\n</function>\n</tool_call><|im_end|>\n", tokens);
 }
 
 static void agent_worker_note_system_prompt_seen(agent_worker *w) {
     w->last_system_prompt_reminder_at = w->transcript.len;
     w->refresh_tools = false;
+    w->input_rejected = false;
 }
 
 /* A tool update extends the restored KV prefix. Replacing the leading system
@@ -1569,7 +1580,8 @@ static void agent_worker_refresh_tools(agent_worker *w) {
         free(tools);
     } else if (vision) {
         buf note = {0};
-        buf_puts(&note, "Vision is enabled in this run. The following tool is available "
+        buf_puts(&note, "Vision is enabled. To inspect a local image, call view_image "
+                        "with the file path in the path parameter. This tool is available "
                         "in addition to the tools already declared.\n\n<tools>\n");
         buf_puts(&note, agent_tools_prompt_vision);
         buf_puts(&note, "</tools>");
@@ -1581,21 +1593,27 @@ static void agent_worker_refresh_tools(agent_worker *w) {
     agent_worker_note_system_prompt_seen(w);
 }
 
+static void agent_local_time(time_t t, char *out, size_t cap) {
+    struct tm tm;
+    if (!localtime_r(&t, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M:%S %Z", &tm))
+        snprintf(out, cap, "%lld", (long long)t);
+}
+
 static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
     if (w->datetime_context_injected) return;
-
-    time_t now = time(NULL);
-    struct tm tm;
-    localtime_r(&now, &tm);
-
-    char when[128];
-    if (strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S %Z", &tm) == 0)
-        snprintf(when, sizeof(when), "%lld", (long long)now);
-
-    char msg[256];
-    snprintf(msg, sizeof(msg),
-             "Current local date and time at session start: %s. "
-             "Use this only when date or time matters.", when);
+    /* A changing timestamp changes Qwen4's summaries even in greedy mode. */
+    const char *msg = "Use bash to check local time when it matters. Run `date` for the current "
+                      "local time, or `echo \"$Q36_SESSION_START\"` for the local date and time at "
+                      "session start.";
+    char context[256];
+    if (!q36_engine_is_qwen4(w->engine)) {
+        char when[128];
+        agent_local_time(time(NULL), when, sizeof(when));
+        snprintf(context, sizeof(context),
+                 "Current local date and time at session start: %s. "
+                 "Use this only when date or time matters.", when);
+        msg = context;
+    }
     q36_chat_append_message(w->engine, &w->transcript, "system", msg);
     agent_trace_text(w, "datetime-context", msg, strlen(msg));
     w->datetime_context_injected = true;
@@ -2091,6 +2109,16 @@ static void agent_qwen_tool_start(agent_qwen_tool_parser *p) {
     p->search_len = 0;
     agent_qwen_tool_raw_append(p, start, strlen(start));
     p->parse_pos = strlen(start);
+}
+
+/* Qwen4 sometimes jumps straight from the last parameter to </tool_call>.
+ * A partial tag or an unfinished argument must still fail strict parsing. */
+static bool agent_qwen_missing_function_end(const agent_qwen_tool_parser *p,
+                                             const char *text, size_t len) {
+    static const char end[] = "</tool_call>";
+    return p->state == AGENT_QWEN_TOOL_STRUCTURAL && p->current.name &&
+           p->current.argc && p->parse_pos == p->raw_len &&
+           len == sizeof(end)-1 && !memcmp(text, end, len);
 }
 
 static void agent_qwen_tool_feed(agent_qwen_tool_parser *p, const char *s, size_t n) {
@@ -6935,8 +6963,19 @@ static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     if (!path || !path[0]) return xstrdup("Tool error: write requires path\n");
     if (!content) return xstrdup("Tool error: write requires content\n");
     size_t len = strlen(content);
+    char *terminated = NULL;
+    if ((!len || content[len-1] != '\n') &&
+        agent_parse_bool_default(agent_tool_arg_value(call, "final_newline"), false)) {
+        terminated = xmalloc(len + 2);
+        memcpy(terminated, content, len);
+        terminated[len++] = '\n';
+        terminated[len] = '\0';
+        content = terminated;
+    }
     char err[256];
-    if (agent_replace_file(path, content, len, NULL, 0, err, sizeof(err)) != 0) {
+    int rc = agent_replace_file(path, content, len, NULL, 0, err, sizeof(err));
+    free(terminated);
+    if (rc != 0) {
         agent_buf b = {0};
         agent_buf_puts(&b, "Tool error: ");
         agent_buf_puts(&b, err);
@@ -8862,10 +8901,17 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     const char *log_path = w->chatlog.path;
     size_t nenv = 0;
     while (environ[nenv]) nenv++;
-    char **env = xmalloc((nenv + 2) * sizeof(*env));
+    char **env = xmalloc((nenv + 3) * sizeof(*env));
+    char start[160] = "Q36_SESSION_START=";
+    size_t keylen = strlen(start);
     size_t n = 0;
     for (size_t i = 0; i < nenv; i++)
-        if (strncmp(environ[i], "Q36_CHAT_LOG=", 13)) env[n++] = environ[i];
+        if (strncmp(environ[i], "Q36_CHAT_LOG=", 13) &&
+            strncmp(environ[i], start, keylen)) env[n++] = environ[i];
+    if (w->session_created_at) {
+        agent_local_time((time_t)w->session_created_at, start + keylen, sizeof(start) - keylen);
+        env[n++] = start;
+    }
     agent_buf binding = {0};
     if (log_path) {
         agent_buf_puts(&binding, "Q36_CHAT_LOG=");
@@ -9725,8 +9771,8 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
 /* Decide when to compact before an ordinary turn or before appending a large
  * tool result.  The fixed free-token threshold is capped proportionally for
  * smaller contexts so tests with tiny contexts still compact rather than fail. */
-static bool agent_worker_should_compact(agent_worker *w) {
-    int ctx = w->cfg->gen.ctx_size, used = w->transcript.len;
+static bool agent_worker_should_compact(agent_worker *w, int extra) {
+    int ctx = w->cfg->gen.ctx_size, used = w->transcript.len + extra;
     return agent_context_should_compact(ctx, used) ||
            (used > 0 && ctx - used <= agent_compact_reserve_tokens(w) + 128);
 }
@@ -10274,8 +10320,11 @@ static bool agent_worker_user_fits(agent_worker *w, const q36_tokens *message,
     int ctx = w->cfg->gen.ctx_size;
     bool ok = message->len < ctx - sys.len - 4;
     q36_tokens_free(&sys);
-    if (!ok) snprintf(err, err_len,
-        "user message is too large for --ctx %d; use a larger context or a smaller message", ctx);
+    if (!ok) {
+        w->input_rejected = true;
+        snprintf(err, err_len,
+            "user message is too large for --ctx %d; use a larger context or a smaller message", ctx);
+    }
     return ok;
 }
 
@@ -10289,6 +10338,7 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
         ok = agent_worker_compact(w, "make room for incoming user message", err, err_len);
         if (ok && message.len >= ctx - w->transcript.len - 4) {
             snprintf(err, err_len, "user message does not fit after compaction; use a larger --ctx");
+            w->input_rejected = true;
             ok = false;
         }
     }
@@ -10302,7 +10352,23 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
         if (ferror(w->chatlog.fp)) {
             snprintf(err, err_len, "writing chat log: %s", strerror(errno));
             ok = false;
-        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+        }
+    }
+    /* The model never saw the rejected input. Mark the gap once, without
+     * forcing another compaction or retaining any of the rejected text. */
+    if (ok && w->input_rejected && q36_engine_is_qwen4(w->engine)) {
+        q36_tokens note = {0};
+        q36_chat_append_message(w->engine, &note, "system",
+            "The previous message did not fit in the context. No action was taken for that message. "
+            "Use the tools defined above for local file and system work. "
+            "To call a tool, emit a <tool_call> block with a <function=...> and its parameters.");
+        if (!agent_worker_should_compact(w, note.len + message.len))
+            agent_tokens_append_range(&w->transcript, &note, 0, note.len);
+        q36_tokens_free(&note);
+    }
+    if (ok) {
+        w->input_rejected = false;
+        agent_tokens_append_range(&w->transcript, &message, 0, message.len);
     }
     q36_tokens_free(&message);
     return ok;
@@ -10310,7 +10376,7 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
 
 static bool agent_worker_compact_if_needed(agent_worker *w, const char *reason,
                                            char *err, size_t err_len) {
-    if (!agent_worker_should_compact(w)) return true;
+    if (!agent_worker_should_compact(w, 0)) return true;
     return agent_worker_compact(w, reason, err, err_len);
 }
 
@@ -10814,7 +10880,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             bool hard_close = in_think && !context_limited && generated + 1 >= max_tokens;
             bool close_thinking = close_rank > 0 || hard_close;
             if (inkling && close_thinking) excluded_token = q36_token_think_start(w->engine);
-            int token = close_thinking ? think_close_id :
+            int framing = stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                qwen_tool.state == AGENT_QWEN_TOOL_STRUCTURAL ?
+                q36_qwen4_function_token(w->engine, qwen_tool.raw, qwen_tool.raw_len) : -1;
+            int token = close_thinking ? think_close_id : framing >= 0 ? framing :
                 worker_sample_with_mode(w, cfg, greedy_sampling, excluded_token, &rng);
             if (close_rank > 0)
                 agent_trace(w,
@@ -10831,6 +10900,23 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
             size_t text_len = 0;
             char *text = q36_token_text(w->engine, token, &text_len);
+            if (stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                agent_qwen_missing_function_end(&qwen_tool, text, text_len) &&
+                q36_engine_is_qwen4(w->engine)) {
+                q36_tokens end = {0};
+                q36_tokenize_text(w->engine, "</function>\n", &end);
+                /* Reserve the last slot for the sampled tool terminator. */
+                int rc = 0;
+                if (end.len < max_tokens-generated)
+                    rc = worker_accept_generated_tokens(w, &end, &generated, t0, &stream, err, sizeof(err));
+                q36_tokens_free(&end);
+                if (rc) {
+                    free(text);
+                    agent_qwen_tool_parser_free(&qwen_tool);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+            }
             if (cfg->edit_upto &&
                 agent_edit_upto_forcer_should_replace(&upto_forcer, &qwen_tool,
                                                        text, text_len))

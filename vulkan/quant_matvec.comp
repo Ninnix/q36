@@ -328,16 +328,23 @@ int iq13_grid(uint row,uint b,uint g,uint lane,out int scale,out int shift) {
         shift=(hi&0x8000u)!=0 ? -scale : scale;
         return int(tables[3360+2*entry+lane%2]);
     }
+    uint lo,hi,signs,sc;
 #ifdef INK_DOT
-    uint at=base+27*g;
-    uint lo=(w[at+2*r+lane/4]>>(8*(lane%4)))&255u;
-    uint hi=w[at+24+r/4]>>(8*(r%4)), signs=w[at+16+r]>>(4*lane);
-    uint sc=(w[at+26]>>(4*r))&15u;
-#else
-    uint lo=byte_at(off+2+8*g+lane), hi=byte_at(off+66+g);
-    uint signs=byte_at(off+74+4*g+lane/2)>>(4*(lane%2));
-    uint sc=(byte_at(off+106+g/2)>>(4*(g%2)))&15u;
+    if (!raw_iq) {
+        uint at=base+27*g;
+        lo=(w[at+2*r+lane/4]>>(8*(lane%4)))&255u;
+        hi=w[at+24+r/4]>>(8*(r%4));
+        signs=w[at+16+r]>>(4*lane);
+        sc=(w[at+26]>>(4*r))&15u;
+    } else
 #endif
+    {
+        uint pos=row*p.stride+b*iq13_bytes;
+        lo=byte_at(pos+2+8*g+lane);
+        hi=byte_at(pos+66+g);
+        signs=byte_at(pos+74+4*g+lane/2)>>(4*(lane%2));
+        sc=(byte_at(pos+106+g/2)>>(4*(g%2)))&15u;
+    }
     scale=int(2*sc+1);
     return signed_grid(tables[2592+(lo|((hi<<(8-lane))&256u))],signs);
 }
@@ -1659,15 +1666,16 @@ void main() {
         iqGateRows(l,row,path,path,false);
         return;
     }
-    precise float sum=iq_row(row,lane);
+    float offset;
+    precise float sum=TYPE==21 ? iq13_row(row,lane,offset) : iq_row(row,lane);
     sum+=subgroupShuffleXor(sum,4); sum+=subgroupShuffleXor(sum,2); sum+=subgroupShuffleXor(sum,1);
     if (lane==0 && row<p.rows)
         y[iq_output(p.route==0 ? token : 8*token+rank,row)]=TYPE==18 ? sum*0.25 : sum;
 }
 #elif defined(Q36_QWEN4_IQ_TILE)
-// Four signed byte products fit in an int16 for all four expert codebooks.
+// Four signed byte products fit in an int16 for all expert codebooks.
 // Accumulate two tokens together, then restore the CPU block scales and sums.
-const uint bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : 82;
+const uint bytes=TYPE==16 ? 66 : TYPE==17 ? 74 : TYPE==18 ? 98 : TYPE==21 ? 110 : 82;
 void iq_tile(uint desc,uint paths) {
     uint lid=gl_LocalInvocationID.x, lane=lid%8, rbase=gl_WorkGroupID.x*8*2+lid/8;
     uint tile=gl_WorkGroupID.y;
@@ -1687,17 +1695,20 @@ void iq_tile(uint desc,uint paths) {
             }
             [[unroll]]for (uint r=0;r<2;r++) {
                 uint row=rbase+8*r,sc;
-                int grid=iq_grid(TYPE,row*p.stride+b*bytes,row,b,g,lane,sc);
+                int factor,shift;
+                int grid=TYPE==21 ? iq13_grid(row,b,g,lane,factor,shift) :
+                                    iq_grid(TYPE,row*p.stride+b*bytes,row,b,g,lane,sc);
+                float scale=TYPE==21 ? float(factor) : iq_factor(sc);
                 [[unroll]]for (uint t=0;t<paths/2;t++) {
                     i16vec2 d=i16vec2(0);
                     [[unroll]]for (uint k=0;k<4;k++) d+=i16vec2(int16_t(bitfieldExtract(grid,int(8*k),8)))*input4[t][k];
-                    dot[r][t]+=iq_factor(sc)*vec2(d);
+                    dot[r][t]+=scale*vec2(d);
                 }
             }
         }
         [[unroll]]for (uint r=0;r<2;r++) {
             uint row=rbase+8*r;
-            float wscale=iq_scale(row,b,bytes,row*p.stride+b*bytes)*(TYPE==18 ? 1 : .125);
+            float wscale=iq_scale(row,b,bytes,row*p.stride+b*bytes)*(TYPE==18 || TYPE==21 ? 1 : .125);
             [[unroll]]for (uint t=0;t<paths/2;t++){
                 vec2 scale=wscale*vec2(uintBitsToFloat(x[at+2*t]),uintBitsToFloat(x[at+2*t+1]));
                 acc[r][t].x=ink_fma(scale.x,dot[r][t].x,acc[r][t].x);

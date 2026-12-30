@@ -17,12 +17,19 @@ The table lists the defaults in key/value order.
 
 On Qwen4, `-ctk q4_0 -ctv q4_0` selects uniform Q4_0 with an FP32 index.
 Both this layout and the NVFP4 default use 576 bytes per token per
-attention layer for the main cache. The default fits one E4M3 scale
-per 16 E2M1 values, rotates index queries and pooled keys in groups
-of 128 and rounds both to E4M3.
+attention layer for the main cache. The default stores one E4M3 scale
+per 16 E2M1 values. The encoder tries up to 16 scales per block. It
+minimizes squared error with a penalty for attenuation along the original
+key direction or a change in the squared length of a value vector.
+Both UD-IQ2_XXS and UD-Q4_K_M use the same encoder.
+The sparse index rotates queries and pooled keys in groups of 128 and
+rounds both to E4M3.
 Each completed group of four tokens uses 128 bytes in the index instead
 of 512. The three staging rows stay in FP32. With the index enabled, the
 ten attention layers use 380 MiB at 65,536 slots, down from 440 MiB.
+
+The default reads NVFP4 keys and values from the first token during prefill,
+decode and speculative verification, including distributed inference.
 The context estimate includes the index. The benchmark's K/V byte counter
 reports the main cache only.
 
@@ -99,9 +106,9 @@ fresh prefill. Qwen3.6 retains its 262144-token native context.
 
 ## BC-250 results for the hybrid defaults
 
-The December 2026 tests used resident Vulkan weights on a BC-250 with
-the graphics queue and a 1,500 MHz ceiling. Qwen4 used UD-IQ2_XXS,
-Inkling used GSQ-RCO-IQ3_S and Glimmer used UD-IQ3_XXS. The comparisons
+The December 2026 tests used resident Vulkan weights on a BC-250.
+Qwen4 used UD-IQ2_XXS on the compute queue. Inkling used GSQ-RCO-IQ3_S
+and Glimmer used UD-IQ3_XXS on the graphics queue. The comparisons
 below separate the effect of rotation from the change in cache format.
 
 ### Space at a fixed context
@@ -134,28 +141,38 @@ to 0.281789. Qwen4 already used rotation in the baseline.
 The next comparison uses 100 saved OpenRouter continuations per model.
 Scores are mean negative log likelihood per target token in nats.
 Lower is better. The QuarkStar Q8/Q4 control includes the rotation and
-encoder fixes. The llama.cpp control used revision `66ec941`.
+encoder fixes. The llama.cpp control used revision `333ab2e` for
+[Qwen4](../gguf-tools/quality-testing/README.md#qwen4-35b-a3b-against-alibaba)
+and `66ec941` for the other models.
 
 | Model | Targets | QuarkStar Q8/Q4 | Hybrid | llama.cpp Q8/Q4 | Hybrid PPL change vs QuarkStar Q8/Q4 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4 | 2,312 | 0.336660 | 0.333806 | 0.333507 | −0.285% |
+| Qwen4 | 2,312 | 0.362972 | 0.365663 | 0.366903 | +0.269% |
 | Inkling | 4,517 | 0.688547 | 0.687487 | 0.686140 | −0.106% |
 | Glimmer | 2,462 | 0.281789 | 0.278086 | 0.279310 | −0.370% |
 
-Only Glimmer's improvement over the updated Q8/Q4 control excluded
-zero in a paired 95% bootstrap interval. All three comparisons with
-llama.cpp included zero. On five separate Glimmer continuations crossing
+Only Glimmer's improvement over the Q8/Q4 control excluded zero in a
+paired 95% bootstrap interval. Qwen4's interval ranged from −1.19% to
++1.73%. On five separate Glimmer continuations crossing
 the sliding window, perplexity rose 2.30% versus Q8/Q4. Across those
 five, the 100 short cases and three code excerpts it changed by +0.009%.
 The short scores alone cannot establish long-context quality.
 
 The short [CPU F16 parity checks](TESTING.md) required the same winner
-and at least 4/5, 15/20 and 40/64 shared tokens. Qwen4 passed 9/9 steps
-with a minimum of 58/64, Inkling 9/9 with 54/64 and Glimmer 27/27 with
-46/64. Glimmer ran the same three prompts with three template dates.
+and at least 4/5, 15/20 and 40/64 shared tokens. Both Qwen4 models passed
+9/9 steps. Minimum overlaps were 4/5, 15/20 and 45/64 on one BC-250
+with UD-IQ2_XXS and 4/5, 15/20 and 43/64 on two with UD-Q4_K_M.
+Inkling passed 9/9 with a minimum of 54/64 and Glimmer 27/27 with 46/64.
+Glimmer ran the same three prompts with three template dates.
 These fixtures informed tuning and serve as regression tests.
 
 ### Throughput
+
+On one BC-250, Qwen4 UD-IQ2_XXS with the default cache processed a
+2,048-token story prompt at 490.1 tokens/s and decoded at 67.0 tokens/s.
+With MTP enabled, prefill reached 473.0 tokens/s and decode reached
+142.3 tokens/s. These are medians from six warmed runs per mode with
+128 greedy output tokens.
 
 The [speed tests](../SPEEDUP.md) timed the last 2,048 prefill tokens
 of a 32,768-token repeated story and 128 greedy output tokens with
@@ -164,7 +181,6 @@ The Q8/Q4 runs used `994b292`. The two builds were measured separately.
 
 | Model | Q8/Q4 prefill | Hybrid prefill | Q8/Q4 MTP decode | Hybrid MTP decode |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4 | 434.48 | 426.65 | 126.47 | 126.55 |
 | Inkling | 209.50 | 205.39 | 80.60 | 78.99 |
 | Glimmer | 129.96 | 129.27 | 30.92 | 38.38 |
 

@@ -348,12 +348,13 @@ above and `--mtp` to the coordinator. The worker loads the embedded
 predictor from shard 1 and returns one draft activation row. The
 coordinator scores the full vocabulary with the target output weights.
 
-The usual block contains the seed and one prediction. When the latest
-12–16 tokens match a passage with a unique continuation, the coordinator
-can send up to eight tokens in one block. Both boards commit the prefix
-that agrees with the target. On a partial match each stage restores its
-own state and replays the accepted prefix locally. Use `--mtp-draft 2`
-on the coordinator for pairs only, or `--mtp-draft 4` to cap blocks at four.
+The usual block contains the seed and one prediction. With a
+[matching passage in history](SPECULATIVE_DECODING.md#qwen4-35b-a3b-on-vulkan),
+the coordinator can send up to eight tokens in one block. Both boards
+commit the prefix that agrees with the target. On a partial match each
+stage restores its own state and replays the accepted prefix locally.
+Use `--mtp-draft 2` on the coordinator for pairs only, or `--mtp-draft 4`
+to cap blocks at four.
 
 During prefill the worker builds the predictor cache and returns only the
 final normalized row. On the `0:22` / `23:output` split with a 4K context,
@@ -529,6 +530,10 @@ compares full logits across prefill, decode, isolated sessions, divergent
 prompts, snapshots, checkpoint replay, and prefix extension.
 [tests/test_distributed_mtp.c](../tests/test_distributed_mtp.c) compares
 speculation with ordinary target decoding, including rejection and replay.
+For Qwen4, pass `--qwen4 --hybrid` and leave both worker cache flags
+unset to exercise the default encoder. The repeated sequences check that
+verification stops at the first greedy disagreement and accepts a full
+eight-token block when the target follows the pattern.
 Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 ## Current limits

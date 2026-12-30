@@ -1,6 +1,7 @@
 #ifndef Q36_MTP_H
 #define Q36_MTP_H
 
+#include <stdbool.h>
 #include <string.h>
 
 /* Below this top-two logit gap, verify one proposal before drafting further. */
@@ -9,15 +10,16 @@
 /* The target supplied first, which is not in history yet. Among the
  * longest suffix matches, keep only the continuation they share. */
 static inline int q36_mtp_match(const int *history, int len, int first,
-                                int *draft, int cap, int limit, int *matches) {
-    if (!history || !draft || cap < 2 || len < 13 || cap > len - 11) return 0;
-    int best = -1, longest = 11, common = cap, count = 0;
-    int start = len > 65536 ? len - 65536 : 11;
+                                int *draft, int cap, int limit, int *matches, bool qwen4) {
+    int minimum = qwen4 ? 4 : 12;
+    if (!history || !draft || cap < 2 || len < 13 || cap > len - (minimum-1)) return 0;
+    int best = -1, longest = minimum-1, common = cap, count = 0;
+    int start = len > 65536 ? len - 65536 : minimum-1;
     for (int pos = start; pos <= len - cap; pos++) {
         if (history[pos] != first) continue;
         int n = 1;
         while (n < limit && n <= pos && history[pos-n] == history[len-n]) n++;
-        if (n < 12 || n < longest) continue;
+        if (n < minimum || n < longest) continue;
         if (n > longest) {
             best = pos;
             longest = n;
@@ -29,9 +31,13 @@ static inline int q36_mtp_match(const int *history, int len, int first,
         }
         count++;
     }
-    /* A short idiom such as a loop header can have many endings.
-     * Only shorten a draft when the match extends beyond that idiom. */
-    if (best < 0 || (common < cap && longest <= 16)) return 0;
+    if (best < 0) return 0;
+    /* A short suffix is useful only when several occurrences agree on
+     * the entire draft. Longer matches can stop at the first branch. */
+    if (qwen4) {
+        if (longest < 12 && (count < 2 || common < cap)) return 0;
+        if (common < cap && common < 4) return 0;
+    } else if (common < cap && longest <= 16) return 0;
     if (matches) *matches = count;
     memcpy(draft, history + best, (size_t)common * sizeof(int));
     return common;
@@ -39,7 +45,7 @@ static inline int q36_mtp_match(const int *history, int len, int first,
 
 static inline int q36_mtp_lookup(const int *history, int len, int first,
                                  int *draft, int cap) {
-    return q36_mtp_match(history,len,first,draft,cap,16,NULL);
+    return q36_mtp_match(history,len,first,draft,cap,16,NULL,false);
 }
 
 /* DSpark can verify a shorter block up to the point where repeated
@@ -49,7 +55,7 @@ static inline int q36_dspark_lookup(const int *history, int len, int first,
                                     int *draft, int cap, unsigned *skip) {
     if (cap < 3) return 0;
     int matches = 0;
-    int n = q36_mtp_match(history,len,first,draft,cap,128,&matches);
+    int n = q36_mtp_match(history,len,first,draft,cap,128,&matches,false);
     if (n < 3) return 0;
     if (*skip && (matches < 2 || n < cap)) {
         (*skip)--;
@@ -71,7 +77,7 @@ static inline int q36_q4_mtp_lookup(const int *history, int len, int first,
         for (int i=0;i<cap;i++) draft[i]=history[pos+i%period];
         return cap;
     }
-    return q36_mtp_lookup(history,len,first,draft,cap);
+    return q36_mtp_match(history,len,first,draft,cap,16,NULL,true);
 }
 
 /* The first token came from the target. Each following token must be the
