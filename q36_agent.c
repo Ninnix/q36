@@ -1310,6 +1310,7 @@ static const char agent_tools_prompt_after_edit[] =
     "      \"type\": \"object\",\n"
     "      \"properties\": {\n"
     "        \"path\": {\"type\": \"string\"},\n"
+    "        \"final_newline\": {\"type\": \"boolean\", \"description\": \"If true, append a newline if missing.\"},\n"
     "        \"content\": {\"type\": \"string\"}\n"
     "      },\n"
     "      \"required\": [\"path\", \"content\"]\n"
@@ -1557,6 +1558,14 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
                                              q36_engine_has_vision(engine));
     q36_chat_append_message(engine, tokens, "system", prompt);
     free(prompt);
+    /* Only the built-in example contains trusted control tokens. */
+    if (q36_engine_is_qwen4(engine))
+        q36_tokenize_rendered_chat(engine,
+            "<|im_start|>system\nPerform requested actions with tools before reporting success. "
+            "Check the tool result first. For example, to write a file ending in a newline, use\n"
+            "<tool_call>\n<function=write>\n<parameter=path>\nexample.txt\n</parameter>\n"
+            "<parameter=final_newline>\ntrue\n</parameter>\n"
+            "<parameter=content>\nHello\n</parameter>\n</function>\n</tool_call><|im_end|>\n", tokens);
 }
 
 static void agent_worker_note_system_prompt_seen(agent_worker *w) {
@@ -2108,6 +2117,16 @@ static void agent_qwen_tool_start(agent_qwen_tool_parser *p) {
     p->search_len = 0;
     agent_qwen_tool_raw_append(p, start, strlen(start));
     p->parse_pos = strlen(start);
+}
+
+/* Qwen4 sometimes jumps straight from the last parameter to </tool_call>.
+ * A partial tag or an unfinished argument must still fail strict parsing. */
+static bool agent_qwen_missing_function_end(const agent_qwen_tool_parser *p,
+                                             const char *text, size_t len) {
+    static const char end[] = "</tool_call>";
+    return p->state == AGENT_QWEN_TOOL_STRUCTURAL && p->current.name &&
+           p->current.argc && p->parse_pos == p->raw_len &&
+           len == sizeof(end)-1 && !memcmp(text, end, len);
 }
 
 static void agent_qwen_tool_feed(agent_qwen_tool_parser *p, const char *s, size_t n) {
@@ -6952,8 +6971,19 @@ static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     if (!path || !path[0]) return xstrdup("Tool error: write requires path\n");
     if (!content) return xstrdup("Tool error: write requires content\n");
     size_t len = strlen(content);
+    char *terminated = NULL;
+    if ((!len || content[len-1] != '\n') &&
+        agent_parse_bool_default(agent_tool_arg_value(call, "final_newline"), false)) {
+        terminated = xmalloc(len + 2);
+        memcpy(terminated, content, len);
+        terminated[len++] = '\n';
+        terminated[len] = '\0';
+        content = terminated;
+    }
     char err[256];
-    if (agent_replace_file(path, content, len, NULL, 0, err, sizeof(err)) != 0) {
+    int rc = agent_replace_file(path, content, len, NULL, 0, err, sizeof(err));
+    free(terminated);
+    if (rc != 0) {
         agent_buf b = {0};
         agent_buf_puts(&b, "Tool error: ");
         agent_buf_puts(&b, err);
@@ -10858,7 +10888,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             bool hard_close = in_think && !context_limited && generated + 1 >= max_tokens;
             bool close_thinking = close_rank > 0 || hard_close;
             if (inkling && close_thinking) excluded_token = q36_token_think_start(w->engine);
-            int token = close_thinking ? think_close_id :
+            int framing = stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                qwen_tool.state == AGENT_QWEN_TOOL_STRUCTURAL ?
+                q36_qwen4_function_token(w->engine, qwen_tool.raw, qwen_tool.raw_len) : -1;
+            int token = close_thinking ? think_close_id : framing >= 0 ? framing :
                 worker_sample_with_mode(w, cfg, greedy_sampling, excluded_token, &rng);
             if (close_rank > 0)
                 agent_trace(w,
@@ -10875,6 +10908,23 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
             size_t text_len = 0;
             char *text = q36_token_text(w->engine, token, &text_len);
+            if (stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                agent_qwen_missing_function_end(&qwen_tool, text, text_len) &&
+                q36_engine_is_qwen4(w->engine)) {
+                q36_tokens end = {0};
+                q36_tokenize_text(w->engine, "</function>\n", &end);
+                /* Reserve the last slot for the sampled tool terminator. */
+                int rc = 0;
+                if (end.len < max_tokens-generated)
+                    rc = worker_accept_generated_tokens(w, &end, &generated, t0, &stream, err, sizeof(err));
+                q36_tokens_free(&end);
+                if (rc) {
+                    free(text);
+                    agent_qwen_tool_parser_free(&qwen_tool);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+            }
             if (cfg->edit_upto &&
                 agent_edit_upto_forcer_should_replace(&upto_forcer, &qwen_tool,
                                                        text, text_len))

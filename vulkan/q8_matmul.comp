@@ -54,14 +54,27 @@ void operand(uint block,uint blocks,uint tile,uint row,uint lane,bool second,out
 #ifdef Q36_Q8_VERIFY_PAIR
 void main() {
     uint lid=gl_LocalInvocationID.x, lane=lid%8, blocks=p.width/32;
-#ifdef Q36_SHARED_PAIR
-    uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/16)+lid/16;
-    bool up_side=(lid&8u)!=0;
-#else
     uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/8)+lid/8;
-    const bool up_side=false;
-#endif
     if (row>=p.rows) return;
+#ifdef Q36_SHARED_PAIR
+    // Each lane reads both projections and reuses the input for gate and
+    // up. Splitting a wave by projection serializes the two weight loads.
+    precise vec4 v=vec4(0);
+    for (uint base=0;base<blocks;base+=16) [[unroll]] for (uint k=0;k<16;k++) {
+        uint b=base+k;
+        int gate,up_weight;
+        float dg,du;
+        operand(b,blocks,row/8,row%8,lane,false,gate,dg);
+        operand(b,blocks,row/8,row%8,lane,true,up_weight,du);
+        [[unroll]] for (uint t=0;t<NT;t++) {
+            uint a=(t*blocks+b)*9;
+            float d=unpackHalf2x16(x[a]).x;
+            int value=int(x[a+1+lane]);
+            v[t*2]=ink_fma(dg*d,float(dotPacked4x8EXT(gate,value)),v[t*2]);
+            v[t*2+1]=ink_fma(du*d,float(dotPacked4x8EXT(up_weight,value)),v[t*2+1]);
+        }
+    }
+#else
     float seed=0, proposal=0;
     // Expose four independent weight loads without changing the order
     // of either FMA chain. All Qwen4 widths have a multiple of eight blocks.
@@ -69,7 +82,7 @@ void main() {
         uint b=base+k;
         int w;
         float scale;
-        operand(b,blocks,row/8,row%8,lane,up_side,w,scale);
+        operand(b,blocks,row/8,row%8,lane,false,w,scale);
         uint a=b*9;
         float da=scale*unpackHalf2x16(x[a]).x;
         seed=ink_fma(da,float(dotPacked4x8EXT(w,int(x[a+1+lane]))),seed);
@@ -80,18 +93,19 @@ void main() {
         }
     }
     precise vec2 v=vec2(seed,proposal);
+#endif
     v+=subgroupShuffleXor(v,4);
     v+=subgroupShuffleXor(v,2);
     v+=subgroupShuffleXor(v,1);
-#ifdef Q36_SHARED_PAIR
-    vec2 other=subgroupShuffleXor(v,8);
-    if (lane==0 && !up_side) { y[row]=swiglu(v.x,other.x); y[p.route+row]=swiglu(v.y,other.y); }
-#else
     if (lane==0) {
+#ifdef Q36_SHARED_PAIR
+        y[row]=swiglu(v.x,v.y);
+        if (NT==2) y[p.route+row]=swiglu(v.z,v.w);
+#else
         y[row]=v.x;
         if (NT==2) y[p.route+row]=v.y;
-    }
 #endif
+    }
 }
 #else
 // Share each weight across the prompt tile. Only the eight ordered FMA

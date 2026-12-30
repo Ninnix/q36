@@ -1596,7 +1596,7 @@ vulkan/qwen4_shared_q8.spv: vulkan/q8_matmul.comp vulkan/expf.glsl
 	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DQ36_QWEN4_FMA=1 -DQ36_SHARED_PAIR=1 -DQ36_Q8_GROUP=256 -o $@ $<
 
 vulkan/qwen4_shared_q8_pair.spv: vulkan/q8_matmul.comp vulkan/expf.glsl
-	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DQ36_QWEN4_FMA=1 -DQ36_SHARED_PAIR=1 -DQ36_Q8_VERIFY_PAIR=1 -o $@ $<
+	$(GLSLC) -O --target-env=vulkan1.1 -DQ36_RAW_Q8=1 -DQ36_QWEN4_FMA=1 -DQ36_SHARED_PAIR=1 -DQ36_Q8_VERIFY_PAIR=1 -DQ36_Q8_GROUP=32 -o $@ $<
 
 vulkan/q8_residual_quant.spv: vulkan/q8_residual_quant.comp
 	$(GLSLC) -O --target-env=vulkan1.1 -o $@ $<

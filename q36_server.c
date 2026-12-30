@@ -4649,7 +4649,7 @@ typedef struct {
     qwen_tool_track_mode mode;
     qwen_tool_decode_state decode;
     const qwen_tool_syntax *syn;
-    size_t pos;
+    size_t start, pos;
 } qwen_tool_decode_tracker;
 
 
@@ -4785,25 +4785,17 @@ static void qwen_tool_decode_tracker_update(qwen_tool_decode_tracker *dt,
     if (!dt || !raw) return;
 
     for (;;) {
-        if (dt->mode == QWEN_TOOL_TRACK_DONE) {
-            size_t next = 0;
-            const qwen_tool_syntax *syn = NULL;
-            if (!qwen_tool_find_tool_start_from(raw, raw_len, dt->pos, &next, &syn)) return;
-            dt->pos = next;
-            dt->mode = QWEN_TOOL_TRACK_SEARCH;
-            continue;
-        }
-
-        if (dt->mode == QWEN_TOOL_TRACK_SEARCH) {
+        if (dt->mode == QWEN_TOOL_TRACK_SEARCH || dt->mode == QWEN_TOOL_TRACK_DONE) {
             size_t pos = 0;
             const qwen_tool_syntax *syn = NULL;
             if (!qwen_tool_find_tool_start_from(raw, raw_len, dt->pos, &pos, &syn)) {
                 size_t hold = qwen_tool_max_tool_start_len();
-                dt->pos = raw_len > hold ? raw_len - hold : 0;
+                if (raw_len > hold && raw_len - hold > dt->pos) dt->pos = raw_len - hold;
                 dt->decode = QWEN_TOOL_DECODE_OUTSIDE;
                 return;
             }
             dt->syn = syn;
+            dt->start = pos - strlen(syn->tool_calls_start);
             dt->pos = pos;
             dt->mode = QWEN_TOOL_TRACK_STRUCTURAL;
             dt->decode = QWEN_TOOL_DECODE_STRUCTURAL;
@@ -9606,7 +9598,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             trace_event(s, trace_id, "closing thinking loop period=%d token=%d", period, completion);
         if (inkling && close_rank && !j->req.ignore_eos)
             excluded_token = q36_token_think_start(s->engine);
-        int token = period || close_rank ? close :
+        int framing = greedy_tool_syntax ? q36_qwen4_function_token(s->engine,
+            text.ptr + qwen_tool_tracker.start, text.len - qwen_tool_tracker.start) : -1;
+        int token = period || close_rank ? close : framing >= 0 ? framing :
             greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
             q36_session_sample_penalized_excluding(slot->session, excluded_token,
                 sampling->temperature, sampling->top_k, sampling->top_p, sampling->min_p,
@@ -13028,6 +13022,13 @@ static void test_qwen_tool_decode_state_separates_structure_and_payload(void) {
     qwen_tool_decode_tracker_init(&tracker);
     qwen_tool_decode_tracker_update(&tracker, done, strlen(done));
     TEST_ASSERT(tracker.decode == QWEN_TOOL_DECODE_OUTSIDE);
+
+    char second[256];
+    snprintf(second, sizeof(second), "%s\n" Q36_TOOL_CALLS_START, done);
+    for (size_t i = strlen(done)+1; i <= strlen(second); i++)
+        qwen_tool_decode_tracker_update(&tracker, second, i);
+    TEST_ASSERT(tracker.decode == QWEN_TOOL_DECODE_STRUCTURAL);
+    TEST_ASSERT(tracker.start == strlen(done)+1);
 }
 
 static void test_tool_memory_max_ids_prunes_oldest(void) {

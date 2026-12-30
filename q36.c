@@ -11136,6 +11136,33 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
     return 1;
 }
 
+/* Keep the effort header intact. Supply a default only for plain text
+ * reasoning chats without instructions from the caller. */
+static int qwen4_default_instruction(q36_engine *e, const q36_tokens *chat,
+                                     int old, q36_tokens *prefix, bool thinking) {
+    if (chat->len <= old+1 || chat->v[old] != e->vocab.im_start_id) return old;
+    if (thinking) {
+        int user = vocab_lookup(&e->vocab,"user");
+        int assistant = vocab_lookup(&e->vocab,"assistant");
+        if (chat->v[old+1] != user) return old;
+        for (int i = old+2; i < chat->len; i++) {
+            if (chat->v[i] == e->vocab.vision_start_id) return old;
+            if (chat->v[i] == e->vocab.im_start_id && i+1 < chat->len &&
+                chat->v[i+1] != user && chat->v[i+1] != assistant) return old;
+        }
+    } else if (chat->v[old+1] != vocab_lookup(&e->vocab,"system")) return old;
+    int start = prefix->len;
+    q36_chat_append_message(e, prefix, "system",
+        "You are a helpful assistant. Prefer the simplest interpretation supported by the user’s message.");
+    if (!thinking) {
+        /* Changing back to direct answers also drops the implicit message. */
+        int n = prefix->len-start;
+        if (old+n <= chat->len && !memcmp(chat->v+old,prefix->v+start,n*sizeof(int))) old += n;
+        prefix->len = start;
+    }
+    return old;
+}
+
 int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
     if (e->variant==Q36_VARIANT_MUSE) {
         int shift=q36_muse_prepare_system(e,tokens,think_mode,NULL);
@@ -11152,9 +11179,14 @@ int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thin
             qwen4_effort_message(e,&prefix,efforts[i]);
             int old = prefix.len;
             if (tokens->len < old || memcmp(tokens->v,prefix.v,old*sizeof(int))) continue;
-            if (!strcmp(efforts[i],effort)) break;
-            prefix.len = 0;
-            qwen4_effort_message(e,&prefix,effort);
+            bool same = !strcmp(efforts[i],effort);
+            if (same && think_mode == Q36_THINK_NONE) break;
+            if (!same) {
+                prefix.len = 0;
+                qwen4_effort_message(e,&prefix,effort);
+            }
+            old = qwen4_default_instruction(e,tokens,old,&prefix,think_mode != Q36_THINK_NONE);
+            if (same && old == prefix.len) break;
             shift = prefix.len-old;
             int len = tokens->len;
             for (int j = old; j < prefix.len; j++) q36_tokens_push(tokens,0);

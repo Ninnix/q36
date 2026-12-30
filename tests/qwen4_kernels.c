@@ -749,8 +749,8 @@ static bool qwen4_shared(const q36_model *m) {
         for (unsigned i=0;i<512;i++) ref[t][i]=q36_siluf(ref[t][i])*value[i];
         ok=q36_gpu_tensor_write(x,(uint64_t)t*65536,input,sizeof(input));
     }
-    const unsigned counts[]={1,3,8};
-    for (unsigned k=0;ok && k<3;k++) {
+    const unsigned counts[]={1,2,3,8};
+    for (unsigned k=0;ok && k<sizeof(counts)/sizeof(*counts);k++) {
         ok=q36_gpu_qwen4_shared_q8(y,x,packed,m->map,m->size,gate->abs_offset,up->abs_offset,counts[k]);
         for (unsigned t=0;ok && t<counts[k];t++) {
             ok=q36_gpu_tensor_read(y,(uint64_t)t*65536,got,sizeof(got));

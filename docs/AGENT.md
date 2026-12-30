@@ -7,6 +7,11 @@ keeps the transcript and live model state together, shows prefill progress,
 and uses the loaded model's native tool format. Built-in tools cover files,
 search, shell commands, processes, and the web.
 
+The `write` tool preserves `content` byte for byte by default. Set
+`final_newline` to `true` to add a line feed if the content lacks one.
+This keeps the file ending independent of the line break that separates
+a tool argument from its closing tag.
+
 Start the agent in your project:
 
 ```sh
@@ -115,6 +120,11 @@ If a long tool call reaches the context reserve, the agent can compact earlier
 turns once and resume the same call with the original token limit. If this
 cannot free enough space, the agent discards the unfinished call before
 asking the model to retry. Only complete calls can run.
+
+After Qwen4 opens a tool call, the agent supplies the newline and
+`<function` prefix. If the model closes the call directly after a complete
+parameter, the agent can insert the missing `</function>` tag. These tokens
+count toward the generation limit. An unfinished parameter still fails.
 
 The agent's bash tool receives `Q36_CHAT_LOG`, the absolute path to the
 current conversation log. The agent can look up an earlier request after

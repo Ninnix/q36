@@ -7535,6 +7535,37 @@ static void test_tool_call_quality(void) {
 }
 
 static void test_qwen4_thinking(q36_engine *engine) {
+    const char *call = "<tool_call>\n<function=read>";
+    size_t pos = strlen("<tool_call>");
+    for (int i = 0; i < 10; i++) {
+        int token = q36_qwen4_function_token(engine, call, pos);
+        if (token < 0) break;
+        size_t n = 0;
+        char *piece = q36_token_text(engine, token, &n);
+        TEST_ASSERT(n && !strncmp(piece, call+pos, n));
+        free(piece);
+        pos += n;
+    }
+    TEST_ASSERT(pos == strlen("<tool_call>\n<function"));
+    TEST_ASSERT(q36_qwen4_function_token(engine, call, strlen(call)) < 0);
+
+    q36_tokens custom = {0};
+    q36_encode_chat_prompt(engine, "Keep this instruction.", "Hello", Q36_THINK_HIGH, &custom);
+    char *text = render_tokens_text(engine, &custom, NULL);
+    TEST_ASSERT(!strcmp(text, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                              "<|im_start|>system\nKeep this instruction.<|im_end|>\n"
+                              "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"));
+    free(text);
+    q36_tokens_free(&custom);
+
+    q36_chat_begin_mode(engine, &custom, Q36_THINK_HIGH);
+    q36_chat_append_message(engine, &custom, "user", "First");
+    q36_chat_append_message(engine, &custom, "assistant", "Second");
+    q36_chat_append_message(engine, &custom, "developer", "Keep this instruction.");
+    q36_chat_append_message(engine, &custom, "user", "Third");
+    TEST_ASSERT(q36_chat_append_assistant_prefix(engine, &custom, Q36_THINK_HIGH) == 0);
+    q36_tokens_free(&custom);
+
     static const struct {
         const char *option;
         q36_think_mode mode;
@@ -7569,6 +7600,10 @@ static void test_qwen4_thinking(q36_engine *engine) {
         int start = chat.len;
         start += q36_chat_append_assistant_prefix(engine, &chat, cases[i].mode);
         TEST_ASSERT(chat.len == r.prompt.len && !memcmp(chat.v, r.prompt.v, chat.len * sizeof(int)));
+        text = render_tokens_text(engine, &chat, NULL);
+        TEST_ASSERT((strstr(text, "You are a helpful assistant.") != NULL) ==
+                    (cases[i].mode != Q36_THINK_NONE));
+        free(text);
         chat.len = start;
         request_free(&r);
     }

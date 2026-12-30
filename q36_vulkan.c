@@ -199,8 +199,8 @@ typedef struct {
     q36_vk_kernel qwen4_k_pair_i16[3], qwen4_k_tile_pair[3], qwen4_k_tile_q6[2], qwen4_k_verify[5], qwen4_mtp_down;
     q36_vk_kernel qwen4_hc_precise_quant, qwen4_hc_precise_up, hc_batch_quant, hc_batch_projection;
     q36_vk_kernel qwen4_hc_q8_quant, qwen4_hc_q8_up[4];
-    q36_vk_kernel qwen4_iq_raw[2][5], qwen4_iq_tile[2][5][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_delta_verify;
-    q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][5], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_wide, qwen4_q8_direct[2][2], qwen4_shared_q8[2], qwen4_shared_q8_pair, qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][10];
+    q36_vk_kernel qwen4_iq_raw[2][5], qwen4_iq_tile[2][5][3], qwen4_expert_raw[7], qwen4_routed_pair[2][5], qwen4_k_routed_tile[2][5], qwen4_routed_quant, qwen4_norm64, qwen4_kv_span[2], qwen4_nvfp4_short, qwen4_delta_verify;
+    q36_vk_kernel flash_bf16_rows, flash_k_large[5][24], qwen4_small[3], qwen4_k[2][5], qwen4_k_tile[2][5], qwen4_iq[2][5], qwen4_expert_pack, qwen4_hc_quant, qwen4_hc_up, flash_delta, qwen4_delta, flash_hc_down, flash_silu_q8, flash_copy, flash_quantize_compact, flash_bf16_batch[32], flash_matvec_batch[43], flash_q8_batch[2], flash_quantize, flash_iq2[2], qwen4_down[2], qwen4_gate_up[3], qwen4_q8[7], qwen4_q8_wide, qwen4_q8_direct[2][2], qwen4_shared_q8[2], qwen4_shared_q8_pair[2], qwen4_q8_decode[5], flash_q2, flash_iq4_nl, stream_matvec[43], stream_bf16, stream_bf16_split, stream_q2_0, stream_q8_dot[2], qwen4_ops[35], qwen4_35b_ops[35], qwen4_router_proj[3][4], qwen4_attention[3][10];
     q36_gpu_tensor *stream_weight, *stream_input, *flash_batch_input, *flash_batch_output;
     uint64_t stream_weight_used;
     uint64_t stream_bank_seq[2];
@@ -1681,7 +1681,9 @@ static int q36_vk_kernel_init(q36_vk_kernel *k) {
     if (q36_vk.subgroup_size_control &&
         (ink_wave64 || (q36_vk.bc250 && (k==&q36_vk.qwen4_hc_up || k==&q36_vk.qwen4_hc_precise_up ||
                            strstr(k->path,"qwen4_hc_q8_up") || k==&q36_vk.qwen4_kv_span[0] || k==&q36_vk.qwen4_kv_span[1] ||
-                           (k->tokens%64!=12 && strstr(k->path,"qwen4_k_pair")) ||
+                           k==&q36_vk.qwen4_norm64 || k==&q36_vk.qwen4_shared_q8_pair[0] ||
+                           k==&q36_vk.qwen4_shared_q8_pair[1] || k==&q36_vk.qwen4_q8_direct[1][1] ||
+                           (k->tokens%64==14 && strstr(k->path,"qwen4_k_pair")) ||
                            (k->tokens>16 && strstr(k->path,"qwen4_router_proj")) || strstr(k->path,"quant_matvec") || strstr(k->path,"tensor_ops") ||
                            (k->tokens>=Q36_VK_QWEN4_IQ_PATHS && strstr(k->path,"qwen4_iq_tile")) ||
                            (k->tokens%64==40 && strstr(k->path,"quant_matmul_tile_half")) ||
@@ -3399,6 +3401,8 @@ int q36_gpu_init(void) {
     for (unsigned i=0;i<2;i++) {
         q36_vk.qwen4_shared_q8[i]=Q36_VK_KERNEL("vulkan/qwen4_shared_q8.spv",4,16,4);
         q36_vk.qwen4_shared_q8[i].tokens=i ? 8 : 1;
+        q36_vk.qwen4_shared_q8_pair[i]=Q36_VK_KERNEL("vulkan/qwen4_shared_q8_pair.spv",4,16,4);
+        q36_vk.qwen4_shared_q8_pair[i].tokens=i+1;
     }
     for (unsigned i=0;i<7;i++) {
         q36_vk.qwen4_q8[i]=Q36_VK_KERNEL("vulkan/qwen4_q8.spv",3,16,4);
@@ -3414,7 +3418,6 @@ int q36_gpu_init(void) {
         q36_vk.qwen4_q8_packed[i]=q36_vk.qwen4_q8[i];
         q36_vk.qwen4_q8_packed[i].path="vulkan/qwen4_q8_packed_batch.spv";
     }
-    q36_vk.qwen4_shared_q8_pair=Q36_VK_KERNEL("vulkan/qwen4_shared_q8_pair.spv",4,16,4);
     for (unsigned packed=0;packed<2;packed++) for (unsigned n=1;n<=2;n++) {
         q36_vk_kernel *k=&q36_vk.qwen4_q8_direct[packed][n-1];
         *k=Q36_VK_KERNEL(packed ? "vulkan/qwen4_q8_packed_pair.spv" : "vulkan/qwen4_q8_pair.spv",3,16,4);
@@ -4123,6 +4126,8 @@ int q36_gpu_init(void) {
             q36_vk.qwen4_attention[2][fmt]=q36_vk.qwen4_attention[1][fmt];
             q36_vk.qwen4_attention[2][fmt].path="vulkan/qwen4_span128.spv";
         }
+        q36_vk.qwen4_nvfp4_short=q36_vk.qwen4_attention[1][9];
+        q36_vk.qwen4_nvfp4_short.tokens-=4096;
         for (unsigned batch=0;batch<2;batch++) {
             q36_vk.qwen4_kv_span[batch]=q36_vk.qwen4_attention[1+batch][7];
             q36_vk.qwen4_kv_span[batch].tokens+=8192;
@@ -4678,6 +4683,7 @@ void q36_gpu_cleanup(void) {
         q36_vk_kernel_destroy(&q36_vk.qwen4_k_pair_i16[i]);
     for (unsigned i=0;i<3;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_k_tile_pair[i]);
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_k_tile_q6[i]);
+    q36_vk_kernel_destroy(&q36_vk.qwen4_nvfp4_short);
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_kv_span[i]);
     for (unsigned i=0;i<7;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_q8[i]);
     q36_vk_kernel_destroy(&q36_vk.qwen4_q8_packed_wide);
@@ -4687,7 +4693,7 @@ void q36_gpu_cleanup(void) {
     q36_vk_kernel_destroy(&q36_vk.qwen4_q8_wide);
     for (unsigned packed=0;packed<2;packed++) for (unsigned n=0;n<2;n++)
         q36_vk_kernel_destroy(&q36_vk.qwen4_q8_direct[packed][n]);
-    q36_vk_kernel_destroy(&q36_vk.qwen4_shared_q8_pair);
+    for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_shared_q8_pair[i]);
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_shared_q8[i]);
     for (unsigned i=0;i<5;i++) q36_vk_kernel_destroy(&q36_vk.qwen4_q8_decode[i]);
     q36_vk_kernel_destroy(&q36_vk.flash_quantize);
@@ -7416,8 +7422,12 @@ int q36_gpu_qwen4_op_rows(q36_gpu_tensor *const tensors[6], const uint32_t param
         unsigned span=params[0]==32;
         kernel=&q36_vk.qwen4_attention[span][params[3]-1];
         if (grouped && (params[7]&255u)==8 && groups%8==0) {
-            groups/=params[3]==1 ? 4 : 8;
-            bool batch=qwen4 && rows>1;
+            /* A short NVFP4 span leaves most CUs idle. Split the eight
+             * queries into two groups without changing any head's sums. */
+            bool narrow=params[3]==10 && rows<=2 && groups<=64;
+            groups/=params[3]==1 || narrow ? 4 : 8;
+            bool batch=qwen4 && rows>(params[3]==10 ? 2 : 1);
+            if (narrow) kernel=&q36_vk.qwen4_nvfp4_short;
             if ((params[7]&Q36_GPU_QWEN4_KV_ALIGNED) && params[3]==8)
                 kernel=&q36_vk.qwen4_kv_span[batch];
             else if (batch) kernel=&q36_vk.qwen4_attention[2][params[3]-1];
@@ -8459,7 +8469,7 @@ int q36_gpu_qwen4_shared_q8(q36_gpu_tensor *out,q36_gpu_tensor *in,q36_gpu_tenso
     unsigned tile=tokens%8==0 ? 8 : 1;
     uint32_t p[4]={width,rows,stride,16384};
     pthread_mutex_lock(&q36_vk_mu);
-    int ok=tokens==2 ? q36_vk_run_unlocked("qwen4_shared_q8_pair",&q36_vk.qwen4_shared_q8_pair,b,p,16,rows/4,1,1) :
+    int ok=tokens<=2 ? q36_vk_run_unlocked("qwen4_shared_q8_pair",&q36_vk.qwen4_shared_q8_pair[tokens-1],b,p,16,rows/4,1,1) :
         q36_vk_run_unlocked("qwen4_shared_q8",&q36_vk.qwen4_shared_q8[tile==8],b,p,16,
                                tile==8 ? rows/4 : rows,tokens/tile,1);
     pthread_mutex_unlock(&q36_vk_mu);
