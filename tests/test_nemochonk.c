@@ -7,6 +7,51 @@ static void check(bool ok,const char *what) {
     }
 }
 
+static void test_image(void) {
+    char err[128];
+    q36_image_patches p;
+    uint8_t rgb[]={255,0,128};
+    q36_image image={.width=1,.height=1,.rgb=rgb};
+    check(q36_image_preprocess_nemochonk(&p,&image,err,sizeof(err)),"single pixel");
+    check(p.grid_width==2 && p.grid_height==2 && p.image_token_count==1,"minimum grid");
+    for (unsigned i=0;i<4;i++) {
+        const float *row=p.patches+588*i;
+        check(fabsf(row[0]-(1-0.48145466f)/0.26862954f)<1e-5f &&
+              fabsf(row[196]+0.45782750f/0.26130258f)<1e-5f &&
+              fabsf(row[587]-(128/255.f-0.40821073f)/0.27577711f)<1e-5f,"RGB patch layout");
+    }
+    q36_image_patches_free(&p);
+    check(q36_image_decode_file(&image,"tests/vision-fixtures/spatial.png",err,sizeof(err)),"fixture");
+    check(q36_image_preprocess_nemochonk(&p,&image,err,sizeof(err)),"resize");
+    check(p.grid_width==72 && p.grid_height==58 && p.image_token_count==1044,"merged grid");
+    q36_image_patches_free(&p);
+    q36_image_free(&image);
+
+    q36_engine *e=xcalloc(1,sizeof(*e));
+    e->nc=xcalloc(1,sizeof(*e->nc));
+    e->vocab.image_pad_id=10;
+    e->vocab.vision_start_id=12;
+    e->vocab.vision_end_id=13;
+    q36_tokens t={0};
+    q36_tokens_push(&t,3);
+    q36_vision_span span={0};
+    q36_vision_embedding img={.data=xcalloc(6*NC_D,sizeof(float)),.token_count=6,
+                              .grid_width=3,.grid_height=2};
+    img.data[2*NC_D]=17;
+    check(q36_prompt_append_vision(e,&t,&span,&img,err,sizeof(err)) && !img.data,"take image");
+    int expected[]={3,10,10,12,10,10,13};
+    check(span.token_start==1 && t.len==7 && !memcmp(t.v,expected,sizeof(expected)),"row delimiters");
+#ifndef Q36_NO_GPU
+    q36_session s={.engine=e,.vision_spans=&span,.vision_count=1};
+    float x[NC_D];
+    check(nc_embed(&s,12,3,x) && x[0]==17,"learned break embedding");
+#endif
+    q36_vision_embedding_free(&span.embedding);
+    q36_tokens_free(&t);
+    free(e->nc);
+    free(e);
+}
+
 static void test_route(void) {
     float z[NC_E]={0},bias[NC_E]={0},w[NC_USED];
     uint32_t ids[NC_USED];
@@ -930,7 +975,11 @@ static void test_session(const char *path) {
     opt.ssd_streaming_cache_experts=512;
     opt.prefill_chunk=2;
 #endif
+    opt.mtp_path="/nonexistent/disabled-mtp.gguf";
+    opt.mtp_draft_tokens=1;
     check(!q36_engine_open(&e,&opt) && e->nc,"load NemoChonk");
+    check(e->mtp_model.fd==-1 && !e->mtp_model.map && !e->nc_draft && !e->mtp_ready,
+          "disabled MTP skipped");
     q36_session *s,*other;
     check(!q36_session_create(&s,e,128) && !q36_session_create(&other,e,128),"sessions");
     q36_tokens t={0},expected={0};
@@ -973,6 +1022,7 @@ static void test_session(const char *path) {
 }
 
 int main(int argc,char **argv) {
+    test_image();
     test_route();
     test_delta();
     test_index();

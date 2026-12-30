@@ -5551,9 +5551,9 @@ int q36_gpu_muse_vision_mm(q36_gpu_tensor *out, const q36_gpu_tensor *x,
 }
 
 int q36_gpu_muse_vision_attn(q36_gpu_tensor *out, const q36_gpu_tensor *qkv,
-                             unsigned w, unsigned h, bool windowed) {
+                             unsigned w, unsigned h, unsigned mode) {
     const q36_gpu_tensor *bindings[] = {qkv,out};
-    uint32_t push[] = {w,h,windowed};
+    uint32_t push[] = {w,h,mode};
     pthread_mutex_lock(&q36_vk_mu);
     int ok = q36_vk_run_unlocked("muse_vision_attn",&q36_vk.muse_vision_attn,
                                  bindings,push,sizeof(push),(w+15)/16,h,16);

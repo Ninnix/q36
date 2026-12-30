@@ -649,6 +649,7 @@ struct q36_engine {
     uint64_t mtp_embedded_bytes;
     q36_model vision_model;
     struct muse_vision *muse_vision;
+    struct nc_vision *nc_vision;
     uint32_t vision_ple_token;
     q36_vocab vocab;
     q36_weights weights;
@@ -4901,6 +4902,7 @@ static void q36_model_drop_pages(const q36_model *m) {
 #endif
 }
 
+#include "q36_vision_stream.inc"
 #include "q36_muse_vision.inc"
 
 enum { INK_V_WIDTH = 1024, INK_V_FF = 4096, INK_V_LAYERS = 23, INK_V_POS = 32 };
@@ -10488,6 +10490,7 @@ static bool q36_mtp_pick(q36_session *s, int excluded_id, int *token, float *mar
 enum { INK_DSPARK_MAX_PAUSE=12 };
 #include "q36_muse.inc"
 #include "q36_nemochonk.inc"
+#include "q36_nemochonk_vision.inc"
 #include "q36_muse_gpu.inc"
 #include "q36_nemochonk_gpu.inc"
 #include "q36_inkling.inc"
@@ -10868,7 +10871,10 @@ static void vocab_load(q36_vocab *vocab, const q36_model *model) {
         vocab->im_end_id=vocab_lookup(vocab,"[/INST]");
         vocab->think_start_id=vocab_lookup(vocab,"[THINK]");
         vocab->think_end_id=vocab_lookup(vocab,"[/THINK]");
-        vocab->vision_start_id=vocab->vision_end_id=vocab->image_pad_id=vocab->video_pad_id=-1;
+        vocab->vision_start_id=vocab_lookup(vocab,"[IMG_BREAK]");
+        vocab->vision_end_id=vocab_lookup(vocab,"[IMG_END]");
+        vocab->image_pad_id=vocab_lookup(vocab,"[IMG]");
+        vocab->video_pad_id=-1;
         config_expect_u32("tokenizer.ggml.bos_token_id",required_u32(model,"tokenizer.ggml.bos_token_id"),vocab->bos_id);
         config_expect_u32("tokenizer.ggml.eos_token_id",required_u32(model,"tokenizer.ggml.eos_token_id"),vocab->eos_id);
         return;
@@ -11161,6 +11167,17 @@ int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,
     }
     bool qwen4 = e->vocab.qwen4_tokenizer;
     bool tool = !strcmp(role, "tool") || (qwen4 && !strcmp(role, "function"));
+    if (e->nc) {
+        if (!tool && strcmp(role,"user")) goto invalid;
+        q36_tokens_push(tokens,tool ? vocab_lookup(&e->vocab,"[TOOL_RESULTS]") : e->vocab.im_start_id);
+        for (size_t i=0;i<=image_count;i++) {
+            if (parts[i]) bpe_tokenize_text(&e->vocab,parts[i],tokens);
+            if (i<image_count && !q36_prompt_append_vision(e,tokens,spans+i,images+i,err,errlen))
+                return 0;
+        }
+        q36_tokens_push(tokens,tool ? vocab_lookup(&e->vocab,"[/TOOL_RESULTS]") : e->vocab.im_end_id);
+        return 1;
+    }
     if (e->variant == Q36_VARIANT_MUSE) {
         if (strcmp(role, "user")) goto invalid;
         muse_message_begin(e,tokens,role);
@@ -11210,7 +11227,7 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     q36_vision_embedding *embedding,
                                     char *err, size_t errlen) {
     if (!e || !tokens || !span || !embedding) return 0;
-    if (e->variant == Q36_VARIANT_MUSE) {
+    if (e->nc || e->variant == Q36_VARIANT_MUSE) {
         const char *parts[] = {NULL,content};
         return q36_chat_append_multimodal_message(e,tokens,role ? role : "user",
                                                   parts,embedding,1,span,err,errlen);
@@ -12008,6 +12025,15 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
     }
     q36_model *m = &e->vision_model;
     model_open(m, path, false);
+    if (e->nc) {
+        if (!nc_vision_open(e)) {
+            fprintf(stderr,"q36: expected NemoChonk Nano Pixtral F16 vision projector\n");
+            return false;
+        }
+        e->vision_ready=true;
+        fprintf(stderr,"q36: streaming NemoChonk vision weights from %s\n",path);
+        return true;
+    }
     if (e->variant == Q36_VARIANT_MUSE) {
         if (!muse_vision_open(e)) {
             fprintf(stderr, "q36: expected Muse Glimmer 1.5 Q4_K_M vision projector\n");
@@ -12235,6 +12261,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     config_validate_model(&e->model);
+    bool use_mtp=opt->mtp_path && (g_q36_shape.variant!=Q36_VARIANT_NEMOCHONK ||
+                                  (e->mtp_draft_tokens>1 && !getenv("Q36_MTP_SPEC_DISABLE")));
     e->layer_start = 0;
     e->layer_end = Q36_N_LAYER - 1u;
     if (q36_dist_enabled(&e->distributed)) {
@@ -12252,7 +12280,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
              (e->layer_start != 0 || e->distributed.layers.has_output || e->layer_end + 1u >= Q36_N_LAYER)) ||
             (e->distributed.role == Q36_DISTRIBUTED_WORKER &&
              (e->layer_start == 0 || !e->distributed.layers.has_output)) ||
-            (opt->mtp_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
+            (use_mtp && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN || opt->ssd_streaming)) ||
             (opt->vision_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN)) ||
@@ -12282,13 +12310,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             q36_engine_close(e);
             return 1;
         }
-        if (e->distributed.mtp_worker || (opt->mtp_path && (!vk || e->activation_dump_prefix ||
+        if (e->distributed.mtp_worker || (use_mtp && (!vk || e->activation_dump_prefix ||
             e->distributed.role==Q36_DISTRIBUTED_WORKER || !strcmp(opt->mtp_path,opt->model_path)))) {
             fprintf(stderr,"q36: NemoChonk MTP needs a separate head on the Vulkan coordinator or SSD engine without activation dumps\n");
             q36_engine_close(e);
             return 1;
         }
-        if (e->backend==Q36_BACKEND_METAL || opt->vision_path ||
+        if (e->backend==Q36_BACKEND_METAL || (opt->vision_path && !vk) ||
             (e->ssd_streaming || q36_dist_enabled(&e->distributed))!=vk || opt->directional_steering_file ||
             e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts ||
             (!vk && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16))) {
@@ -12297,9 +12325,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             return 1;
         }
         nc_bind(e);
+        if (!q36_load_vision(e,opt->vision_path)) {
+            q36_engine_close(e);
+            return 1;
+        }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (vk) {
-            if (opt->mtp_path && e->mtp_draft_tokens>1) {
+            if (use_mtp) {
                 model_open(&e->mtp_model,opt->mtp_path,true);
                 q36_engine *draft=e->nc_draft=xcalloc(1,sizeof(*draft));
                 if (!nc_head_bind(draft,&e->mtp_model) || draft->model.n_tensors!=27) {
@@ -12678,6 +12710,7 @@ void q36_engine_close(q36_engine *e) {
     free(e->ink);
     free(e->q4_mtp);
     vocab_free(&e->vocab);
+    free(e->nc_vision);
     free(e->muse_vision);
     model_close(&e->vision_model);
     if (!e->mtp_embedded) model_close(&e->mtp_model);
@@ -12713,11 +12746,12 @@ static int q36_engine_vision_encode(q36_engine *e, q36_image *image,
         return 0;
     }
     bool qwen4 = e->variant == Q36_VARIANT_QWEN4_35B;
-    if ((e->ink || qwen4 || e->variant==Q36_VARIANT_MUSE) ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
+    if ((e->nc || e->ink || qwen4 || e->variant==Q36_VARIANT_MUSE) ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "vision requires the Vulkan backend");
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e->nc) return nc_vision_encode(e,image,out,err,errlen);
     if (e->variant==Q36_VARIANT_MUSE) return muse_vision_encode(e,image,out,err,errlen);
     if (qwen4 || q36_dist_enabled(&e->distributed)) {
         if (!q36_gpu_vision_stream_init(e->vision_model.max_tensor_bytes)) {
@@ -12754,6 +12788,11 @@ int q36_engine_vision_encode_memory(q36_engine *e,
     return ok;
 }
 
+static int nc_image_token(const q36_vocab *v,const q36_vision_embedding *img,uint32_t i) {
+    if (i+1==img->token_count) return v->vision_end_id;
+    return (i+1)%img->grid_width ? v->image_pad_id : v->vision_start_id;
+}
+
 int q36_prompt_append_vision(q36_engine *e, q36_tokens *prompt,
                              q36_vision_span *span,
                              q36_vision_embedding *embedding,
@@ -12764,11 +12803,16 @@ int q36_prompt_append_vision(q36_engine *e, q36_tokens *prompt,
         if (err && errlen) snprintf(err, errlen, "invalid vision prompt");
         return 0;
     }
-    q36_tokens_push(prompt, e->vocab.vision_start_id);
+    if (e->nc && (embedding->grid_width<2 || (uint64_t)embedding->grid_width*
+                  embedding->grid_height!=embedding->token_count)) {
+        if (err && errlen) snprintf(err,errlen,"invalid NemoChonk image grid");
+        return 0;
+    }
+    if (!e->nc) q36_tokens_push(prompt, e->vocab.vision_start_id);
     span->token_start = (uint32_t)prompt->len;
     for (uint32_t i = 0; i < embedding->token_count; i++)
-        q36_tokens_push(prompt, e->vocab.image_pad_id);
-    q36_tokens_push(prompt, e->vocab.vision_end_id);
+        q36_tokens_push(prompt, e->nc ? nc_image_token(&e->vocab,embedding,i) : e->vocab.image_pad_id);
+    if (!e->nc) q36_tokens_push(prompt, e->vocab.vision_end_id);
     span->embedding = *embedding;
     memset(embedding, 0, sizeof(*embedding));
     return 1;
@@ -13675,7 +13719,9 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     bool ink = s->engine->ink != NULL;
     bool qwen4 = s->engine->variant == Q36_VARIANT_QWEN4_35B;
     bool muse = s->engine->variant == Q36_VARIANT_MUSE;
-    if ((ink || qwen4 || muse) ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
+    bool nano = s->engine->nc != NULL;
+    unsigned wrapper = nano ? 0 : 1;
+    if ((nano || ink || qwen4 || muse) ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
         if (err && errlen) snprintf(err, errlen, "vision prompts require the Vulkan backend");
         return 1;
     }
@@ -13694,21 +13740,23 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
             !span->embedding.grid_width || !span->embedding.grid_height ||
             (uint64_t)span->embedding.grid_width * span->embedding.grid_height !=
                 span->embedding.token_count ||
-            span->token_start == 0 || span->token_start - 1u < previous_end ||
-            end >= (uint64_t)prompt->len ||
-            prompt->v[span->token_start - 1] != s->engine->vocab.vision_start_id ||
-            prompt->v[end] != s->engine->vocab.vision_end_id) {
+            span->token_start < previous_end + wrapper || end + wrapper > (uint64_t)prompt->len ||
+            (nano ? span->embedding.grid_width<2 :
+             (prompt->v[span->token_start-1] != s->engine->vocab.vision_start_id ||
+              prompt->v[end] != s->engine->vocab.vision_end_id))) {
             if (err && errlen) snprintf(err, errlen, "malformed vision span");
             return 1;
         }
         for (uint64_t i = span->token_start; i < end; i++) {
-            if (prompt->v[i] != s->engine->vocab.image_pad_id) {
+            int id=nano ? nc_image_token(&s->engine->vocab,&span->embedding,i-span->token_start) :
+                           s->engine->vocab.image_pad_id;
+            if (prompt->v[i] != id) {
                 if (err && errlen) snprintf(err, errlen, "vision span does not cover image tokens");
                 return 1;
             }
         }
         if (end <= (uint64_t)pos) first_image++;
-        previous_end = end + 1;
+        previous_end = end + wrapper;
     }
 
     if (session_begin_sync(s, pos, prompt->len, err, errlen)) return 1;
@@ -13721,6 +13769,17 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     s->vision_spans = identities;
     s->vision_state = true;
     s->vision_count = first_image;
+
+    /* Nano uses ordinary 1D positions. Only the coordinator needs pixels,
+     * and both the base and draft consume the same rows during prefill. */
+    if (nano) {
+        memcpy(identities,images,image_count*sizeof(*images));
+        s->vision_count=image_count;
+        int rc=q36_session_prefill_range(s,prompt,pos,err,errlen);
+        for (size_t k=0;k<image_count;k++) identities[k].embedding.data=NULL;
+        if (rc) q36_session_invalidate(s);
+        return rc;
+    }
 
     if (s->dist) {
         int rc = q36_dist_session_set_vision(s->dist, images, image_count, err, errlen);
@@ -15248,6 +15307,14 @@ int q36_session_pos(q36_session *s) {
 
 uint64_t q36_session_vision_kv_bytes(const q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->checkpoint_valid && s->engine->nc && s->engine->backend==Q36_BACKEND_VULKAN) {
+        uint64_t tokens=0;
+        unsigned layers=0;
+        for (size_t i=0;i<s->vision_count;i++) tokens+=s->vision_spans[i].embedding.token_count;
+        for (unsigned i=s->engine->layer_start;i<=s->engine->layer_end;i++)
+            if (s->engine->weights.layer[i].kind!=Q36_LAYER_RECURRENT) layers++;
+        return tokens*layers*NC_FP8_ROW;
+    }
     if (s && s->checkpoint_valid && s->engine->variant == Q36_VARIANT_MUSE &&
         s->engine->backend == Q36_BACKEND_VULKAN && !s->dist) {
         const muse_gpu *g = s->runtime;
@@ -16738,7 +16805,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     for (uint32_t i = 0; i < n_tokens; i++)
         if (tokens[i] < 0 || tokens[i] >= (int)Q36_N_VOCAB) goto fail;
     if (!q36_session_reserve_kv(s, pos0 + n_tokens, pos0)) goto fail;
-    s->vision_state = vision != NULL;
+    s->vision_state = vision != NULL || (s->engine->nc && s->vision_count);
     s->rope_delta = vision ? vision->rope_delta : 0;
 #ifndef Q36_NO_GPU
     const float *embeddings = NULL;

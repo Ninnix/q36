@@ -87,15 +87,15 @@ static bool nc_head_stage(q36_engine *e) {
     return q36_gpu_finish_model_cache();
 }
 
-static bool nc_head_input(q36_engine *e,q36_engine *target,const float *h,int token,float *x) {
+static bool nc_head_input(q36_engine *e,q36_session *s,unsigned pos,const float *h,int token,float *x) {
     const unsigned char *p=e->model.map;
-    if (!q36_tensor_row_to_float(&target->model,target->weights.token_embd,token,x,NC_D)) return false;
+    if (!nc_embed(s,token,pos,x)) return false;
     q36_ref_rms_norm(x,x,(const float *)(p+e->nc->enorm->abs_offset),NC_D,NC_EPS);
     q36_ref_rms_norm(x+NC_D,h,(const float *)(p+e->nc->hnorm->abs_offset),NC_D,NC_EPS);
     return true;
 }
 
-static bool nc_head_block(q36_engine *e,q36_engine *target,nc_gpu *g,unsigned pos,
+static bool nc_head_block(q36_engine *e,q36_session *s,nc_gpu *g,unsigned pos,
                           const float *h,int token,bool predict) {
     q36_model *m=&e->model;
     nc_layer *a=e->nc->layer;
@@ -109,7 +109,7 @@ static bool nc_head_block(q36_engine *e,q36_engine *target,nc_gpu *g,unsigned po
 #define RMS(dst,src,t) DO(q36_gpu_rms_norm_weight_rows_tensor(dst,src,m->map,m->size,(t)->abs_offset,NC_D,1,NC_EPS))
 #define MM(t,src,dst) DO(nc_gpu_mm(e,g,t,src,dst,1))
 #define ADD() DO(q36_gpu_nc_op(NC_ADD,NC_D/128,1,1,1,g->gate,g->y,NULL,NULL,NULL))
-    DO(nc_head_input(e,target,h,token,x));
+    DO(nc_head_input(e,s,pos+1,h,token,x));
     DO(q36_gpu_tensor_write(g->x,0,x,sizeof(x)));
     DO(q36_gpu_tensor_matmul_scaled(m,e->nc->eh,g->x,g->gate,2*NC_D,NC_D,1,1));
     RMS(g->x,g->gate,l->attn_norm);
@@ -173,14 +173,14 @@ static bool nc_catchup(q36_session *s,const int *tokens,unsigned n,unsigned pos,
         unsigned rows=n-j<d->cap ? n-j : d->cap;
         if (rows==1) {
             const float *prev=j ? hidden+(j-1)*NC_D : g->last;
-            if (!nc_head_block(head,e,d,pos+j-1,prev,tokens[j],false)) return false;
+            if (!nc_head_block(head,s,d,pos+j-1,prev,tokens[j],false)) return false;
             break;
         }
         float *x=q36_gpu_tensor_contents(d->arena);
         if (!x) return false;
         for (unsigned t=0;t<rows;t++) {
             const float *prev=j+t ? hidden+(j+t-1)*NC_D : g->last;
-            if (!nc_head_input(head,e,prev,tokens[j+t],x+t*2*NC_D)) return false;
+            if (!nc_head_input(head,s,pos+j+t,prev,tokens[j+t],x+t*2*NC_D)) return false;
         }
         if (!q36_gpu_tensor_matmul_scaled(&head->model,head->nc->eh,d->arena,
                                          d->row->y,2*NC_D,NC_D,rows,1)) return false;
@@ -208,7 +208,7 @@ static int nc_propose(q36_session *s,int token,int excluded,float *margin) {
     q36_engine *e=s->engine;
     nc_gpu *g=s->runtime,*d=g->draft;
     if (!g->frontier ||
-        !nc_head_block(e->nc_draft,e,d,g->frontier-1,g->last,token,true) ||
+        !nc_head_block(e->nc_draft,s,d,g->frontier-1,g->last,token,true) ||
         !nc_gpu_mm(e,d,e->weights.output,d->x,d->logits,1)) return -1;
     if (q36_gpu_top2_rows_tensor(d->sum,d->logits,NC_VOCAB,1,excluded)) {
         unsigned ids[2];

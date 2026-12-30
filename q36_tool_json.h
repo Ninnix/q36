@@ -445,24 +445,32 @@ static inline void append_qwen_parameter(buf *b, const json_arg *arg) {
 
 /* The agent and HTTP APIs consume the same tool events. Translate only a
  * completed native invocation, keeping the sampled tokens intact for replay. */
-static inline char *inkling_call_xml(const char *header, const char *json) {
-    json_args call = {0}, args = {0};
-    buf out = {0};
-    if (!header || !*header || strpbrk(header, "<>= \t\r\n") ||
-        !json_raw_value_is_complete(json) || !json_args_parse(json, &call)) goto done;
-    int name = json_args_find_unused(&call, "name"), params = json_args_find_unused(&call, "args");
-    if (name < 0 || params < 0 || call.len != 2 || !call.v[name].is_string ||
-        strcmp(header, call.v[name].value) || call.v[params].is_string ||
-        !json_args_parse(call.v[params].value, &args)) goto done;
-    for (int i = 0; i < args.len; i++)
-        if (!*args.v[i].key || strpbrk(args.v[i].key, "<>= \t\r\n")) goto done;
-    buf_printf(&out, "<tool_call>\n<function=%s>\n", header);
-    for (int i = 0; i < args.len; i++) append_qwen_parameter(&out, &args.v[i]);
-    buf_puts(&out, "</function>\n</tool_call>");
+static inline char *native_call_xml(const char *header,const char *json) {
+    json_args args={0};
+    buf out={0};
+    if (!header || !*header || strpbrk(header,"<>= \t\r\n") ||
+        !json_raw_value_is_complete(json) || !json_args_parse(json,&args)) goto done;
+    for (int i=0;i<args.len;i++)
+        if (!*args.v[i].key || strpbrk(args.v[i].key,"<>= \t\r\n")) goto done;
+    buf_printf(&out,"<tool_call>\n<function=%s>\n",header);
+    for (int i=0;i<args.len;i++) append_qwen_parameter(&out,&args.v[i]);
+    buf_puts(&out,"</function>\n</tool_call>");
 done:
-    json_args_free(&call);
     json_args_free(&args);
     return out.ptr;
+}
+
+static inline char *inkling_call_xml(const char *header, const char *json) {
+    json_args call={0};
+    char *result=NULL;
+    if (!header || !json_raw_value_is_complete(json) || !json_args_parse(json,&call)) goto done;
+    int name=json_args_find_unused(&call,"name"), params=json_args_find_unused(&call,"args");
+    if (name>=0 && params>=0 && call.len==2 && call.v[name].is_string &&
+        !strcmp(header,call.v[name].value) && !call.v[params].is_string)
+        result=native_call_xml(header,call.v[params].value);
+done:
+    json_args_free(&call);
+    return result;
 }
 
 /* Read the existing function definitions from either frontend. */
@@ -502,6 +510,32 @@ static inline buf native_tool_list(const char *schemas,bool muse) {
     return list;
 }
 
+/* The server supplies a sequence of function schemas. The agent already
+ * wraps each schema in the OpenAI function object used by Tekken. */
+static inline void nano_append_tools(q36_engine *e,q36_tokens *tokens,const char *schemas) {
+    const char *p=schemas ? schemas : "";
+    buf list={0};
+    json_ws(&p);
+    while (*p=='{') {
+        char *raw=NULL;
+        if (!json_raw_value(&p,&raw)) break;
+        json_args args={0};
+        json_args_parse(raw,&args);
+        if (list.len) buf_puts(&list,", ");
+        if (json_args_find_unused(&args,"function")>=0) buf_puts(&list,raw);
+        else buf_printf(&list,"{\"type\": \"function\", \"function\": %s}",raw);
+        json_args_free(&args);
+        free(raw);
+        json_ws(&p);
+    }
+    if (list.len) {
+        q36_tokenize_rendered_chat(e,"[AVAILABLE_TOOLS][",tokens);
+        q36_tokenize_text(e,list.ptr,tokens);
+        q36_tokenize_rendered_chat(e,"][/AVAILABLE_TOOLS]",tokens);
+    }
+    buf_free(&list);
+}
+
 static inline void inkling_append_tools(q36_engine *e, q36_tokens *tokens, const char *schemas) {
     buf list=native_tool_list(schemas,false);
     if (list.len) {
@@ -536,6 +570,34 @@ static inline void native_tool_reset(native_tool_stream *s) {
     buf_free(&s->header);
     buf_free(&s->body);
     s->in_header = s->in_body = false;
+}
+
+/* Tekken has no closing tool marker. A complete argument object ends
+ * the call, including when a string value contains a closing brace. */
+static inline char *nano_tool_piece(native_tool_stream *s,q36_engine *e,int token,
+                                    bool show,size_t *len) {
+    char *piece=q36_chat_stream_text(e,token,show,&s->chat,len);
+    char *call=NULL;
+    if (!s->chat.thinking && !s->in_body && !strcmp(piece,"[TOOL_CALLS]")) {
+        native_tool_reset(s);
+        s->in_header=true;
+    } else if (s->in_header && !strcmp(piece,"[ARGS]")) {
+        s->in_header=false;
+        s->in_body=true;
+    } else if (s->in_header) {
+        buf_append(&s->header,piece,*len);
+    } else if (s->in_body) {
+        buf_append(&s->body,piece,*len);
+        if (strchr(piece,'}') && json_raw_value_is_complete(s->body.ptr)) {
+            call=native_call_xml(s->header.ptr,s->body.ptr);
+            native_tool_reset(s);
+            if (!call) call=xstrdup("<tool_call>\n</tool_call>");
+        }
+    } else return piece;
+    free(piece);
+    if (!call) call=xstrdup("");
+    *len=strlen(call);
+    return call;
 }
 
 static inline char *inkling_tool_piece(native_tool_stream *s, q36_engine *e, int token,

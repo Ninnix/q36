@@ -627,3 +627,58 @@ int q36_image_preprocess_muse(q36_image_patches *out, const q36_image *image,
     };
     return 1;
 }
+
+int q36_image_preprocess_nemochonk(q36_image_patches *out, const q36_image *image,
+                                   char *error, size_t error_cap) {
+    if (!out) return 0;
+    memset(out,0,sizeof(*out));
+    if (!image || !image->rgb || !image->width || !image->height ||
+        image->width>Q36_IMAGE_MAX_DIMENSION || image->height>Q36_IMAGE_MAX_DIMENSION) {
+        q36_image_error(error,error_cap,"invalid NemoChonk image parameters");
+        return 0;
+    }
+    unsigned w=image->width, h=image->height, longest=w>h ? w : h;
+    if (longest>1540) {
+        w=w*1540/longest;
+        h=h*1540/longest;
+    }
+    w=((w ? w : 1)+27)/28*28;
+    h=((h ? h : 1)+27)/28*28;
+    float *patches=malloc(w*h*3*sizeof(float));
+    if (!patches) {
+        q36_image_error(error,error_cap,"unable to allocate NemoChonk vision patches");
+        return 0;
+    }
+    /* The Pixtral projector uses OpenCV cubic interpolation with replicated
+     * borders. Write directly to channel-first 14x14 convolution rows. */
+    const float mean[]={0.48145466f,0.45782750f,0.40821073f};
+    const float std[]={0.26862954f,0.26130258f,0.27577711f};
+    for (unsigned y=0;y<h;y++) {
+        double sy=(y+0.5)*image->height/h-0.5;
+        int iy=floor(sy);
+        for (unsigned x=0;x<w;x++) {
+            double sx=(x+0.5)*image->width/w-0.5;
+            int ix=floor(sx);
+            double rgb[3]={0};
+            for (int j=iy-1;j<=iy+2;j++) {
+                int row=j<0 ? 0 : j>=(int)image->height ? (int)image->height-1 : j;
+                double wy=q36_cubic(sy-j,-0.75);
+                for (int i=ix-1;i<=ix+2;i++) {
+                    int col=i<0 ? 0 : i>=(int)image->width ? (int)image->width-1 : i;
+                    double a=wy*q36_cubic(sx-i,-0.75);
+                    const uint8_t *p=image->rgb+3*(row*image->width+col);
+                    for (int c=0;c<3;c++) rgb[c]+=a*p[c];
+                }
+            }
+            unsigned base=(y/14*(w/14)+x/14)*588+(y%14)*14+x%14;
+            for (int c=0;c<3;c++)
+                patches[base+c*196]=(fmin(255,fmax(0,round(rgb[c])))/255.0f-mean[c])/std[c];
+        }
+    }
+    *out=(q36_image_patches){
+        .content_width=w, .content_height=h, .padded_width=w, .padded_height=h,
+        .grid_width=w/14, .grid_height=h/14, .patch_count=w*h/196,
+        .image_token_count=w*h/784, .patches=patches,
+    };
+    return 1;
+}

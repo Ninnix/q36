@@ -15,6 +15,7 @@ shared float wt[16][65], xt[16][65];
 
 float weight(uint i) {
     if (p.type==0) return uintBitsToFloat(w[i]);
+    if (p.type==1) return unpackHalf2x16(w[i/2])[i%2];
     if (p.type==30) return uintBitsToFloat((w[i/2]>>((i&1)*16))<<16);
     if (p.type==3) {
         uint b=i/32*5;
@@ -72,6 +73,14 @@ void main() {
             vec2 a=float(pos+1)*pow(vec2(10000),-(float(col%48)+vec2(0,2))/48.0);
             v=v*cos(a).xxyy+v.yxwz*vec4(-1,1,-1,1)*sin(a).xxyy;
         }
+        if (p.op==4) {
+            // Pixtral interleaves row and column frequencies, starting at zero.
+            bool row=col%128<64;
+            vec2 a=float(row ? r/p.grid : r%p.grid)*
+                pow(vec2(10000),-(float(col%64)+vec2(0,2)+(row ? 0.0 : 1.0))/64.0);
+            v=v*cos(a).xxyy+v.yxwz*vec4(-1,1,-1,1)*sin(a).xxyy;
+        }
+        if (p.op==5) v=v/(1.0+exp(-v))*y[dst];
         y[dst]=v;
     }
 }

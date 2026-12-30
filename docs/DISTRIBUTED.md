@@ -80,11 +80,14 @@ vision support.
 | Qwen3.6-35B-A3B Q4 | `--vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf` |
 | Qwen3.8-27B dense Q6 | `--vision gguf/Qwen3.8-27B-mmproj-F16.gguf` |
 | Qwen4-35B-A3B Q4 | `--vision gguf/Qwen4-35B-A3B-mmproj-F16.gguf` |
+| NemoChonk Nano | `--vision gguf/NemoChonk-Nano-95B-A7B-Preview-mmproj-F16.gguf` |
 
-The projector stays on the coordinator's disk. Encoding streams one weight
-tensor at a time through a reusable Vulkan buffer, then releases the buffer.
-The worker receives FP32 layer activations and image-grid coordinates. Image
-turns use plain decode. Text-only sessions can still use distributed MTP.
+The projector stays on the coordinator's disk. Encoding streams weights
+through a reusable Vulkan buffer and releases it after each image. NemoChonk
+uses its normal token positions and sends the same three residual streams
+as text. Its optional MTP head can also draft on image turns. For the Qwen
+models the worker receives FP32 activations and image-grid coordinates.
+Qwen image turns use plain decode.
 
 Use `/read photo.jpg What is in this image?` in the CLI or send an image to
 the [server image API](SERVER.md#images). See [Vision](MODELS.md#vision) for

@@ -191,6 +191,11 @@ head=$base-MTP-IQ2_XXS-350M.gguf
   --temp 0 -n 128 -p "Write a Python function to merge two sorted lists."
 ```
 
+The optional [vision projector](MODELS.md#vision) stays on disk. The target
+and draft consume the same projected image rows during prefill. Omit
+`--mtp`, pass `--mtp-draft 1` or set `Q36_MTP_SPEC_DISABLE=1` to leave the
+Nano head unopened and keep the full plain-decode expert cache.
+
 On one board the target verifies the seed and one guess together to
 share expert reads. The SSD confidence gate compares the two highest
 draft logits. A zero margin selects the default gap of 3. Raising the

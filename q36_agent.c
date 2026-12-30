@@ -1527,6 +1527,23 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
         free(tools);
         return;
     }
+    if (q36_engine_is_nemochonk(engine)) {
+        char *tools=agent_build_tools_prompt(edit_upto,q36_engine_has_vision(engine));
+        char *schemas=strstr(tools,"<tools>");
+        if (schemas) *schemas=0;
+        char *extra_text=agent_chat_control_text(extra,thinking);
+        buf sys={0};
+        buf_puts(&sys,"You are a coding agent in a local workspace. Use the declared tools for file and system work.");
+        const char *instructions=strstr(tools,"Read defaults to a bounded chunk:");
+        if (instructions) buf_printf(&sys,"\n\n%s",instructions);
+        if (*extra_text) buf_printf(&sys,"\n\n%s",extra_text);
+        q36_chat_append_message(engine,tokens,"system",sys.ptr);
+        if (schemas) nano_append_tools(engine,tokens,schemas+strlen("<tools>"));
+        buf_free(&sys);
+        free(extra_text);
+        free(tools);
+        return;
+    }
     if (q36_engine_is_inkling(engine)) {
         char *tools = agent_build_tools_prompt(edit_upto, q36_engine_has_vision(engine));
         char *schemas = strstr(tools, "<tools>");
@@ -1631,7 +1648,7 @@ static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
         return;
     }
 
-    if (q36_engine_is_inkling(w->engine) || q36_engine_is_muse(w->engine)) {
+    if (q36_engine_is_inkling(w->engine) || q36_engine_is_muse(w->engine) || q36_engine_is_nemochonk(w->engine)) {
         agent_append_system_prompt(w->engine, &w->transcript, w->cfg->gen.system,
                                    &w->thinking_enabled, w->cfg->edit_upto);
         agent_worker_note_system_prompt_seen(w);
@@ -4702,10 +4719,11 @@ static void agent_kv_identity_sha(const q36_kvstore_entry *hdr,
 static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, size_t len) {
     bool inkling = q36_engine_is_inkling(engine);
     bool muse = q36_engine_is_muse(engine);
-    const char *role = muse ? "<|start|>system<|message|>" :
+    bool nano = q36_engine_is_nemochonk(engine);
+    const char *role = nano ? "[AVAILABLE_TOOLS]" : muse ? "<|start|>system<|message|>" :
                        inkling ? "<|message_system|>tool_declare<|content_xml|>" :
                                 "<|im_start|>system\n";
-    const char *close = muse ? "<|eot|>" : inkling ? "<|end_message|>" : "<|im_end|>";
+    const char *close = nano ? "[/AVAILABLE_TOOLS]" : muse ? "<|eot|>" : inkling ? "<|end_message|>" : "<|im_end|>";
     const char *name = inkling || muse ? "\"name\":\"view_image\"" : "\"name\": \"view_image\"";
     bool vision = false;
     const char *p = text, *limit = text + len;
@@ -4718,7 +4736,7 @@ static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, 
             const char *tag="// Function schemas\n";
             schemas=agent_memmem(p,(size_t)(end-p),tag,strlen(tag));
             schemas_end=schemas ? end : NULL;
-        } else if (!inkling) {
+        } else if (!inkling && !nano) {
             if ((size_t)(end - p) == sizeof(agent_vision_unavailable) - 1 &&
                 !memcmp(p, agent_vision_unavailable, sizeof(agent_vision_unavailable) - 1))
                 vision = false;
@@ -10464,7 +10482,13 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     size_t text_len = 0;
     char *text = q36_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
-    if (q36_engine_is_muse(w->engine)) {
+    if (q36_engine_is_nemochonk(w->engine)) {
+        free(text);
+        native_tool_stream *native=&stream->parser->native;
+        bool reasoning=native->chat.thinking;
+        text=nano_tool_piece(native,w->engine,token,stream->renderer->format_thinking,&text_len);
+        agent_stream_native_text(stream,text,text_len,reasoning && native->chat.thinking);
+    } else if (q36_engine_is_muse(w->engine)) {
         native_tool_stream *native=&stream->parser->native;
         bool reasoning=native->chat.body && native->chat.thinking;
         free(text);
@@ -10726,6 +10750,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     int consecutive_failures = 0;
     int carried_generation = 0;
     bool inkling = q36_engine_is_inkling(w->engine);
+    bool nano = q36_engine_is_nemochonk(w->engine);
     int excluded_token = -1;
     agent_tool_step recent_tools[6] = {0};
     bool warned_tool_loop = false;
@@ -11124,7 +11149,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
         agent_tool_step step = {0};
-        if ((inkling || q36_engine_is_muse(w->engine)) && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
+        if ((inkling || nano || q36_engine_is_muse(w->engine)) && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
             agent_tool_step_key(&step, &qwen_tool.calls.v[0]);
         bool tool_loop = agent_tool_loop(recent_tools, &step);
         bool stop_tool_loop = tool_loop && warned_tool_loop;
@@ -11150,7 +11175,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         } else if (malformed_tool) {
             bool muse = q36_engine_is_muse(w->engine);
             agent_tool_observation_puts(
-                &observation, muse ? "Tool error: invalid Muse tool call: " :
+                &observation, nano ? "Tool error: invalid NemoChonk tool call: " :
+                              muse ? "Tool error: invalid Muse tool call: " :
                               inkling ? "Tool error: invalid Inkling tool call: " :
                                         "Tool error: invalid Qwen tool call: ");
             agent_tool_observation_puts(
@@ -11159,7 +11185,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             if (stream.qwen_tool_in_think)
                 agent_tool_observation_puts(&observation,
                     "Close thinking with </think> before retrying the tool call.\n");
-            if (!inkling && !muse) agent_tool_observation_puts(
+            if (!inkling && !muse && !nano) agent_tool_observation_puts(
                 &observation, agent_qwen_tool_syntax_reminder);
         } else {
             agent_tool_observation_free(&observation);
@@ -11168,7 +11194,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_buf observed_text = {0};
         for (size_t i = 0; i < observation.part_count; i++)
             agent_buf_puts(&observed_text, observation.parts[i].text ? observation.parts[i].text : "");
-        if ((inkling || q36_engine_is_muse(w->engine)) && !tool_loop) {
+        if ((inkling || nano || q36_engine_is_muse(w->engine)) && !tool_loop) {
             if (step.call[0] && !observation.image_count)
                 agent_tool_step_result(&step, observed_text.ptr ? observed_text.ptr : "");
             memmove(recent_tools, recent_tools + 1, 5 * sizeof(*recent_tools));

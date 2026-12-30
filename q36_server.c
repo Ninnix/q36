@@ -2686,8 +2686,7 @@ static bool append_chat_content(q36_engine *e, request *r, const char *role,
     return ok;
 }
 
-static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
-                               const char *tools, chat_images *images) {
+static void qwen4_chat_header(q36_engine *e,request *r,const char *tools) {
     buf header = {0};
     buf_printf(&header,"Reasoning effort is set to %s.",q36_qwen4_effort(r->think_mode));
     if (tools && *tools) {
@@ -2705,22 +2704,48 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
         q36_tokenize_rendered_chat(e,"<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
                                     "{parameter-value}\n</parameter>\n</function>\n</tool_call>",&r->prompt);
     q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
+}
+
+static char *render_token_chat(q36_engine *e, request *r, const chat_msgs *msgs,
+                               const char *tools, chat_images *images) {
+    bool nano=q36_engine_is_nemochonk(e);
+    if (nano) {
+        q36_chat_begin_mode(e,&r->prompt,r->think_mode);
+        for (int i=0;i<msgs->len;i++) {
+            const chat_msg *m=msgs->v+i;
+            if (!strcmp(m->role,"system") || !strcmp(m->role,"developer"))
+                q36_chat_append_message(e,&r->prompt,"system",m->content);
+        }
+        nano_append_tools(e,&r->prompt,tools);
+    } else qwen4_chat_header(e,r,tools);
     if (r->continuation_count) r->native_tool_suffix = r->prompt.len;
     int last_query = last_chat_query(msgs);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = msgs->v+i;
+        if (nano && (!strcmp(m->role,"system") || !strcmp(m->role,"developer"))) continue;
         if (!strcmp(m->role,"assistant")) {
             char *reasoning = NULL, *content = assistant_message_parts(m,&reasoning);
-            q36_tokenize_rendered_chat(e,"<|im_start|>assistant\n<think>",&r->prompt);
-            if (r->preserve_thinking || i > last_query) q36_tokenize_text(e,reasoning,&r->prompt);
-            q36_tokenize_rendered_chat(e,"</think>",&r->prompt);
+            bool keep=r->preserve_thinking || i>last_query;
+            if (!nano || (keep && reasoning && *reasoning)) {
+                q36_tokenize_rendered_chat(e,nano ? "[THINK]" : "<|im_start|>assistant\n<think>",&r->prompt);
+                if (keep) q36_tokenize_text(e,reasoning,&r->prompt);
+                q36_tokenize_rendered_chat(e,nano ? "[/THINK]" : "</think>",&r->prompt);
+            }
             bool ok = append_chat_content(e, r, NULL, content, images);
             free(content);
             free(reasoning);
             if (!ok) return NULL;
             /* Clients reserialize structured arguments. Keep the sampled
              * whitespace for known calls so the image prefix stays usable. */
-            if (m->calls.raw_tool_text) {
+            if (nano) {
+                for (int j=0;j<m->calls.len;j++) {
+                    const tool_call *tc=m->calls.v+j;
+                    q36_tokenize_rendered_chat(e,"[TOOL_CALLS]",&r->prompt);
+                    q36_tokenize_text(e,tc->name,&r->prompt);
+                    q36_tokenize_rendered_chat(e,"[ARGS]",&r->prompt);
+                    q36_tokenize_text(e,tc->arguments ? tc->arguments : "{}",&r->prompt);
+                }
+            } else if (m->calls.raw_tool_text) {
                 q36_tokenize_rendered_chat(e,m->calls.raw_tool_text,&r->prompt);
             } else for (int j = 0; j < m->calls.len; j++) {
                 const tool_call *tc = m->calls.v+j;
@@ -2733,7 +2758,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 q36_tokenize_rendered_chat(e,"</tool_call>",&r->prompt);
                 buf_free(&body);
             }
-            q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
+            q36_tokenize_rendered_chat(e,nano ? "</s>" : "<|im_end|>\n",&r->prompt);
         } else if (m->result_count) {
             size_t pos = 0;
             for (size_t j = 0; j < m->result_count; j++) {
@@ -2752,7 +2777,8 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 !append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
         } else if (!append_chat_content(e,r,m->role,m->content,images)) return NULL;
     }
-    q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+    int shift=q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+    for (size_t j=0;j<r->image_count;j++) r->images[j].token_start+=shift;
     return render_tokens_text(e,&r->prompt,NULL);
 }
 
@@ -2862,7 +2888,7 @@ static char *render_muse_chat(q36_engine *e,request *r,const chat_msgs *msgs,
 
 static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools, chat_images *images) {
-    if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,images);
+    if (q36_engine_is_qwen4(e) || q36_engine_is_nemochonk(e)) return render_token_chat(e,r,msgs,tools,images);
     if (q36_engine_is_muse(e)) return render_muse_chat(e,r,msgs,tools,images);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
@@ -2931,7 +2957,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
-        if (m->images.len && (q36_engine_is_inkling(e) || q36_engine_is_muse(e)) &&
+        if (m->images.len && (q36_engine_is_inkling(e) || q36_engine_is_muse(e) || q36_engine_is_nemochonk(e)) &&
             strcmp(m->role, "user") &&
             strcmp(m->role, "tool") && strcmp(m->role, "function")) {
             snprintf(err, errlen, "Images are supported in user and tool messages");
@@ -2979,7 +3005,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
-    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e)) {
+    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e) || q36_engine_is_nemochonk(e)) {
         chat_images images = {inputs, embeddings, count, err, errlen};
         r->prompt_text = render_request_chat(e,r,msgs,tools,&images);
         ok = r->prompt_text != NULL && r->image_count == count;
@@ -9233,7 +9259,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     bool ink = q36_engine_is_inkling(s->engine);
     int eos = q36_token_eos(s->engine);
     char err[160] = {0};
-    if (q36_engine_is_muse(s->engine)) {
+    if (q36_engine_is_muse(s->engine) || q36_engine_is_nemochonk(s->engine)) {
         /* This closes the generated reply. Starting a new prefill here
          * would discard the saved prompt window before the client replies. */
         if ((!live->len || live->v[live->len-1]!=eos) &&
@@ -9287,7 +9313,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool multimodal = j->req.image_count != 0;
     const bool inkling = q36_engine_is_inkling(s->engine);
     const bool muse = q36_engine_is_muse(s->engine);
-    const bool muse_image = multimodal && muse;
+    const bool nano = q36_engine_is_nemochonk(s->engine);
+    const bool image_in_prompt = multimodal && (muse || nano);
     /* Muse prefill and decode round differently. A seed must start from
      * the same prompt batches regardless of the previous conversation. */
     const bool replay = muse && j->req.seed != 0;
@@ -9474,7 +9501,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         /* Muse keeps the sampled turn. Only identities are needed to bind a
          * later tool result, even if generation takes thousands of tokens. */
-        if (muse_image) server_release_images(&j->req);
+        if (image_in_prompt) server_release_images(&j->req);
     }
     if (cold_store_len == prompt_for_sync->len) {
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
@@ -9628,7 +9655,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         const int block_start = q36_session_pos(slot->session);
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if ((!multimodal || (muse_image && !j->req.ignore_eos)) &&
+        if ((!multimodal || (image_in_prompt && j->req.kind==REQ_CHAT && !j->req.ignore_eos)) &&
             !s->batched_mode && !period && excluded_token < 0 &&
             !j->req.has_tools &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
@@ -9670,7 +9697,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 if (j->req.ignore_eos) break;
                 /* The next chat turn includes the closing marker. Removing
                  * a verified EOS here would replay the whole conversation. */
-                if (j->req.kind == REQ_CHAT && (muse || q36_engine_is_qwen4(s->engine)))
+                if (j->req.kind == REQ_CHAT && (muse || nano || q36_engine_is_qwen4(s->engine)))
                     kept++;
                 finish = "stop";
                 stop_decode = true;
@@ -9679,7 +9706,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece;
-            if (j->req.has_tools && muse)
+            if (j->req.has_tools && nano)
+                piece = nano_tool_piece(&native_tools,s->engine,token,show_thinking,&piece_len);
+            else if (j->req.has_tools && muse)
                 piece = muse_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
             else if (j->req.has_tools && inkling)
                 piece = inkling_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
@@ -10124,7 +10153,7 @@ static int job_slot_score(server_slot *slot, const job *j) {
     const request *r = &j->req;
     int common;
     if (q36_engine_is_muse(slot->srv->engine) || q36_engine_is_inkling(slot->srv->engine) ||
-        q36_engine_is_qwen4(slot->srv->engine))
+        q36_engine_is_qwen4(slot->srv->engine) || q36_engine_is_nemochonk(slot->srv->engine))
         common = q36_session_prefix(slot->session, &r->prompt, r->images, r->image_count).reusable;
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?
@@ -12291,7 +12320,14 @@ static void test_inkling_repeated_tool(void) {
     TEST_ASSERT(!inkling_repeated_tool(&msgs));
 }
 
-static void test_inkling_tool_frames(void) {
+static void test_native_tool_frames(void) {
+    char *call=native_call_xml("view_image","{\"path\":\"a}b.png\"}");
+    TEST_ASSERT(call && strstr(call,"<function=view_image>") && strstr(call,"a}b.png"));
+    free(call);
+    TEST_ASSERT(!native_call_xml("view_image","{\"path\":"));
+    TEST_ASSERT(!native_call_xml("view_image","{\"path\":1}{}"));
+    TEST_ASSERT(!native_call_xml("bad>","{}"));
+    TEST_ASSERT(!native_call_xml("read","{\"bad>\":0}"));
     const char *json = "{\"args\":{\"path\":\"a/b\",\"whole\":true},\"name\":\"read\"}";
     char *xml = inkling_call_xml("read", json);
     TEST_ASSERT(xml && strstr(xml, "<function=read>") &&
@@ -15301,7 +15337,7 @@ static void q36_server_unit_tests_run(void) {
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();
-    test_inkling_tool_frames();
+    test_native_tool_frames();
     test_inkling_repeated_tool();
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();

@@ -121,6 +121,9 @@ static draft *load_draft(const char *path,const char *target) {
     bool own=!strcmp(target,"-");
     if (own) {
         require(ref,"compressed heads require shared tables");
+        /* Standalone BF16 replay has no target GGUF to set the embedding shape. */
+        g_q36_shape.n_embd=NC_D;
+        g_q36_shape.n_vocab=NC_VOCAB;
         d->target=e;
     } else {
         d->target=xcalloc(1,sizeof(*e));
@@ -149,7 +152,7 @@ static int predict(draft *d,const mtp_row *row) {
     q36_model *m=&e->model;
     nc_gpu *g=d->g;
 #define DO(f) require((f),#f)
-    DO(nc_head_block(e,target,g,row->pos,row->h,row->token,row->label>=0));
+    DO(nc_head_block(e,&(q36_session){.engine=target},g,row->pos,row->h,row->token,row->label>=0));
     if (row->label<0) return -1;
     q36_tensor *out=target->weights.output;
     if (target!=e) DO(nc_gpu_mm(target,g,out,g->x,g->logits,1));

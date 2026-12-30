@@ -36,6 +36,7 @@ VISION_FILE="Qwen3.6-35B-A3B-mmproj-F16.gguf"
 DENSE_VISION_FILE="Qwen3.8-27B-mmproj-F16.gguf"
 QWEN4_VISION_FILE="Qwen4-35B-A3B-mmproj-F16.gguf"
 INKLING_VISION_FILE="Inkling-2-Mini-mmproj-F16.gguf"
+NEMOCHONK_VISION_FILE="NemoChonk-Nano-95B-A7B-Preview-mmproj-F16.gguf"
 MUSE_VISION_FILE="mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -67,6 +68,7 @@ Usage:
   ./download_model.sh inkling2-mini-vision [--token TOKEN]
   ./download_model.sh nemochonk [--token TOKEN]
   ./download_model.sh nemochonk-mtp [--token TOKEN]
+  ./download_model.sh nemochonk-vision [--token TOKEN]
   ./download_model.sh qwen36-vision [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
 
@@ -144,6 +146,10 @@ Targets:
        QuarkStar's default 350M speculative decoding head (342 MB)
        from $NEMOCHONK_MTP_REPO. Use it with the nemochonk target
        on Vulkan. On two boards, pass --mtp only on the coordinator.
+
+  nemochonk-vision
+       NemoChonk Nano F16 vision projector from $NEMOCHONK_REPO, about 3.11 GiB.
+       Pass --vision "$OUT_DIR/$NEMOCHONK_VISION_FILE" for disk-streamed vision.
 
   qwen36-vision
        Qwen3.6 35B A3B F16 vision projector from $Q36_VISION_REPO.
@@ -231,6 +237,12 @@ case "$MODEL" in
         ;;
     inkling2-mini) MODEL_REPO=$INKLING_2_REPO; MODEL_FILE=$INKLING_FILE ;;
     nemochonk) MODEL_REPO=$NEMOCHONK_REPO; MODEL_FILE=$NEMOCHONK_FILE ;;
+    nemochonk-vision)
+        MODEL_REPO=$NEMOCHONK_REPO
+        MODEL_REMOTE=$VISION_REMOTE
+        MODEL_FILE=$NEMOCHONK_VISION_FILE
+        LINK_MODEL=0
+        ;;
     nemochonk-mtp)
         MODEL_REPO=$NEMOCHONK_MTP_REPO
         MODEL_FILE=$NEMOCHONK_MTP_FILE
@@ -356,6 +368,10 @@ artifact_identity() {
         "$NEMOCHONK_FILE")
             expected_bytes=26760020512
             expected_sha=72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839
+            ;;
+        "$NEMOCHONK_VISION_FILE")
+            expected_bytes=3339516384
+            expected_sha=35d858593cc3a0e5a235e830a02a1aa01956e7f9ffc515475902eef2ae8776c0
             ;;
         "$NEMOCHONK_MTP_FILE")
             expected_bytes=341986656
@@ -493,6 +509,10 @@ elif [ "$MODEL_FILE" = "$INKLING_VISION_FILE" ]; then
 elif [ "$MODEL_FILE" = "$INKLING_DSPARK_FILE" ]; then
     echo
     echo "  ./q36 --vulkan -m \"$OUT_DIR/$INKLING_FILE\" --mtp \"$OUT_DIR/$INKLING_DSPARK_FILE\""
+elif [ "$MODEL_FILE" = "$NEMOCHONK_VISION_FILE" ]; then
+    echo
+    echo "  ./q36 --vulkan --ssd-streaming -m \"$OUT_DIR/$NEMOCHONK_FILE\" --vision \"$OUT_DIR/$NEMOCHONK_VISION_FILE\""
+    echo "  /read photo.png Describe the image."
 elif [ "$MODEL_FILE" = "$NEMOCHONK_MTP_FILE" ]; then
     echo
     echo "  ./q36 --vulkan --ssd-streaming -m \"$OUT_DIR/$NEMOCHONK_FILE\" --mtp \"$OUT_DIR/$NEMOCHONK_MTP_FILE\" --mtp-draft 2 --mtp-margin 3"
@@ -511,6 +531,7 @@ elif [ "$LINK_MODEL" -eq 1 ]; then
             ;;
         "$NEMOCHONK_FILE")
             echo "Download the optional 350M head with ./download_model.sh nemochonk-mtp"
+            echo "Download the optional vision projector with ./download_model.sh nemochonk-vision"
             ;;
         "$FLASH_FILE")
             echo "Both GGUF shards are required. Run using the first shard:"

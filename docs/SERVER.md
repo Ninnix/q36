@@ -224,7 +224,9 @@ Start with the matching language model and `--vision FILE`; see
 [models and vision](MODELS.md#vision). OpenAI chat and Responses accept inline
 PNG/JPEG data URIs. Anthropic accepts base64 image sources. Remote image URLs
 are rejected. Vision execution currently requires Vulkan. For
-[Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector.
+[Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector. For
+[NemoChonk Nano](MODELS.md#vision), use `./download_model.sh nemochonk-vision`
+and pass its F16 projector to the SSD server or resident coordinator.
 
 On Muse, resending the same images and editing the end of the conversation
 can reuse the live KV or the saved prompt window. The server compares each

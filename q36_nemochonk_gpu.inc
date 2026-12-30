@@ -755,6 +755,19 @@ static bool nc_gpu_final(q36_session *s) {
 
 static bool nc_mtp_observe(q36_session *s,const int *tokens,unsigned n,unsigned pos);
 
+static bool nc_embed(const q36_session *s,int token,unsigned pos,float *x) {
+    for (size_t k=0;k<s->vision_count;k++) {
+        const q36_vision_span *span=s->vision_spans+k;
+        if (pos<span->token_start) break;
+        unsigned row=pos-span->token_start;
+        if (row>=span->embedding.token_count) continue;
+        if (!span->embedding.data) return false;
+        memcpy(x,span->embedding.data+(size_t)row*NC_D,NC_D*sizeof(float));
+        return true;
+    }
+    return q36_embed_token(s->engine,token,x);
+}
+
 static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned pos,
                            const float *input,float *output,float *logits) {
     q36_engine *e=s->engine;
@@ -771,7 +784,7 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
     } else {
         for (unsigned t=0;t<n;t++) {
             float x[NC_D];
-            TRY(q36_embed_token(e,tokens[t],x));
+            TRY(nc_embed(s,tokens[t],pos+t,x));
             TRY(q36_gpu_tensor_write(g->row[t].y,0,x,sizeof(x)));
         }
         for (unsigned t=0;t<n;t++)

@@ -30,6 +30,7 @@ TARGETS = {
     'inkling2-mini-vision': ['INKLING_VISION_FILE'],
     'nemochonk': ['NEMOCHONK_FILE'],
     'nemochonk-mtp': ['NEMOCHONK_MTP_FILE'],
+    'nemochonk-vision': ['NEMOCHONK_VISION_FILE'],
     'qwen36-vision': ['VISION_FILE'],
     'qwen38-vision': ['DENSE_VISION_FILE'],
 }
@@ -131,6 +132,7 @@ with out.open('ab') as dst:
                     self.assertFalse(self.link.is_symlink())
                     repo = {
                         'inkling2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',
+                        'nemochonk-vision': 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF',
                         'qwen36-vision': 'unsloth/Qwen3.6-35B-A3B-GGUF',
                         'qwen38-vision': 'unsloth/Qwen3.8-27B-GGUF',
                         'qwen4-vision': 'unsloth/Qwen4-35B-A3B-GGUF',
@@ -196,6 +198,7 @@ with out.open('ab') as dst:
         self.link.symlink_to('previous.gguf')
         for target, model in [('qwen38-vision', 'DENSE_FILE'),
                               ('nemochonk-mtp', 'NEMOCHONK_FILE'),
+                              ('nemochonk-vision', 'NEMOCHONK_FILE'),
                               ('inkling2-mini-vision', 'INKLING_FILE'),
                               ('inkling2-mini-dspark', 'INKLING_FILE')]:
             with self.subTest(target=target):

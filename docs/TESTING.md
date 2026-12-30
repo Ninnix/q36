@@ -52,8 +52,8 @@ For Apple Silicon checks, see [Metal](METAL.md#regression-checks).
 
 ## NemoChonk Nano 95B-A7B
 
-`make test-nemochonk` exercises the router, recurrent updates and sparse
-selection without weights. After [downloading the model](MODELS.md#nemochonk-nano-95b-a7b),
+`make test-nemochonk` exercises the router, recurrent updates, sparse
+selection, image preprocessing and image token layout without weights. After [downloading the model](MODELS.md#nemochonk-nano-95b-a7b),
 run the following checks separately. The optional llama.cpp comparison
 needs a static CPU build with NemoChonk support. The reference run used
 commit `075e6c75d97b12089026c8cfa78256ae3ba183da`.
@@ -62,6 +62,18 @@ commit `075e6c75d97b12089026c8cfa78256ae3ba183da`.
 make test-nemochonk-session
 make test-nemochonk-llama-parity LLAMA_CPP_DIR=/path/to/llama.cpp LLAMA_BUILD_DIR=/path/to/llama.cpp/build
 make test-nemochonk-vulkan
+```
+
+To check disk-backed vision, download the projector and run the live server
+tests. They check OCR, spatial relationships, image order, cache isolation
+and the server's memory mappings. Omit the MTP argument to run without it.
+
+```sh
+./download_model.sh nemochonk-vision
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+python3 tests/test_server_vision.py --model "$base-UD-IQ2_XXS.gguf" \
+  --vision "$base-mmproj-F16.gguf" --mtp "$base-MTP-IQ2_XXS-350M.gguf" \
+  --ctx 262144 --output misc/nemochonk-vision
 ```
 
 The CPU comparison loads the Unsloth UD-IQ2_XXS GGUF in both engines.

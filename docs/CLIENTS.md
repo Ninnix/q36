@@ -34,6 +34,16 @@ hide reasoning, which still counts toward the output limit.
 
 ## Server client tests
 
+For a [NemoChonk server with vision](MODELS.md#vision), run the attachment
+check in a second terminal. The test sends the same ticket PNG to each
+client and checks the train number, gate and access code. Omit flags for
+clients you do not have installed.
+
+```sh
+python3 tests/test_server_clients.py --image --pi "$(command -v pi)" \
+  --opencode "$(command -v opencode)" --hermes "$(command -v hermes)"
+```
+
 Start an idle server with the model you want to test. Use a private test
 directory because traces and checkpoints contain prompt and tool text.
 For example, with Muse and Hermes use a 65536-token context.
@@ -273,6 +283,16 @@ model:
   context_length: 65536
 agent:
   reasoning_effort: high
+```
+
+For [NemoChonk with vision](MODELS.md#vision), set `model.default` to
+`nemochonk-nano-95b-a7b` and add `supports_vision: true` under `model`.
+This sends the attachment directly to QuarkStar. Without that setting,
+Hermes may run a separate image description request first.
+
+```sh
+hermes chat --oneshot --reasoning none --image tests/vision-fixtures/text.png \
+  -q 'Read the train number, gate and access code.'
 ```
 
 Use `--reasoning` to override the configured level for one session. Leave

@@ -19,6 +19,7 @@ Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Nano GGUFs. Use the download targ
 | `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
 | `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
 | `nemochonk` | [NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS](#nemochonk-nano-95b-a7b) | 24.92 GiB | CPU, streamed Vulkan or two resident BC-250 stages |
+| `nemochonk-vision` | [NemoChonk Nano Pixtral F16 projector](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-F16.gguf) | 3.11 GiB | [Disk-streamed Vulkan vision](#vision) |
 | `nemochonk-mtp` | [NemoChonk Nano MTP IQ2_XXS 350M](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF) | 342 MB | [Default Vulkan draft head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) |
 | `glimmer15` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
@@ -63,7 +64,7 @@ model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
 ./q36 --vulkan --ssd-streaming -m "$model" --ctx 4096 --temp 0 -n 64 -p "What is the capital of Italy?"
 ```
 
-This text model uses Tekken tokenization and three residual streams. The
+NemoChonk uses Tekken tokenization and three residual streams. The
 CPU reference uses F16 K, V and index keys. Run it with `--cpu` in place
 of `--vulkan --ssd-streaming`. Both Vulkan modes follow the
 [checkpoint's FP8 settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L24-L34).
@@ -83,7 +84,8 @@ The GGUF already stores several projection matrices in Q8_0. The BC-250
 kernel processes blocks of those matrices in parallel while preserving
 the sum order. K, V and index keys still use the FP8 format above.
 Both Vulkan modes support a separate [Nano MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
-Vision is unavailable for this model.
+Omitting `--mtp` or setting `--mtp-draft 1` leaves the draft head unopened.
+Both Vulkan modes also support the [vision projector](#vision).
 
 The [SSD cache](SSD_STREAMING.md#nemochonk-nano) grows in occupancy as
 the router requests experts. Its automatic capacity depends on the
@@ -223,6 +225,23 @@ and [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q
 directories contain the optional IQ4_NL shards.
 
 ## Vision
+
+For NemoChonk Nano, download the matching Unsloth F16 projector and start
+the CLI with the UD-IQ2_XXS model.
+
+```sh
+./download_model.sh nemochonk-vision
+./q36 --vulkan --ssd-streaming --ctx 262144 \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-mmproj-F16.gguf
+```
+
+Try `/read tests/vision-fixtures/text.png What is the access code?`.
+Startup reads the GGUF metadata and keeps only tensor offsets and an open
+file descriptor. Image encoding reads at most 16 MiB of weights at a time
+and releases the staging buffer and activations after each image. The
+server can cache the resulting image embeddings. On a resident pair, pass
+`--vision` and the optional `--mtp FILE` only to the coordinator.
 
 For Qwen4-35B-A3B, download its F16 projector and pass it with the first model
 shard.

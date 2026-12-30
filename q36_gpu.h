@@ -183,7 +183,7 @@ int q36_gpu_tensor_copy(q36_gpu_tensor *dst, uint64_t dst_offset,
 int q36_gpu_muse_vision_mm(q36_gpu_tensor *out, const q36_gpu_tensor *x,
                            const q36_gpu_tensor *weight, const uint32_t params[8]);
 int q36_gpu_muse_vision_attn(q36_gpu_tensor *out, const q36_gpu_tensor *qkv,
-                             unsigned w, unsigned h, bool windowed);
+                             unsigned w, unsigned h, unsigned mode);
 int q36_gpu_vision_stream_init(uint64_t max_weight_bytes);
 void q36_gpu_vision_stream_release(void);
 int q36_gpu_vision_matmul_f16_disk(q36_gpu_tensor *out, int fd,
