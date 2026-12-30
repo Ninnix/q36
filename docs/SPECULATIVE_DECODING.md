@@ -194,10 +194,12 @@ head=$base-MTP-IQ2_XXS-350M.gguf
 On one board the target verifies the seed and one guess together to
 share expert reads. The SSD confidence gate compares the two highest
 draft logits. A zero margin selects the default gap of 3. Raising the
-gap skips more reads for uncertain guesses. The automatic cache can
-borrow unused prefill rows for decode. An explicit expert cache limit
-disables borrowing. Short or unpredictable requests can run faster
-with plain decode.
+gap skips more reads for uncertain guesses. The [automatic expert
+cache](SSD_STREAMING.md#nemochonk-nano) borrows unused prefill rows and
+the space beyond the active target KV prefix. It releases overlapping
+experts before writing either verification row. An explicit expert
+cache limit disables borrowing. Short or unpredictable requests can
+run faster with plain decode.
 
 For known prompt tokens the draft batches the input projection and
 fills its shifted attention cache without running the experts. During

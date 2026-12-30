@@ -130,15 +130,15 @@ static void test_eviction(void) {
     unsigned miss[]={0,2,1,3};
     nc_cold_first(miss,4,p->freq+1);
     check(miss[0]==2 && miss[1]==3 && miss[2]==1 && miss[3]==0,"cold misses first, stable ties");
-    check(nc_victim(p,&b)==slot+1 && !p->map[2],"evict colder expert");
-    check(nc_victim(p,&b)==slot && !p->map[1],"pin pending reads");
-    check(!nc_victim(p,&b) && p->map[3]==slot+2 && p->used==1,"pin route hits");
+    check(nc_victim(p,&b,&p->spare)==slot+1 && !p->map[2],"evict colder expert");
+    check(nc_victim(p,&b,&p->spare)==slot && !p->map[1],"pin pending reads");
+    check(!nc_victim(p,&b,&p->spare) && p->map[3]==slot+2 && p->used==1,"pin route hits");
     p->spare.slot=xcalloc(1,sizeof(nc_slot));
     p->spare.size=1;
     p->size=2;
     p->tick++;
     nc_pool full={.slot=slot+2,.size=1};
-    nc_slot *extra=nc_victim(p,&full);
+    nc_slot *extra=nc_victim(p,&full,&p->spare);
     check(extra==p->spare.slot && p->map[3]==slot+2,"use spare before eviction");
     extra->key=4;
     p->map[4]=extra;
@@ -418,14 +418,62 @@ static void test_spare(void) {
     g.arena=q36_gpu_tensor_alloc(g.cap*NC_BATCH_BYTES);
     check(p->staging && g.arena,"decode scratch allocations");
     p->stage=q36_gpu_tensor_contents(p->staging);
-    nc_spare(&g,1);
+    nc_spare(&g,1,1);
     unsigned n=p->size;
     check(n>1 && p->spare.slot[0].bank==g.arena && p->spare.slot[n-1].bank==p->staging,
           "plain decode borrows arena and prediction slots");
-    nc_spare(&g,2);
+    nc_spare(&g,2,3);
     check(p->size==n,"verification reuses borrowed slots");
-    nc_spare(&g,3);
+    nc_spare(&g,3,6);
     check(!p->size && !p->arena && !p->spare.slot,"larger batch reclaims scratch");
+    g.kv[2]=q36_gpu_tensor_alloc(3*p->stride);
+    g.kv[7]=q36_gpu_tensor_alloc(3*p->stride);
+    check(g.kv[2] && g.kv[7],"KV tail allocations");
+    p->pool[3].size=p->pool[7].size=1;
+    p->size=2;
+    nc_spare(&g,64,64);
+    check(!p->arena && p->size==2,"disabled KV borrowing keeps the original prefill budget");
+    p->tail=true;
+    unsigned rows=p->stride/NC_FP8_ROW;
+    nc_spare(&g,64,64);
+    nc_pool a=nc_layer_spare(p,3),b=nc_layer_spare(p,7);
+    check(p->size==6 && a.size==2 && b.size==2 && a.slot==p->spare.slot+n &&
+          b.slot==a.slot+2 && !nc_layer_spare(p,4).size,"prefill partitions KV slots only");
+    for (unsigned i=1;i<=4;i++) {
+        nc_slot *s=p->spare.slot+n+i-1;
+        p->map[i]=s;
+        s->key=i;
+        p->used++;
+    }
+    nc_spare(&g,64,rows-1);
+    check(nc_layer_spare(p,7).slot==b.slot && p->used==4,"next chunk keeps the partition");
+    nc_spare(&g,1,rows);
+    check(p->size==n+6 && p->used==4 && nc_layer_spare(p,3).size==n+4,
+          "decode shares the surviving slots");
+    nc_spare(&g,2,rows+2);
+    check(p->size==n+4 && p->used==2 && p->map[1] && p->map[2] &&
+          !p->map[3] && !p->map[4],"verification releases both overlapping slots");
+    nc_spare(&g,1,2*p->stride/NC_FP8_ROW+1);
+    check(p->size==n+2 && !p->used && !p->map[1] && !p->map[2],
+          "full prefix leaves only scratch");
+    nc_spare(&g,64,64);
+    nc_spare(&g,64,rows+1);
+    check(p->size==4 && nc_layer_spare(p,3).size==2 && !nc_layer_spare(p,7).size,
+          "a growing prompt trims the last partition");
+    p->map[5]=nc_layer_spare(p,3).slot;
+    p->map[5]->key=5;
+    p->used++;
+    nc_gpu other={.cache=p,.cap=64};
+    other.arena=q36_gpu_tensor_alloc(other.cap*NC_BATCH_BYTES);
+    check(other.arena!=NULL,"second session arena");
+    nc_spare(&other,1,1);
+    check(p->arena==other.arena && !p->map[5] && !p->used && p->size==n+2,
+          "switching sessions unmaps the old prefix");
+    nc_release_spare(p);
+    check(p->size==2,"return all borrowed slots");
+    q36_gpu_tensor_free(other.arena);
+    q36_gpu_tensor_free(g.kv[2]);
+    q36_gpu_tensor_free(g.kv[7]);
     q36_gpu_tensor_free(g.arena);
     q36_gpu_tensor_free(p->staging);
     free(p);

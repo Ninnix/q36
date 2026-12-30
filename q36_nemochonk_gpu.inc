@@ -24,33 +24,62 @@ typedef struct nc_gpu {
     bool reset;
 } nc_gpu;
 
-/* During verification only rows zero and one of each arena field are live.
- * Offer the remaining whole expert pairs to the eviction policy. Drop their
- * directory entries before a longer forward pass or a session switch. */
-static void nc_release_spare(nc_cache *p) {
-    for (unsigned i=0;i<p->spare.size;i++) {
-        unsigned key=p->spare.slot[i].key;
-        if (key) {
-            p->map[key]=NULL;
+/* KV slots follow the scratch slots in descending offset order. Remove
+ * every pair touched by the next write, including a possible draft row.
+ * The directory points into this array, so surviving slots must not move. */
+static void nc_trim_spare(nc_cache *p,unsigned live) {
+    while (p->spare.size) {
+        nc_slot *s=p->spare.slot+p->spare.size-1;
+        if (live && (s->bank==p->arena || s->bank==p->staging || s->offset>=live)) break;
+        if (s->key) {
+            p->map[s->key]=NULL;
             p->used--;
         }
+        p->spare.size--;
+        p->size--;
     }
-    p->size-=p->spare.size;
+}
+
+static void nc_release_spare(nc_cache *p) {
+    if (p->prefill) p->size+=p->first[0];
+    nc_trim_spare(p,0);
     free(p->spare.slot);
     p->spare=(nc_pool){0};
+    p->prefill=false;
     p->arena=NULL;
 }
 
-static void nc_spare(nc_gpu *g,unsigned n) {
+/* During prefill the arena and staging buffer are busy. Split only the
+ * unused KV space among routed layers, keeping the partition stable across
+ * chunks. Decode can use all surviving slots as one pool. */
+static nc_pool nc_layer_spare(nc_cache *p,unsigned il) {
+    if (!p->prefill) return p->spare;
+    unsigned first=p->first[il],end=p->first[il+1];
+    if (end>p->spare.size) end=p->spare.size;
+    if (first>=end) return (nc_pool){0};
+    return (nc_pool){.slot=p->spare.slot+first,.size=end-first};
+}
+
+static void nc_init_spare(nc_gpu *g,unsigned live,bool prefill) {
     nc_cache *p=g->cache;
-    if (p->arena && (n>2 || p->arena!=g->arena)) nc_release_spare(p);
-    if (n>2 || p->arena || g->cap<64) return;
+    unsigned char *kv[NC_L]={0};
+    unsigned count=(uint64_t)g->cap*NC_BATCH_BYTES/p->stride+p->limit;
+    unsigned extent=0,layers=0,skip=(live+p->stride-1)/p->stride;
+    if (p->tail) for (unsigned i=0;i<NC_L;i++) {
+        if (p->pool[i].size) layers++;
+        if (!g->kv[i]) continue;
+        unsigned slots=q36_gpu_tensor_bytes(g->kv[i])/p->stride;
+        if (slots<=skip || !(kv[i]=q36_gpu_tensor_contents(g->kv[i]))) continue;
+        count+=slots-skip;
+        if (slots>extent) extent=slots;
+    }
+    if (prefill && (!extent || !layers)) return;
     unsigned char *ptr=q36_gpu_tensor_contents(g->arena);
     if (!ptr) return;
     unsigned width[]={3*NC_D*4,NC_D*4,NC_E*4,NC_E*4,NC_LATENT_Q,NC_USED*NC_UP_Q,NC_USED*NC_LATENT*4};
     unsigned start=0;
     p->arena=g->arena;
-    p->spare.slot=xcalloc((uint64_t)g->cap*NC_BATCH_BYTES/p->stride+p->limit,sizeof(nc_slot));
+    p->spare.slot=xcalloc(count,sizeof(nc_slot));
     for (unsigned i=0;i<sizeof(width)/sizeof(*width);i++) {
         unsigned end=start+g->cap*width[i];
         for (unsigned off=start+2*width[i];off+p->stride<=end;off+=p->stride)
@@ -63,7 +92,42 @@ static void nc_spare(nc_gpu *g,unsigned n) {
         unsigned off=i*p->stride;
         p->spare.slot[p->spare.size++]=(nc_slot){.bank=p->staging,.ptr=p->stage+off,.offset=off};
     }
+    unsigned scratch=p->spare.size;
+    while (extent>skip) {
+        unsigned off=--extent*p->stride;
+        for (unsigned i=0;i<NC_L;i++) {
+            if (!kv[i] || off+p->stride>q36_gpu_tensor_bytes(g->kv[i])) continue;
+            p->spare.slot[p->spare.size++]=(nc_slot){.bank=g->kv[i],.ptr=kv[i]+off,.offset=off};
+        }
+    }
     p->size+=p->spare.size;
+    if (prefill) {
+        unsigned layer=0,available=p->spare.size-scratch;
+        p->prefill=true;
+        p->first[0]=scratch;
+        for (unsigned i=0;i<NC_L;i++) {
+            if (p->pool[i].size) layer++;
+            p->first[i+1]=scratch+available*layer/layers;
+        }
+        p->size-=scratch;
+    }
+}
+
+static void nc_spare(nc_gpu *g,unsigned n,unsigned rows) {
+    nc_cache *p=g->cache;
+    unsigned live=rows*NC_FP8_ROW;
+    if (p->arena && (p->arena!=g->arena || (n>2 && !p->prefill))) nc_release_spare(p);
+    if (g->cap<64) return;
+    if (p->arena) {
+        nc_trim_spare(p,live);
+        if (n>2 || !p->prefill) return;
+        p->size+=p->first[0];
+        p->prefill=false;
+    } else {
+        if (n>2 && n<64) return;
+        nc_init_spare(g,live,n>2);
+        if (n>2 || !p->arena) return;
+    }
     if (p->profile) fprintf(stderr,"q36: NemoChonk decode cache %u experts (%u borrowed)\n",
                             p->size,p->spare.size);
 }
@@ -555,7 +619,8 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
     p->reuse+=d->n*NC_USED-nh-nm;
     nc_pool *b=p->pool+(p->shared ? 0 : il);
     if (!p->early) TRY(nc_mix_rows(s,d) && q36_gpu_synchronize());
-    unsigned start=0,room=b->size+p->spare.size-nh;
+    nc_pool extra=nc_layer_spare(p,il);
+    unsigned start=0,room=b->size+extra.size-nh;
     if (nm>room && p->frequency) nc_cold_first(miss,nm,p->freq+il*NC_E+1);
     /* A cold prompt can exceed one layer's pool. Borrow empty slots from
      * later layers for the coldest experts. The next route fences this
@@ -568,7 +633,7 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
         for (unsigned j=0;j<spare;j++) d->slot[miss[j]]=temp+j;
         room+=spare;
     }
-    unsigned wave=b->size+p->spare.size;
+    unsigned wave=b->size+extra.size;
     if (p->long_prompt && d->n>=64 && nh && room<nm && wave>NC_BANK) {
         /* Warm batches can pin every hot slot. Start cold reads in the
          * unused prediction rows. Leave a final wave so the fence below
@@ -590,7 +655,7 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
         unsigned nr=0;
         for (unsigned j=0;j<count;j++) {
             unsigned id=ids[j];
-            if (!d->slot[id]) d->slot[id]=nc_victim(p,b);
+            if (!d->slot[id]) d->slot[id]=nc_victim(p,b,&extra);
             TRY(d->slot[id]);
             if (d->ready[id]) {
                 ids[j]=ids[nr];
@@ -696,7 +761,7 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
     nc_gpu *g=s->runtime;
     if (!n || n>g->cap || pos+n>(unsigned)s->ctx_size) return false;
     g->pending=0;
-    if (g->cache) nc_spare(g,n);
+    if (g->cache) nc_spare(g,n,pos+n);
     if (g->reset) {
         TRY(nc_gpu_reset(g));
         g->reset=false;

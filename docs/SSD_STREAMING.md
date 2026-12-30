@@ -74,10 +74,22 @@ With a 262,144-token context, automatic sizing on the test BC-250 leaves
 Plain decode and pair verification need at most two rows of the
 4,096-row prefill arena. The unused ranges hold 282 more experts.
 The 128 prediction slots use host-visible Vulkan memory and can also
-hold experts during decode, bringing the totals to 5,461 and 5,123.
-A longer batch or session switch releases the borrowed slots before reuse.
-Set `Q36_NC_SPARE=0` to measure without borrowing. Explicit cache limits
-also disable it.
+hold experts during decode, bringing the totals to 5,461 and 5,123
+before borrowing unused context memory.
+
+The eight target attention buffers can hold whole expert pairs beyond
+the current prefix. For a 2,049-token prompt this adds 712 slots, for
+6,173 in plain decode or 5,835 with MTP. Prefill divides this space among
+routed layers so the earliest layers cannot fill it all. Decode shares
+the surviving slots across layers. Before writing new FP8 rows the
+engine removes any overlapping experts, including those in the path of a
+second verification row. All 262,144 positions remain available.
+
+A new prompt batch after decode or a session switch releases the borrowed
+slots before reuse. Set `Q36_NC_TAIL=0` to disable just the context
+borrowing or `Q36_NC_SPARE=0` to disable all borrowing. Explicit cache
+limits also disable borrowing. The fully resident pipeline has no SSD
+expert cache and does not use this space.
 
 The scheduler follows the [ds4 Mistral 5 streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
 The shortcut determines ten exact experts per token before the mixer.

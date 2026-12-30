@@ -31,6 +31,8 @@ typedef struct {
 typedef struct nc_cache {
     nc_pool pool[NC_L];
     nc_pool spare;
+    unsigned first[NC_L+1];
+    bool prefill,tail;
     q36_gpu_tensor *arena;
     nc_slot *map[NC_L*NC_E+1];
     uint16_t freq[NC_L*NC_E+1];
@@ -345,6 +347,7 @@ static bool nc_gpu_open(q36_engine *e) {
     p->resident=nc_flag("Q36_NC_RESIDENT",true);
     p->split=nc_flag("Q36_NC_UP",true);
     p->frequency=nc_flag("Q36_NC_FREQ",true);
+    p->tail=nc_flag("Q36_NC_TAIL",true);
 #if defined(__linux__) && defined(O_DIRECT)
     if (nc_flag("Q36_NC_DIRECT",true)) {
         char path[64];
@@ -466,10 +469,10 @@ static nc_slot *nc_cold_slot(nc_cache *p,nc_pool *b,nc_slot *best) {
     return best;
 }
 
-static nc_slot *nc_victim(nc_cache *p,nc_pool *b) {
+static nc_slot *nc_victim(nc_cache *p,nc_pool *b,nc_pool *extra) {
     nc_slot *best=nc_cold_slot(p,b,NULL);
-    if (p->spare.size && (!best || best->key))
-        best=nc_cold_slot(p,&p->spare,best);
+    if (extra->size && (!best || best->key))
+        best=nc_cold_slot(p,extra,best);
     if (!best) return NULL;
     if (best->key) {
         p->map[best->key]=NULL;

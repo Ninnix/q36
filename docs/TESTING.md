@@ -401,6 +401,55 @@ prefix, 96 generated tokens and a limit of 32, warm runs reached
 69.38–69.57 tok/s with immediate readback and 69.25–69.53 with deferred
 readback. Both paths matched all 96 IDs and 50 block-end checksums.
 
+#### Retaining experts in unused context memory
+
+Compare the story command above with and without `Q36_NC_TAIL=0`.
+Keep `--ctx-alloc 262144` on both runs. For a prompt spanning multiple
+chunks, subtract the sum of all prompt batches' `demand` counters from
+the final `reads`. Exclude two-row verification batches from the sum.
+
+On one BC-250 the 2,049-token story prompt left room for 712 additional
+experts. These are individual runs against `92c941b`, with 128 greedy
+tokens, 12 threads, 4,096-row prefill chunks and the 342 MB draft head
+at margin 3 for MTP. Both modes matched the baseline token IDs and all
+262,144 FP32 logits at each recorded endpoint, including prefill.
+
+| SSD mode | Decode loads before → after | Prefill tok/s before → after | Decode tok/s before → after | Peak GiB, both runs |
+|---|---:|---:|---:|---:|
+| Plain | 2,585 → 1,889 | 82.49 → 83.08 | 12.60 → 16.07 | 12.50 |
+| MTP | 2,966 → 2,213 | 83.34 → 83.51 | 13.35 → 16.86 | 12.49 |
+
+With `--ctx-start 5760 --ctx-max 5760 --gen-tokens 96`, prefill used
+4,096 and 1,664 rows. Decode passed the 5,809th position, where a new
+FP8 row overlaps the next set of temporary slots. The 96 token IDs and
+51 logit vectors matched the original MTP run byte for byte. Decode
+loads fell from 4,168 to 3,708 and throughput rose from 7.83 to 8.82
+tok/s. Peak allocation was 12.49 GiB in both runs.
+
+The resident 19/21 pair bypasses this cache. With the same weights and
+context, both builds matched all token IDs and every recorded logit
+on the 8,193-token and 2,049-token prompts. On the shorter prompt the
+resident pair also matched single-board SSD decode. Neither board
+allocated an SSD expert cache.
+
+The following rates use total tokens divided by total time across four
+passes per build, two in each build order, on 8,193 input and 96 output
+tokens. The benchmark captured logits on the first pass of each process.
+The MTP runs used `--mtp-draft 8 --mtp-margin 0`. MTP decode varied
+from 69.08 to 81.71 tok/s before and 65.46 to 79.08 after, with system
+paging during both builds.
+
+| Resident mode | Prefill tok/s before → after | Decode tok/s before → after | Peak GiB, coordinator / worker |
+|---|---:|---:|---:|
+| Plain | 274.45 → 272.37 | 45.71 → 45.46 | 12.82 / 13.00 |
+| MTP | 256.32 → 258.30 | 76.81 → 71.77 | 13.32 / 13.00 |
+
+To time a longer decode without writing logit traces, run the standard
+`q36-bench` binary with the same resident MTP settings and
+`--gen-tokens 1024`. In one run per build, prefill went from 278.69 to
+279.90 tok/s and decode from 81.63 to 81.89 tok/s. Both accepted 861 of
+917 proposals. The short-run slowdown did not repeat in this test.
+
 ### NemoChonk SSD comparisons
 
 Run the switches sequentially on one BC-250 with the Unsloth UD-IQ2_XXS GGUF.
