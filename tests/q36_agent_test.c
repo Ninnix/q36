@@ -1448,9 +1448,9 @@ static void test_mtp_boundaries(void) {
     agent_config cfg = {.gen = {.thinking_budget = 100}};
     agent_qwen_tool_parser parser = {.state = AGENT_QWEN_TOOL_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
-    AGENT_TEST_ASSERT(agent_mtp_boundary_text("</think>", 8));
-    AGENT_TEST_ASSERT(agent_mtp_boundary_text("x > y", 5));
-    AGENT_TEST_ASSERT(!agent_mtp_boundary_text("return x + y;", 13));
+    AGENT_TEST_ASSERT(tool_mtp_boundary_text("</think>", 8));
+    AGENT_TEST_ASSERT(tool_mtp_boundary_text("x > y", 5));
+    AGENT_TEST_ASSERT(!tool_mtp_boundary_text("return x + y;", 13));
     AGENT_TEST_ASSERT(agent_mtp_block_limit(&cfg, &stream, false, 0, 8, false) == 8);
     AGENT_TEST_ASSERT(agent_mtp_block_limit(&cfg, &stream, true, 98, 8, false) == 2);
     AGENT_TEST_ASSERT(agent_mtp_block_limit(&cfg, &stream, true, 100, 8, false) == 1);
@@ -1505,7 +1505,7 @@ static void test_nano_agent(const char *path) {
     const char *controls[]={"[THINK]","[/THINK]","[TOOL_CALLS]","[ARGS]","}"};
     for (size_t i=0;i<sizeof(controls)/sizeof(*controls);i++) {
         int id=agent_special_token_id(e,controls[i]);
-        AGENT_TEST_ASSERT(id>=0 && agent_mtp_boundary(e,id));
+        AGENT_TEST_ASSERT(id>=0 && tool_mtp_boundary(e,id));
     }
     int inst = agent_special_token_id(e,"[INST]");
     while (t->len < sys + 51000)

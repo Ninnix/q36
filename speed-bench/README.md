@@ -46,6 +46,76 @@ On short story, prose, code and reasoning prompts, the [Q2 head](../docs/SPECULA
 raised greedy decode from 23.82 to 31.72 tokens/s (1.33×) and sampled
 decode from 23.64 to 30.26 (1.28×). Each prompt generated 96 tokens.
 
+### Muse server with tools
+
+On one BC-250, `q36-server` generated 256 tokens each for prose, Python
+and arithmetic with one unused `get_ticket` function. Both builds loaded
+Glimmer 1.5 UD-IQ3_XXS and DFlash2 Q2-600M with draft 4, margin 0, the
+default hybrid KV cache, 16 threads and seed 42. The context limit was
+131,072 tokens. The prompts with tools used 447–491 tokens. Rates are
+total output tokens per decode second.
+
+| Temperature | Tools, serial | Tools, DFlash2 | No tools, DFlash2 |
+| ---: | ---: | ---: | ---: |
+| 0 | 22.25 | 29.92 | 31.84 |
+| 0.7 | 22.20 | 29.38 | 31.57 |
+
+All 768 greedy tokens matched with the same tool definition. At 0.7,
+[opportunistic sampling](../docs/SPECULATIVE_DECODING.md#sampling) changed
+the output. Gains with tools ranged from 7% on sampled prose to 75% on
+sampled arithmetic. A separate greedy request that called the function
+ran at 22.41 tokens/s on both builds. With the governor capped at
+1,500 MHz, Tctl peaked at 68.4°C and the GPU VRM at 120°C.
+
+In separate file-read tests, OpenCode, Pi and Hermes Agent each returned
+the exact ticket code from a local file. Server traces showed accepted
+draft tokens before and after the read and prompt cache reuse on the
+follow-up. Pi passed with Chat Completions, Responses and Anthropic
+Messages. Local `q36-agent` accepted 37 draft tokens and produced the
+same 89 greedy tokens as ordinary decoding across the two rounds.
+
+## Qwen and Inkling with tools
+
+On one BC-250, `q36-server` generated 96 tokens each for prose, inline
+Python and arithmetic at temperatures 0 and 0.7 with an unused `get_ticket`
+function. Both runs loaded the full model and draft head. The control
+used `Q36_MTP_SPEC_DISABLE=1`. Settings were draft 8, margin 0, default
+KV, 16 threads, seed 42 and an 8,192-token context limit. Rates include
+thinking and divide 576 generated tokens by total decode time.
+
+| Model | Serial tokens/s | Speculative tokens/s | Gain |
+| --- | ---: | ---: | ---: |
+| Qwen3.6 35B A3B IQ2XXS-Q2K-Q8 | 78.13 | 110.58 | 41.5% |
+| Qwen3.8 27B GSQ-RCO-IQ3_XXS | 24.51 | 35.16 | 43.5% |
+| Qwen4 35B A3B UD-IQ2_XXS | 62.81 | 81.56 | 29.8% |
+| Inkling 2 Mini GSQ-RCO-IQ3_S, DSpark 333M | 47.48 | 60.96 | 28.4% |
+
+Inkling spent the short prose and code runs in hidden thinking. With
+the Hermes tool definitions and a 1,024-token limit it produced visible
+Python code at 58.73 versus 45.30 tokens/s including thinking. Greedy
+responses matched the controls, including streamed tool calls. Immediate
+Qwen calls accepted no draft tokens. The slowest of these was 2% slower
+on sampled Qwen3.6. The server sweep peaked at 66.1°C Tctl and 105°C GPU
+VRM with the governor capped at 1,500 MHz.
+
+### Context sweep without tools
+
+As a separate engine check, `q36-bench` generated 96 greedy tokens from
+the [story fixture](../tests/long_context_story_prompt.txt) at each context
+size. Each cell gives plain / speculative tokens per second. The repeated
+passages allow longer drafts from prompt lookup.
+
+| Model | 128 | 2,048 | 4,096 |
+| --- | ---: | ---: | ---: |
+| Qwen3.6 35B A3B | 90.90 / 126.91 | 87.05 / 149.33 | 87.09 / 150.19 |
+| Qwen3.8 27B | 25.16 / 36.18 | 24.68 / 32.51 | 24.43 / 33.66 |
+| Qwen4 35B A3B | 65.92 / 84.83 | 67.79 / 155.07 | 67.83 / 137.63 |
+| Inkling 2 Mini | 50.50 / 51.34 | 46.76 / 104.19 | 46.83 / 102.49 |
+
+Inkling slowed by 9.9%, 5.8% and 2.8% at 256, 512 and 1,024 tokens
+respectively. The saved pre-decode logits matched at all six context
+sizes for every model. Tctl peaked at 69.6°C and the GPU VRM at 119°C.
+
 ## Concurrent sessions
 
 Build and run one concurrency/context cell per process:

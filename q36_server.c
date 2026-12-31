@@ -9288,6 +9288,17 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     slot->pending_tools = xstrdup(r->tool_schema_key ? r->tool_schema_key : "");
 }
 
+static q36_token_boundary_fn server_tool_mtp_boundary(q36_engine *e,
+        const native_tool_stream *stream, bool tool_active, const buf *text, size_t scan_from) {
+    if (q36_engine_is_nemochonk(e)) return tool_mtp_boundary;
+    if (tool_active || stream->in_header || stream->in_body) return NULL;
+    /* Muse chooses the recipient in the header. It cannot change until
+     * the next message. Text tags, in contrast, can span several tokens. */
+    if (q36_engine_is_muse(e)) return stream->chat.body ? q36_muse_message_boundary : NULL;
+    if (!thinking_loop_boundary(text->ptr, text->len, true, scan_from)) return NULL;
+    return tool_mtp_boundary;
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -9587,6 +9598,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
+    const bool speculate = !s->batched_mode && frequency == 0 &&
+        (!multimodal || (image_in_prompt && j->req.kind == REQ_CHAT && !j->req.ignore_eos)) &&
+        (!j->req.has_tools || !j->req.ignore_eos) &&
+        (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
+        q36_engine_mtp_draft_tokens(s->engine) > 1 && !getenv("Q36_MTP_SPEC_DISABLE");
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            q36_session_pos(slot->session) < q36_session_ctx(slot->session)) {
@@ -9653,27 +9669,26 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[17];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
-        bool native_tools_mtp = nano && j->req.has_tools && !j->req.ignore_eos;
+        q36_token_boundary_fn tool_boundary = speculate && j->req.has_tools ?
+            server_tool_mtp_boundary(s->engine, &native_tools, saw_tool_start || in_tool_call,
+                                     &text, think_recovery_scan_from) : NULL;
         int block_limit = max_tokens - completion;
-        if (native_tools_mtp && in_think && j->req.thinking_budget > 0) {
+        if (tool_boundary && in_think && j->req.thinking_budget > 0) {
             int left = j->req.thinking_budget - completion;
+            if (left < block_limit) block_limit = left > 0 ? left : 1;
+        }
+        if (tool_boundary && !nano && guard_reasoning && in_think) {
+            int left = (loop.next_check ? loop.next_check : Q36_LOOP_MIN_TOKENS) - loop.count;
             if (left < block_limit) block_limit = left > 0 ? left : 1;
         }
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if ((!multimodal || (image_in_prompt && j->req.kind==REQ_CHAT && !j->req.ignore_eos)) &&
-            !s->batched_mode && !period && excluded_token < 0 &&
-            (!j->req.has_tools || native_tools_mtp) &&
-            (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
-            frequency == 0 &&
-            q36_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("Q36_MTP_SPEC_DISABLE") == NULL)
-        {
+        if (speculate && !period && excluded_token < 0 && (!j->req.has_tools || tool_boundary)) {
             ntok = q36_session_eval_speculative_argmax_with_boundary(slot->session,
                 token, block_limit, q36_token_eos(s->engine), toks,
                 (int)(sizeof(toks) / sizeof(toks[0])),
-                native_tools_mtp ? nano_mtp_boundary : NULL, s->engine, err, sizeof(err));
-            if (native_tools_mtp && ntok > 1)
+                tool_boundary, s->engine, err, sizeof(err));
+            if (tool_boundary && ntok > 1)
                 trace_event(s,trace_id,"native tool MTP block=%d",ntok);
             if (ntok < 0) {
                 finish = "error";

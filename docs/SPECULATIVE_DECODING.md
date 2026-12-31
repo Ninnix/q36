@@ -21,11 +21,6 @@ these defaults regardless of argument order. The embedding and output weights
 remain shared. With `--mtp` omitted, the runtime excludes the extra block from
 the resident GPU weight cache.
 
-The Qwen server path uses ordinary decoding for requests that include tools. A tool call
-can end or change sampling inside a speculative block, and restoring that
-boundary currently requires replaying the context. Other server requests can
-still use MTP.
-
 The MoE build `gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf` retains the
 Antirez target tensors and embeds a 332.78 MB MTP block quantized from
 Unsloth's original BF16 weights. Its draft gate/up experts use IQ2_XXS,
@@ -63,6 +58,29 @@ widths up to eight. MTP also matches a separate ordinary engine with MTP disable
 The IQ2_XXS/Q2_K MoE target also verifies rows together, retaining ordinary
 decode routing, shared-expert and recurrent arithmetic. Other MoE tensor
 mixes and SSD streaming retain scalar verification.
+
+## Speculative decoding with tools
+
+When a client sends tool definitions, `q36-server` can still use the
+configured draft head for thinking and ordinary replies. No client
+changes are needed. A call can change sampling or end the turn, so the
+server stops drafting before the parser needs to make that decision.
+
+- Qwen3.6, Qwen3.8 and Qwen4 pause at tag delimiters, including tags
+  split across tokens. The server decodes the call one token at a time.
+- Inkling pauses at the start of a message and reads the tool name and
+  JSON arguments one token at a time.
+- Muse reads the recipient header before drafting the message body.
+  DFlash2 can draft thinking, commentary and replies to the user.
+  Tool messages use ordinary decoding.
+- Nano uses its own [native controls and JSON boundaries](#nemochonk-nano-on-the-bc-250).
+
+Tool requests use ordinary decoding in batched mode, with `ignore_eos`
+or with a nonzero frequency penalty. At positive temperature,
+[opportunistic sampling](#sampling) can change the output.
+
+The [local agent](AGENT.md#generation-and-thinking) also supports MTP with
+tools. With `q36-agent --api`, the server controls speculative decoding.
 
 ## Testing speculative decoding
 
@@ -234,8 +252,8 @@ have no effect on later samples. Accepting greedy tails changes the sampling
 distribution. The next block samples again from the last committed target
 state. Target logits, KV updates and rejection rollback use the same
 verifier as greedy MTP. This also works in `q36-agent` and in `q36-server`
-for non-batched text requests without a frequency penalty. Tool requests
-are supported on the Nano path described above.
+for non-batched text requests without a frequency penalty, including
+[requests with tools](#speculative-decoding-with-tools).
 Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.

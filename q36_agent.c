@@ -10690,21 +10690,6 @@ static bool agent_stream_generating_tool(const agent_stream_renderer *sr) {
             (sr->parser && sr->parser->native.in_body));
 }
 
-static bool agent_mtp_boundary_text(const char *text, size_t len) {
-    return memchr(text, '<', len) || memchr(text, '>', len);
-}
-
-static bool agent_mtp_boundary(void *ud, int token) {
-    q36_engine *engine = ud;
-    if (q36_engine_is_nemochonk(engine)) return nano_mtp_boundary(ud,token);
-    if (token == q36_token_eos(engine)) return true;
-    size_t len = 0;
-    char *text = q36_token_text(engine, token, &len);
-    bool boundary = agent_mtp_boundary_text(text, len);
-    free(text);
-    return boundary;
-}
-
 static int agent_mtp_block_limit(const agent_config *cfg,
                                  const agent_stream_renderer *stream,
                                  bool in_think, int generated, int remaining,
@@ -10747,7 +10732,7 @@ static int worker_eval_generated_tokens(agent_worker *w, int token, int max_toke
         int start = q36_session_pos(w->session);
         n = q36_session_eval_speculative_argmax_with_boundary(w->session,
             token, max_tokens, q36_token_eos(w->engine), tokens, cap,
-            agent_mtp_boundary, w->engine, err, err_len);
+            tool_mtp_boundary, w->engine, err, err_len);
         if (n > 0) agent_trace(w, "MTP block start=%d tokens=%d", start, n);
     } else {
         n = q36_session_eval(w->session, token, err, err_len) == 0 ? 1 : -1;

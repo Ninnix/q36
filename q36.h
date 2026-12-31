@@ -297,6 +297,7 @@ int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thin
 /* Install the Muse header before caching a system prompt with tool schemas. */
 int q36_muse_prepare_system(q36_engine *e, q36_tokens *tokens,
                             q36_think_mode mode, const char *first_tool);
+bool q36_muse_message_boundary(void *engine, int token);
 
 char *q36_token_text(q36_engine *e, int token, size_t *len);
 char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len);

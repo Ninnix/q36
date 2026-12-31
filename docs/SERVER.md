@@ -17,6 +17,10 @@ Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Qwen3.6 and Qwen3.8 use
 Q8_0 keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
 any of the three hybrid models.
 
+With [speculative decoding](SPECULATIVE_DECODING.md#speculative-decoding-with-tools)
+enabled, clients can leave tools available while the server drafts thinking
+and ordinary text. The server handles tool boundaries automatically.
+
 ### NemoChonk Nano
 
 On one BC-250, start the server with SSD streaming. On two boards, use
