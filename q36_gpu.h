@@ -234,6 +234,7 @@ void q36_gpu_set_streaming_expert_cache_layout(uint64_t gate_bytes,
 #ifndef Q36_METAL
 void q36_gpu_qwen4_stream_cache_layout(uint64_t gate, uint64_t up, uint64_t down);
 uint64_t q36_gpu_uma_available(void);
+/* Enable live allocation checks even when the requested reserve is zero. */
 void q36_gpu_set_uma_reserve(uint64_t bytes);
 #endif
 uint64_t q36_gpu_recommended_working_set_size(void);

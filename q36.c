@@ -13102,7 +13102,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
 #ifndef Q36_NO_GPU
 #ifndef Q36_METAL
     if (e->nc && e->backend==Q36_BACKEND_VULKAN && !e->ssd_streaming &&
-        !nc_memory_fits("session",nc_session_memory(e,ctx_size))) return 1;
+        !nc_memory_fits("session",nc_session_memory(e,ctx_size),q36_gpu_uma_available())) return 1;
     if (e->nc && e->ssd_streaming && !nc_reserve_session(e,ctx_size,&reserved)) {
         fprintf(stderr,"q36: insufficient memory for NemoChonk context and expert cache\n");
         return 1;
@@ -16657,7 +16657,7 @@ int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *
     uint64_t native=nc_save_size(s);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (native>snap->cap && s->engine->backend==Q36_BACKEND_VULKAN &&
-        native>nc_uma_budget(q36_gpu_uma_available())) native=0;
+        native>q36_gpu_uma_available()) native=0;
 #endif
     if (native && native<=(128ull<<20)) {
         if (snap->cap<native) {

@@ -427,6 +427,7 @@ typedef struct {
     q36_vk_arena_block *arena_plan;
     uint64_t *arena_plan_sizes;
     uint64_t uma_reserve;
+    bool check_uma;
     uint32_t arena_plan_count;
     uint32_t arena_plan_next;
     q36_gpu_tensor *iq_tables, *ink_tables;
@@ -1826,7 +1827,7 @@ static q36_gpu_tensor *q36_vk_tensor_alloc_dl_unlocked(uint64_t bytes) {
 static bool q36_vk_have_room(uint64_t bytes) {
     /* A large upload can take tens of seconds. Another process may have
      * used the space we measured before the first block was staged. */
-    if (q36_vk.uma_reserve && bytes>=(1u<<20)) {
+    if (q36_vk.check_uma && bytes>=(1u<<20)) {
         uint64_t room=q36_gpu_uma_available();
         if (room<bytes || room-bytes<q36_vk.uma_reserve) {
             fprintf(stderr,"q36: Vulkan refusing %.1f MiB allocation, %.1f MiB available, "
@@ -2361,7 +2362,7 @@ static q36_gpu_tensor *q36_vk_arena_alloc_unlocked(uint64_t bytes) {
             q36_vk.arena_plan = planned;
         } else {
             q36_vk_tensor_free_unlocked(base);
-            if (q36_vk.uma_reserve) return NULL;
+            if (q36_vk.check_uma) return NULL;
             free(q36_vk.arena_plan_sizes);
             q36_vk.arena_plan_sizes = NULL;
             q36_vk.arena_plan_count = 0;
@@ -5418,6 +5419,7 @@ void q36_gpu_qwen4_stream_cache_layout(uint64_t gate, uint64_t up, uint64_t down
 
 void q36_gpu_set_uma_reserve(uint64_t bytes) {
     pthread_mutex_lock(&q36_vk_mu);
+    q36_vk.check_uma=true;
     q36_vk.uma_reserve=bytes;
     pthread_mutex_unlock(&q36_vk_mu);
 }

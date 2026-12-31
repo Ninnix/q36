@@ -140,24 +140,29 @@ against the ordinary run.
 
 ### NemoChonk resident capacity
 
-The BC-250 pair used the Unsloth UD-IQ2_XXS model, 64-row prefill
-chunks and native FP8 K, V and index rows. MTP used the 350M head
-and `--mtp-draft 8` on the coordinator. Each timing used 8,192
-story tokens and 64 greedy output tokens. All generated IDs and full
-pre-decode logit dumps matched. Both MTP splits accepted 54 of 57
-in-block proposals and reused six prefixes across calls.
+Both MTP splits reached 262,144 KV rows on each BC-250 with the
+Unsloth UD-IQ2_XXS model, 64-row prefill chunks and native FP8 K, V
+and index rows. The coordinator used the 350M head with `--mtp-draft 8`
+and `--mtp-margin 0`. The probe grew the paged FP8 buffers in
+16,384-row steps and checked every byte after each write. The timings
+below use 8,192 story tokens and 64 greedy output tokens with the full
+buffers allocated. All three runs matched on the 64 IDs and the full
+pre-decode logit vector.
 
-| Resident layers | Prefill tok/s | Decode tok/s | Coordinator KV rows | Worker KV rows |
+| Resident layers | Prefill tok/s | Decode tok/s | Coordinator free MiB | Worker free MiB |
 | --- | ---: | ---: | ---: | ---: |
-| 19/21 plain, paged | 288.74 | 46.62 | 262,144 | 262,144 |
-| 19/21 MTP, flat | 288.25 | 80.01 | 147,456 | 262,144 |
-| 19/21 MTP, paged | 288.93 | 80.15 | 163,840 | 262,144 |
-| 18/22 MTP, paged | 282.49 | 74.88 | 262,144 | 262,144 |
+| 19/21 plain | 245.34 | 43.30 | 470 | 1,556 |
+| 19/21 MTP | 245.68 | 72.23 | 249 | 1,531 |
+| 18/22 MTP | 243.10 | 69.29 | 1,045 | 578 |
 
-The KV columns show the last allocation reached by a probe that wrote
-successive 16,384-row increments. Capacity varies with desktop activity.
-In the 18/22 MTP run with all nine caches allocated before timing, the
-worker had only 553 MiB of available RAM left.
+In a separate 19/21 MTP run, `q36-bench` processed 262,079 source-code
+tokens at 149.35 tok/s and generated 64 tokens at 47.40 tok/s with
+`--ctx-alloc 262144`. All 262,144 pre-decode logits were finite.
+
+Free memory is the engine's UMA estimate immediately after growing KV.
+Use 19/21 for speed when the coordinator has enough available memory.
+Use 18/22 if the desktop needs more room and the worker can take the
+extra layer. Capacity varies with desktop activity.
 Use `Q36_VK_MEMORY_REPORT=1` on both stages.
 
 ### NemoChonk SSD comparisons
