@@ -446,6 +446,7 @@ typedef struct {
 typedef struct {
     char *name;
     bool is_string;
+    bool is_boolean;
 } tool_schema_property;
 
 typedef struct {
@@ -653,6 +654,20 @@ static bool tool_schema_property_is_string(const tool_schema_order *order, const
         if (!strcmp(order->prop[i].name, name)) return order->prop[i].is_string;
     }
     return false;
+}
+
+/* The model sometimes writes a Python literal for a boolean argument.
+ * Clients reject the string "True", so use the JSON literal instead. */
+static void tool_schema_fix_boolean(const tool_schema_order *order, const char *name, char *value) {
+    bool boolean = false;
+    for (int i = 0; order && name && i < order->len; i++)
+        if (!strcmp(order->prop[i].name, name)) boolean = order->prop[i].is_boolean;
+    if (!boolean || !value) return;
+    while (isspace((unsigned char)*value)) value++;
+    size_t n = strlen(value);
+    while (n && isspace((unsigned char)value[n-1])) n--;
+    if ((n == 4 && !memcmp(value, "True", 4)) || (n == 5 && !memcmp(value, "False", 5)))
+        *value = (char)tolower((unsigned char)*value);
 }
 
 static void request_init(request *r, req_kind kind, int max_tokens) {
@@ -1192,7 +1207,7 @@ done:
     return NULL;
 }
 
-static bool tool_schema_is_string(const char *json) {
+static bool tool_schema_type_is(const char *json, const char *expected) {
     const char *p = json;
     json_ws(&p);
     if (*p++ != '{') return false;
@@ -1212,9 +1227,9 @@ static bool tool_schema_is_string(const char *json) {
         if (type && *p == '"') {
             char *value = NULL;
             if (!json_string(&p, &value)) return false;
-            bool string = !strcmp(value, "string");
+            bool match = !strcmp(value, expected);
             free(value);
-            return string;
+            return match;
         }
         if (!json_skip_value(&p)) return false;
         json_ws(&p);
@@ -1259,7 +1274,8 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     free(prop);
                     return false;
                 }
-                tool_schema_property property = {prop, tool_schema_is_string(schema)};
+                tool_schema_property property = {prop, tool_schema_type_is(schema, "string"),
+                                                 tool_schema_type_is(schema, "boolean")};
                 tool_schema_order_prop_push(order, property);
                 free(schema);
                 json_ws(&p);
@@ -4108,9 +4124,11 @@ static bool parse_generated_message_ex(const char *text, bool thinking,
             if (wrote) buf_putc(&args, ',');
             json_escape(&args, name);
             buf_putc(&args, ':');
-            qwen_tool_append_json_value(&args, text + after,
-                                        (size_t)(end - (text + after)),
+            char *value = xstrndup(text + after, (size_t)(end - (text + after)));
+            tool_schema_fix_boolean(order, name, value);
+            qwen_tool_append_json_value(&args, value, strlen(value),
                                         tool_schema_property_is_string(order, name));
+            free(value);
             free(name);
             wrote = true;
             pos = (size_t)(end - text) + strlen(Q36_PARAM_END);
@@ -5104,6 +5122,7 @@ static bool openai_tool_finish_param(int fd, const request *r, const char *id,
     if (len && value[len - 1] == '\n') len--;
     char *plain = xstrndup(value, len);
     q36_tool_text_unescape(plain, Q36_PARAM_END);
+    tool_schema_fix_boolean(ts->order, ts->param_name, plain);
     bool json_value = !tool_schema_property_is_string(ts->order, ts->param_name) &&
                       json_raw_value_is_complete(plain);
     if (!openai_tool_emit_param_prefix(fd, r, id, ts, ts->param_name,
@@ -12612,6 +12631,57 @@ static void test_qwen_tool_parser_preserves_multiline_parameters(void) {
     tool_calls_free(&calls);
 }
 
+static void test_tool_boolean_python_literals(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.stream = true;
+    r.think_mode = Q36_THINK_NONE;
+    r.has_tools = true;
+    const char *schemas = "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{"
+        "\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\"},\"dry\":{\"type\":\"boolean\"},"
+        "\"text\":{\"type\":\"string\"},\"any\":{}}}}}]";
+    char *prompt = NULL;
+    TEST_ASSERT(parse_tools_value(&schemas, &prompt, &r.tool_orders, true));
+    free(prompt);
+    const char *raw = Q36_TOOL_CALLS_START "\n<function=edit>\n<parameter=all>\nTrue\n</parameter>\n"
+        "<parameter=dry>\nFalse\n</parameter>\n<parameter=text>\nTrue\n</parameter>\n"
+        "<parameter=any>\nTrue\n</parameter>\n</function>\n" Q36_TOOL_CALLS_END;
+    const char *want = "{\"all\":true,\"dry\":false,\"text\":\"True\",\"any\":\"True\"}";
+    char *content = NULL, *reasoning = NULL, err[128] = {0};
+    const char *finish = "tool_calls";
+    tool_calls calls = {0};
+    TEST_ASSERT(parse_generated_message_for_response(raw, false, &r.tool_orders,
+                true, true, &finish, err, sizeof(err), &content, &reasoning, &calls, NULL));
+    TEST_ASSERT(calls.len == 1 && !strcmp(calls.v[0].arguments, want));
+    int sv[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    for (size_t n = 1; n <= strlen(raw); n++)
+        TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "booleans", &st, raw, n, false));
+    TEST_ASSERT(openai_sse_finish_live(sv[0], NULL, &r, "booleans", &st,
+                raw, strlen(raw), &calls, finish, 10, 10));
+    shutdown(sv[0], SHUT_WR);
+    char *wire = read_socket_text(sv[1]);
+    buf streamed = {0};
+    const char *p = wire;
+    while ((p = strstr(p, "\"arguments\":")) != NULL) {
+        char *fragment = NULL;
+        p += strlen("\"arguments\":");
+        if (!json_string(&p, &fragment)) break;
+        buf_puts(&streamed, fragment);
+        free(fragment);
+    }
+    TEST_ASSERT(streamed.ptr && !strcmp(streamed.ptr, want));
+    if (streamed.ptr && strcmp(streamed.ptr, want)) fprintf(stderr, "streamed: %s\n", streamed.ptr);
+    buf_free(&streamed);
+    free(wire); free(content); free(reasoning);
+    close(sv[0]); close(sv[1]);
+    openai_stream_free(&st);
+    tool_calls_free(&calls);
+    request_free(&r);
+}
+
 static void test_tool_arguments_preserve_schema_strings(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -15528,6 +15598,7 @@ static void q36_server_unit_tests_run(void) {
     test_streaming_holds_partial_utf8();
     test_parse_short_qwen_tool_and_canonical_suffix();
     test_qwen_tool_parser_preserves_multiline_parameters();
+    test_tool_boolean_python_literals();
     test_tool_arguments_preserve_schema_strings();
     test_tool_parse_failure_returns_recoverable_finish();
     test_thinking_tool_markers_are_not_executable();
