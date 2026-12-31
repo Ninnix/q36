@@ -441,7 +441,18 @@ token IDs, available logits, full attention rows, sliding rings and the
 furthest position written. Restore checks the weights, steering, KV types,
 row layout and ring size. Old unrotated Q8/Q8 rows are incompatible.
 Keep `--prefill-chunk` unchanged across restarts.
-Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
+
+Qwen4-35B-A3B on a single Vulkan device uses version 10 server checkpoints in
+a separate `qwen4-vulkan-k*-v*` directory. They store the attention rows and
+sparse index, the recurrent and PLE history, available logits and, with
+`--mtp`, the draft layer. Restore checks the weights, steering, KV types and
+layout. A checkpoint is about 80 MiB at 2,400 tokens and 300 MiB at 37,000, so
+set `--kv-disk-space-mb` for the number of chats you want to keep. Saving
+holds the model, so a long chat can delay the next request;
+`--kv-cache-continued-interval-tokens 0` turns off the saves made while a chat
+grows. Sessions with `--lora` or `--loop-file` keep token-only checkpoints.
+
+Muse with DFlash, Flash Next and those Qwen4 sessions use token replay on disk load.
 `q36-server` runs that replay as a normal prefill: the log shows
 `cache=disk-replay` with chunk progress, other slots keep decoding, and a
 retry resumes an interrupted replay. API cached-token counts exclude

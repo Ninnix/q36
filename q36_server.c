@@ -12254,6 +12254,13 @@ int main(int argc, char **argv) {
             snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u",
                      (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
             subdir = layout_dir;
+        } else if (q36_session_enable_qwen4_disk_cache(s.session)) {
+            for (int i = 1; i < slot_count; i++)
+                q36_session_enable_qwen4_disk_cache(s.slots[i].session);
+            snprintf(layout_dir, sizeof(layout_dir), "qwen4-vulkan-k%u-v%u%s",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
+                     q36_engine_has_mtp(engine) ? "-mtp" : "");
+            subdir = layout_dir;
         } else if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_inkling_disk_cache(s.slots[i].session);
