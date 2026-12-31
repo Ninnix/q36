@@ -98,6 +98,7 @@ static bool muse_dflash_bind(q36_engine *e,const char *path) {
         const q36_tensor *t=&m->tensors[i];
         if (t!=w->prev && t!=w->next) sizes[count++]=t->bytes;
     }
+    if (e->autotomy && !q36_gpu_draft_range(m->map,m->size)) return false;
     if (!q36_gpu_plan_extra_weights(sizes,count)) return false;
     for (unsigned i=0;i<m->n_tensors;i++) {
         const q36_tensor *t=&m->tensors[i];

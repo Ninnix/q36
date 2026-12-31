@@ -97,7 +97,7 @@ typedef struct {
 
 typedef struct {
     q36_model *model;
-    q36_gpu_tensor *buf[IV_COUNT], *history, *kv[INK_SLOTS], *scores;
+    q36_gpu_tensor *buf[IV_COUNT], *history, *history_owner, *kv[INK_SLOTS], *scores;
     uint32_t cap, nt, batch, allocated, kv_format, kv_row_bytes;
     unsigned local_row_bytes, active_format;
     q36_gpu_tensor *cached[3], *queries;
@@ -105,6 +105,7 @@ typedef struct {
     struct ink_dspark *draft;
     ink_prompt saved;
     bool verify, reuse, cached_k, exact_k;
+    unsigned resident_layers;
     uint64_t score_bytes, model_key, draft_key;
 } ink_vk;
 
@@ -166,6 +167,7 @@ static void ink_vk_free(ink_vk *g) {
     for (int i=0;i<12;i++) { q36_gpu_tensor_free(g->messages[i]); q36_gpu_tensor_free(g->message_scale[i]); }
     q36_gpu_tensor_free(g->queries);
     q36_gpu_tensor_free(g->history);
+    q36_gpu_tensor_free(g->history_owner);
     q36_gpu_tensor_free(g->scores);
     ink_dspark_free(g->draft);
     free(g);
@@ -175,6 +177,7 @@ static ink_vk *ink_vk_create(q36_engine *e,unsigned context) {
     ink_vk *g=xcalloc(1,sizeof(*g));
     g->model=&e->model;
     g->exact_k=e->ink->exact_k;
+    g->resident_layers=e->autotomy ? e->ssd_streaming_full_layers : INK_LAYERS;
     g->kv_format=e->cache_type_k+3*e->cache_type_v;
     g->active_format=g->kv_format;
     g->kv_row_bytes=ink_kv_row_bytes(e->cache_type_k,e->cache_type_v);
@@ -381,7 +384,7 @@ static bool ink_vk_reserve(q36_session *s, uint32_t need) {
     if (need<=g->cap) return true;
     unsigned growth=g->cap/4;
     if (growth>INK_VK_KV_SLACK) growth=INK_VK_KV_SLACK;
-    unsigned cap=g->cap+growth;
+    unsigned cap=s->engine->autotomy ? need : g->cap+growth;
     if (cap<need) cap=need;
     cap=(unsigned)ink_vk_rows(cap);
     if (cap>(unsigned)s->ctx_size) cap=s->ctx_size;
@@ -657,6 +660,8 @@ static bool ink_vk_moe(ink_vk *g, const ink_layer *l, unsigned slot, unsigned po
     bool situ_i16=g->nt>=4 && !g->verify && ink_vk_down_i16(g,l->down->type) && q36_gpu_inkling_situ_i16();
     if (!ink_vk_mm(g,l->router,0,128,v[IV_IN_Q],v[IV_ROUTER]) ||
         !ink_vk_op(g,14,1,v[IV_ROUTE],v[IV_ROUTER],ink_vk_weight(g,l->bias,128),NULL,NULL,NULL,0,0,0,0,0) ||
+        (ink_physical_layer(slot)>=g->resident_layers &&
+         !q36_gpu_autotomy_stage(ink_physical_layer(slot),v[IV_ROUTE],NULL,g->nt,16,8)) ||
         (g->nt>=4 && !g->verify && !ink_vk_op(g,17,1,v[IV_ROUTE],NULL,NULL,NULL,NULL,NULL,0,0,0,0,situ_i16)) ||
         !ink_vk_mm(g,l->gate_up,1,2*INK_F,v[IV_IN_Q],v[IV_GU]) ||
         !ink_vk_op(g,10,8*INK_F/128,v[packed && !situ_i16 ? IV_QUANT : IV_ACT],v[IV_GU],v[IV_ROUTE],ink_vk_weight(g,l->gate_scale,128),
@@ -673,6 +678,7 @@ static bool ink_vk_forward(q36_session *s, const int *tokens, const float *embed
     q36_engine *e=s->engine;
     ink_vk *g=s->runtime;
     ink_protect_prompt(g,pos,nt);
+    if (e->autotomy) q36_gpu_stream_expert_cache_note_tokens(nt);
     ink_dspark *draft=s->vision_state || e->mtp_draft_tokens<=1 ? NULL : g->draft;
     ink_weights *w=e->ink;
     float attn_scale=s->directional_steering_attn_scale, ffn_scale=s->directional_steering_ffn_scale;

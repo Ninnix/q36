@@ -302,6 +302,7 @@ static unsigned nc_borrow(nc_pool *q,nc_slot *temp,unsigned n,unsigned stride) {
 /* SSD decoding borrows unused KV rows for expert retention. A resident
  * stage needs only a short initial prefix and grows it before each write. */
 static unsigned nc_initial_rows(const q36_engine *e,unsigned ctx) {
+    if (e->autotomy) return q36_autotomy_initial(ctx);
     return q36_dist_enabled(&e->distributed) && ctx>4096 ? 4096 : ctx;
 }
 
@@ -343,7 +344,7 @@ static bool nc_gpu_open(q36_engine *e) {
     uint64_t ctx=nc_session_memory(e,e->context_size);
     uint64_t weights=fixed+(e->nc_draft ? e->mtp_model.size : 0);
     if (ctx>(UINT64_MAX-weights)/e->planned_sessions) return false;
-    uint64_t available=q36_gpu_uma_available();
+    uint64_t available=e->autotomy ? q36_gpu_autotomy_available() : q36_gpu_uma_available();
     ctx=nc_trim_batch(e,e->context_size,ctx,available>weights ? (available-weights)/e->planned_sessions : 0);
     uint64_t sessions=ctx*e->planned_sessions;
     if (getenv("Q36_VK_MEMORY_REPORT"))
@@ -351,15 +352,21 @@ static bool nc_gpu_open(q36_engine *e) {
                        "%.1f MiB each at ctx=%u\n",weights/1048576.,e->planned_sessions,
                 sessions/1048576.,q36_engine_context_memory(e,e->context_size,0).total_bytes/1048576.,
                 e->context_size);
+    if (e->autotomy && e->nc_draft && weights+sessions>available) {
+        q36_autotomy_release_mtp(e);
+        weights=fixed;
+        sessions=nc_session_memory(e,e->context_size)*e->planned_sessions;
+    }
     if (!nc_memory_fits("startup",weights+sessions,available)) return false;
-    if (available!=UINT64_MAX) q36_gpu_set_uma_reserve(0);
+    if (!e->autotomy && available!=UINT64_MAX) q36_gpu_set_uma_reserve(0);
     q36_gpu_set_ssd_streaming(e->ssd_streaming);
     if (!q36_vulkan_set_model_spans(e) || !q36_vulkan_prewarm_weights(e) ||
         !q36_gpu_finish_model_cache()) return false;
     if (e->nc_draft) {
-        if (!nc_head_stage(e->nc_draft)) return false;
-        q36_gpu_set_dense_prefill_exact(true);
-        e->mtp_ready=true;
+        if (nc_head_stage(e->nc_draft)) {
+            q36_gpu_set_dense_prefill_exact(true);
+            e->mtp_ready=true;
+        } else if (!q36_autotomy_draft_fallback(e)) return false;
     }
     /* Read the router bias from the resident weights. Only token embeddings
      * need file-backed lookup after staging a pipeline. */
@@ -390,12 +397,12 @@ static bool nc_gpu_open(q36_engine *e) {
     }
     p->fixed=fixed;
     if (!layers) return true;
-    uint64_t budget=q36_streaming_model_limit(e,sessions);
+    uint64_t budget=e->autotomy ? UINT64_MAX : q36_streaming_model_limit(e,sessions);
     if (budget<=p->fixed) return false;
     budget-=p->fixed;
     /* The fixed tensors and optional draft are now resident. Keep space
      * for the asynchronous read queue as well as all requested sessions. */
-    uint64_t room=q36_gpu_uma_available();
+    uint64_t room=e->autotomy ? q36_gpu_autotomy_available() : q36_gpu_uma_available();
     unsigned ahead=q36_parse_env_u32("Q36_NC_AHEAD",128);
     if (ahead>NC_AHEAD) ahead=NC_AHEAD;
     if (!nc_flag("Q36_SSD_ROUTE_PREFETCH",true) || !nc_flag("Q36_NC_ASYNC",true)) ahead=0;
@@ -422,7 +429,7 @@ static bool nc_gpu_open(q36_engine *e) {
     if (room<=sessions) return false;
     if (budget>room-sessions) budget=room-sessions;
     if (cap<NC_USED || budget<(uint64_t)p->stride*NC_USED) return false;
-    p->shared=cap<layers*NC_USED || budget<round*NC_USED;
+    p->shared=e->autotomy || cap<layers*NC_USED || budget<round*NC_USED;
     if (p->shared) {
         memset(p->pool,0,sizeof(p->pool));
         p->pool[0].stride=p->stride;
@@ -438,10 +445,13 @@ static bool nc_gpu_open(q36_engine *e) {
         b->slot=xcalloc(n,sizeof(nc_slot));
         for (unsigned j=0;j<n;j+=NC_BANK) {
             unsigned count=n-j<NC_BANK ? n-j : NC_BANK;
-            q36_gpu_tensor *bank=q36_gpu_tensor_alloc_uninitialized((uint64_t)count*b->stride);
+            uint64_t bytes=(uint64_t)count*b->stride;
+            if (e->autotomy && j>=NC_USED && bytes+sessions+staging>q36_gpu_autotomy_available()) break;
+            q36_gpu_tensor *bank=q36_gpu_tensor_alloc_uninitialized(bytes);
             unsigned char *ptr=bank ? q36_gpu_tensor_contents(bank) : NULL;
             if (!ptr) {
                 q36_gpu_tensor_free(bank);
+                if (e->autotomy && j>=NC_USED) break;
                 return false;
             }
             for (unsigned k=0;k<count;k++) {
@@ -449,8 +459,8 @@ static bool nc_gpu_open(q36_engine *e) {
                 b->slot[b->size++]=(nc_slot){.bank=bank,.ptr=ptr+off,.offset=off};
             }
         }
-        p->capacity+=(uint64_t)n*b->stride;
-        p->size+=n;
+        p->capacity+=(uint64_t)b->size*b->stride;
+        p->size+=b->size;
     }
     p->profile=nc_flag("Q36_SSD_PROFILE",false);
     p->early=nc_flag("Q36_NC_EARLY",true);

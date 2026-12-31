@@ -78,6 +78,7 @@ static bool nc_head_stage(q36_engine *e) {
         block[count]=t;
         sizes[count++]=t->bytes;
     }
+    if (e->autotomy && !q36_gpu_draft_range(m->map,m->size)) return false;
     if (count!=27 || !q36_gpu_plan_extra_weights(sizes,count)) return false;
     for (unsigned i=0;i<count;i++) {
         q36_tensor *t=block[i];

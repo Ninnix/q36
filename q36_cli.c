@@ -140,6 +140,7 @@ static void usage(FILE *fp) {
         "      Start each reply with TEXT, inside reasoning when thinking is enabled.\n"
         "  --warm-weights\n"
         "      Touch mapped tensor pages before generation. Slower startup, fewer first-use stalls.\n"
+        "  --autotomy             Grow KV on demand. Release MTP, then stream cold experts (Vulkan).\n"
         "  --ssd-streaming\n"
         "      Keep routed expert tensors on SSD and stream them into a RAM cache.\n"
         "  --ssd-streaming-cold\n"
@@ -1697,6 +1698,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--autotomy")) {
+            c.engine.autotomy = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {

@@ -101,6 +101,7 @@ static bool ink_dspark_upload(q36_engine *e) {
     const q36_tensor *mask=e->dspark->shared[DS_MASK];
     for (unsigned i=0;i<m->n_tensors;i++)
         if (&m->tensors[i]!=mask) sizes[count++]=m->tensors[i].bytes;
+    if (e->autotomy && !q36_gpu_draft_range(m->map,m->size)) return false;
     if (!q36_gpu_plan_extra_weights(sizes,count)) return false;
     bool ok=true;
     for (unsigned i=0;i<m->n_tensors && ok;i++) {

@@ -121,6 +121,48 @@ If the field is absent, the ceiling stays at 262,144.
 Available memory can limit the usable context. For a pipeline, see
 [memory per board](DISTRIBUTED.md#context-size).
 
+## Autotomy
+
+Use `--autotomy` on a single Vulkan device when a long conversation could
+outgrow the RAM left after loading the model. For example, with Qwen3.6
+and its embedded predictor, run
+
+```sh
+./q36 --vulkan -m gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf --mtp --autotomy --ctx 262144
+```
+
+The CLI, server, agent, benchmark and evaluator accept the flag. The
+context size is an upper bound. Memory estimates for the full context
+can exceed RAM at startup. QuarkStar allocates KV as the prompt and
+reply grow, normally in blocks of 4,096 tokens. Near the memory limit
+it reduces the allocation to the rows needed for the next write.
+It checks available memory during inference and targets a reserve of 512 MiB for
+the driver and other applications.
+
+1. While there is room, complete routed layers stay on the GPU. On
+   Qwen and Inkling, the engine samples recent routes on the device
+   so these layers can run without waiting for a CPU routing decision.
+2. Under pressure, the engine releases the optional MTP, DSpark or
+   DFlash head and its verification buffers across all sessions.
+   Standard decoding continues from the committed state. Restarting
+   the engine reloads the head.
+3. On Qwen3.6 MoE, Qwen4, Inkling and Nano, the engine can also return
+   memory from the routed expert cache. Layers with a smaller recent
+   working set join the shared cache first. The cache keeps frequently
+   used experts and reads missing weights from the GGUF. Nano starts
+   with a shared SSD cache. Keep the model on a local SSD.
+
+The router still chooses the same experts. Every selected expert runs
+with the original weights and scales. KV precision and the existing
+context stay intact. Dense Qwen3.8 and Muse have no routed experts
+to release. If the target state and the next write cannot fit, inference
+reports an error. The model context limit still applies.
+
+Use `--autotomy` by itself for automatic placement. An explicit SSD cache
+size limits the cache and explicitly pinned layers stay resident.
+Flash Next grows KV while using its existing whole-model SSD streaming path.
+CPU, Metal and distributed pipelines do not support Autotomy.
+
 ## NemoChonk Nano
 
 On Vulkan, Nano fixes K, V and the sparse index keys to the

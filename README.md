@@ -206,6 +206,11 @@ Chat, server and worker default to 32,768 tokens. The agent defaults to
 up to 1,048,576 tokens on supported models. For a [distributed run](docs/DISTRIBUTED.md#context-size),
 set it on both boards.
 
+On a single Vulkan device, [`--autotomy`](docs/KV_CACHE.md#autotomy) lets you
+request a context larger than current free RAM. The KV cache grows with
+the conversation. Under pressure QuarkStar releases the draft head, then
+streams cold routed experts from the model file on demand.
+
 The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SERVER.md)
 for API access and multiple sessions.
 

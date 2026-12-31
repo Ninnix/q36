@@ -55,6 +55,7 @@ TODO.md
 /tests/nemochonk_mtp
 /tests/qwen4_kernels
 /tests/test_mtp
+/tests/test_autotomy
 
 /tests/test_ssd_prefetch
 /speed-bench/muse_*.csv

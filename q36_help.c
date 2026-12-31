@@ -166,6 +166,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     }
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
+    opt(fp, c, "--autotomy", "Grow KV on demand. Release MTP, then stream cold experts from SSD (single-device Vulkan).");
     opt(fp, c, "--ssd-streaming", tool == Q36_HELP_AGENT ?
         "Stream routed experts from SSD. The default context is 100000 tokens." :
         "Use SSD-backed routed-expert streaming instead of full residency.");

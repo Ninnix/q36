@@ -37,7 +37,7 @@ typedef struct {
     uint32_t cap, first, last, row_cap, tokens, batch_cap, score_stride, span_stride;
     q36_q4_cache cache;
     bool qwen4, resident, input_q8, batch, cache_index, radix_select, refine_hc;
-    uint32_t matmul_mode;
+    uint32_t matmul_mode, kv_limit;
 } q36_q4_gpu;
 
 static uint32_t q36_q4_gpu_prefill_cap(const q36_engine *e) {
@@ -721,6 +721,10 @@ static bool q36_q4_gpu_moe(q36_q4_gpu *g, const q36_model *m, const q36_layer_we
             q36_route_prefetch(s,il,g->v[Q4_X],NULL);
         }
     }
+    if (!draft && g->qwen4 && s->engine->autotomy && il>=s->engine->ssd_streaming_full_layers) {
+        if (!q36_gpu_autotomy_stage(il,
+                                  gpu_router ? g->v[Q4_SEL] : NULL,ids,1,K,K)) return false;
+    }
     /* Attention/GDN queries are dead here; reuse their buffer across experts. */
     g->input_q8 = g->resident && q36_gpu_quantize_q8_k_tensor(g->v[Q4_Q],g->v[Q4_X],Q36_N_EMBD,1);
     if (gpu_router && !g->input_q8) return false;
@@ -791,6 +795,12 @@ static bool q36_q4_gpu_reserve(q36_q4_gpu *g, uint32_t cap, uint32_t rows) {
             bool pooled=j==2 && g->qwen4 && g->cache_index;
             uint64_t needed=pooled ? q36_q4_index_bytes(cap,g->cache.nvfp4) : (uint64_t)cap*bytes[j];
             if (q36_gpu_tensor_bytes(*arrays[j])==needed) continue;
+            if (g->kv_limit) {
+                uint64_t limit=pooled ? q36_q4_index_bytes(g->kv_limit,g->cache.nvfp4) :
+                    (uint64_t)g->kv_limit*bytes[j];
+                if (!q36_autotomy_grow(arrays[j],needed,limit)) return false;
+                continue;
+            }
             q36_gpu_tensor *t=q36_gpu_tensor_alloc_uninitialized(needed);
             bool copied=true;
             uint32_t live=il==Q36_N_LAYER ? g->mtp->cached : rows;
@@ -818,10 +828,28 @@ static void q36_q4_free_checkpoint(q36_q4_verify_gpu *d) {
     *d=(q36_q4_verify_gpu){0};
 }
 
+static void q36_q4_release_mtp(q36_q4_gpu *g) {
+    q36_q4_free_checkpoint(&g->verify);
+    q36_gpu_tensor_free(g->prompt_draft);
+    g->prompt_draft=NULL;
+    if (!g->mtp) return;
+    q36_gpu_tensor_free(g->mtp->hidden);
+    q36_gpu_tensor_free(g->mtp->residual);
+    q36_gpu_tensor_free(g->mtp->input);
+    q36_gpu_tensor_free(g->mtp->logits);
+    free(g->mtp);
+    g->mtp=NULL;
+    q36_gpu_tensor_free(g->k[Q36_N_LAYER]);
+    q36_gpu_tensor_free(g->value[Q36_N_LAYER]);
+    q36_gpu_tensor_free(g->index[Q36_N_LAYER]);
+    g->k[Q36_N_LAYER]=g->value[Q36_N_LAYER]=g->index[Q36_N_LAYER]=NULL;
+}
+
 static void q36_q4_gpu_free(q36_q4_gpu *g) {
     if (!g) return;
     q36_q4_gpu_ple_discard(g);
     q36_q4_ple_reader_free(g->ple_reader);
+    q36_q4_release_mtp(g);
     for (uint32_t i=Q4_NBUF;i-- > 0;) {
         if (!g->base[i]) { q36_gpu_tensor_free(g->v[i]); continue; }
         for (uint32_t t = 0; t < g->row_cap; t++)
@@ -834,21 +862,13 @@ static void q36_q4_gpu_free(q36_q4_gpu *g) {
     }
     q36_gpu_tensor_free(g->ple_hist); q36_gpu_tensor_free(g->scores);
     q36_gpu_tensor_free(g->rope_positions);
-    q36_q4_free_checkpoint(&g->verify);
     q36_q4_free_checkpoint(&g->prompt);
-    q36_gpu_tensor_free(g->prompt_draft);
-    if (g->mtp) {
-        q36_gpu_tensor_free(g->mtp->hidden);
-        q36_gpu_tensor_free(g->mtp->residual);
-        q36_gpu_tensor_free(g->mtp->input);
-        q36_gpu_tensor_free(g->mtp->logits);
-        free(g->mtp);
-    }
     free(g);
 }
 
 static bool q36_q4_gpu_init(q36_q4_state *st, const q36_engine *e) {
     q36_q4_gpu *g = xcalloc(1,sizeof(*g));
+    if (e->autotomy) g->kv_limit=e->context_limit+1;
     st->gpu = g;
     g->qwen4=e->variant==Q36_VARIANT_QWEN4_35B;
     g->cache = (q36_q4_cache){
@@ -1213,6 +1233,7 @@ static bool q36_q4_gpu_forward_slice(q36_session *s, int token, uint32_t pos, bo
     const q36_model *m = &s->engine->model;
     const q36_weights *w = &s->engine->weights;
     const uint32_t E = Q36_N_EMBD;
+    if (s->engine->autotomy) q36_gpu_stream_expert_cache_note_tokens(1);
     if (!g || !q36_q4_gpu_reserve(g,st->cap,pos)) return false;
     if (!q36_q4_gpu_positions(s,pos,1,positions)) return false;
     g->input_q8 = false;

@@ -10817,6 +10817,7 @@ static void usage(FILE *fp) {
         "      Apply steering after attention outputs. Default: 0\n"
         "  --warm-weights\n"
         "      Touch mapped tensor pages before serving. Slower startup, fewer first-use stalls.\n"
+        "  --autotomy             Grow KV on demand. Release MTP, then stream cold experts (Vulkan).\n"
         "  --ssd-streaming\n"
         "      Keep non-routed weights resident and stream selected routed experts from SSD.\n"
         "  --ssd-streaming-cold\n"
@@ -11023,6 +11024,8 @@ static server_config parse_options(int argc, char **argv) {
             c.disable_exact_tool_replay = true;
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--autotomy")) {
+            c.engine.autotomy = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -15143,8 +15146,10 @@ static void test_server_streaming_options(void) {
     char *resident_argv[] = {"q36-server", "--vulkan"};
     c = parse_options(2, resident_argv);
     TEST_ASSERT(c.ctx_size == 32768 && c.default_tokens == 262144);
-    char *long_argv[] = {"q36-server", "--ctx", "1048576"};
-    TEST_ASSERT(parse_options(3, long_argv).ctx_size == Q36_CONTEXT_MAX);
+    TEST_ASSERT(!c.engine.autotomy);
+    char *long_argv[] = {"q36-server", "--vulkan", "--autotomy", "--ctx", "1048576"};
+    c = parse_options(5, long_argv);
+    TEST_ASSERT(c.ctx_size == Q36_CONTEXT_MAX && c.engine.autotomy && !c.engine.ssd_streaming);
     TEST_ASSERT(c.engine.cache_type_k == Q36_KV_CACHE_AUTO);
     TEST_ASSERT(c.engine.cache_type_v == Q36_KV_CACHE_AUTO);
 

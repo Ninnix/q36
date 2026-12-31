@@ -696,6 +696,8 @@ struct q36_engine {
     uint32_t ssd_streaming_preload_experts;
     q36_ssd_memory_lock simulated_memory;
     q36_ssd_prefetch *route_reader;
+    bool autotomy;
+    q36_session *sessions;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -707,6 +709,8 @@ struct q36_engine {
 };
 
 struct q36_session {
+    q36_session *next;
+    unsigned autotomy_check;
     q36_dist_session *dist;
     uint32_t slice_pos, slice_spec_pos, slice_spec_n;
     int slice_spec_tokens[Q36_MTP_VERIFY_MAX];
@@ -908,7 +912,7 @@ typedef struct {
     q36_gpu_tensor *mtp_logits;
     q36_gpu_tensor *mtp_target_h;
     uint32_t spec_row;
-    bool mtp_enabled;
+    bool mtp_enabled, autotomy;
     bool spec_verifying;
 } q36_vulkan_runtime;
 #endif
@@ -6048,6 +6052,17 @@ static q36_gpu_stream_expert_table q36_stream_expert_table_make(const q36_model 
 #endif
 
 #ifndef Q36_NO_GPU
+static bool q36_autotomy_experts(const q36_engine *e) {
+    return e->autotomy && (e->variant==Q36_VARIANT_35B_A3B || e->variant==Q36_VARIANT_QWEN4_35B ||
+                         e->variant==Q36_VARIANT_INKLING);
+}
+
+enum { Q36_AUTOTOMY_INITIAL = 1024, Q36_AUTOTOMY_STEP = 4096 };
+
+static unsigned q36_autotomy_initial(unsigned ctx) {
+    return ctx<Q36_AUTOTOMY_INITIAL ? ctx : Q36_AUTOTOMY_INITIAL;
+}
+
 static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
     uint64_t recommended = q36_gpu_recommended_working_set_size();
     /* Leave room for the OS and driver before reserving context and staging.
@@ -6304,7 +6319,8 @@ static bool q36_engine_seed_streaming_expert_cache_blind(q36_engine *e,
 
 #ifndef Q36_NO_GPU
 static bool q36_engine_seed_streaming_expert_cache(q36_engine *e) {
-    if (!e || !e->ssd_streaming) return true;
+    if (!e || (!e->ssd_streaming && !q36_autotomy_experts(e))) return true;
+    if (e->autotomy && !e->ssd_streaming_preload_experts) return true;
     uint32_t budget = q36_gpu_stream_expert_cache_configured_count();
     uint32_t preload = e->ssd_streaming_preload_experts;
     const bool automatic = preload == 0;
@@ -6459,7 +6475,7 @@ static bool q36_vulkan_prewarm_skip_tensor(const q36_engine *e, const q36_tensor
     if (q36_metal_q5_output_cache_candidate(e, t)) return true;
 #endif
     int il = q36_weights_tensor_routed_layer(&e->weights, t);
-    return e->ssd_streaming && il >= 0 && (uint32_t)il >= e->ssd_streaming_full_layers;
+    return (e->ssd_streaming || q36_autotomy_experts(e)) && il >= 0 && (uint32_t)il >= e->ssd_streaming_full_layers;
 }
 
 #ifdef Q36_METAL
@@ -6562,6 +6578,16 @@ static bool q36_vulkan_set_model_spans(const q36_engine *e) {
     for (uint64_t i = 0; i < e->model.n_tensors; i++) {
         const q36_tensor *t = &e->model.tensors[i];
         if (q36_vulkan_prewarm_skip_tensor(e, t)) continue;
+#ifndef Q36_METAL
+        if (e->autotomy && e->mtp_embedded && q36_tensor_in_draft_layer(t)) {
+            if (!q36_gpu_draft_range(e->model.map+t->abs_offset,t->bytes)) {
+                free(sizes);
+                free(offsets);
+                return false;
+            }
+            continue;
+        }
+#endif
         offsets[count] = t->abs_offset;
         sizes[count] = t->bytes;
 #ifndef Q36_METAL
@@ -6619,7 +6645,20 @@ static void *q36_prewarm_reader_main(void *arg) {
     return NULL;
 }
 
-static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
+#ifndef Q36_METAL
+static void q36_autotomy_release_mtp(q36_engine *e);
+
+/* A valid draft can exceed the remaining heap during upload. A broken
+ * or incompatible model must still fail to open. */
+static bool q36_autotomy_draft_fallback(q36_engine *e) {
+    if (!e->autotomy || !q36_gpu_draft_failed()) return false;
+    q36_gpu_finish_model_cache();
+    q36_autotomy_release_mtp(e);
+    return true;
+}
+#endif
+
+static bool q36_vulkan_prewarm_weights(q36_engine *e) {
     if (!e || !q36_vulkan_prewarm_enabled()) return false;
     bool complete = true;
     uint64_t resident_bytes = 0;
@@ -6651,7 +6690,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
         if (cached) {
 #ifdef MADV_DONTNEED
             /* Release complete source pages after staging the weights on UMA. */
-            if ((e->nc || e->ink || e->variant == Q36_VARIANT_MUSE || e->variant == Q36_VARIANT_QWEN4_35B) && t->bytes >= (1u<<20)) {
+            if ((e->autotomy || e->nc || e->ink || e->variant == Q36_VARIANT_MUSE || e->variant == Q36_VARIANT_QWEN4_35B) && t->bytes >= (1u<<20)) {
                 size_t page = (size_t)getpagesize();
                 uint64_t begin = ((t->abs_offset+page-1)/page)*page;
                 uint64_t end = (t->abs_offset+t->bytes)/page*page;
@@ -6666,7 +6705,10 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
             resident_bytes += staged_bytes;
             resident_tensors++;
         } else {
-            complete = false;
+#ifndef Q36_METAL
+            if (!e->autotomy || !q36_gpu_draft_failed() || !q36_tensor_in_draft_layer(t))
+#endif
+                complete = false;
             if (input_fd >= 0 || e->nc) break;
         }
         __atomic_add_fetch(&reader.staged, t->bytes, __ATOMIC_RELAXED);
@@ -6691,12 +6733,18 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
      * keys at draft time; without a prewarm the first drafts pay its whole
      * upload (~1.2s spread over the first replies). */
     if (e->mtp_ready && !e->mtp_embedded) {
+#ifndef Q36_METAL
+        if (e->autotomy && !q36_gpu_draft_range(e->mtp_model.map,e->mtp_model.size)) return false;
+#endif
         for (uint64_t i = 0; i < e->mtp_model.n_tensors; i++) {
             const q36_tensor *t = &e->mtp_model.tensors[i];
             if (t == e->mtp_weights.token_embd || t->bytes == 0) continue;
             (void)q36_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size, t->abs_offset, t->bytes, NULL);
         }
     }
+#ifndef Q36_METAL
+    if (e->mtp_ready) q36_autotomy_draft_fallback(e);
+#endif
     if ((q36_dist_enabled(&e->distributed) || e->variant == Q36_VARIANT_QWEN4_35B) && !e->ssd_streaming) {
         fprintf(stderr, "q36: resident %sweights: %.3f GiB, %u tensors, %.2f s, %s\n",
                 q36_dist_enabled(&e->distributed) ? "pipeline " : "", resident_bytes / 1073741824.0, resident_tensors,
@@ -7276,6 +7324,26 @@ static bool q36_vulkan_runtime_reset(q36_vulkan_runtime *rt) {
     return true;
 }
 
+static void q36_vulkan_release_mtp(q36_vulkan_runtime *rt) {
+    for (unsigned il=0;il<Q36_N_LAYER;il++) {
+        q36_gpu_tensor_free(rt->spec_inputs[il]);
+        q36_gpu_tensor_free(rt->spec_recurrent[il].conv);
+        q36_gpu_tensor_free(rt->spec_recurrent[il].state);
+        rt->spec_inputs[il]=NULL;
+        rt->spec_recurrent[il]=(q36_vulkan_recurrent_cache){0};
+    }
+    q36_gpu_tensor_free(rt->mtp_full.k);
+    q36_gpu_tensor_free(rt->mtp_full.v);
+    q36_gpu_tensor_free(rt->spec_logits);
+    q36_gpu_tensor_free(rt->mtp_concat);
+    q36_gpu_tensor_free(rt->mtp_cur);
+    q36_gpu_tensor_free(rt->mtp_logits);
+    q36_gpu_tensor_free(rt->mtp_target_h);
+    rt->mtp_full=(q36_vulkan_full_attn_cache){0};
+    rt->mtp_concat=rt->mtp_cur=rt->mtp_logits=rt->mtp_target_h=rt->spec_logits=NULL;
+    rt->mtp_enabled=false;
+}
+
 static void q36_vulkan_runtime_free(q36_vulkan_runtime *rt) {
     if (!rt) return;
     for (uint32_t il = 0; il < Q36_N_LAYER; il++) {
@@ -7283,9 +7351,6 @@ static void q36_vulkan_runtime_free(q36_vulkan_runtime *rt) {
         q36_gpu_tensor_free(rt->full[il].v);
         q36_gpu_tensor_free(rt->recurrent[il].conv);
         q36_gpu_tensor_free(rt->recurrent[il].state);
-        q36_gpu_tensor_free(rt->spec_inputs[il]);
-        q36_gpu_tensor_free(rt->spec_recurrent[il].conv);
-        q36_gpu_tensor_free(rt->spec_recurrent[il].state);
     }
     q36_gpu_tensor_free(rt->hidden);
     q36_gpu_tensor_free(rt->next_hidden);
@@ -7321,21 +7386,51 @@ static void q36_vulkan_runtime_free(q36_vulkan_runtime *rt) {
     q36_gpu_tensor_free(rt->logits);
     q36_gpu_tensor_free(rt->top2);
     q36_gpu_tensor_free(rt->scores);
-    q36_gpu_tensor_free(rt->mtp_full.k);
-    q36_gpu_tensor_free(rt->mtp_full.v);
-    q36_gpu_tensor_free(rt->spec_logits);
-    q36_gpu_tensor_free(rt->mtp_concat);
-    q36_gpu_tensor_free(rt->mtp_cur);
-    q36_gpu_tensor_free(rt->mtp_logits);
-    q36_gpu_tensor_free(rt->mtp_target_h);
+    q36_vulkan_release_mtp(rt);
     free(rt);
+}
+
+#ifndef Q36_METAL
+/* Sparse devices append pages. On flat buffers replace one projection
+ * at a time. A failed growth leaves the old prefix valid for a retry. */
+static bool q36_autotomy_grow(q36_gpu_tensor **slot,uint64_t bytes,uint64_t limit) {
+    q36_gpu_tensor *old=*slot;
+    if (!old) return (*slot=q36_gpu_kv_alloc(bytes,limit))!=NULL;
+    uint64_t n=q36_gpu_tensor_bytes(old);
+    if (n>=bytes) return true;
+    if (q36_gpu_kv_paged(old)) return q36_gpu_kv_extend(old,bytes);
+    q36_gpu_tensor *next=q36_gpu_tensor_alloc_uninitialized(bytes);
+    if (!next || !q36_gpu_tensor_copy(next,0,old,0,n) || !q36_gpu_synchronize()) {
+        q36_gpu_tensor_free(next);
+        return false;
+    }
+    q36_gpu_tensor_free(old);
+    *slot=next;
+    return true;
+}
+#endif
+
+static bool q36_vulkan_alloc_kv(q36_vulkan_full_attn_cache *c,uint32_t cap,uint32_t limit) {
+#ifndef Q36_METAL
+    if (limit) {
+        if (!q36_autotomy_grow(&c->k,(uint64_t)cap*c->k_row_bytes,(uint64_t)limit*c->k_row_bytes) ||
+            !q36_autotomy_grow(&c->v,(uint64_t)cap*c->v_row_bytes,(uint64_t)limit*c->v_row_bytes)) return false;
+        c->cap=cap;
+        return true;
+    }
+#else
+    (void)limit;
+#endif
+    c->k=q36_gpu_tensor_alloc_uninitialized((uint64_t)cap*c->k_row_bytes);
+    c->v=q36_gpu_tensor_alloc_uninitialized((uint64_t)cap*c->v_row_bytes);
+    return c->k && c->v;
 }
 
 static q36_vulkan_runtime *q36_vulkan_runtime_create(int ctx_size,
                                                uint32_t layer_start, uint32_t layer_end,
                                                      uint32_t prefill_cap,
                                                      bool enable_mtp,
-                                                     bool ssd_streaming,
+                                                     bool ssd_streaming, bool autotomy,
                                                      q36_kv_cache_type cache_type_k,
                                                      q36_kv_cache_type cache_type_v) {
     q36_vulkan_runtime *rt;
@@ -7347,7 +7442,8 @@ static q36_vulkan_runtime *q36_vulkan_runtime_create(int ctx_size,
     uint32_t v_row_bytes = q36_kv_cache_row_bytes(cache_type_v, Q36_N_HEAD_KV * Q36_N_VALUE_DIM);
     if (!k_row_bytes || !v_row_bytes) return NULL;
     rt = xcalloc(1, sizeof(*rt));
-    kv_cap = q36_kv_initial_cap(ctx_size);
+    rt->autotomy=autotomy;
+    kv_cap = autotomy ? q36_autotomy_initial(ctx_size) : q36_kv_initial_cap(ctx_size);
     if (prefill_cap < 1) prefill_cap = 1;
     rt->prefill_cap = prefill_cap;
     rt->mtp_enabled = enable_mtp;
@@ -7615,9 +7711,7 @@ static q36_vulkan_runtime *q36_vulkan_runtime_create(int ctx_size,
         rt->mtp_full.type_v = cache_type_v;
         rt->mtp_full.k_row_bytes = k_row_bytes;
         rt->mtp_full.v_row_bytes = v_row_bytes;
-        rt->mtp_full.k = q36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
-        rt->mtp_full.v = q36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
-        if (!rt->mtp_full.k || !rt->mtp_full.v) goto fail;
+        if (!q36_vulkan_alloc_kv(&rt->mtp_full,kv_cap,autotomy ? ctx_size : 0)) goto fail;
         rt->spec_logits = q36_gpu_tensor_alloc((uint64_t)Q36_MTP_VERIFY_MAX * Q36_N_VOCAB * sizeof(float));
         if (!rt->spec_logits) goto fail;
         /* The dense FFN panel is dead until the MTP FFN replaces it. */
@@ -7645,9 +7739,7 @@ static q36_vulkan_runtime *q36_vulkan_runtime_create(int ctx_size,
             rt->full[il].type_v = cache_type_v;
             rt->full[il].k_row_bytes = k_row_bytes;
             rt->full[il].v_row_bytes = v_row_bytes;
-            rt->full[il].k = q36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * k_row_bytes);
-            rt->full[il].v = q36_gpu_tensor_alloc_uninitialized((uint64_t)kv_cap * v_row_bytes);
-            if (!rt->full[il].k || !rt->full[il].v) goto fail;
+            if (!q36_vulkan_alloc_kv(&rt->full[il],kv_cap,autotomy ? ctx_size : 0)) goto fail;
         } else {
             rt->recurrent[il].conv = q36_gpu_tensor_alloc(hist_rows * Q36_N_SSM_CONV_DIM * sizeof(float));
             rt->recurrent[il].state = q36_gpu_tensor_alloc(
@@ -8956,6 +9048,13 @@ static bool q36_forward_ffn_vulkan_model(q36_vulkan_runtime *rt,
         }
         q36_route_prefetch(route_session,il,inp,rt->next_hidden);
     }
+#ifndef Q36_METAL
+    if (rt->autotomy && il<Q36_N_LAYER && (!route_session ||
+        il>=route_session->engine->ssd_streaming_full_layers)) {
+        if (!q36_gpu_autotomy_stage(il,rt->ffn_selected,NULL,n_tok,
+                                  Q36_N_EXPERT_USED,Q36_N_EXPERT_USED)) return false;
+    }
+#endif
     bool routed_done =
         q36_gpu_moe_ffn_f32_tensor(out, m->map, m->size,
                                           &gate, &up, &down,
@@ -10089,7 +10188,7 @@ static bool q36_sessions_eval_batch_vulkan(q36_decode_item *items, int count) {
         if (ok) {
             ok = q36_forward_ffn_vulkan_model(
                     rt, &e->model, l, e->expert_weights_scale, il,
-                    rows, rt->norm, rt->hidden, true, false, NULL);
+                    rows, rt->norm, rt->hidden, true, false, items[0].session);
         }
         if (ok) ok = q36_sessions_steering_vulkan(items, count, rt->hidden, il, false);
         if (ok) {
@@ -12129,6 +12228,88 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
 }
 
 #ifndef Q36_NO_GPU
+#ifndef Q36_METAL
+/* Size from the live heap after the fixed weights are in place. If the
+ * entire model fits, the scratch layer is itself the last resident bank.
+ * With a partial fit, leave space for the frequency-based cache. */
+static bool q36_autotomy_prepare_experts(q36_engine *e) {
+    bool q4=e->variant==Q36_VARIANT_QWEN4_35B;
+    unsigned first=e->ssd_streaming_full_layers;
+    if (first>=Q36_N_LAYER) return first==Q36_N_LAYER;
+    q36_gpu_stream_expert_table table[Q36_MAX_LAYER]={0};
+    uint64_t max[3]={0},full=0;
+    for (unsigned il=0;il<Q36_N_LAYER;il++) {
+        q36_layer_weights *l=e->weights.layer+il;
+        q36_gpu_stream_expert_table *t=table+il;
+        if (e->ink) {
+            /* Inkling stores gate and up together in one expert row. */
+            *t=(q36_gpu_stream_expert_table){.model_map=e->model.map,.model_size=e->model.size,
+                .layer=il,.n_total_expert=Q36_N_EXPERT,.gate_offset=l->ffn_gate_exps->abs_offset,
+                .down_offset=l->ffn_down_exps->abs_offset,.gate_type=l->ffn_gate_exps->type,
+                .down_type=l->ffn_down_exps->type,.gate_expert_bytes=l->ffn_gate_exps->bytes/Q36_N_EXPERT,
+                .down_expert_bytes=l->ffn_down_exps->bytes/Q36_N_EXPERT};
+        } else *t=q36_stream_expert_table_make(&e->model,l,il);
+        const q36_tensor *w[]={l->ffn_gate_exps,l->ffn_up_exps,l->ffn_down_exps};
+        for (unsigned i=0;i<3;i++) if (w[i]) {
+            uint64_t bytes=w[i]->bytes/Q36_N_EXPERT;
+            if (max[i]<bytes) max[i]=bytes;
+            if (il+1<Q36_N_LAYER) full+=w[i]->bytes;
+            if (q36_gpu_inkling_packed() && q36_vulkan_pack_weight(e,w[i])) {
+                unsigned type=w[i]->type;
+                unsigned block=type==8 || type==20 ? 32 : type==40 ? 64 : 256;
+                t->packed_blocks[i]=w[i]->dim[0]/block;
+            }
+        }
+    }
+    uint64_t stride=max[0]+max[1]+max[2];
+    if (!stride) return false;
+    q36_gpu_qwen4_stream_cache_layout(max[0],max[1],max[2]);
+    unsigned slots=(Q36_N_LAYER-first)*Q36_N_EXPERT;
+    uint64_t limit=e->ssd_streaming_cache_bytes ? e->ssd_streaming_cache_bytes/stride :
+                   e->ssd_streaming_cache_experts;
+    bool manual=e->ssd_streaming_cache_bytes || e->ssd_streaming_cache_experts ||
+        e->ssd_streaming_preload_experts || e->ssd_streaming_full_layers_set;
+    if (manual && (limit || e->ssd_streaming_cache_bytes)) {
+        if (limit<Q36_N_EXPERT_USED) {
+            fprintf(stderr,"q36: --autotomy requires at least %u expert slots\n",Q36_N_EXPERT_USED);
+            return false;
+        }
+        if (limit<slots) slots=limit;
+    }
+    q36_gpu_set_streaming_expert_cache_budget(slots);
+    q36_gpu_set_streaming_full_layers(first);
+    if (!q36_gpu_autotomy_init(table,Q36_N_LAYER)) return false;
+    if (manual) return true;
+    unsigned ctx=q36_autotomy_initial(e->context_size);
+    if (q4 && ctx>256) ctx=256;
+    unsigned batch=q4 ? q36_q4_gpu_prefill_cap(e) : e->ink ? ink_vk_batch(e->prefill_cap_override) : q36_engine_gpu_prefill_cap(e);
+    q36_context_memory mem=q36_engine_context_memory(e,ctx,batch);
+    uint64_t reserve=mem.total_bytes;
+    if (e->mtp_ready) reserve+=mem.compressed_bytes+(32ull<<20);
+    if (reserve>UINT64_MAX/e->planned_sessions) return false;
+    reserve*=e->planned_sessions;
+    uint64_t room=q36_gpu_autotomy_available();
+    if (room<=reserve) return true;
+    room-=reserve;
+    /* Every streamed layer shares the remaining slots. Keep at least a
+     * quarter of its experts hot when the model exceeds the live heap. */
+    unsigned pinned=0;
+    while (pinned<Q36_N_LAYER) {
+        q36_gpu_stream_expert_table t=table[pinned];
+        uint64_t bytes=(t.gate_expert_bytes+t.up_expert_bytes+t.down_expert_bytes)*Q36_N_EXPERT;
+        bool last=pinned+1==Q36_N_LAYER;
+        uint64_t spare=room>=full ? 0 : (Q36_N_LAYER-pinned-1)*Q36_N_EXPERT*stride/4;
+        if ((!last && (bytes+spare>room || bytes+reserve>q36_gpu_autotomy_available())) ||
+            !q36_gpu_autotomy_pin(pinned,last)) break;
+        if (!last) { room-=bytes; full-=bytes; }
+        pinned++;
+    }
+    fprintf(stderr,"q36: autotomy %u/%u routed layers fully resident, KV grows from %u rows\n",
+            pinned,Q36_N_LAYER,ctx);
+    return true;
+}
+#endif
+
 static bool q36_gpu_prepare_model_weights(q36_engine *e) {
     q36_gpu_set_ssd_streaming(e->ssd_streaming);
     if (!q36_engine_configure_streaming_auto_cache(e)) {
@@ -12223,12 +12404,15 @@ static bool q36_gpu_prepare_model_weights(q36_engine *e) {
     }
 #endif
     bool cached = q36_vulkan_prewarm_weights(e);
-    if ((!cached && (e->variant == Q36_VARIANT_QWEN4_35B || e->variant == Q36_VARIANT_MUSE ||
+    if ((!cached && (e->autotomy || e->variant == Q36_VARIANT_QWEN4_35B || e->variant == Q36_VARIANT_MUSE ||
                     (q36_dist_enabled(&e->distributed) && !e->ssd_streaming))) ||
         !q36_gpu_finish_model_cache()) {
         fprintf(stderr, "q36: unable to make assigned model weights resident\n");
         return false;
     }
+#ifndef Q36_METAL
+    if (q36_autotomy_experts(e) && !q36_autotomy_prepare_experts(e)) return false;
+#endif
     if (!q36_engine_seed_streaming_expert_cache(e)) {
         return false;
     }
@@ -12282,6 +12466,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     e->cache_type_k = opt->cache_type_k;
     e->cache_type_v = opt->cache_type_v;
     e->power_percent = opt->power_percent > 0 ? opt->power_percent : 100;
+    e->autotomy = opt->autotomy;
     e->ssd_streaming = opt->ssd_streaming;
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
@@ -12348,6 +12533,20 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     e->variant = g_q36_shape.variant;
+    if (e->autotomy) {
+        if (e->backend!=Q36_BACKEND_VULKAN || q36_dist_enabled(&e->distributed)) {
+            fprintf(stderr,"q36: --autotomy requires single-device Vulkan\n");
+            q36_engine_close(e);
+            return 1;
+        }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        q36_gpu_set_uma_reserve(512ull<<20);
+        if (e->variant==Q36_VARIANT_NEMOCHONK || e->variant==Q36_VARIANT_FLASH_NEXT) e->ssd_streaming=true;
+        /* Keep the resident graph and its selected precision. Only routed
+         * weight fetches use the SSD cache. */
+        if (q36_autotomy_experts(e)) e->ssd_streaming=false;
+#endif
+    }
     e->display_name = g_q36_shape.name;
     e->hybrid_kv = q36_resolve_kv(e->backend, &e->cache_type_k, &e->cache_type_v);
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
@@ -12391,6 +12590,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             if (use_mtp) {
                 model_open(&e->mtp_model,opt->mtp_path,true);
                 q36_engine *draft=e->nc_draft=xcalloc(1,sizeof(*draft));
+                draft->autotomy=e->autotomy;
                 if (!nc_head_bind(draft,&e->mtp_model) || draft->model.n_tensors!=27) {
                     fprintf(stderr,"q36: expected a shared-table Nano IQ2_XXS MTP head\n");
                     q36_engine_close(e);
@@ -12456,11 +12656,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
                 return 1;
             }
             if (opt->mtp_path) {
-                if (!muse_dflash_bind(e,opt->mtp_path)) {
+                if (!muse_dflash_bind(e,opt->mtp_path) && !q36_autotomy_draft_fallback(e)) {
                     fprintf(stderr,"q36: cannot load Muse DFlash2 head %s\n",opt->mtp_path);
                     q36_engine_close(e);
                     return 1;
                 }
+            }
+            if (e->dflash) {
                 int limit=e->mtp_margin>0 ? DF_MAX : 4;
                 if (e->mtp_draft_tokens>limit) e->mtp_draft_tokens=limit;
                 g_q36_shape.dflash_width=e->mtp_draft_tokens;
@@ -12501,17 +12703,25 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             }
             e->weights.token_embd = (q36_tensor *)e->ink->embd;
             e->weights.output = (q36_tensor *)e->ink->output;
+            if (e->autotomy) for (unsigned i=0;i<INK_LAYERS;i++) {
+                e->weights.layer[i].ffn_gate_exps=(q36_tensor *)e->ink->layer[i].gate_up;
+                e->weights.layer[i].ffn_down_exps=(q36_tensor *)e->ink->layer[i].down;
+            }
             if (!q36_vulkan_set_model_spans(e) || !q36_vulkan_prewarm_weights(e) || !q36_gpu_finish_model_cache()) {
                 fprintf(stderr,"q36: unable to make Inkling weights resident on one device\n");
                 q36_engine_close(e);
                 return 1;
             }
-            if (e->dspark && !ink_dspark_upload(e)) {
+            if (e->dspark && !ink_dspark_upload(e) && !q36_autotomy_draft_fallback(e)) {
                 fprintf(stderr,"q36: unable to upload Inkling DSpark weights\n");
                 q36_engine_close(e);
                 return 1;
             }
             e->mtp_ready=e->dspark!=NULL;
+            if (e->autotomy && (!q36_gpu_set_model_fd(e->model.fd) || !q36_autotomy_prepare_experts(e))) {
+                q36_engine_close(e);
+                return 1;
+            }
             if (e->mtp_ready && e->mtp_draft_tokens>8) e->mtp_draft_tokens=8;
             if (e->mtp_ready) fprintf(stderr,"q36: Inkling DSpark head loaded: %s (draft=%d)\n",
                                       opt->mtp_path,e->mtp_draft_tokens);
@@ -13130,6 +13340,8 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
     return 0;
 }
 
+#include "q36_autotomy.inc"
+
 int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     q36_session *s;
     if (!out || !e || ctx_size <= 0 || ctx_size > e->context_limit + 1) return 1;
@@ -13138,13 +13350,23 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
 #ifndef Q36_METAL
     if (e->nc && e->backend==Q36_BACKEND_VULKAN && !e->ssd_streaming &&
         !nc_memory_fits("session",nc_session_memory(e,ctx_size),q36_gpu_uma_available())) return 1;
-    if (e->nc && e->ssd_streaming && !nc_reserve_session(e,ctx_size,&reserved)) {
+    if (e->autotomy) {
+        unsigned initial=q36_autotomy_initial(ctx_size);
+        if (q36_variant_is_qwen4(e->variant) && initial>256) initial=256;
+        uint64_t bytes=e->nc ? nc_session_memory(e,ctx_size) :
+            q36_engine_context_memory(e,initial,e->prefill_cap_override).total_bytes;
+        if (!q36_autotomy_room(e,bytes)) {
+            fprintf(stderr,"q36: autotomy cannot fit the initial session\n");
+            return 1;
+        }
+    }
+    if (e->nc && e->ssd_streaming && !e->autotomy && !nc_reserve_session(e,ctx_size,&reserved)) {
         fprintf(stderr,"q36: insufficient memory for NemoChonk context and expert cache\n");
         return 1;
     }
 #endif
     if (!e->nc && !e->ink && e->variant != Q36_VARIANT_MUSE && e->variant != Q36_VARIANT_FLASH_NEXT && e->backend != Q36_BACKEND_CPU &&
-        !q36_streaming_reserve_session(e, ctx_size, &reserved)) {
+        !e->autotomy && !q36_streaming_reserve_session(e, ctx_size, &reserved)) {
         fprintf(stderr, "q36: requested context leaves insufficient SSD streaming memory\n");
         return 1;
     }
@@ -13187,7 +13409,9 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         s->runtime = rt;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend == Q36_BACKEND_VULKAN && !q36_q4_gpu_init(rt,e)) {
-            q36_q4_state_free(rt); free(rt); free(s->logits); free(s->sample_probs); free(s); return 1;
+            q36_q4_state_free(rt);
+            free(rt);
+            s->runtime=NULL;
         }
 #endif
     } else if (q36_engine_uses_vulkan_runtime(e)) {
@@ -13197,7 +13421,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         s->runtime = q36_vulkan_runtime_create(ctx_size, e->layer_start, e->layer_end,
                                                q36_engine_gpu_prefill_cap(e),
                                                e->mtp_ready,
-                                               e->ssd_streaming,
+                                               e->ssd_streaming,e->autotomy,
                                                e->cache_type_k,
                                                e->cache_type_v);
 #endif
@@ -13213,12 +13437,22 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         free(s->mtp_logits);
         free(s->vision_spans);
         free(s);
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (e->autotomy && e->mtp_ready && q36_gpu_synchronize()) {
+            q36_autotomy_release_mtp(e);
+            return q36_session_create(out,e,ctx_size);
+        }
+#endif
         return 1;
     }
     if (e->mtp_ready && !e->dspark && !e->dflash && !e->q4_mtp && !e->distributed.mtp_worker) {
         s->mtp_logits = xmalloc((size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
         memset(s->mtp_logits, 0, (size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
 
+    }
+    if (e->autotomy) {
+        s->next=e->sessions;
+        e->sessions=s;
     }
     e->session_bytes += reserved;
     e->live_sessions++;
@@ -13245,6 +13479,11 @@ void q36_session_free(q36_session *s) {
     if (s->engine->distributed.role == Q36_DISTRIBUTED_WORKER &&
         getenv("Q36_VK_MEMORY_REPORT")) q36_gpu_print_memory_report("pipeline worker");
 #endif
+    if (s->engine->autotomy) {
+        q36_session **link=&s->engine->sessions;
+        while (*link!=s) link=&(*link)->next;
+        *link=s->next;
+    }
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     q36_tokens_free(&s->ink_batches);
@@ -13301,6 +13540,7 @@ static bool q36_session_reserve_kv(q36_session *s, uint32_t need,
                                    uint32_t rows) {
     if (!s || need > (uint32_t)s->ctx_size) return false;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->autotomy) return q36_autotomy_reserve(s,need,rows);
     if (s->engine->variant==Q36_VARIANT_MUSE && s->engine->backend==Q36_BACKEND_VULKAN)
         return muse_gpu_reserve(s,need,rows);
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) return ink_vk_reserve(s,need);
@@ -13461,8 +13701,8 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
             q36_dump_select(s,i,n,logits);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
             if (vk) {
-                uint32_t reserve=prompt->len;
-                if (s->engine->variant==Q36_VARIANT_QWEN4_35B &&
+                uint32_t reserve=s->engine->autotomy ? i+n : (unsigned)prompt->len;
+                if (!s->engine->autotomy && s->engine->variant==Q36_VARIANT_QWEN4_35B &&
                     reserve>((q36_q4_state *)s->runtime)->cap && reserve<(uint32_t)s->ctx_size) {
                     // Leave room to decode when the prompt already needs a larger cache.
                     uint32_t room=(uint32_t)s->ctx_size-reserve;
@@ -14031,7 +14271,7 @@ static bool q36_session_ensure_logits_host(q36_session *s) {
     if (s->logits_host_valid) return true;
 #ifndef Q36_NO_GPU
 #if !defined(Q36_METAL)
-    if (s->engine->nc_draft && s->gpu_top2_valid) {
+    if (s->engine->nc && s->gpu_top2_valid) {
         nc_gpu *g=s->runtime;
         s->logits_host_valid=q36_gpu_tensor_read(g->logits,0,s->logits,NC_VOCAB*4) &&
                              q36_all_finite(s->logits,NC_VOCAB);
@@ -14958,6 +15198,18 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    /* Reserve before taking any draft pointers or starting verification.
+     * Growth can permanently switch the whole engine to ordinary decode. */
+    if (e && e->autotomy && e->mtp_ready) {
+        int count=e->mtp_draft_tokens;
+        if (count>max_tokens) count=max_tokens;
+        if (count>accepted_cap) count=accepted_cap;
+        if (count>s->ctx_size-s->checkpoint.len) count=s->ctx_size-s->checkpoint.len;
+        if (count>1 && !q36_session_reserve_kv(s,s->checkpoint.len+count,s->checkpoint.len)) {
+            accepted[0]=first_token;
+            return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
+        }
+    }
     if (e && e->nc && e->mtp_ready) {
         nc_gpu *g=s->runtime;
         accepted[0]=first_token;
@@ -15815,7 +16067,7 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
         return 1;
     }
     q36_session_invalidate(s);
-    if (!muse_gpu_reserve(s, rows, 0)) {
+    if (!q36_session_reserve_kv(s, rows, 0)) {
         q36_payload_set_err(err, errlen, "failed to reserve Muse checkpoint");
         return 1;
     }
@@ -15974,7 +16226,7 @@ replay_done:
     }
     q36_session_invalidate(s);
     q36_session_trim_inkling_kv(s, rows);
-    if (!ink_vk_reserve(s, rows)) {
+    if (!q36_session_reserve_kv(s, rows, 0)) {
         q36_payload_set_err(err, errlen, "failed to grow Inkling KV cache for checkpoint");
         return 1;
     }
@@ -16082,7 +16334,10 @@ static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
     int rc = q36_payload_read_bytes(fp, encoded, bytes, &remaining, err, errlen);
     if (!rc) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-        if (s->engine->backend == Q36_BACKEND_VULKAN && ink_payload_layout_matches(s, rows, h, keys))
+        if (s->engine->autotomy && !q36_session_reserve_kv(s,rows,0)) {
+            q36_payload_set_err(err,errlen,"failed to reserve Inkling checkpoint");
+            rc=1;
+        } else if (s->engine->backend == Q36_BACKEND_VULKAN && ink_payload_layout_matches(s, rows, h, keys))
             rc = ink_load_vk_state(s, fp, rows, h, encoded, remaining, err, errlen);
         else
 #endif
@@ -16425,7 +16680,7 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->backend==Q36_BACKEND_VULKAN) {
         ink_vk_trim_kv(s->runtime,n);
-        if (n && !ink_vk_reserve(s,n)) {
+        if (n && !q36_session_reserve_kv(s,n,0)) {
             q36_tokens_free(&prompt);
             q36_payload_set_err(err,errlen,"failed to grow Inkling KV cache for replay");
             return 1;
@@ -16577,7 +16832,7 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         return 1;
     }
 
-    if (version == Q36_PAYLOAD_VERSION_MTP && !q36_engine_has_mtp(s->engine)) {
+    if (version == Q36_PAYLOAD_VERSION_MTP && !q36_engine_has_mtp(s->engine) && !s->engine->autotomy) {
         q36_payload_set_err(err, errlen, "MTP checkpoint requires MTP support");
         return 1;
     }
@@ -16653,7 +16908,17 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
                     return 1;
             }
         }
-        if (version == Q36_PAYLOAD_VERSION_MTP &&
+        if (version==Q36_PAYLOAD_VERSION_MTP && !rt->mtp_enabled) {
+            uint64_t tail=q36_full_k_bytes(n_tokens,payload_type_k)+q36_full_v_bytes(n_tokens,payload_type_v)+
+                (uint64_t)Q36_N_EMBD*sizeof(float);
+            unsigned char buf[65536];
+            while (tail) {
+                uint64_t n=tail<sizeof(buf) ? tail : sizeof(buf);
+                if (q36_payload_read_bytes(fp,buf,n,&remaining,err,errlen)) return 1;
+                tail-=n;
+            }
+            if (q36_payload_mtp_legacy_mask(fp,&remaining,err,errlen)) return 1;
+        } else if (version == Q36_PAYLOAD_VERSION_MTP &&
             (q36_payload_read_tensor(rt->mtp_full.k, fp, q36_full_k_bytes(n_tokens, rt->mtp_full.type_k), &remaining, err, errlen) ||
              q36_payload_read_tensor(rt->mtp_full.v, fp, q36_full_v_bytes(n_tokens, rt->mtp_full.type_v), &remaining, err, errlen) ||
              q36_payload_read_tensor(rt->last_h, fp, (uint64_t)Q36_N_EMBD * sizeof(float), &remaining, err, errlen) ||

@@ -155,6 +155,9 @@ static bool q36_q4_gpu_moe_batch(q36_q4_gpu *g, const q36_model *m,
         memcpy(meta,ids,Q36_N_EXPERT_USED*4); memcpy(meta+64,weights,Q36_N_EXPERT_USED*4);
         if (!q36_gpu_tensor_write(g->row[t][Q4_SEL],0,meta,sizeof(meta))) return false;
     }
+    if (s->engine->autotomy && il>=s->engine->ssd_streaming_full_layers &&
+        !q36_gpu_autotomy_stage(il,g->base[Q4_SEL],NULL,
+                             g->tokens,q36_q4_gpu_stride(Q4_SEL)/4,Q36_N_EXPERT_USED)) return false;
     g->input_q8=q36_gpu_qwen4_quantize(g->base[Q4_Q],g->base[Q4_X],Q36_N_EMBD,g->tokens);
     return g->input_q8 && q36_q4_gpu_routed(g,m,l) && q36_q4_gpu_shared(g,m,l,true,true);
 }
@@ -207,6 +210,7 @@ static bool q36_q4_gpu_forward_batch(q36_session *s, const int *tokens, uint32_t
     const q36_model *m=&s->engine->model;
     const q36_weights *w=&s->engine->weights;
     if (!g || !n || n>g->batch_cap || !q36_q4_gpu_rows(g,n)) return false;
+    if (n>1 && s->engine->autotomy) q36_gpu_stream_expert_cache_note_tokens(n);
     g->tokens=n; g->batch=false; g->input_q8=false;
     q36_q4_gpu_row(g,0);
     if (n==1) return q36_q4_gpu_forward_slice(s,tokens[0],pos,logits,first,last,input,output,image,positions);

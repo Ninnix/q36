@@ -262,10 +262,23 @@ typedef struct q36_gpu_stream_expert_table {
     uint32_t gate_type;
     uint32_t up_type;
     uint32_t down_type;
+    uint32_t packed_blocks[3];
     bool has_gate_scales;
     bool has_up_scales;
     bool has_down_scales;
 } q36_gpu_stream_expert_table;
+
+bool q36_gpu_draft_range(const void *src, uint64_t bytes);
+bool q36_gpu_draft_failed(void);
+void q36_gpu_release_draft(void);
+void q36_gpu_release_pools(void);
+uint64_t q36_gpu_autotomy_available(void);
+uint64_t q36_gpu_autotomy_shortfall(uint64_t bytes);
+bool q36_gpu_autotomy_init(const q36_gpu_stream_expert_table *tables, unsigned layers);
+bool q36_gpu_autotomy_pin(unsigned layer, bool last);
+bool q36_gpu_autotomy_stage(unsigned layer, q36_gpu_tensor *selected, const uint32_t *ids,
+                          unsigned rows, unsigned stride, unsigned used);
+uint64_t q36_gpu_autotomy_trim(uint64_t bytes);
 
 struct q36_ssd_prefetch;
 uint64_t q36_gpu_stream_hint_experts(const q36_gpu_stream_expert_table *table,

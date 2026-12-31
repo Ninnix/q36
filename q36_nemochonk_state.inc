@@ -149,6 +149,7 @@ static int nc_snapshot_load(q36_session *s,unsigned pos,nc_stream st,char *err,s
     q36_tokens t={.v=xmalloc(pos*4),.len=pos,.cap=pos};
     if (nc_transfer(&st,t.v,pos*4)) goto fail;
     for (unsigned i=0;i<pos;i++) if ((unsigned)t.v[i]>=NC_VOCAB) goto fail;
+    if (e->autotomy && !q36_session_reserve_kv(s,pos,0)) goto fail;
     /* A different draft or CPU/Vulkan switch requires a new cache.
      * Preserve the exact input tokens across that transition. */
     if (meta[2]!=(e->backend==Q36_BACKEND_VULKAN) ||

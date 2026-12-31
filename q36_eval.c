@@ -1208,6 +1208,7 @@ typedef struct {
     q36_think_mode think_mode;
     bool plain;
     bool warm_weights;
+    bool autotomy;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -1698,6 +1699,8 @@ static eval_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--cuda") || !strcmp(arg, "--rocm")) {
             fprintf(stderr, "q36-eval: %s is not supported in this q36 port\n", arg);
             exit(2);
+        } else if (!strcmp(arg, "--autotomy")) {
+            c.autotomy = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -4713,6 +4716,7 @@ int main(int argc, char **argv) {
         .cache_type_k = cfg.cache_type_k,
         .cache_type_v = cfg.cache_type_v,
         .warm_weights = cfg.warm_weights,
+        .autotomy = cfg.autotomy,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
     };

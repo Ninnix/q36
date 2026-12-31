@@ -54,6 +54,7 @@ typedef struct {
     uint32_t ssd_streaming_preload_experts;
     q36_kv_cache_type cache_type_k;
     q36_kv_cache_type cache_type_v;
+    bool autotomy;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -108,6 +109,7 @@ static void usage(FILE *fp) {
         "  --temp F              Sampling temperature. Default: 0 (greedy).\n"
         "                         Other sampling defaults come from the loaded model.\n"
         "  --seed N              Sampling seed, reset at each frontier. Default: 1\n"
+        "  --autotomy             Grow KV on demand. Release MTP, then stream cold experts (Vulkan).\n"
         "  --ssd-streaming        SSD-backed model streaming instead of full residency.\n"
         "  --ssd-streaming-cold   SSD streaming: skip the default expert-cache preload.\n"
         "  --ssd-streaming-cache-experts N|NGB\n"
@@ -345,6 +347,8 @@ static bench_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.mtp_margin = (float)v;
+        } else if (!strcmp(arg, "--autotomy")) {
+            c.autotomy = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -575,6 +579,7 @@ int main(int argc, char **argv) {
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .ssd_streaming_preload_experts = cfg.ssd_streaming_preload_experts,
+        .autotomy = cfg.autotomy,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .cache_type_k = cfg.cache_type_k,

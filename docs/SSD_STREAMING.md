@@ -14,6 +14,10 @@ on two BC-250s; SSD streaming on one board offers modest performance.
 For [NemoChonk Nano](#nemochonk-nano), use SSD streaming on one BC-250
 or a fully resident [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b).
 
+For a growing context on one Vulkan board, see
+[`--autotomy`](KV_CACHE.md#autotomy). It can start with fully resident layers
+and return expert memory to the KV cache during inference.
+
 ## Start with the automatic budget
 
 On a BC-250, use streaming for the larger Qwen3.6 Q4 model:
