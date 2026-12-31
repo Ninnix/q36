@@ -13,9 +13,34 @@ to change it; pass `-m FILE` to select a supported GGUF. Run from the
 repository root. For Apple Silicon and smaller Macs, see [Metal](METAL.md#server-and-agent).
 
 Resident Vulkan uses [hybrid KV caches](KV_CACHE.md#precision) for
-Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Other models use Q8_0
-keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
+Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Qwen3.6 and Qwen3.8 use
+Q8_0 keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
 any of the three hybrid models.
+
+### NemoChonk Nano
+
+On one BC-250, start the server with SSD streaming. On two boards, use
+the [resident coordinator and worker](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
+and run `q36-server` on the coordinator. Both modes use [native FP8](KV_CACHE.md#nemochonk-nano).
+
+```sh
+./download_model.sh nemochonk
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+./q36-server --vulkan --ssd-streaming -m "$base-UD-IQ2_XXS.gguf" --ctx 65536
+```
+
+In another terminal, try a request at [low effort](#thinking-modes).
+
+```sh
+curl -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk-nano-95b-a7b","reasoning_effort":"low",
+       "messages":[{"role":"user","content":"What is 2 + 2? Give only the number."}],
+       "temperature":0,"max_tokens":256}'
+```
+
+For [vision or MTP](MODELS.md#optional-nano-downloads), add the corresponding
+file option to the server command. The worker needs only the target GGUF.
 
 ## APIs
 

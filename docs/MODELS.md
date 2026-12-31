@@ -55,50 +55,38 @@ no implemented MTP head.
 
 ## NemoChonk Nano 95B-A7B
 
-Use the [Unsloth Preview UD-IQ2_XXS file](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf).
-The downloader checks the file size and SHA-256. Pass the file explicitly.
+Download the [Unsloth Preview UD-IQ2_XXS GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf).
+Pass `-m` explicitly. The default Linux model remains Qwen4.
 
 ```sh
 ./download_model.sh nemochonk
-model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
-./q36 --vulkan --ssd-streaming -m "$model" --ctx 4096 --temp 0 -n 64 -p "What is the capital of Italy?"
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+model=$base-UD-IQ2_XXS.gguf
+./q36 --vulkan --ssd-streaming -m "$model" --ctx 32768 -p "What is the capital of Italy?"
 ```
 
-NemoChonk uses Tekken tokenization and three residual streams. The
-CPU reference uses F16 K, V and index keys. Run it with `--cpu` in place
-of `--vulkan --ssd-streaming`. Both Vulkan modes follow the
-[checkpoint's FP8 settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L24-L34).
-Each sparse layer stores 528 bytes of K and V plus 132 bytes for the index
-key per token. This includes one FP32 power-of-two scale per 128 E4M3FN
-values. As in Mistral's vLLM fork, the [K/V writer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py#L45-L66)
-rounds scales up and the [indexer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py#L55-L56)
-floors query and key peaks at `1e-10`. The BC-250 unpacks FP8 in the shader
-and computes attention in FP32. The eight sparse layers store 5,280 bytes
-per token in total. The 32 recurrent layers use 30.19 MiB of
-FP32 state per session. By default, streamed Vulkan groups up to 4,096
-prompt tokens to reuse expert reads. The resident pair uses 64-token
-chunks so the boards can work concurrently. Use `--prefill-chunk N` to
-change this, up to 4,096 rows or the context size.
+| Hardware | How to run Nano |
+| --- | --- |
+| CPU | Text reference with `./q36 --cpu -t 16 -m "$model" --ctx 4096 --temp 0 -n 16 -p "What is 2 + 2?"` |
+| One BC-250 | Use [SSD streaming](SSD_STREAMING.md#nemochonk-nano). The engine sizes the expert cache automatically. |
+| Two BC-250s | Use [two resident stages](DISTRIBUTED.md#nemochonk-nano-95b-a7b). Set the split explicitly on both boards. |
 
-The GGUF already stores several projection matrices in Q8_0. The BC-250
-kernel processes blocks of those matrices in parallel while preserving
-the sum order. K, V and index keys still use the FP8 format above.
-Both Vulkan modes support a separate [Nano MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
-Omitting `--mtp` or setting `--mtp-draft 1` leaves the draft head unopened.
-Both Vulkan modes also support the [vision projector](#vision).
+Both Vulkan modes use the [native FP8 cache](KV_CACHE.md#nemochonk-nano)
+and read input embeddings on demand from the mapped GGUF. This saves a
+432 MiB Vulkan allocation. The CPU reference uses F16. Nano has no Metal
+or single-board resident Vulkan path.
 
-The [SSD cache](SSD_STREAMING.md#nemochonk-nano) grows in occupancy as
-the router requests experts. Its automatic capacity depends on the
-context, prefill width and number of sessions. With a 256-token context
-on one BC-250 it holds 6,217 experts. To limit it, use
-`--ssd-streaming-cache-experts 512` for 794 MiB or specify a byte
-budget such as `--ssd-streaming-cache-experts 4GB`. Each slot holds both
-matrices of one expert. The minimum is ten slots. Both the single board
-and the resident pair read input embeddings on demand from the mapped
-GGUF. The 432 MiB embedding table stays out of the Vulkan allocation.
+### Optional Nano downloads
 
-See [two-board setup](DISTRIBUTED.md#nemochonk-nano-95b-a7b) and
-[reference comparisons](TESTING.md#nemochonk-nano-95b-a7b).
+| Download | Enable on the single board or coordinator |
+| --- | --- |
+| `./download_model.sh nemochonk-mtp` | `--mtp "$base-MTP-IQ2_XXS-350M.gguf"` for [speculative decoding](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) |
+| `./download_model.sh nemochonk-vision` | `--vision "$base-mmproj-F16.gguf"` for [disk-streamed vision](#vision) |
+
+The two files are independent. Omit `--mtp` to leave the draft head
+unopened. Use the same model and backend options with `q36-agent`,
+`q36-server`, `q36-bench` or `q36-eval`. See [agent effort levels](AGENT.md#generation-and-thinking),
+[server setup](SERVER.md#nemochonk-nano) and [parity checks](TESTING.md#nemochonk-nano-95b-a7b).
 
 ## Muse Glimmer 1.5 30B
 
@@ -226,8 +214,8 @@ directories contain the optional IQ4_NL shards.
 
 ## Vision
 
-For NemoChonk Nano, download the matching Unsloth F16 projector and start
-the CLI with the UD-IQ2_XXS model.
+For [NemoChonk Nano](#nemochonk-nano-95b-a7b), add the Unsloth F16 projector
+to the downloaded UD-IQ2_XXS model.
 
 ```sh
 ./download_model.sh nemochonk-vision

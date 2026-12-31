@@ -104,22 +104,22 @@ static void usage(FILE *fp) {
         "  --vision FILE\n"
         "      Vision projector matching the loaded model (Vulkan).\n"
         "  --mtp-draft N\n"
-        "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
+        "      MTP block limit (default 8). Nano on SSD uses pairs. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"
         "      Sample block boundaries and accept greedy tails. Default with --mtp.\n"
         "      This changes the sampling distribution at positive temperature.\n"
         "  --no-mtp-opportunistic\n"
         "      Sample every token at positive temperature; keep greedy MTP.\n"
         "  --mtp-margin F\n"
-        "      Minimum recursive-draft confidence. Default: 0 (adaptive depth)\n"
+        "      Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.\n"
         "  -c, --ctx N\n"
         "      Context size allocated for the session. Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
         "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
         "      Use f16, q8_0 or q4_0 values across all layers.\n"
-        "      Omit both flags for model-specific KV on resident Vulkan.\n"
-        "      Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
+        "      Omit both flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.\n"
+        "      Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.\n"
         "  --metal | --vulkan\n"
         "      Use Metal on Apple Silicon or Vulkan on Linux/BC-250.\n"
         "  --cpu\n"
@@ -1063,8 +1063,8 @@ static void print_repl_help(void) {
     puts("  /help          Show this help.");
     puts("  /think         Use normal thinking mode.");
     puts("  /think-minimal, /think-low, /think-medium, /think-xhigh   Select reasoning effort.");
-    puts("  /think-max     Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max at 98304 context tokens.");
-    puts("  /nothink       Disable thinking mode.");
+    puts("  /think-max     Use max on NemoChonk, xhigh on Qwen4 and Inkling, or Qwen3.x Think Max from 98304 tokens.");
+    puts("  /nothink       Request direct replies. NemoChonk hides reasoning at low effort.");
     puts("  /clear         Clear the current chat history.");
     puts("  /ctx N         Set context size for following prompts.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");

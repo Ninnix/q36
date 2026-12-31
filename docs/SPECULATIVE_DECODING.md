@@ -2,9 +2,10 @@
 
 [README](../README.md) | [Models](MODELS.md) | [Performance](PERFORMANCE.md#mtp-measurements)
 
-MTP is opt-in. It drafts several tokens and verifies them against the target
-model. Plain decoding remains the default; speedups depend on the prompt,
-context, and accepted draft length.
+MTP drafts tokens and verifies them against the target model. Plain decoding
+is the default. Speedups depend on the prompt, context and accepted draft
+length. For separate heads, see [Inkling](#inkling-2-mini-on-the-bc-250),
+[Muse](#muse-glimmer-15-on-the-bc-250) and [NemoChonk](#nemochonk-nano-on-the-bc-250).
 
 ## Enable MTP
 
@@ -12,7 +13,7 @@ The Qwen3.6 `q36-q2` download includes its MTP support in the main GGUF;
 enable it explicitly with `--mtp`.
 Embedded heads are supported in 41-block MoE GGUFs and in both supported
 65-block Qwen3.8-27B GGUFs. Use `--mtp` without a filename to select the
-embedded head, or `--mtp FILE` for a separate support GGUF. In `q36`,
+embedded head, or `--mtp FILE` for a separate support GGUF. For Qwen in `q36`,
 `q36-server`, and `q36-agent`, this enables the tuned BC-250 configuration:
 up to eight tokens, adaptive draft confidence (`--mtp-margin 0`), and
 opportunistic sampling. Explicit depth, margin, and sampling options override
@@ -174,19 +175,10 @@ It commits the accepted prefix on both boards.
 
 ## NemoChonk Nano on the BC-250
 
-Nano tool requests can use MTP in the agent and on the non-batched server
-path. Verification stops at native thinking and tool controls, possible
-JSON endings and EOS. This allows the parser to finish a call before
-another draft is accepted. Server requests with tools and `ignore_eos`
-or a frequency penalty use ordinary decoding. Use `--temp 0` for greedy
-parity tests.
-
-Download the [350M draft](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF)
+Nano requires `--mtp FILE` on Vulkan. [Download the 350M draft](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF)
 or [build it locally](../gguf-tools/README.md#nemochonk-nano-mtp).
-QuarkStar pairs this 341,986,656-byte head with the Unsloth UD-IQ2_XXS target.
-The draft shares the target's disk-backed embedding and resident output
-matrix. Its extra attention layer stores K, V and index keys in E4M3FN
-with the same scales as the target.
+This 342 MB head shares the Unsloth target's disk-backed embedding and
+resident output matrix. Its attention layer uses the same [FP8 cache](KV_CACHE.md#nemochonk-nano).
 
 ```sh
 ./download_model.sh nemochonk
@@ -198,49 +190,32 @@ head=$base-MTP-IQ2_XXS-350M.gguf
   --temp 0 -n 128 -p "Write a Python function to merge two sorted lists."
 ```
 
-The optional [vision projector](MODELS.md#vision) stays on disk. The target
-and draft consume the same projected image rows during prefill. Omit
-`--mtp`, pass `--mtp-draft 1` or set `Q36_MTP_SPEC_DISABLE=1` to leave the
-Nano head unopened and keep the full plain-decode expert cache.
+On [one board](SSD_STREAMING.md#nemochonk-nano), the target verifies the
+seed and one guess together to share expert reads. A draft margin of zero
+selects the default gap of 3 between the two highest logits. A larger gap
+skips more uncertain guesses. Compare against plain decode on your prompts.
+Short requests or frequent rejections can erase the speedup.
 
-On one board the target verifies the seed and one guess together to
-share expert reads. The SSD confidence gate compares the two highest
-draft logits. A zero margin selects the default gap of 3. Raising the
-gap skips more reads for uncertain guesses. The [automatic expert
-cache](SSD_STREAMING.md#nemochonk-nano) borrows unused prefill rows and
-the space beyond the active target KV prefix. It releases overlapping
-experts before writing either verification row. An explicit expert
-cache limit disables borrowing. Short or unpredictable requests can
-run faster with plain decode.
+On a [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
+`--mtp "$head" --mtp-draft 8` only to the coordinator. The coordinator
+can run one token ahead while the worker finishes the current token.
+A block can contain up to eight tokens. The worker sees only confirmed
+tokens. Nano does not support `--mtp-worker` or use the SSD margin here.
 
-For known prompt tokens the draft batches the input projection and
-fills its shifted attention cache without running the experts. During
-verification the target writes tentative recurrent state into a second
-bank. A fourth convolution slot preserves the last three committed
-inputs. Acceptance switches banks and a rejection leaves the committed
-bank selected. Greedy selection reads two IDs from Vulkan. Requesting
-the full logits still returns the complete FP32 vector.
+Omit `--mtp`, pass `--mtp-draft 1` or set `Q36_MTP_SPEC_DISABLE=1` to leave
+the Nano head unopened. In `q36-bench` the draft limit defaults to 1,
+so set `--mtp-draft 2` on SSD or `--mtp-draft 8` on the resident pair.
+With [vision](MODELS.md#vision) enabled, the target
+and draft consume the same projected image rows during prefill.
 
-On the [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
-`--mtp "$head" --mtp-draft 8` only to the coordinator. Use 19/21 for
-speed or try 18/22 when the coordinator needs more room for KV. While
-the worker finishes the current token, the coordinator drafts and runs
-the next prefix. The worker always sees confirmed tokens. At a block
-limit the coordinator can keep one tentative prefix for the next call.
-It reuses the work only if the caller selects that token. The SSD
-confidence gate is unused in this mode.
+The agent and non-batched server can use Nano MTP with tools. Verification
+stops at native thinking and tool controls, possible JSON endings and EOS.
+Tool requests with `ignore_eos` or a frequency penalty use ordinary decoding
+on the server.
 
-If an agent or server discards the last token of a multi-token acceptance,
-the engine can select the previous recurrent bank, move the FP8 frontier
-back one row and project the saved hidden vector. The next step overwrites
-the discarded row. On a resident pair the worker retains the previous
-state and the coordinator keeps a third bank for the tentative prefix.
-Longer rewrites still require replay.
-
-Use `Q36_MTP_PROFILE=1` for counts at session close. The `reused`
-counter reports cross-block matches separately from in-block acceptance. See
-[live tests](TESTING.md#nemochonk-live-mtp) for acceptance, memory and
-throughput. Use temperature zero for greedy parity.
+Use `--temp 0` for [greedy parity tests](TESTING.md#nemochonk-live-mtp).
+Set `Q36_MTP_PROFILE=1` to print counters at session close. The `reused`
+count tracks matches across blocks separately from in-block acceptance.
 
 ## Sampling
 

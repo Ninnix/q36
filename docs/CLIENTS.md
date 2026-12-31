@@ -32,17 +32,24 @@ hide reasoning, which still counts toward the output limit.
   --ctx 65536 --prefill-chunk 256
 ```
 
-## Server client tests
+## NemoChonk Nano
 
-For a [NemoChonk server with vision](MODELS.md#vision), run the attachment
-check in a second terminal. The test sends the same ticket PNG to each
-client and checks the train number, gate and access code. Omit flags for
-clients you do not have installed.
+Start the [Nano server](SERVER.md#nemochonk-nano) and set the client model
+ID to `nemochonk-nano-95b-a7b`. Choose `low`, `high` (default) or `max`.
+Disabling thinking selects `low` and hides the reasoning.
+
+For images, [download the projector](MODELS.md#optional-nano-downloads)
+and add `--vision "$base-mmproj-F16.gguf"` to the server command.
+Run the attachment check in a second terminal. The test sends the same
+ticket PNG to each client and checks the train number, gate and access
+code. Omit flags for clients you do not have installed.
 
 ```sh
 python3 tests/test_server_clients.py --image --pi "$(command -v pi)" \
   --opencode "$(command -v opencode)" --hermes "$(command -v hermes)"
 ```
+
+## Server client tests
 
 Start an idle server with the model you want to test. Use a private test
 directory because traces and checkpoints contain prompt and tool text.

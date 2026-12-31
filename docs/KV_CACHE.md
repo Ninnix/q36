@@ -4,14 +4,16 @@
 
 ## Precision
 
-On resident Vulkan, omit both `-ctk` and `-ctv` to let the CLI, server,
+On Vulkan, omit both `-ctk` and `-ctv` to let the CLI, server,
 agent, benchmark or evaluator choose the layout after reading the model.
-The table lists the defaults in key/value order.
+The table lists resident defaults in key/value order. Nano uses the same
+format for SSD streaming and resident pipelines.
 
 | Model | Global attention | Sliding window |
 | --- | --- | --- |
 | Glimmer 1.5 | Q4_1/Q4_1 | F16/F16 |
 | Inkling 2 Mini | Q4_0/Q4_0 | Q8_0/Q8_0 |
+| [NemoChonk Nano](#nemochonk-nano) | E4M3FN K, V and sparse index | — |
 | Qwen4-35B-A3B | NVFP4/NVFP4 with an FP8 sparse index | — |
 | Qwen3.6 MoE, Qwen3.8 27B and Flash Next | Q8_0/Q4_0 | — |
 
@@ -59,9 +61,9 @@ A long reply can still require a full copy of both windows. The session
 byte count includes only saved pages, while the capacity estimate budgets
 for the worst case.
 
-Resident Metal defaults to Q8_0/Q4_0. CPU and SSD streaming default to
-F16/F16. On resident Vulkan, setting either flag disables the hybrid
-layout. Choose `f16`, `q8_0` or `q4_0` independently for keys and values
+Resident Metal defaults to Q8_0/Q4_0. CPU and non-Nano SSD streaming
+default to F16/F16. On Vulkan models with configurable caches, setting
+either flag disables the hybrid layout. Choose `f16`, `q8_0` or `q4_0` independently for keys and values
 across all layers. An omitted key type then defaults to Q8_0 and an
 omitted value type to Q4_0.
 
@@ -103,6 +105,32 @@ are recorded in the Vulkan checkpoint layout.
 
 Checkpoints also identify the hybrid layout. Changing layouts requires a
 fresh prefill. Qwen3.6 retains its 262144-token native context.
+
+## NemoChonk Nano
+
+On Vulkan, Nano fixes K, V and the sparse index keys to the
+[checkpoint’s FP8 format](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L24-L34).
+Leave `-ctk` and `-ctv` unset. Each group of 128 E4M3FN values has one
+FP32 power-of-two scale. As in Mistral's vLLM fork, the
+[K/V writer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py#L45-L66)
+rounds scales up and the [indexer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py#L55-L56)
+floors query and key peaks at `1e-10`. The BC-250 decodes FP8 in the shader
+and computes attention in FP32. Q8_0 projection weights are independent
+of the KV format. The CPU reference uses F16 throughout the cache.
+
+Each of eight sparse layers needs 528 bytes for K and V together plus
+132 bytes for the index per token. The 32 recurrent layers use a fixed
+30.19 MiB of FP32 state per session. At 262,144 tokens, target KV and
+index rows occupy 1,320 MiB. A separate [MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
+adds one 165 MiB draft cache at that length.
+
+- [One board](SSD_STREAMING.md#nemochonk-nano) allocates the requested
+  capacity up front and can temporarily use unfilled rows for expert weights.
+- [Two boards](DISTRIBUTED.md#nemochonk-nano-95b-a7b) store only their own
+  layers. The documented splits place four sparse layers on each board
+  (660 MiB apiece at full length). The draft cache stays on the coordinator.
+  In-place growth avoids copying the previous allocation when extending
+  a layer. It does not reduce the final bytes per token.
 
 ## BC-250 results for the hybrid defaults
 
@@ -413,6 +441,14 @@ row layout and ring size. Old unrotated Q8/Q8 rows are incompatible.
 Keep `--prefill-chunk` unchanged across restarts.
 Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
 For those configurations, disk cached-token counts include replayed tokens.
+
+NemoChonk Nano text sessions use version 9. They save the token IDs,
+next-token logits, recurrent state and occupied KV and index rows. With
+MTP, the checkpoint also holds the draft cache and last hidden vector.
+On two boards the coordinator includes the worker's layers in the same file.
+Changing between CPU and Vulkan or changing the draft head causes a replay
+of the saved tokens. A different target GGUF invalidates the checkpoint.
+The [agent restores image sessions](AGENT.md#saved-sessions) from saved images.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

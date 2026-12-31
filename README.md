@@ -4,7 +4,8 @@
 
 **QuarkStar** is a small native inference engine for **Qwen4-35B-A3B**.
 It also runs **Qwen3.8-27B**, **Qwen3.8 Flash Next**, **Qwen3.6-35B-A3B**,
-**Inkling 2 Mini**, and [**NemoChonk Nano 95B-A7B**](docs/MODELS.md#nemochonk-nano-95b-a7b).
+**Inkling 2 Mini**, **Muse Glimmer 1.5**, and
+[**NemoChonk Nano 95B-A7B**](docs/MODELS.md#nemochonk-nano-95b-a7b).
 It is self-contained and deliberately narrow, not a general GGUF runner.
 Use the GGUF files the project provides; they are part of the project itself.
 The main paths are model-specific Vulkan and Metal graph executors with
@@ -160,6 +161,18 @@ and experts stay resident while QuarkStar reads engram rows from SSD on demand.
 ./download_model.sh qwen4-35b
 ```
 
+For **NemoChonk Nano 95B-A7B**, use SSD streaming on one BC-250 or
+[split the resident model across two boards](docs/DISTRIBUTED.md#nemochonk-nano-95b-a7b).
+On one board, start with the Unsloth UD-IQ2_XXS model (24.92 GiB).
+
+```sh
+./download_model.sh nemochonk
+./q36 --vulkan --ssd-streaming -m gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+```
+
+The [Nano setup guide](docs/MODELS.md#nemochonk-nano-95b-a7b) covers the CPU
+reference, native FP8 cache, optional vision projector and 342 MB MTP head.
+
 For [Metal on Apple Silicon](docs/METAL.md), use `./download_model.sh q36-q2`.
 
 Downloads go in `gguf/`. Repeat the command to resume an interrupted download.
@@ -239,8 +252,9 @@ targets, and matching encoders. Vision currently requires Vulkan. With the
 encoder passed as `--vision FILE`, use `/read image.png` in the CLI or
 `view_image` in the agent.
 
-Use `--mtp` for embedded Qwen heads or `--mtp FILE` for a separate Inkling DSpark
-or [Muse DFlash2](docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) head.
+Use `--mtp` for embedded Qwen heads or `--mtp FILE` for a separate Inkling DSpark,
+[Muse DFlash2](docs/SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) or
+[NemoChonk Nano](docs/SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) head.
 On one or two resident Vulkan boards, Qwen4 normally verifies two tokens at a time.
 When the recent text matches an earlier passage with a unique continuation,
 it checks up to eight tokens together. Use `--mtp-draft 2` to keep pairs only.
@@ -250,7 +264,8 @@ for setup and the difference between opportunistic and ordinary sampling.
 ### Output and power
 
 Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
-answers, and `--think` or `/think` to enable it again. The
+answers, and `--think` or `/think` to enable it again. On NemoChonk,
+disabling thinking selects low effort and hides reasoning. The
 [sampling defaults](docs/SERVER.md#sampling-defaults) follow the model and
 thinking mode. Use `--temp 0` for greedy output and `--presence-penalty 0`
 to disable the penalty for previously generated tokens. At an empty, idle

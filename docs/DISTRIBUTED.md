@@ -14,7 +14,8 @@ an encrypted tunnel.
 ## Prepare both machines
 
 Follow the [BC-250 setup](BC250.md) on each board, then build and download
-the same model from the repository root:
+the same model from the repository root. The example below uses Qwen3.6 Q4.
+For [NemoChonk Nano](#nemochonk-nano-95b-a7b), use `nemochonk` instead of `q36-q4`.
 
 ```sh
 make vulkan-bc250
@@ -72,7 +73,7 @@ as the coordinator's session context.
 ## Vision
 
 Use the normal Vulkan layer split and add the matching `--vision` argument
-to the coordinator command. Both boards need a Quarkstar build with pipeline
+to the coordinator command. Both boards need a QuarkStar build with pipeline
 vision support.
 
 | Model | Coordinator argument |
@@ -97,7 +98,8 @@ the projector download targets.
 
 Start with the default prefill sizes. `--dist-prefill-chunk N` caps the
 transmitted chunk size; `--dist-prefill-window N` sets the number of chunks
-in flight, from 1 to 64, with a default of 2. Each stage can use its own
+in flight, from 1 to 64. The default is 3 for Nano and 2 otherwise.
+Each stage can use its own
 `--prefill-chunk`. `--debug` reports the route, batch sizes, and timings.
 
 Prefill can overlap the two stages. Plain generation remains serial: each
@@ -105,14 +107,14 @@ token must finish both stages before the next is sampled. Use a pipeline
 primarily to fit larger models; decode gains depend on the split and network.
 Activations use lossless FP32 transport.
 
-Resident stages must fit their entire assigned slice. Adjust the split or
-add `--ssd-streaming` to a stage whose weights and runtime buffers do not
-fit. The two stages may use different residency modes.
+Resident stages must fit their entire assigned slice. For models with
+distributed SSD support, each stage can set `--ssd-streaming` independently.
+NemoChonk requires both stages to be resident.
 
 ## Distributed MTP
 
-For models with an implemented MTP head, add `--mtp` to the coordinator
-command. Both stages must use resident Vulkan. By default, the coordinator
+For embedded heads, add `--mtp` to the coordinator command. For Nano,
+use `--mtp FILE`. Both stages must use resident Vulkan. By default, the coordinator
 owns the head and shares the target embeddings and output weights with it.
 Qwen4 also supports running the head on the worker, as shown below.
 
@@ -123,12 +125,17 @@ decoding with the same prompt and context. See [speculative decoding](SPECULATIV
 
 ## NemoChonk Nano 95B-A7B
 
-Build the Vulkan binaries and run `./download_model.sh nemochonk` on
-both boards. Use 19/21 for plain decode or the highest measured MTP
-decode rate. With the 350M MTP head and a desktop on the coordinator,
-18/22 gave more room for context on the [tested pair](TESTING.md#nemochonk-resident-capacity).
-Replace the sample address with the coordinator's address on the
-trusted link and start the worker first.
+Run `make vulkan-bc250` and `./download_model.sh nemochonk` on both BC-250s. Keep each
+executable with its matching `vulkan/` shaders. Omit `--ssd-streaming`
+on both boards. The engine requires an explicit layer range on each side.
+
+| Goal | Coordinator | Worker |
+| --- | --- | --- |
+| Plain decode or fastest measured MTP | `--layers 0:18` | `--layers 19:output` |
+| More room for context with MTP on a desktop coordinator | `--layers 0:17` | `--layers 18:output` |
+
+For plain decode, replace `192.168.1.10` with the coordinator's address
+on the trusted link. Start the worker with
 
 ```sh
 model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
@@ -144,137 +151,33 @@ model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
   --listen 192.168.1.10 9911 --temp 0 -n 64 -p "What is the capital of Italy?"
 ```
 
-Both boards keep all their transformer layers and experts resident.
-To enable [Nano MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250),
-add `--mtp "$head" --mtp-draft 8` on the coordinator alone and use the
-updated worker binary. Deploy `vulkan/nemochonk.spv` and `vulkan/nemochonk_select.spv` with the executable on both boards.
-For the long-context MTP split, change the coordinator to
-`--layers 0:17` and the worker to `--layers 18:output`. Keep the same
-`--ctx 262144` on both boards. Only a confirmed token's activations
-reach the worker.
-During MTP prefill the worker returns the normalized hidden rows for
-draft cache construction. Both ends request a 4 MiB TCP send buffer
-to queue these batches while the other board computes.
+For [MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250), run
+`./download_model.sh nemochonk-mtp` on the coordinator and append
+`--mtp gguf/NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-350M.gguf --mtp-draft 8`
+to its command. Only the coordinator takes `--mtp FILE` and optional
+`--vision FILE`. For 18/22, update **both** commands using the ranges above.
+Use the same context length on both boards.
 
-Omit `--ssd-streaming` on both boards. In the 19/21 example the
-coordinator holds layers 0 through 18 and the vocabulary projection.
-The worker holds layers 19 through 39 and final normalization. The coordinator reads token rows
-from the mapped GGUF, saving a 432 MiB Q4_K embedding allocation.
-Unsloth varies the expert quantization by layer. The 19/21 split places
-12.15 GiB of weights on the coordinator and 12.33 GiB on the worker.
-The table includes the 528 MiB output matrix on the coordinator and
-excludes mapped input embeddings. All three cuts leave four sparse
-attention layers on each board. Cuts farther from the middle increase
-the larger stage's weight and context requirements.
+The coordinator reads input embeddings on demand and keeps the vocabulary
+projection. The worker runs the remaining layers and final normalization.
+Each board stores four sparse layers of [FP8 KV](KV_CACHE.md#nemochonk-nano).
+Prefill defaults to 64 tokens per chunk with up to three chunks in flight.
 
-| Prefix / suffix layers | Coordinator weights | Worker weights | Largest weight allocation |
-| --- | ---: | ---: | ---: |
-| 18 / 22 | 11.22 GiB | 13.26 GiB | 13.26 GiB |
-| 19 / 21 | 12.15 GiB | 12.33 GiB | 12.33 GiB |
-| 20 / 20 | 13.08 GiB | 11.40 GiB | 13.08 GiB |
+| Split | Coordinator weights | Worker weights |
+| --- | ---: | ---: |
+| 19/21 plain | 12.15 GiB | 12.33 GiB |
+| 19/21 with MTP | 12.47 GiB | 12.33 GiB |
+| 18/22 with MTP | 11.54 GiB | 13.26 GiB |
 
-Each sparse layer stores 660 bytes per token including scales for K,
-V and the index. Four layers need 660 MiB per board at 262,144 tokens.
-The recurrent states have a fixed size. The example uses QuarkStar's
-current context limit. The earlier full allocation used [12.82 and 13.00
-GiB](TESTING.md#nemochonk-long-prefill) for one session.
-
-Resident Nano stages start with up to 4,096 KV rows and grow to
-16,384-row boundaries. Each board stores KV for its own four sparse
-layers. MTP adds one distinct 165 MiB draft cache on the coordinator
-at 262,144 positions. The two boards never duplicate the target KV.
-
-On BC-250 queues supporting Vulkan sparse binding and buffer residency,
-each layer has a continuous GPU address range. New pages extend the
-mapped prefix without copying it. The final growth step adds 41.25 MiB
-per board plus 10.31 MiB for MTP. With flat allocations the final step
-also needs space for a 154.69 MiB old layer. Both paths use identical
-FP8 bytes, shaders and checkpoint layout.
-
-On Linux UMA devices QuarkStar checks available system RAM before staging
-weights, creating a session and growing KV. It checks again at each new
-Vulkan allocation of 1 MiB or more. It budgets 512 MiB for the driver
-and other activity, plus the largest temporary KV copy on the flat path.
-Swap cannot back pinned GPU buffers. A launch or growth request can fail
-on a busy board. The configured context and layer split stay unchanged.
-
-Set `Q36_VK_MEMORY_REPORT=1` to see the initial allocation and the estimate
-at the configured limit. For one session with 64-token prefill chunks the
-19/21 pair reported the following sizes in MiB. The coordinator's MTP row
-includes the 350M draft. Leave additional space for the OS and applications.
-
-| Stage | Weights | Initial session | Session at 262,144 tokens |
-| --- | ---: | ---: | ---: |
-| Coordinator | 12,444.3 | 38.5 | 688.2 |
-| Coordinator with MTP | 12,770.4 | 72.5 | 884.6 |
-| Worker | 12,625.8 | 40.4 | 690.1 |
-
-The worker reports its base size before the handshake. Enabling MTP on
-the coordinator adds 13.8 MiB per worker session for one-token rewind
-at this split. Only the coordinator loads the draft.
-
-For 18/22 with MTP, the coordinator reported 11,816.5 MiB of weights and
-882.1 MiB per full session. The worker reported 13,579.7 MiB of weights
-and 691.0 MiB per full session before negotiating MTP. Moving that layer
-frees 953.9 MiB of weights on the coordinator and costs the worker the
-same amount. Check available memory on the worker before switching.
-
-The coordinator sends 9,216 FP32 values per token. For logits, the worker
-collapses the three streams and returns 3,072 normalized FP32 values.
-Both stages use the same FP8 cache format, keep only their own layers'
-states and negotiate the smaller prefill width. NemoChonk defaults to
-64-token chunks with up to three in flight. To tune these, use
-`--prefill-chunk` on both boards and `--dist-prefill-window` on the
-coordinator.
-
-On a wave64 BC-250, each sparse index or attention score workgroup uses
-one wave to reduce two halves of each dot product. The selector refines
-the cutoff one byte at a time and keeps tied keys in causal order.
-Update the executable, `vulkan/nemochonk.spv` and
-`vulkan/nemochonk_expert.spv` together on both boards. The executable
-sets the workgroup width for the index and score kernels.
-
-During prefill the BC-250 projects eight tokens at once through Q4_K
-and Q5_K weights. Q4_K matrices with 3,072 inputs and a multiple of
-32 outputs use 32 rows per workgroup. Other paired projections use
-16 rows. The recurrent Q, K and V projections share one panel of
-Q8_K activations and signed sums in the attention score buffer. This
-leaves the FP8 cache unchanged. Update `vulkan/nemochonk_pair.spv` and
-the executable together on both boards. They must agree on the row
-count per workgroup and the layout of the sums.
-
-For Q8_0 projections with at least 768 outputs, the BC-250 reuses
-each weight across four tokens when the batch has at least 16 tokens
-and is divisible by four. The latent projections use this path.
-Update `vulkan/nemochonk_mm.spv` and the executable together on both
-boards so the number of tokens per dispatch agrees.
-
-Each resident stage groups the ten routes per token by expert across
-the whole chunk. Up to six tokens share one expert weight decode.
-The default 64-token chunk leaves room for 190 routes per UP,
-activation and DOWN pass. UP reuses the slots reserved for streamed
-activations. After attention, the scores buffer holds the packed
-rows for DOWN. Small arenas can use the scores buffer for UP and
-the dense intermediate for packed rows. Each pass ends on a group
-boundary, so a group size of six allows 186 routes at the default.
-
-On the BC-250, UP uses eight lanes per row for both single and grouped
-routes. Each set of lanes reduces three blocks of 256 inputs in sequence.
-For IQ2 weights, the workgroup expands the sign patterns once and reuses
-them across rows. The weights keep their GGUF layout. Update
-`vulkan/nemochonk_expert.spv` together with the executable on both boards
-so the number of rows per dispatch matches the kernel.
-
-DOWN writes each result back to its original token and rank so the
-final sum follows the same order as single-board inference. The route
-list reuses the space reserved for SSD predictions.
-
-For a single token the ten experts are distinct. The BC-250 computes
-their IDs and weights on the GPU, avoiding a host read at each of the
-28 routed layers. It breaks ties by lower expert ID, normalizes the
-unbiased probabilities in rank order and writes the same route list
-used by the batched kernels. Install `vulkan/nemochonk_route.spv` on
-both boards with the other shaders.
+These figures exclude sessions and scratch buffers. Set
+`Q36_VK_MEMORY_REPORT=1` on both boards for initial and full-context
+estimates. Resident KV starts at up to 4,096 rows and grows on 16,384-row
+boundaries. On queues with Vulkan sparse binding and buffer residency,
+growth maps additional pages in place. Otherwise the engine needs room
+for a temporary layer copy. Linux UMA checks reserve 512 MiB for other
+activity. Both boards must have enough available RAM as the session grows.
+See [measured capacity](TESTING.md#nemochonk-resident-capacity) before
+choosing a split for long prompts.
 
 ## Qwen3.8 Flash Next
 
@@ -286,9 +189,6 @@ with `-m` on both machines.
 Only the coordinator needs the second, n-gram shard. Keep both shards together
 there. Both stages can keep their transformer weights resident while the
 coordinator reads n-grams from SSD. Flash Next has no implemented MTP head.
-
-See the [recorded pipeline measurements](../speed-bench/qwen38-flash-next/README.md#resident-distributed-pipeline)
-for context sweeps and memory use.
 
 ## Qwen4-35B-A3B UD-Q4_K_M
 
@@ -515,7 +415,7 @@ reuses the verification kernels, shares Q5_K/Q6_K/IQ4_NL weight loads, and
 rounds FP16 recurrent state after every token. This fixes the accumulated
 4K drift without evaluating the whole model one token at a time. The default
 stage capacity is 64 tokens. Other quantizations retain their existing
-prefill selection. See the [measurements](../speed-bench/qwen38-27b-q6/README.md).
+prefill selection.
 
 For interactive CPU inference on one board:
 

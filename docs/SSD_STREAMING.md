@@ -11,6 +11,9 @@ must fit resident. Flash Next has a separate streaming path described below.
 Qwen3.6 Q4 and Flash Next are recommended for [distributed inference](DISTRIBUTED.md)
 on two BC-250s; SSD streaming on one board offers modest performance.
 
+For [NemoChonk Nano](#nemochonk-nano), use SSD streaming on one BC-250
+or a fully resident [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b).
+
 ## Start with the automatic budget
 
 On a BC-250, use streaming for the larger Qwen3.6 Q4 model:
@@ -43,7 +46,7 @@ A plain integer requests expert slots instead of bytes. Both forms are targets
 capped by the available memory. Non-routed weights, KV state, activations,
 and scratch are additional to this cache budget.
 
-The default hotlist biases eviction without reading expert weights at startup.
+On Qwen3.6, the default hotlist biases eviction without reading expert weights at startup.
 `--ssd-streaming-cold` starts empty; `--ssd-streaming-preload-experts N`
 requests an actual startup read. These are useful for controlled measurements.
 
@@ -55,104 +58,39 @@ For Apple Silicon commands and cache behavior, see [Metal](METAL.md#memory).
 
 ## NemoChonk Nano
 
-On Linux UMA devices the initial expert cache also respects currently
-available RAM after accounting for the requested sessions, the prefetch
-queue and 512 MiB of headroom. The streaming path still allocates the
-configured KV capacity so unused rows can hold borrowed expert slots.
-Opening another session checks the current budget again. If needed, it
-releases whole expert banks and keeps at least one bank per active pool.
+[Download the model](MODELS.md#nemochonk-nano-95b-a7b), then run
 
-Automatic SSD prefill starts at up to 4,096 rows. Under memory pressure
-the engine halves the batch and reports the change. It keeps at least
-1,024 rows when the only alternative is trimming optional expert slots.
-Tighter budgets or an arena allocation failure can reduce it to 32 rows.
-An explicit `--prefill-chunk` or `Q36_VK_PREFILL_CHUNK` disables these
-retries. The context limit and FP8 cache format stay the same.
+```sh
+./q36 --vulkan --ssd-streaming --ctx 262144 \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+```
 
-The [NemoChonk](MODELS.md#nemochonk-nano-95b-a7b) single-board Vulkan path uses
-84% of the device working set on a BC-250, including static weights,
-context buffers and a 256 MiB staging margin. Devices with less than
-14 GiB use 80%. Each of the 28 routed layers gets a share
-of the remaining space. Packing each layer at its own quantized row
-size saves padding. When the per-layer budget is 64 to 256 experts,
-the allocator redistributes one seventh of each pool to the first
-quarter of the network. The six routed layers there typically use
-more distinct experts than later layers. Both the byte budget and
-the slot limit still apply. A cache too small to hold ten experts per
-layer shares slots across layers. The [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
-keeps all layers and experts resident and reads embeddings from the GGUF.
+Leave cache size and prefill chunk unset for a first run. The automatic
+budget accounts for available RAM, model weights, sessions, prefetch and
+scratch. The router fills slots on demand. Nano does not support expert
+preloading or pinning full layers.
 
-With a 262,144-token context, automatic sizing on the test BC-250 leaves
-5,051 permanent slots for plain decode or 4,713 with the
-[342 MB MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
-Plain decode and pair verification need at most two rows of the
-4,096-row prefill arena. The unused ranges hold 282 more experts.
-The prediction buffer holds 128 of the largest experts during prefill.
-During decode it fits 172 of the smallest experts, bringing the totals
-to 5,505 and 5,167 before borrowing unused context memory.
+- **Prefill.** The engine groups up to 4,096 rows to reuse expert reads.
+  Under memory pressure it can halve the batch down to 32 rows without
+  changing context length or [FP8 precision](KV_CACHE.md#nemochonk-nano).
+  Setting `--prefill-chunk` or `Q36_VK_PREFILL_CHUNK` disables the retry.
+- **Expert cache.** A slot holds both matrices for one expert. To cap the
+  cache, use `--ssd-streaming-cache-experts 512` for a slot count or
+  `--ssd-streaming-cache-experts 4GB` for a byte budget. The minimum is
+  ten slots. An explicit cap disables borrowing from unused prefill and
+  KV space. With automatic sizing the engine releases borrowed slots
+  before the corresponding rows are needed.
+- **Decode.** Frequency-based eviction favors recently useful experts.
+  The optional [342 MB draft](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
+  leaves less room for experts. Compare against plain decode on the same
+  prompt before enabling it for a workload.
 
-Prefill divides the unused bytes of the eight target attention buffers
-among routed layers. Each partition holds whole UP and DOWN pairs at
-that layer's quantized size. For a 2,049-token prompt this adds 848 slots,
-for 6,353 in plain decode or 6,015 with MTP. During decode any layer can
-reuse a slot large enough for its pair. Before writing new FP8 rows the
-engine removes any overlapping experts, including those in the path of a
-second verification row. All 262,144 positions remain available.
-
-A new prompt batch after decode or a session switch releases the borrowed
-slots before reuse. Set `Q36_NC_TAIL=0` to disable just the context
-borrowing or `Q36_NC_SPARE=0` to disable all borrowing. Explicit cache
-limits also disable borrowing. The fully resident pipeline has no SSD
-expert cache and does not use this space.
-
-The scheduler follows the [ds4 Mistral 5 streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
-The shortcut determines ten exact experts per token before the mixer.
-Workers read UP and DOWN in parallel while Vulkan runs the mixer, shared
-FFN and cached experts. Missing UP projections can start while DOWN
-reads finish. Results are summed in router order. On Linux, aligned
-direct reads fall back to buffered reads if needed.
-
-Prefill groups all rows for the same expert and loads it once per batch.
-The BC-250 issues up to ten rows per expert dispatch. Each workgroup
-shares weight decoding across the largest group of up to seven rows that
-divides the dispatch evenly. Seven rows share a single pass over the
-weights, nine use three groups of three and ten use two groups of five.
-The resident pipeline keeps its six-row groups. This applies to IQ2_XXS,
-IQ1_S, IQ2_XS and IQ2_S. Row offsets point
-into the session arena, so an early UP result stays with its token until
-DOWN arrives. On a cold prompt, the scheduler borrows empty space in
-later layers for the least frequent experts. It can pack a larger
-expert across several smaller empty slots within a single Vulkan
-allocation. This lets more exact reads start during the mixer. The
-next router waits for the current layer before reusing those slots.
-Borrowing never evicts a resident expert.
-
-The next router samples up to 256 rows across the batch. Predictions
-can fill up to 128 host slots or one per 16 cache slots, whichever is
-smaller. `Q36_NC_AHEAD` changes the host limit up to 256. A fresh
-route cancels pending predictions and copies only matches. The CPU
-pool copies batches of eight or more matches in parallel. Prediction
-needs at least 1,024 slots and eight rows on an empty cache or 64 rows
-on a warm cache. Batches of 64 or more rows reset the frequency counts.
-For batches of at least 512 rows, the last 256 rows count five times
-as much as earlier rows so that experts used near the end of the prompt
-are more likely to stay resident for decode. When active experts exceed
-the available slots, the scheduler loads the lowest scoring misses first.
-Batches shorter than 64 rows give each request twice the ordinary prompt
-weight. Scores halve every 16 short batches, with age breaking ties.
-
-With borrowing enabled, a batch of at least 2,048 rows changes the
-weights and aging interval. The last 1,024 rows have weight 15, earlier
-rows have weight 1 and short batches have weight 32. Over the last
-256 rows, the scheduler counts how many of the ten experts also served
-the preceding row in that layer. If the average is at least three, scores
-halve every eight short batches so new routes can displace old bursts.
-Otherwise scores halve every 32 short batches.
-
-When a warm prompt pins the layer's hot experts, the first reads can use
-unclaimed prediction slots. Once those reads finish and their results
-have been consumed, the scheduler recycles up to 32 slots per pass.
-This keeps a large group of cold misses from evicting the whole layer.
+The scheduler adapts [ds4’s Nano streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
+The router identifies ten experts per token before the mixer. UP and
+DOWN reads overlap the mixer, shared FFN and resident expert computation.
+An UP projection can begin while DOWN data arrives. Linux direct reads
+fall back to buffered I/O when necessary. During prefill the next layer's
+router predicts additional reads. Only exact routes contribute to the output.
 
 Set `Q36_SSD_PROFILE=1` for per-batch prefill and shutdown counters.
 `hit` follows ds4 and includes repeated uses of an expert in the same

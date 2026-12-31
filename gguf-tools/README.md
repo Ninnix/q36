@@ -220,7 +220,8 @@ The output model runs directly across all Q36 binaries using the `-m` option:
 
 ## NemoChonk Nano MTP
 
-Download the [Unsloth BF16 head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf)
+For the prebuilt 350M head, use [the Nano download](../docs/SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
+To build the heads locally, download the [Unsloth BF16 head](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf)
 into `gguf/`. The builder verifies its SHA-256 before conversion. It needs
 Python 3.11+, NumPy and a C compiler for the bundled quantizers.
 The measured compact heads use a short calibration run on the BC-250.
@@ -236,7 +237,7 @@ OPENBLAS_NUM_THREADS=1 python3 gguf-tools/nemochonk_mtp.py "$src" gguf --jobs 12
 ```
 
 By default this writes all six GGUFs. Add `--size 400 350 300` to build
-only the heads smaller than 500 MB. Budgets use decimal MB.
+only the three smallest heads. Budgets use decimal MB.
 Existing outputs are never overwritten. Each file contains
 only the 27 tensors of block 40. It needs the tokenizer, Q4_K embedding
 and Q5_K output from the matching Unsloth UD-IQ2_XXS target.
