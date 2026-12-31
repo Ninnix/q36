@@ -116,16 +116,14 @@ static void test_route_order(void) {
     uint32_t *order=xmalloc(NC_MAX_BATCH*NC_USED*sizeof(*order));
     for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
         nc_plan d={.n=sizes[i]};
-        memset(d.head,-1,sizeof(d.head));
         unsigned count=d.n*NC_USED,bins[NC_GROUP+1]={0};
         unsigned step=d.n<=NC_GROUP+1 ? 0 : 3;
         bool seen[NC_MAX_BATCH*NC_USED]={0};
         for (unsigned k=0;k<count;k++) {
             unsigned id=(k/NC_USED*step+k%NC_USED)%NC_E;
-            r[k/NC_USED].next[k%NC_USED]=d.head[id];
-            d.head[id]=k;
+            order[k]=(id<<16)|k;
         }
-        nc_order_routes(&d,r,order,bins);
+        check(nc_order_routes(&d,r,order,bins),"bucket compact routes");
         if (d.n<=NC_GROUP) check(bins[d.n]==count,"one group per expert");
         unsigned first=0;
         for (unsigned group=1;group<=NC_GROUP;group++) {
@@ -223,7 +221,7 @@ static void test_gpu_route(void) {
     enum { ROWS=1024 };
     float *x=xmalloc(ROWS*NC_E*sizeof(float)),bias[NC_E];
     q36_gpu_tensor *logits=q36_gpu_tensor_alloc(ROWS*sizeof(bias));
-    q36_gpu_tensor *order=q36_gpu_tensor_alloc(ROWS*sizeof(bias));
+    q36_gpu_tensor *order=q36_gpu_tensor_alloc(ROWS*NC_USED*sizeof(uint32_t));
     q36_gpu_tensor *offset=q36_gpu_tensor_alloc(sizeof(bias));
     for (unsigned i=0;i<NC_E;i++) bias[i]=(int)(i%17)*0.000125f;
     for (unsigned r=0;r<ROWS;r++) for (unsigned i=0;i<NC_E;i++) {
@@ -243,13 +241,44 @@ static void test_gpu_route(void) {
         float w[NC_USED];
         nc_route(x+r*NC_E,bias,ids,w);
         for (unsigned i=0;i<NC_USED;i++)
-            check(items[r*NC_E+i]==((ids[i]<<16)|i),"resident route rank");
+            check(items[r*NC_USED+i]==((ids[i]<<16)|(r*NC_USED+i)),"resident route rank");
         check(!memcmp(w,weights+r*NC_E,sizeof(w)),"resident route weights");
     }
     q36_gpu_tensor_free(logits);
     q36_gpu_tensor_free(order);
     q36_gpu_tensor_free(offset);
     free(x);
+}
+
+static void test_residual(void) {
+    enum { N=256 };
+    float x[3*N],y[N],z[N],mix[9],write[3],a[3*N],b[N];
+    for (unsigned i=0;i<3*N;i++) x[i]=sinf(i*0.082f);
+    for (unsigned i=0;i<N;i++) y[i]=cosf(i*0.017f),z[i]=sinf(i*0.347f);
+    for (unsigned i=0;i<9;i++) mix[i]=cosf(i*0.37f);
+    for (unsigned i=0;i<3;i++) write[i]=sinf(i*0.21f+1);
+    q36_gpu_tensor *s=q36_gpu_tensor_alloc(sizeof(x)),*v=q36_gpu_tensor_alloc(sizeof(y));
+    q36_gpu_tensor *m=q36_gpu_tensor_alloc(sizeof(mix)),*w=q36_gpu_tensor_alloc(sizeof(write));
+    q36_gpu_tensor *f=q36_gpu_tensor_alloc(sizeof(z));
+    check(q36_gpu_tensor_write(m,0,mix,sizeof(mix)) && q36_gpu_tensor_write(w,0,write,sizeof(write)) &&
+          q36_gpu_tensor_write(f,0,z,sizeof(z)),"residual weights");
+    for (int add=0;add<2;add++) {
+        check(q36_gpu_tensor_write(s,0,x,sizeof(x)) && q36_gpu_tensor_write(v,0,y,sizeof(y)) &&
+              (!add || q36_gpu_nc_op(NC_ADD,N/128,1,1,1,v,f,NULL,NULL,NULL)) &&
+              q36_gpu_nc_op(NC_WRITE,N/128,1,0,0,s,v,m,w,NULL) &&
+              (add || q36_gpu_nc_op(NC_READ,N/128,1,0,0,v,s,f,NULL,NULL)) &&
+              q36_gpu_tensor_read(s,0,a,sizeof(a)) && q36_gpu_tensor_read(v,0,b,sizeof(b)),
+              "separate residual operations");
+        check(q36_gpu_tensor_write(s,0,x,sizeof(x)) && q36_gpu_tensor_write(v,0,y,sizeof(y)) &&
+              q36_gpu_nc_op(add ? NC_ADD_WRITE : NC_WRITE_READ,N/128,1,0,0,s,v,m,w,f) &&
+              !memcmp(q36_gpu_tensor_contents(s),a,sizeof(a)) &&
+              !memcmp(q36_gpu_tensor_contents(v),b,sizeof(b)),"fused residual parity");
+    }
+    q36_gpu_tensor_free(s);
+    q36_gpu_tensor_free(v);
+    q36_gpu_tensor_free(m);
+    q36_gpu_tensor_free(w);
+    q36_gpu_tensor_free(f);
 }
 
 static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor *w,
@@ -648,6 +677,7 @@ static void test_fp8(void) {
     test_kv_growth();
     test_spare();
     test_gpu_route();
+    test_residual();
     test_expert_signs();
     test_mxfp4();
     test_q6_sum();

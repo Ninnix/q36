@@ -144,10 +144,16 @@ void main() {
         a[i]=b[i/3];
     } else if (op==2) {
         a[i]=fma(c[2],b[3*i+2],fma(c[1],b[3*i+1],c[0]*b[3*i]));
-    } else if (op==3) {
+    } else if (op==3 || op==28 || op==29) {
+        // The three residual channels at i never depend on other lanes.
+        // Feed the next read directly, or fold in the routed FFN result.
         float x=a[3*i],y=a[3*i+1],z=a[3*i+2];
+        float v=op==29 ? b[i]+e[i] : b[i];
+        vec3 outv;
         for(uint k=0;k<3;k++)
-            a[3*i+k]=fma(c[3*k+2],z,fma(c[3*k+1],y,c[3*k]*x))+d[k]*b[i];
+            a[3*i+k]=outv[k]=fma(c[3*k+2],z,fma(c[3*k+1],y,c[3*k]*x))+d[k]*v;
+        if (op==28) b[i]=fma(e[2],outv.z,fma(e[1],outv.y,e[0]*outv.x));
+        if (op==29) b[i]=v;
     } else if (op==4 || op==22) {
         // The extra slots keep the three inputs preceding a tentative
         // token and, on the coordinator, the previous committed token.

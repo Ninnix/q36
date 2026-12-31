@@ -74,7 +74,7 @@ static bool nc_head_stage(q36_engine *e) {
     unsigned count=0;
     for (unsigned i=0;i<m->n_tensors;i++) {
         q36_tensor *t=m->tensors+i;
-        if (t->name.len<7 || strncmp(t->name.ptr,"blk.40.",7)) continue;
+        if (!nc_head_tensor(t)) continue;
         block[count]=t;
         sizes[count++]=t->bytes;
     }
@@ -136,6 +136,7 @@ static bool nc_head_block(q36_engine *e,q36_session *s,nc_gpu *g,unsigned pos,
         DO(q36_gpu_nc_expert(r->outputs,g->mid,W(v),0,v->type,width,NC_LATENT,r->predict,1,&b));
     }
     DO(nc_combine(e,g,a,r,1));
+    DO(q36_gpu_nc_op(NC_ADD,NC_D/128,1,1,1,g->y,g->mid,NULL,NULL,NULL));
     ADD();
     RMS(g->x,g->gate,e->weights.output_norm);
     return true;

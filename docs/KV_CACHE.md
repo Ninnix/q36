@@ -124,6 +124,15 @@ Each of eight sparse layers needs 528 bytes for K and V together plus
 index rows occupy 1,320 MiB. A separate [MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
 adds one 165 MiB draft cache at that length.
 
+Enabling MTP leaves the target cache unchanged. The checkpoint's
+[draft settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L87-L97)
+set `fp8_indexer` to true and `fp8_kv_cache` to false. At runtime,
+[Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/model_executor/models/config.py#L2119-L2128)
+and [upstream vLLM](https://github.com/vllm-project/vllm/blob/5e068f6543b1c72edfa67a6c2ea0518e3fdc9c7e/vllm/model_executor/models/config.py#L2379-L2388)
+default to `fp8_ds_mla` for sparse attention. The draft
+[inherits that dtype](https://github.com/vllm-project/vllm/blob/5e068f6543b1c72edfa67a6c2ea0518e3fdc9c7e/vllm/config/speculative.py#L529-L532)
+unless explicitly overridden. Quarkstar uses FP8 for both caches.
+
 - [One board](SSD_STREAMING.md#nemochonk-nano) allocates the requested
   capacity up front and can temporarily use unfilled rows for expert weights.
 - [Two boards](DISTRIBUTED.md#nemochonk-nano-95b-a7b) store only their own

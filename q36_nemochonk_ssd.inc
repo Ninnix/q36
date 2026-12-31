@@ -309,6 +309,27 @@ static uint64_t nc_session_memory(q36_engine *e,unsigned ctx) {
     return q36_engine_context_memory(e,nc_initial_rows(e,ctx),0).total_bytes;
 }
 
+/* Count loaded experts by layer. A borrowed slot can hold a smaller
+ * expert than its capacity, or still be empty after a short prompt. */
+static void nc_profile_weights(const q36_engine *e,const nc_cache *p,unsigned rows) {
+    uint64_t experts=0,draft=0;
+    for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
+        const q36_layer_weights *l=e->weights.layer+i;
+        if (!l->ffn_up_exps) continue;
+        unsigned used=0;
+        for (unsigned j=0;j<NC_E;j++) used+=p->map[i*NC_E+j+1]!=NULL;
+        experts+=used*((l->ffn_up_exps->bytes+l->ffn_down_exps->bytes)/NC_E);
+    }
+    if (e->nc_draft) for (uint64_t i=0;i<e->nc_draft->model.n_tensors;i++) {
+        const q36_tensor *t=e->nc_draft->model.tensors+i;
+        if (nc_head_tensor(t)) draft+=t->bytes;
+    }
+    fprintf(stderr,"q36: NemoChonk resident rows=%u weights=%.1f MiB fixed=%.1f MiB"
+            " experts=%.1f MiB draft=%.1f MiB slots=%u/%u\n",rows,
+            (p->fixed+experts+draft)/1048576.,p->fixed/1048576.,experts/1048576.,
+            draft/1048576.,p->used,p->size);
+}
+
 static bool nc_gpu_open(q36_engine *e) {
     uint64_t fixed=0;
     for (uint64_t i=0;i<e->model.n_tensors;i++) {

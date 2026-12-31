@@ -554,7 +554,13 @@ static void test_frames(void) {
     assert(word[0] == 0xfe && word[3] == 0x98 && dist_get(word) == UINT32_C(0xfedcba98));
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     q36_dist_engine worker = {.opt={.role=Q36_DISTRIBUTED_WORKER}, .info={.n_layers=4,.n_embd=2}};
+    q36_session cancelled = {.cancel=true};
+    assert(dist_send(fds[0], DIST_WORK, word, sizeof(word), &cancelled) && errno == ECANCELED);
+    assert(!dist_send(fds[0], DIST_RESULT, NULL, 0, NULL));
     assert(!dist_send(fds[0], DIST_BANK, word, sizeof(word), NULL));
+    assert(!dist_recv(fds[1], &type, &data, &bytes, NULL, err, sizeof(err)));
+    assert(type == DIST_RESULT && !bytes && !*data);
+    free(data);
     assert(dist_bank(&worker, fds[1], NULL, err, sizeof(err)));
     assert(strstr(err, "invalid pipeline steering bank"));
     close(fds[0]); close(fds[1]);

@@ -523,7 +523,7 @@ static void test_encode_prompt_mode(q36_engine *engine,
                                     q36_think_mode think_mode,
                                     bool hf_template,
                                     q36_tokens *prompt) {
-    if (!hf_template || q36_engine_is_muse(engine) ||
+    if (!hf_template || q36_engine_is_muse(engine) || q36_engine_is_nemochonk(engine) ||
         !strcmp(q36_engine_model_name(engine),"inkling-2-mini") ||
         !strcmp(q36_engine_model_name(engine),"qwen4-35b-a3b")) {
         q36_encode_chat_prompt(engine, system, prompt_text, think_mode, prompt);

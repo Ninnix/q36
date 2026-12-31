@@ -1,5 +1,8 @@
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
 static bool nc_head_stage(q36_engine *e);
+static bool nc_head_tensor(const q36_tensor *t) {
+    return t->name.len>=7 && !memcmp(t->name.ptr,"blk.40.",7);
+}
 #include "q36_nemochonk_ssd.inc"
 
 typedef struct {
@@ -200,9 +203,9 @@ static nc_gpu *nc_gpu_new(q36_engine *e,unsigned ctx,unsigned rows) {
         unsigned n=cap-i<NC_ROUTE_TILE ? cap-i : NC_ROUTE_TILE;
         r->streams=q36_gpu_tensor_view(g->arena,i*3*NC_D*4,n*3*NC_D*4);
         r->y=q36_gpu_tensor_view(g->arena,(cap*3+i)*NC_D*4,n*NC_D*4);
-        r->router=q36_gpu_tensor_view(g->arena,router+i*NC_E*4,n*NC_E*4);
         /* Resident experts gather and scatter across the full chunk. */
         unsigned rows=i ? n : cap;
+        r->router=q36_gpu_tensor_view(g->arena,router+i*NC_E*4,rows*NC_E*4);
         r->predict=q36_gpu_tensor_view(g->arena,predict+i*NC_E*4,rows*NC_E*4);
         r->latentq=q36_gpu_tensor_view(g->arena,latent+i*NC_LATENT_Q,rows*NC_LATENT_Q);
         r->outputs=q36_gpu_tensor_view(g->arena,off,rows*NC_USED*NC_LATENT*4);
@@ -449,9 +452,11 @@ static bool nc_gpu_mix(q36_session *s,unsigned i,unsigned pos,unsigned n) {
     if (l->kind==Q36_LAYER_RECURRENT) TRY(nc_gpu_gdp(e,g,i,pos,n));
     else TRY(nc_gpu_mqa(e,g,i,pos,n));
     TRY(q36_dump_activation_gpu(s,Q36_DUMP_ATTN_OUT,i,g->y));
-    OP(NC_WRITE,n*NC_D/128,0,g->streams,g->y,W(a->attn.mix),W(a->attn.write),NULL);
-    if (!l->ffn_norm) return true;
-    TRY(nc_gpu_read(e,g,g->x,a->ffn.read,l->ffn_norm,n));
+    if (!l->ffn_norm)
+        return q36_gpu_nc_op(NC_WRITE,n*NC_D/128,1,0,0,g->streams,g->y,W(a->attn.mix),W(a->attn.write),NULL);
+    OP(NC_WRITE_READ,n*NC_D/128,0,g->streams,g->y,W(a->attn.mix),W(a->attn.write),W(a->ffn.read));
+    TRY(q36_gpu_rms_norm_weight_rows_tensor(g->x,g->y,e->model.map,e->model.size,
+                                            l->ffn_norm->abs_offset,NC_D,n,NC_EPS));
     TRY(q36_dump_activation_gpu(s,Q36_DUMP_FFN_NORM,i,g->x));
     TRY(nc_gpu_mm(e,g,l->ffn_up_shexp,g->x,g->mid,n));
     OP(NC_ACT,n*l->ffn_up_shexp->dim[1]/128,0,g->mid,NULL,NULL,NULL,NULL);
@@ -478,7 +483,9 @@ static bool nc_mix_rows(q36_session *s,nc_plan *d) {
         unsigned pos=d->pos+t;
         bool crosses=l->kind==Q36_LAYER_FULL_ATTN && pos<NC_TOP && pos+NC_TILE>NC_TOP;
         unsigned n=tile && !crosses && d->n-t>=NC_TILE ? NC_TILE : 1;
-        if (tile && d->n==2 && !t && (l->kind!=Q36_LAYER_FULL_ATTN || pos+1!=NC_TOP) &&
+        /* Use the verification pair for short tails too. A pair still
+         * needs one common attention mode on both sides of the tile. */
+        if (tile && n==1 && d->n-t>=2 && (l->kind!=Q36_LAYER_FULL_ATTN || pos+1!=NC_TOP) &&
             !getenv("Q36_NC_SINGLE_MIX")) n=2;
         nc_select_row(s->runtime,t);
         TRY(nc_gpu_mix(s,d->il,d->pos+t,n));
@@ -487,8 +494,8 @@ static bool nc_mix_rows(q36_session *s,nc_plan *d) {
     return true;
 }
 
-/* The shortcut sees the residual before the mixer. Route the entire layer
- * with a single GPU fence. Build a list of (token, rank) pairs for each ID. */
+/* The shortcut sees the residual before the mixer. Once the latent inputs
+ * are packed, its scratch holds all ten (expert, rank) pairs per token. */
 static bool nc_gpu_route(q36_engine *e,nc_gpu *g,nc_plan *d,bool predict) {
     unsigned il=d->il,next=il+1;
     const nc_layer *a=e->nc->layer+il;
@@ -506,10 +513,8 @@ static bool nc_gpu_route(q36_engine *e,nc_gpu *g,nc_plan *d,bool predict) {
         TRY(nc_gpu_mm(e,g,a->down,g->shortcut,g->latent,n));
         TRY(q36_gpu_nc_latent_q8(r->latentq,g->latent,n,NC_LATENT_Q));
     }
-    /* With one resident token there are no repeated experts to group.
-     * Leave the ten routes on the GPU until the ordered sum. */
-    if (!p && d->n==1 && q36_gpu_nc_grouped())
-        return q36_gpu_nc_op(NC_ROUTE,1,1,0,NC_SCALE,g->row->router,g->row->predict,W(a->bias),NULL,NULL);
+    if (!p && q36_gpu_nc_grouped())
+        return q36_gpu_nc_op(NC_ROUTE,d->n,1,0,NC_SCALE,g->row->router,g->shortcut,W(a->bias),NULL,NULL);
     if (d->predict) {
         const nc_layer *b=e->nc->layer+next;
         if (step>1) tile=1;
@@ -607,13 +612,18 @@ static void nc_copy_staged(void *arg,uint64_t start,uint64_t end) {
 }
 
 /* Bucket routes by the number of tokens sharing one weight decode.
- * The prediction buffer holds (expert,token*10+rank) so DOWN can
- * scatter directly into the original summation order. */
-static void nc_order_routes(const nc_plan *d,const nc_row *r,uint32_t *order,
-                            unsigned *count) {
+ * DOWN scatters directly into the original summation order. */
+static bool nc_order_routes(nc_plan *d,nc_row *r,uint32_t *order,unsigned *count) {
     unsigned size[NC_E]={0},at[NC_GROUP+1]={0};
+    memset(d->head,-1,sizeof(d->head));
+    for (unsigned k=0;k<d->n*NC_USED;k++) {
+        unsigned id=order[k]>>16;
+        if (id>=NC_E) return false;
+        r[k/NC_USED].next[k%NC_USED]=d->head[id];
+        d->head[id]=k;
+        size[id]++;
+    }
     for (unsigned id=0;id<NC_E;id++) {
-        for (int k=d->head[id];k>=0;k=r[k/NC_USED].next[k%NC_USED]) size[id]++;
         unsigned tail=size[id]%NC_GROUP;
         count[NC_GROUP]+=size[id]-tail;
         count[tail]+=tail;
@@ -626,6 +636,7 @@ static void nc_order_routes(const nc_plan *d,const nc_row *r,uint32_t *order,
             order[at[group]++]=(id<<16)|k;
         }
     }
+    return true;
 }
 
 /* Pin resident experts before reserving any misses. A prompt may use more
@@ -640,12 +651,13 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
         const q36_tensor *u=l->ffn_up_exps,*v=l->ffn_down_exps;
         nc_row *r=g->row;
         unsigned count[NC_GROUP+1]={0};
-        if (d->n>1) {
-            uint32_t *order=q36_gpu_tensor_contents(r->predict);
-            TRY(order);
-            nc_order_routes(d,r,order,count);
-        } else count[1]=NC_USED;
         TRY(nc_mix_rows(s,d));
+        /* The mixer never touches shortcut. Its GPU work can run while
+         * the host buckets the previous submission's compact route list. */
+        if (d->n>NC_DIRECT_ROWS) {
+            uint32_t *order=q36_gpu_tensor_contents(g->shortcut);
+            TRY(order && nc_order_routes(d,r,order,count));
+        } else count[1]=d->n*NC_USED;
         /* Reuse the attention scores for the packed rows, or for UP
          * itself when the session has a small prefill arena. */
         bool wide=q36_gpu_tensor_bytes(g->expert)>q36_gpu_tensor_bytes(g->scores);
@@ -659,9 +671,9 @@ static bool nc_run_layer(q36_session *s,nc_plan *d) {
             unsigned n=count[group];
             if (n>batch) n=batch-batch%group;
             q36_gpu_nc_batch b={.n=n,.first=i,.group=group};
-            TRY(q36_gpu_nc_expert(up,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_expert(up,r->latentq,W(u),0,u->type,NC_LATENT,NC_F,g->shortcut,d->n,&b));
             TRY(q36_gpu_nc_act_q8(act,up,n*NC_F,NULL));
-            TRY(q36_gpu_nc_expert(r->outputs,act,W(v),0,v->type,NC_F,NC_LATENT,r->predict,d->n,&b));
+            TRY(q36_gpu_nc_expert(r->outputs,act,W(v),0,v->type,NC_F,NC_LATENT,g->shortcut,d->n,&b));
             i+=n;
             count[group]-=n;
         }
@@ -788,9 +800,7 @@ static bool nc_combine(q36_engine *e,nc_gpu *g,const nc_layer *a,nc_row *r,unsig
     OP(NC_SUM,n*NC_LATENT/128,NC_USED,g->sum,r->outputs,r->router,NULL,NULL);
     TRY(q36_gpu_rms_norm_weight_rows_tensor(g->sum,g->sum,e->model.map,e->model.size,
                                             a->norm->abs_offset,NC_LATENT,n,NC_EPS));
-    TRY(nc_gpu_mm(e,g,a->up,g->sum,g->mid,n));
-    TRY(q36_gpu_nc_op(NC_ADD,n*NC_D/128,1,1,1,g->y,g->mid,NULL,NULL,NULL));
-    return true;
+    return nc_gpu_mm(e,g,a->up,g->sum,g->mid,n);
 }
 static bool nc_gpu_project(q36_session *s,float *logits) {
     q36_engine *e=s->engine;
@@ -885,8 +895,9 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
             unsigned rows=n-t<tile ? n-t : tile;
             nc_select_row(g,t);
             if (a->shortcut) TRY(nc_combine(e,g,a,g->row+t,rows));
+            OP(a->shortcut ? NC_ADD_WRITE : NC_WRITE,rows*NC_D/128,0,
+               g->streams,g->y,W(a->ffn.mix),W(a->ffn.write),g->mid);
             TRY(q36_dump_activation_gpu(s,Q36_DUMP_FFN_OUT,i,g->y));
-            OP(NC_WRITE,rows*NC_D/128,0,g->streams,g->y,W(a->ffn.mix),W(a->ffn.write),NULL);
         }
     }
     if (g->rolling) {
@@ -906,6 +917,8 @@ static bool nc_gpu_forward(q36_session *s,const int *tokens,unsigned n,unsigned 
             n,routes,resident,reuse,reads,ahead,useful,covered,100.*(routes-reads)/routes,
             ahead ? 100.*useful/ahead : 0.,reads+useful ? 100.*useful/(reads+useful) : 0.,100.*covered/routes);
     }
+    if (p && p->profile && (n>2 || pos/128!=(pos+n)/128))
+        nc_profile_weights(e,p,pos+n);
     if (p) q36_gpu_nc_cache_stats(p->used,p->size,p->hits+p->reuse+p->useful,
                                  p->reads,p->reads+p->useful,p->evictions);
     s->logits_host_valid=s->gpu_top2_valid=false;

@@ -163,6 +163,15 @@ projection. The worker runs the remaining layers and final normalization.
 Each board stores four sparse layers of [FP8 KV](KV_CACHE.md#nemochonk-nano).
 Prefill defaults to 64 tokens per chunk with up to three chunks in flight.
 
+On each BC-250 the shortcut router sees the incoming residual before the
+mixer changes it. Vulkan selects ten of 512 experts per token. For chunks
+larger than eight tokens the CPU groups the selected routes by expert
+while the GPU runs the mixer. Smaller chunks stay on the GPU. The final
+sum follows the original rank order in both cases.
+
+The boards exchange FP32 activations over TCP. Each send gathers the
+frame header and payload in one call. No RDMA hardware is required.
+
 | Split | Coordinator weights | Worker weights |
 | --- | ---: | ---: |
 | 19/21 plain | 12.15 GiB | 12.33 GiB |

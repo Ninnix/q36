@@ -92,7 +92,19 @@ An UP projection can begin while DOWN data arrives. Linux direct reads
 fall back to buffered I/O when necessary. During prefill the next layer's
 router predicts additional reads. Only exact routes contribute to the output.
 
-Set `Q36_SSD_PROFILE=1` for per-batch prefill and shutdown counters.
+Set `Q36_SSD_PROFILE=1` to see how much of the model is loaded. The
+`NemoChonk resident` line reports fixed weights, cached experts and the
+optional draft in MiB after prefill batches and every 128 rows of decode.
+`weights` sums those three values and excludes empty slots, KV and scratch.
+`slots` shows occupied slots over total capacity, including borrowed slots.
+
+On a 16 GB BC-250 with the UD-IQ2_XXS model and the context above, a
+2,049-token story prompt left 11.70 GiB of weights resident, or 11.51 GiB
+with the 350M draft. Decode can retain more experts in idle prefill
+buffers. As the context grows, KV writes reclaim the overlapping slots.
+The amount loaded depends on the routes taken and available memory.
+
+The same switch enables per-batch prefill and shutdown counters.
 `hit` follows ds4 and includes repeated uses of an expert in the same
 batch. `precision` is the fraction of speculative reads the exact router
 used. `load_coverage` divides useful predictions by all distinct experts

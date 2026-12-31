@@ -4154,7 +4154,8 @@ int q36_gpu_init(void) {
             q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk_route.spv",3,8,3);
             continue;
         }
-        unsigned writes=i==NC_CONVOLVE || i==NC_DELTA || i==NC_CONVOLVE4 || i==NC_DELTA2 ? 3 : 1;
+        unsigned writes=i==NC_CONVOLVE || i==NC_DELTA || i==NC_CONVOLVE4 || i==NC_DELTA2 ||
+                        i==NC_WRITE_READ || i==NC_ADD_WRITE ? 3 : 1;
         q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk.spv",5,8,writes);
         q36_vk.nc[i].tokens=i;
     }
@@ -10883,8 +10884,10 @@ int q36_gpu_submit(void) {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e) {
-    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5,4,4,4,4};
+    static const unsigned inputs[NC_OPS]={0,2,3,4,3,1,5,4,4,4,1,4,2,4,1,4,1,2,2,3,3,4,3,5,4,4,4,4,5,5};
     if (!op || op>=NC_OPS || !gx || !gy || !a) return 0;
+    if (op==NC_ROUTE && (gx>4096 || gy!=1 || q36_gpu_tensor_bytes(a)<gx*512*4 ||
+        q36_gpu_tensor_bytes(b)<gx*10*4 || q36_gpu_tensor_bytes(c)<512*4)) return 0;
     bool wave64=q36_vk.bc250 && q36_vk.subgroup_size==64;
     /* Reuse the projection buffer until NC_VALUE needs it again. Each
      * row has 32 histograms of 256 bins, a cutoff and a remaining rank. */
@@ -10930,6 +10933,12 @@ int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
     struct { unsigned n; float weight; } p={n,weight};
     pthread_mutex_lock(&q36_vk_mu);
     int ok=q36_vk_run_unlocked("nemochonk",&q36_vk.nc[op],buf,&p,sizeof(p),gx,gy,gz);
+    if (ok && op==NC_ROUTE && gx>NC_DIRECT_ROWS) {
+        /* Make the route list host-visible before submitting the independent
+         * mixer, even if the router just filled an eager command buffer. */
+        ok=q36_vk_begin_batch_unlocked(NULL) && q36_vk_submit_eager_unlocked(true);
+        if (ok) q36_gpu_tensor_root(b,NULL)->last_use_seq=q36_vk_submit_seq;
+    }
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
 }

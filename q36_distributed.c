@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -104,42 +105,50 @@ static double dist_now(void) {
 
 /* Bound every stalled transfer, and let the frontend cancel a waiting route.
  * SIGPIPE is suppressed per socket/send, never by changing process handlers. */
-static int dist_io(int fd, void *buffer, size_t len, bool write,
-                   q36_session *owner) {
-    unsigned char *p = buffer;
+static int dist_transfer(int fd, struct iovec *iov, unsigned count, bool write,
+                         q36_session *owner) {
     double deadline = dist_now() + 120;
-    while (len) {
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    if (write) flags |= MSG_NOSIGNAL;
+#endif
+    while (count) {
         if (owner && q36_session_distributed_cancelled(owner)) {
             errno = ECANCELED;
             return 1;
         }
-        struct pollfd pollfd = {fd, write ? POLLOUT : POLLIN, 0};
-        int ready = poll(&pollfd, 1, 100);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) return 1;
-        if (!ready) {
-            if (dist_now() < deadline) continue;
+        struct msghdr msg = {.msg_iov=iov, .msg_iovlen=count};
+        ssize_t n = write ? sendmsg(fd, &msg, flags) : recvmsg(fd, &msg, flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = {fd, write ? POLLOUT : POLLIN, 0};
+            int ready = poll(&p, 1, 100);
+            if (ready < 0 && errno != EINTR) return 1;
+            if (ready > 0 || dist_now() < deadline) continue;
             errno = ETIMEDOUT;
             return 1;
         }
-        ssize_t n;
-        if (write) {
-#ifdef MSG_NOSIGNAL
-            n = send(fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
-#else
-            n = send(fd, p, len, MSG_DONTWAIT);
-#endif
-        } else n = recv(fd, p, len, MSG_DONTWAIT);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) {
             if (!n) errno = ECONNRESET;
             return 1;
         }
-        p += n;
-        len -= (size_t)n;
+        while (count && (size_t)n >= iov->iov_len) {
+            n -= iov->iov_len;
+            iov++;
+            count--;
+        }
+        if (n) {
+            iov->iov_base = (uint8_t *)iov->iov_base + n;
+            iov->iov_len -= n;
+        }
         deadline = dist_now() + 120;
     }
     return 0;
+}
+
+static int dist_io(int fd, void *buffer, size_t len, bool write, q36_session *owner) {
+    struct iovec iov = {buffer, len};
+    return len && dist_transfer(fd, &iov, 1, write, owner);
 }
 
 static void dist_socket_options(int fd) {
@@ -211,8 +220,10 @@ static float dist_get_float(const uint8_t *p) {
 static int dist_send(int fd, uint32_t type, void *data, uint32_t bytes,
                      q36_session *owner) {
     uint32_t h[3] = {htonl(DIST_MAGIC), htonl(type), htonl(bytes)};
-    return dist_io(fd, h, sizeof(h), true, owner) ||
-           dist_io(fd, data, bytes, true, owner);
+    /* TCP_NODELAY would otherwise send a separate 12-byte packet for
+     * every activation and every reply. Keep the payload in place. */
+    struct iovec iov[] = {{h, sizeof(h)}, {data, bytes}};
+    return dist_transfer(fd, iov, bytes ? 2 : 1, true, owner);
 }
 
 static int dist_recv(int fd, uint32_t *type, uint8_t **data, uint32_t *bytes,

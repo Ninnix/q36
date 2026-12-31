@@ -15,8 +15,8 @@ layout(push_constant) uniform Params { uint n; float weight; };
 shared float tmp[128];
 shared uint bits[128];
 
-// A resident decode step has one token and ten distinct experts. Resolve
-// ties by expert ID and normalize the unbiased probabilities in rank order.
+// Resolve ties by expert ID and normalize the unbiased probabilities in
+// rank order. Only the ten selected routes travel to the expert kernels.
 shared float prob[512];
 void main() {
     uint j=gl_LocalInvocationIndex,base=gl_WorkGroupID.x*512;
@@ -36,6 +36,7 @@ void main() {
         }
     }
     precise double total=0;
+    float chosen=0;
     for(uint r=0;r<10;r++) {
         float best=-1.0/0.0;
         uint id=512;
@@ -52,15 +53,16 @@ void main() {
         for(uint k=1;k<gl_NumSubgroups;k++) {
             if (tmp[k]>best || (tmp[k]==best && bits[k]<id)) { best=tmp[k]; id=bits[k]; }
         }
-        if (j==0) {
-            logits[base+r]=prob[id];
-            order[base+r]=(id<<16)|r;
-            total+=double(prob[id]);
+        total+=double(prob[id]);
+        if (j==r) {
+            chosen=prob[id];
+            uint slot=gl_WorkGroupID.x*10+r;
+            order[slot]=(id<<16)|slot;
         }
         [[unroll]] for(uint k=0;k<4;k++) if (id==j+128*k) scores[k]=-1.0/0.0;
     }
-    if (j==0) {
+    if (j<10) {
         double den=double(max(float(total),0.00006103515625));
-        for(uint r=0;r<10;r++) logits[base+r]=float(double(logits[base+r])/den)*weight;
+        logits[base+j]=float(double(chosen)/den)*weight;
     }
 }
