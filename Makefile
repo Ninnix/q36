@@ -91,7 +91,8 @@ VULKAN_SHADERS := \
 	vulkan/stream_q2_0.spv \
 	vulkan/stream_bf16.spv \
 	vulkan/stream_bf16_split.spv \
-	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv vulkan/nemochonk.spv vulkan/nemochonk_select.spv vulkan/nemochonk_route.spv \
+	vulkan/muse.spv vulkan/muse_gqa.spv vulkan/muse_decode.spv vulkan/muse_verify.spv vulkan/muse_dflash.spv \
+	vulkan/nemochonk.spv vulkan/nemochonk_select.spv vulkan/nemochonk_route.spv vulkan/nemochonk_read_pair.spv \
 	vulkan/muse_q4k_verify.spv vulkan/muse_iq2_s_verify.spv vulkan/muse_iq3_s_verify.spv \
 	vulkan/tensor_ops.spv vulkan/inkling_dspark.spv vulkan/q8_matmul_verify.spv vulkan/quant_matvec.spv vulkan/quant_matvec_dot.spv vulkan/quant_matmul_tile.spv \
 	vulkan/quant_matvec_fma.spv vulkan/qwen4_k_routed_tile.spv vulkan/quant_matvec_qwen4_routed_pair.spv vulkan/quant_matvec_iq.spv vulkan/quant_matmul_tile_fma.spv vulkan/quant_matmul_tile_half.spv vulkan/tensor_ops_fma.spv \

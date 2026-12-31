@@ -69,6 +69,9 @@ enum {
 int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
                   q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
                   q36_gpu_tensor *d,q36_gpu_tensor *e);
+int q36_gpu_nc_read_pair(q36_gpu_tensor *shortcut,q36_gpu_tensor *mixer,q36_gpu_tensor *streams,
+                         q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *wa,q36_gpu_tensor *wb,
+                         float eps);
 enum { NC_GROUP=6,NC_STREAM_GROUP=7,NC_DIRECT_ROWS=8 };
 typedef struct {
     unsigned n,first,group;

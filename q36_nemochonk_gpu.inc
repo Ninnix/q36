@@ -442,12 +442,12 @@ static bool nc_gpu_mqa(const q36_engine *e,nc_gpu *g,unsigned il,unsigned pos,un
     return true;
 }
 
-static bool nc_gpu_mix(q36_session *s,unsigned i,unsigned pos,unsigned n) {
+static bool nc_gpu_mix(q36_session *s,unsigned i,unsigned pos,unsigned n,bool normalized) {
     q36_engine *e=s->engine;
     nc_gpu *g=s->runtime;
     const q36_layer_weights *l=&e->weights.layer[i];
     const nc_layer *a=&e->nc->layer[i];
-    TRY(nc_gpu_read(e,g,g->x,a->attn.read,l->attn_norm,n));
+    if (!normalized) TRY(nc_gpu_read(e,g,g->x,a->attn.read,l->attn_norm,n));
     TRY(q36_dump_activation_gpu(s,Q36_DUMP_ATTN_NORM,i,g->x));
     if (l->kind==Q36_LAYER_RECURRENT) TRY(nc_gpu_gdp(e,g,i,pos,n));
     else TRY(nc_gpu_mqa(e,g,i,pos,n));
@@ -466,6 +466,7 @@ static bool nc_gpu_mix(q36_session *s,unsigned i,unsigned pos,unsigned n) {
 
 typedef struct {
     unsigned il,n,pos,predict,staged,votes[NC_E];
+    bool normalized;
     int head[NC_E];
     nc_slot *slot[NC_E];
     nc_guess *ready[NC_E];
@@ -488,7 +489,7 @@ static bool nc_mix_rows(q36_session *s,nc_plan *d) {
         if (tile && n==1 && d->n-t>=2 && (l->kind!=Q36_LAYER_FULL_ATTN || pos+1!=NC_TOP) &&
             !getenv("Q36_NC_SINGLE_MIX")) n=2;
         nc_select_row(s->runtime,t);
-        TRY(nc_gpu_mix(s,d->il,d->pos+t,n));
+        TRY(nc_gpu_mix(s,d->il,d->pos+t,n,d->normalized));
         t+=n;
     }
     return true;
@@ -508,7 +509,12 @@ static bool nc_gpu_route(q36_engine *e,nc_gpu *g,nc_plan *d,bool predict) {
         unsigned n=d->n-t<tile ? d->n-t : tile;
         nc_row *r=g->row+t;
         nc_select_row(g,t);
-        TRY(nc_gpu_read(e,g,g->shortcut,a->shortcut,a->pre_norm,n));
+        /* During resident decode the mixer input can stay in x through routing.
+         * SSD needs the router first so the reads can overlap the mixer. */
+        if (!p && d->n==1 && q36_gpu_nc_grouped())
+            d->normalized=q36_gpu_nc_read_pair(g->shortcut,g->x,g->streams,W(a->shortcut),
+                    W(a->attn.read),W(a->pre_norm),W(e->weights.layer[il].attn_norm),NC_EPS);
+        if (!d->normalized) TRY(nc_gpu_read(e,g,g->shortcut,a->shortcut,a->pre_norm,n));
         TRY(nc_gpu_mm(e,g,e->weights.layer[il].ffn_gate_inp,g->shortcut,r->router,n));
         TRY(nc_gpu_mm(e,g,a->down,g->shortcut,g->latent,n));
         TRY(q36_gpu_nc_latent_q8(r->latentq,g->latent,n,NC_LATENT_Q));

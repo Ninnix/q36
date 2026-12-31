@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=256) in;
+layout(binding=0) writeonly buffer Shortcut { float a[]; };
+layout(binding=1) writeonly buffer Mixer { float b[]; };
+layout(binding=2) readonly buffer Streams { float x[]; };
+layout(binding=3) readonly buffer First { float u[]; };
+layout(binding=4) readonly buffer Second { float v[]; };
+layout(binding=5) readonly buffer ScaleA { float w[]; };
+layout(binding=6) readonly buffer ScaleB { float z[]; };
+layout(push_constant) uniform Push { float eps; };
+shared dvec2 partial[256];
+
+// Both inputs see the same three residual channels. Keep NC_READ's FMA
+// order and the 256 strided sums and FP64 reduction tree of rms_norm.
+void main() {
+    uint l=gl_LocalInvocationID.x;
+    vec2 h[12];
+    dvec2 ss=dvec2(0);
+    [[unroll]] for (uint j=0;j<12;j++) {
+        uint p=3*(l+256*j);
+        h[j]=fma(vec2(u[2],v[2]),vec2(x[p+2]),
+             fma(vec2(u[1],v[1]),vec2(x[p+1]),vec2(u[0],v[0])*x[p]));
+        ss+=dvec2(h[j]*h[j]);
+    }
+    partial[l]=ss;
+    barrier();
+    for (uint s=128;s>0;s>>=1) {
+        if (l<s) partial[l]+=partial[l+s];
+        barrier();
+    }
+    vec2 scale=inversesqrt(vec2(partial[0]/3072.0lf)+eps);
+    [[unroll]] for (uint j=0;j<12;j++) {
+        uint i=l+256*j;
+        vec2 y=h[j]*scale;
+        a[i]=y.x*w[i];
+        b[i]=y.y*z[i];
+    }
+}

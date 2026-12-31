@@ -281,6 +281,37 @@ static void test_residual(void) {
     q36_gpu_tensor_free(f);
 }
 
+static void test_read_pair(void) {
+    static float w[2][NC_D];
+    float x[3*NC_D],r[2][3]={{.8f,-.2f,.15f},{-.3f,.9f,.4f}};
+    q36_gpu_tensor *streams=q36_gpu_tensor_alloc(sizeof(x)),*read[2],*norm[2],*out[2];
+    for (unsigned i=0;i<3*NC_D;i++) x[i]=sinf(i*.082f);
+    check(q36_gpu_tensor_write(streams,0,x,sizeof(x)) && q36_gpu_set_model_map(w,sizeof(w)),
+          "paired residual inputs");
+    for (unsigned j=0;j<2;j++) {
+        for (unsigned i=0;i<NC_D;i++) w[j][i]=cosf(i*.17f+j);
+        read[j]=q36_gpu_tensor_alloc(sizeof(r[j]));
+        norm[j]=q36_gpu_tensor_alloc(sizeof(w[j]));
+        out[j]=q36_gpu_tensor_alloc(sizeof(w[j]));
+        check(q36_gpu_tensor_write(read[j],0,r[j],sizeof(r[j])) &&
+              q36_gpu_tensor_write(norm[j],0,w[j],sizeof(w[j])),"paired residual weights");
+    }
+    check(q36_gpu_nc_read_pair(out[0],out[1],streams,read[0],read[1],norm[0],norm[1],NC_EPS),
+          "paired residual read");
+    q36_gpu_tensor *ref=q36_gpu_tensor_alloc(sizeof(w[0]));
+    for (unsigned j=0;j<2;j++) {
+        check(q36_gpu_nc_op(NC_READ,NC_D/128,1,0,0,ref,streams,read[j],NULL,NULL) &&
+              q36_gpu_rms_norm_weight_rows_tensor(ref,ref,w,sizeof(w),j*sizeof(w[0]),NC_D,1,NC_EPS) &&
+              !memcmp(q36_gpu_tensor_contents(ref),q36_gpu_tensor_contents(out[j]),sizeof(w[j])),
+              "paired vs separate normalized residual reads");
+        q36_gpu_tensor_free(read[j]);
+        q36_gpu_tensor_free(norm[j]);
+        q36_gpu_tensor_free(out[j]);
+    }
+    q36_gpu_tensor_free(ref);
+    q36_gpu_tensor_free(streams);
+}
+
 static void test_sparse_tile(q36_gpu_tensor *kv,q36_gpu_tensor *x,q36_gpu_tensor *w,
                              q36_gpu_tensor *rank,q36_gpu_tensor *ids,
                              q36_gpu_tensor *scores,q36_gpu_tensor *y) {
@@ -845,6 +876,7 @@ static void test_fp8(void) {
     q36_gpu_tensor_free(rank);
     q36_gpu_tensor_free(scores);
     q36_gpu_tensor_free(ids);
+    test_read_pair();
     q36_gpu_cleanup();
 }
 

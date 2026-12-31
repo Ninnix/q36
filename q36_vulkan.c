@@ -338,7 +338,7 @@ typedef struct {
     q36_vk_kernel moe_iq4_xs_single;
     q36_vk_kernel moe_q4_k_single;
     q36_vk_kernel muse[2], muse_gqa[24], muse_decode[11], muse_verify[2];
-    q36_vk_kernel nc[NC_OPS],nc_radix[4],nc_k[3][4][5],nc_pair[2][5],nc_pair32,nc_narrow;
+    q36_vk_kernel nc[NC_OPS],nc_radix[4],nc_k[3][4][5],nc_pair[2][5],nc_pair32,nc_narrow,nc_read_pair;
     q36_vk_kernel nc_expert[NC_STREAM_GROUP+1][2][4];
     q36_vk_kernel nc_mtp[NC_MTP_WIDTHS][2];
     q36_vk_kernel dflash[3], dspark, inkling_q8_verify[7], inkling_draft_vocab[3][7];
@@ -4149,6 +4149,7 @@ int q36_gpu_init(void) {
         q36_vk.nc_radix[i]=Q36_VK_KERNEL("vulkan/nemochonk_select.spv",3,16,i==3 ? 1 : 4);
         q36_vk.nc_radix[i].tokens=i+1;
     }
+    q36_vk.nc_read_pair=Q36_VK_KERNEL("vulkan/nemochonk_read_pair.spv",7,4,3);
     for (unsigned i=1;i<NC_OPS;i++) {
         if (i==NC_ROUTE) {
             q36_vk.nc[i]=Q36_VK_KERNEL("vulkan/nemochonk_route.spv",3,8,3);
@@ -4607,6 +4608,7 @@ void q36_gpu_cleanup(void) {
     for (unsigned i=0;i<11;i++) q36_vk_kernel_destroy(&q36_vk.muse_decode[i]);
     for (unsigned i=0;i<2;i++) q36_vk_kernel_destroy(&q36_vk.muse_verify[i]);
     for (unsigned i=0;i<24;i++) q36_vk_kernel_destroy(&q36_vk.muse_gqa[i]);
+    q36_vk_kernel_destroy(&q36_vk.nc_read_pair);
     for (unsigned i=1;i<NC_OPS;i++) q36_vk_kernel_destroy(&q36_vk.nc[i]);
     for (unsigned i=0;i<4;i++) q36_vk_kernel_destroy(&q36_vk.nc_radix[i]);
     q36_vk_kernel_destroy(&q36_vk.nc_narrow);
@@ -10877,6 +10879,20 @@ static uint64_t q36_vk_iq_block_bytes(uint32_t type) {
 int q36_gpu_submit(void) {
     pthread_mutex_lock(&q36_vk_mu);
     int ok=q36_vk_submit_eager_unlocked(false);
+    pthread_mutex_unlock(&q36_vk_mu);
+    return ok;
+}
+
+int q36_gpu_nc_read_pair(q36_gpu_tensor *shortcut,q36_gpu_tensor *mixer,q36_gpu_tensor *streams,
+                         q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *wa,q36_gpu_tensor *wb,
+                         float eps) {
+    const q36_gpu_tensor *buf[]={shortcut,mixer,streams,a,b,wa,wb};
+    enum { ROW=3072*4 };
+    const unsigned size[]={ROW,ROW,3*ROW,12,12,ROW,ROW};
+    if (!q36_vk_use_gpu_rms()) return 0;
+    for (unsigned i=0;i<7;i++) if (q36_gpu_tensor_bytes(buf[i])<size[i]) return 0;
+    pthread_mutex_lock(&q36_vk_mu);
+    int ok=q36_vk_run_unlocked("nc_read_pair",&q36_vk.nc_read_pair,buf,&eps,4,1,1,1);
     pthread_mutex_unlock(&q36_vk_mu);
     return ok;
 }
