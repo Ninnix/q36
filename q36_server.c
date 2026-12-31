@@ -519,6 +519,11 @@ typedef struct {
 } request_metrics;
 
 typedef struct {
+    size_t start, end;
+    bool allow_empty_think;
+} qwen_turn;
+
+typedef struct {
     req_kind kind;
     api_style api;
     q36_tokens prompt;
@@ -531,6 +536,8 @@ typedef struct {
     stop_list stops;
     char *raw_body;
     char *prompt_text;
+    qwen_turn *qwen_turns;
+    int qwen_turn_count;
     char **continuation_ids;
     size_t continuation_count;
     int native_tool_suffix;
@@ -707,6 +714,7 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->qwen_turns);
     for (size_t i = 0; i < r->continuation_count; i++) free(r->continuation_ids[i]);
     free(r->continuation_ids);
     free(r->tool_schema_key);
@@ -2417,11 +2425,12 @@ static char *assistant_message_parts(const chat_msg *m, char **reasoning_out) {
     return chat_content_text(end + strlen(tag), NULL);
 }
 
-static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
-                                          const tool_schema_orders *tool_orders,
-                                          q36_think_mode think_mode,
-                                          bool preserve_thinking,
-                                          const char *reasoning_instruction) {
+static const char qwen_empty_think[] = "<think>\n\n</think>\n\n";
+
+static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
+                                          const char *tool_schemas) {
+    q36_think_mode think_mode = r->think_mode;
+    const char *reasoning_instruction = r->qwen38 ? q36_qwen38_effort_instruction(think_mode) : NULL;
     bool thinking = q36_think_mode_enabled(think_mode);
     int last_query = last_chat_query(msgs);
     int failures = 0;
@@ -2487,20 +2496,30 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
         } else if (!strcmp(m->role, "assistant")) {
             char *reasoning = NULL;
             char *content = assistant_message_parts(m, &reasoning);
-            bool keep_reasoning = (preserve_thinking || i > last_query) &&
+            bool keep_reasoning = (r->preserve_thinking || i > last_query) &&
                                   text_has_trimmed_content(reasoning);
             bool content_nonempty = text_has_trimmed_content(content);
             buf_puts(&out, "<|im_start|>assistant\n");
+            size_t start = out.len;
             if (keep_reasoning) {
                 buf_puts(&out, "<think>\n");
                 buf_puts(&out, reasoning);
                 buf_puts(&out, "\n</think>\n\n");
             }
             if (!keep_reasoning && m->calls.replay_empty_think)
-                buf_puts(&out, "<think>\n\n</think>\n\n");
+                buf_puts(&out, qwen_empty_think);
             buf_puts(&out, content);
-            append_qwen_tool_calls_text(&out, &m->calls, tool_orders,
+            append_qwen_tool_calls_text(&out, &m->calls, &r->tool_orders,
                                         content_nonempty);
+            if (r->qwen_turns) {
+                r->qwen_turns[r->qwen_turn_count++] = (qwen_turn){
+                    start, out.len, !keep_reasoning && !m->calls.len && content_nonempty
+                };
+            } else if (r->preserve_thinking && m->calls.raw_tool_text && !r->images &&
+                       i + 1 < msgs->len) {
+                /* Only turns following an exact tool replay can use this fallback. */
+                r->qwen_turns = xmalloc((size_t)(msgs->len - i - 1) * sizeof(qwen_turn));
+            }
             buf_puts(&out, "<|im_end|>\n");
             free(reasoning);
             free(content);
@@ -2516,27 +2535,29 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs, const char *too
     }
 
     buf_puts(&out, "<|im_start|>assistant\n");
-    if (!thinking) buf_puts(&out, "<think>\n\n</think>\n\n");
+    if (!thinking) buf_puts(&out, qwen_empty_think);
     else buf_puts(&out, "<think>\n");
     return buf_take(&out);
 }
 
+#ifdef Q36_SERVER_TEST
 static char *render_chat_prompt_text_model(const chat_msgs *msgs,
                                            const char *tool_schemas,
                                            const tool_schema_orders *tool_orders,
                                            q36_think_mode think_mode,
                                            bool qwen38,
                                            bool preserve_thinking) {
-    return render_qwen_chat_prompt_text(
-        msgs, tool_schemas, tool_orders, think_mode, preserve_thinking,
-        qwen38 ? q36_qwen38_effort_instruction(think_mode) : NULL);
+    request r = {.think_mode=think_mode, .qwen38=qwen38, .preserve_thinking=preserve_thinking};
+    if (tool_orders) r.tool_orders = *tool_orders;
+    char *text = render_qwen_chat_prompt_text(&r, msgs, tool_schemas);
+    free(r.qwen_turns);
+    return text;
 }
 
-#ifdef Q36_SERVER_TEST
 static char *render_chat_prompt_text(const chat_msgs *msgs, const char *tool_schemas,
                                      const tool_schema_orders *tool_orders,
                                      q36_think_mode think_mode) {
-    return render_qwen_chat_prompt_text(msgs, tool_schemas, tool_orders, think_mode, true, NULL);
+    return render_chat_prompt_text_model(msgs, tool_schemas, tool_orders, think_mode, false, true);
 }
 #endif
 
@@ -2929,9 +2950,7 @@ static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools, chat_images *images) {
     if (q36_engine_is_qwen4(e) || q36_engine_is_nemochonk(e)) return render_token_chat(e,r,msgs,tools,images);
     if (q36_engine_is_muse(e)) return render_muse_chat(e,r,msgs,tools,images);
-    if (!q36_engine_is_inkling(e))
-        return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
-                                             r->qwen38,r->preserve_thinking);
+    if (!q36_engine_is_inkling(e)) return render_qwen_chat_prompt_text(r,msgs,tools);
     q36_tokens tokens = {0};
     inkling_append_tools(e, &tokens, tools);
     for (int i = 0; i < msgs->len; i++) {
@@ -8584,8 +8603,36 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     return loaded;
 }
 
+/* Clients echo the visible answer after a tool result. Qwen's recurrent
+ * state also contains the empty thinking block used to start that answer.
+ * Match at rendered assistant boundaries only, never inside message text. */
+static size_t qwen_reply_prefix(const request *r, const char *live, size_t len) {
+    const size_t tag = sizeof(qwen_empty_think) - 1;
+    const char end[] = "<|im_end|>\n";
+    size_t pos = 0, used = 0;
+    for (int i = 0; i < r->qwen_turn_count; i++) {
+        const qwen_turn *t = &r->qwen_turns[i];
+        size_t n = t->start - pos;
+        if (!byte_prefix_match(live + used, len - used, r->prompt_text + pos, n)) return 0;
+        used += n;
+        if (t->allow_empty_think &&
+            byte_prefix_match(live + used, len - used, qwen_empty_think, tag))
+            used += tag;
+
+        n = t->end - t->start;
+        if (!byte_prefix_match(live + used, len - used, r->prompt_text + t->start, n)) return 0;
+        used += n;
+        pos = t->end;
+        /* A sampled stop is absent from KV. A tool checkpoint can include it. */
+        if (used == len) return pos;
+        if (len - used == sizeof(end) - 1 && !memcmp(live + used, end, sizeof(end) - 1))
+            return pos + sizeof(end) - 1;
+    }
+    return 0;
+}
+
 static int live_text_prefix_prompt(server *s, server_slot *slot,
-                                   const request *req,
+                                   request *req,
                                    q36_tokens *effective_prompt) {
     if (!s || !req || !req->prompt_text || !effective_prompt) return 0;
     const q36_tokens *live_tokens = q36_session_tokens(slot->session);
@@ -8594,11 +8641,13 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     size_t live_text_len = 0;
     char *live_text = render_tokens_text(s->engine, live_tokens, &live_text_len);
     const size_t prompt_text_len = strlen(req->prompt_text);
-    if (!byte_prefix_match(req->prompt_text, prompt_text_len,
-                           live_text, live_text_len))
-    {
-        free(live_text);
-        return 0;
+    size_t matched = live_text_len;
+    if (!byte_prefix_match(req->prompt_text, prompt_text_len, live_text, live_text_len)) {
+        matched = qwen_reply_prefix(req, live_text, live_text_len);
+        if (!matched) {
+            free(live_text);
+            return 0;
+        }
     }
 
     /* This is the core text-prefix case.  The live graph is authoritative, so
@@ -8606,9 +8655,22 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
      * come after it.  Reusing req->prompt's token suffix would be wrong: full
      * prompt BPE may have merged across this byte boundary. */
     build_prompt_from_exact_prefix_and_text_suffix(
-        s->engine, live_tokens, req->prompt_text + live_text_len,
+        s->engine, live_tokens, req->prompt_text + matched,
         effective_prompt);
-    free(live_text);
+    if (matched != live_text_len) {
+        int room = q36_session_ctx(slot->session) - effective_prompt->len;
+        if (room <= 0 || (room < req->max_tokens && effective_prompt->len > req->prompt.len)) {
+            q36_tokens_free(effective_prompt);
+            free(live_text);
+            return 0;
+        }
+        /* Subsequent tool checkpoints must extend the same bytes. */
+        size_t tail = prompt_text_len - matched + 1;
+        live_text = xrealloc(live_text, live_text_len + tail);
+        memcpy(live_text + live_text_len, req->prompt_text + matched, tail);
+        free(req->prompt_text);
+        req->prompt_text = live_text;
+    } else free(live_text);
     return live_tokens->len;
 }
 
@@ -9511,7 +9573,7 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
 
     size_t pt_len = strlen(j->req.prompt_text);
     const char *think_tag = q36_think_mode_enabled(j->req.think_mode) ?
-        "<think>\n" : "<think>\n\n</think>\n\n";
+        "<think>\n" : qwen_empty_think;
     size_t tag_len = strlen(think_tag);
     if (pt_len < tag_len ||
         memcmp(j->req.prompt_text + pt_len - tag_len, think_tag, tag_len) != 0) {
@@ -9598,13 +9660,12 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
 
     buf rendered = {0};
     size_t prefix_len = strlen(j->req.prompt_text);
-    const char *empty_think = "<think>\n\n</think>\n\n";
-    size_t empty_len = strlen(empty_think);
+    size_t empty_len = sizeof(qwen_empty_think) - 1;
     bool strip_empty = !calls->replay_empty_think &&
                        !q36_think_mode_enabled(j->req.think_mode) &&
                        prefix_len >= empty_len &&
                        !memcmp(j->req.prompt_text + prefix_len - empty_len,
-                               empty_think, empty_len);
+                               qwen_empty_think, empty_len);
     if (strip_empty) prefix_len -= empty_len;
     buf_append(&rendered, j->req.prompt_text, prefix_len);
     buf_puts(&rendered, suffix_text);
@@ -13986,6 +14047,69 @@ static void test_tool_memory_preserves_empty_think_per_id(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_qwen_reply_prefix(void) {
+    tool_call call = {.name="ticket", .arguments="{}"};
+    chat_msg history[] = {
+        {.role="assistant", .calls={.v=&call, .len=1, .replay_empty_think=true,
+            .raw_tool_text="<tool_call>\n<function=ticket>\n</function>\n</tool_call>"}},
+        {.role="tool", .content="Rome 123"},
+        {.role="assistant", .content="Code 123"},
+        {.role="user", .content="Repeat it"},
+        {.role="assistant", .content="123"},
+        {.role="user", .content="Thanks"},
+    };
+    chat_msgs msgs = {.v=history, .len=2};
+    request r = {.think_mode=Q36_THINK_NONE, .preserve_thinking=true};
+    r.prompt_text = render_qwen_chat_prompt_text(&r, &msgs, NULL);
+    buf live = {0};
+    buf_puts(&live, r.prompt_text);
+    buf_puts(&live, "Code 123");
+    request_free(&r);
+
+    msgs.len = sizeof(history) / sizeof(*history);
+    request_init(&r, REQ_CHAT, 128);
+    r.prompt_text = render_qwen_chat_prompt_text(&r, &msgs, NULL);
+    size_t n = qwen_reply_prefix(&r, live.ptr, live.len);
+    TEST_ASSERT(n && !strncmp(r.prompt_text + n, "<|im_end|>\n", strlen("<|im_end|>\n")));
+    TEST_ASSERT(!qwen_reply_prefix(&r, live.ptr, live.len - 1));
+    live.ptr[live.len - 1] = '4';
+    TEST_ASSERT(!qwen_reply_prefix(&r, live.ptr, live.len));
+    live.ptr[live.len - 1] = '3';
+    char *result = strstr(live.ptr, "Rome");
+    TEST_ASSERT(result != NULL);
+    if (result) {
+        result[0] = 'X';
+        TEST_ASSERT(!qwen_reply_prefix(&r, live.ptr, live.len));
+        result[0] = 'R';
+    }
+
+    buf_puts(&live, "<|im_end|>\n<|im_start|>user\nRepeat it<|im_end|>\n<|im_start|>assistant\n");
+    size_t start = live.len;
+    buf_puts(&live, "<think>\n\n</think>\n\n123");
+    n = qwen_reply_prefix(&r, live.ptr, live.len);
+    TEST_ASSERT(n && !strcmp(r.prompt_text + n, "<|im_end|>\n<|im_start|>user\nThanks<|im_end|>\n"
+                                               "<|im_start|>assistant\n<think>\n"));
+    buf_puts(&live, "<|im_end|>\n");
+    TEST_ASSERT(qwen_reply_prefix(&r, live.ptr, live.len) == n + strlen("<|im_end|>\n"));
+    live.len = start;
+    buf_puts(&live, "<think>\nprivate\n</think>\n\n123");
+    TEST_ASSERT(!qwen_reply_prefix(&r, live.ptr, live.len));
+    buf_free(&live);
+    request_free(&r);
+
+    request_init(&r, REQ_CHAT, 128);
+    r.preserve_thinking = false;
+    r.prompt_text = render_qwen_chat_prompt_text(&r, &msgs, NULL);
+    TEST_ASSERT(!r.qwen_turn_count);
+    request_free(&r);
+    history[0].calls.raw_tool_text = NULL;
+    history[0].calls.replay_empty_think = false;
+    request_init(&r, REQ_CHAT, 128);
+    r.prompt_text = render_qwen_chat_prompt_text(&r, &msgs, NULL);
+    TEST_ASSERT(!r.qwen_turn_count);
+    request_free(&r);
+}
+
 static void test_exact_tool_replay_can_be_disabled(void) {
     const char *tool_text =
         "\n\n<tool_call>\n"
@@ -16973,6 +17097,7 @@ static void q36_server_unit_tests_run(void) {
     test_tool_checkpoint_minifies_json_parameters();
     test_tool_memory_replays_sampled_qwen_tool();
     test_tool_memory_preserves_empty_think_per_id();
+    test_qwen_reply_prefix();
     test_exact_tool_replay_can_be_disabled();
     test_qwen_tool_decode_state_separates_structure_and_payload();
     test_tool_memory_max_ids_prunes_oldest();

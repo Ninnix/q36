@@ -5983,6 +5983,7 @@ static void test_long_security_continuation(void) {
     TEST_ASSERT(answer != NULL);
     TEST_ASSERT(test_count_substr(text, "</think>") == 1);
     answer = answer ? answer + strlen("</think>") : text;
+    TEST_ASSERT(strstr(answer, "<tool_call>") == NULL);
     TEST_ASSERT(test_count_substr(answer, "The most critical security issue") == 1);
     TEST_ASSERT(strstr(answer, "arbitrary file") != NULL);
 

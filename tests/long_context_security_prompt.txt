@@ -1788,6 +1788,6 @@ static char *picolReadFile(const char *filename, size_t *len_out) {
             <command-message>config</command-message>
             <command-args></command-args>
 <local-command-stdout>Config dialog dismissed</local-command-stdout>
-What's the most critical security issue?<|im_end|>
+What's the most critical security issue? Answer directly in one sentence using only the information above. Do not call tools.<|im_end|>
 <|im_start|>assistant
 <think>

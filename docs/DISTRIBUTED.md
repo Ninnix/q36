@@ -174,8 +174,8 @@ These figures exclude sessions and scratch buffers. Set
 estimates. Resident KV starts at up to 4,096 rows and grows on 16,384-row
 boundaries. On queues with Vulkan sparse binding and buffer residency,
 growth maps additional pages in place. Otherwise the engine needs room
-for a temporary layer copy. Linux UMA checks reserve 512 MiB for other
-activity. Both boards must have enough available RAM as the session grows.
+for a temporary layer copy. Both boards must have enough available RAM
+as the session grows.
 See [measured capacity](TESTING.md#nemochonk-resident-capacity) before
 choosing a split for long prompts.
 

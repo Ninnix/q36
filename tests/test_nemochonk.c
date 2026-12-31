@@ -573,8 +573,10 @@ static bool copy_kv(q36_gpu_tensor *kv,unsigned rows,void *data,bool load) {
 }
 
 static void test_kv_growth(void) {
-    check(nc_uma_budget(256ull<<20)==0 && nc_uma_budget(640ull<<20)==128ull<<20,
-          "UMA headroom");
+    uint64_t need=12843ull<<20;
+    check(nc_memory_fits("startup",need,13310ull<<20) &&
+          nc_memory_fits("startup",need,need) &&
+          !nc_memory_fits("startup",need,need-(1ull<<20)),"UMA capacity");
     q36_engine *e=xcalloc(1,sizeof(*e));
     e->distributed.role=Q36_DISTRIBUTED_COORDINATOR;
     e->prefill_cap_override=NC_TILE;

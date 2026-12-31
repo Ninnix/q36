@@ -289,7 +289,7 @@ static bool nc_grow_kv(nc_gpu *g,unsigned need,unsigned ctx) {
             if (peak<required) peak=required;
         }
     }
-    if (!nc_memory_fits("KV growth",peak)) return false;
+    if (!nc_memory_fits("KV growth",peak,q36_gpu_uma_available())) return false;
     for (nc_gpu *p=g;p;p=p->draft) {
         for (int i=0;i<NC_L;i++) {
             q36_gpu_tensor *before=p->kv[i];
