@@ -11,6 +11,9 @@ must fit resident. Flash Next has a separate streaming path described below.
 Qwen3.6 Q4 and Flash Next are recommended for [distributed inference](DISTRIBUTED.md)
 on two BC-250s; SSD streaming on one board offers modest performance.
 
+For [NemoChonk Nano](#nemochonk-nano), use SSD streaming on one BC-250
+or a fully resident [two-board pipeline](DISTRIBUTED.md#nemochonk-nano-95b-a7b).
+
 ## Start with the automatic budget
 
 On a BC-250, use streaming for the larger Qwen3.6 Q4 model:
@@ -43,7 +46,7 @@ A plain integer requests expert slots instead of bytes. Both forms are targets
 capped by the available memory. Non-routed weights, KV state, activations,
 and scratch are additional to this cache budget.
 
-The default hotlist biases eviction without reading expert weights at startup.
+On Qwen3.6, the default hotlist biases eviction without reading expert weights at startup.
 `--ssd-streaming-cold` starts empty; `--ssd-streaming-preload-experts N`
 requests an actual startup read. These are useful for controlled measurements.
 
@@ -52,6 +55,58 @@ deducting their actual size from the dynamic cache budget. Leave its default
 of zero on the BC-250: the dynamic-only cache is faster there.
 
 For Apple Silicon commands and cache behavior, see [Metal](METAL.md#memory).
+
+## NemoChonk Nano
+
+[Download the model](MODELS.md#nemochonk-nano-95b-a7b), then run
+
+```sh
+./q36 --vulkan --ssd-streaming --ctx 262144 \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+```
+
+Leave cache size and prefill chunk unset for a first run. The automatic
+budget accounts for available RAM, model weights, sessions, prefetch and
+scratch. The router fills slots on demand. Nano does not support expert
+preloading or pinning full layers.
+
+- **Prefill.** The engine groups up to 4,096 rows to reuse expert reads.
+  Under memory pressure it can halve the batch down to 32 rows without
+  changing context length or [FP8 precision](KV_CACHE.md#nemochonk-nano).
+  Setting `--prefill-chunk` or `Q36_VK_PREFILL_CHUNK` disables the retry.
+- **Expert cache.** A slot holds both matrices for one expert. To cap the
+  cache, use `--ssd-streaming-cache-experts 512` for a slot count or
+  `--ssd-streaming-cache-experts 4GB` for a byte budget. The minimum is
+  ten slots. An explicit cap disables borrowing from unused prefill and
+  KV space. With automatic sizing the engine releases borrowed slots
+  before the corresponding rows are needed.
+- **Decode.** Frequency-based eviction favors recently useful experts.
+  The optional [342 MB draft](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
+  leaves less room for experts. Compare against plain decode on the same
+  prompt before enabling it for a workload.
+
+The scheduler adapts [ds4’s Nano streaming design](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MISTRAL5.md#ssd-streaming-on-nano-and-flash).
+The router identifies ten experts per token before the mixer. UP and
+DOWN reads overlap the mixer, shared FFN and resident expert computation.
+An UP projection can begin while DOWN data arrives. Linux direct reads
+fall back to buffered I/O when necessary. During prefill the next layer's
+router predicts additional reads. Only exact routes contribute to the output.
+
+Set `Q36_SSD_PROFILE=1` for per-batch prefill and shutdown counters.
+`hit` follows ds4 and includes repeated uses of an expert in the same
+batch. `precision` is the fraction of speculative reads the exact router
+used. `load_coverage` divides useful predictions by all distinct experts
+that needed loading. `route_coverage` counts every token using a predicted
+expert and divides by all routes, including the first routed layer where
+no prediction was possible.
+
+At shutdown, `hits` counts resident
+IDs, `reuse` counts additional rows sharing those or newly loaded IDs,
+and `useful` counts prefetched experts selected by the exact router.
+`reads` counts demand loads. Their sum is 280 per token on one board.
+`bytes` and `prefetch_bytes` count requested expert data, excluding
+alignment padding. See the [BC-250 comparisons](TESTING.md#nemochonk-ssd-comparisons)
+for the individual switches.
 
 ## Qwen3.8 Flash Next
 

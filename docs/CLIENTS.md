@@ -32,6 +32,23 @@ hide reasoning, which still counts toward the output limit.
   --ctx 65536 --prefill-chunk 256
 ```
 
+## NemoChonk Nano
+
+Start the [Nano server](SERVER.md#nemochonk-nano) and set the client model
+ID to `nemochonk-nano-95b-a7b`. Choose `low`, `high` (default) or `max`.
+Disabling thinking selects `low` and hides the reasoning.
+
+For images, [download the projector](MODELS.md#optional-nano-downloads)
+and add `--vision "$base-mmproj-F16.gguf"` to the server command.
+Run the attachment check in a second terminal. The test sends the same
+ticket PNG to each client and checks the train number, gate and access
+code. Omit flags for clients you do not have installed.
+
+```sh
+python3 tests/test_server_clients.py --image --pi "$(command -v pi)" \
+  --opencode "$(command -v opencode)" --hermes "$(command -v hermes)"
+```
+
 ## Server client tests
 
 Start an idle server with the model you want to test. Use a private test
@@ -298,6 +315,16 @@ delegation:
 stream, since it ignores SSE comments. Hermes runs up to 10 subagents at once by
 default; a lower limit shortens the [queue](SERVER.md#request-queue). It retries
 a 503 from a full queue and does not retry a 401.
+
+For [NemoChonk with vision](MODELS.md#vision), set `model.default` to
+`nemochonk-nano-95b-a7b` and add `supports_vision: true` under `model`.
+This sends the attachment directly to QuarkStar. Without that setting,
+Hermes may run a separate image description request first.
+
+```sh
+hermes chat --oneshot --reasoning none --image tests/vision-fixtures/text.png \
+  -q 'Read the train number, gate and access code.'
+```
 
 Use `--reasoning` to override the configured level for one session. Leave
 enough room for both reasoning and the answer. If the server's `--tokens`

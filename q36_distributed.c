@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,6 +37,8 @@
 #define DIST_BANK 9u
 #define DIST_SAVE_PROMPT 10u
 #define DIST_RESTORE_PROMPT 11u
+#define DIST_SAVE_NANO 12u
+#define DIST_LOAD_NANO 13u
 #define DIST_RESET 1u
 #define DIST_LOGITS 2u
 #define DIST_ROWS 4u
@@ -80,7 +83,7 @@ static uint32_t dist_hidden_width(const q36_dist_model_info *info) {
 
 static uint32_t dist_result_width(const q36_dist_model_info *info) {
     /* The Qwen4 predictor needs the raw residual before the output mixer. */
-    return info->mtp && !info->mtp_worker ? dist_hidden_width(info) : info->n_embd;
+    return info->mtp && !info->mtp_worker && !info->nano ? dist_hidden_width(info) : info->n_embd;
 }
 
 static int dist_error(char *err, size_t len, const char *fmt, ...) {
@@ -166,11 +169,13 @@ static int dist_endpoint(const char *host, int port, bool listen_socket) {
         if (listen_socket) {
             int one = 1;
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            /* Queue a prefill frame while the worker finishes the previous batch. */
-            int send_bytes = 4 * 1024 * 1024;
-            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_bytes, sizeof(send_bytes));
             if (!bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 8)) break;
-        } else if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
+        } else {
+            /* Keep a coordinator dialing an unreachable worker cancellable. */
+            struct timeval timeout = {1, 0};
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+            if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
+        }
         close(fd);
         fd = -1;
     }
@@ -367,22 +372,51 @@ done:
     return rc;
 }
 
+/* TCP direction is independent of layer ownership. Either board may be
+ * the only one reachable on the private link. */
+static int dist_peer(q36_dist_engine *d) {
+    const q36_dist_options *o = &d->opt;
+    if (!o->listen_host) {
+        int fd = o->worker_host ? dist_endpoint(o->worker_host, o->worker_port, false)
+                                : dist_endpoint(o->coordinator_host, o->coordinator_port, false);
+        if (fd < 0) {
+            struct timespec t = o->worker_host ? (struct timespec){0, 100000000}
+                                               : (struct timespec){1, 0};
+            nanosleep(&t, NULL);
+        }
+        return fd;
+    }
+    int fd = accept(d->listener, NULL, NULL);
+    if (fd >= 0) dist_socket_options(fd);
+    return fd;
+}
+
+/* Queue a prefill frame while the other board computes. Nano MTP
+ * also sends the normalized hidden rows in the reverse direction. */
+static void dist_prefill_socket(int fd) {
+    int bytes = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
+}
+
 static int dist_route(q36_dist_engine *d, q36_session *owner,
                       char *err, size_t errlen) {
     if (d->fd >= 0) return 0;
     fprintf(stderr, "q36: waiting for pipeline worker on %s:%d\n",
-            d->opt.listen_host, d->opt.listen_port);
+            d->opt.listen_host ? d->opt.listen_host : d->opt.worker_host,
+            d->opt.listen_host ? d->opt.listen_port : d->opt.worker_port);
     for (;;) {
         if (q36_session_distributed_cancelled(owner))
             return dist_error(err, errlen, "interrupted waiting for pipeline worker");
-        struct pollfd p = {d->listener, POLLIN, 0};
-        int n = poll(&p, 1, 100);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return dist_error(err, errlen, "pipeline accept: %s", strerror(errno));
-        if (!n) continue;
-        int fd = accept(d->listener, NULL, NULL);
+        if (d->opt.listen_host) {
+            struct pollfd p = {d->listener, POLLIN, 0};
+            int n = poll(&p, 1, 100);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return dist_error(err, errlen, "pipeline accept: %s", strerror(errno));
+            if (!n) continue;
+        }
+        int fd = dist_peer(d);
         if (fd < 0) continue;
-        dist_socket_options(fd);
+        dist_prefill_socket(fd);
         if (dist_hello(d, fd, owner, err, errlen)) { close(fd); return 1; }
         d->fd = fd;
         d->generation++;
@@ -447,6 +481,10 @@ static int dist_session_ready(q36_dist_session *s, q36_session *owner,
     return 0;
 }
 
+bool q36_dist_nano_worker_mtp(const q36_dist_engine *d) {
+    return d && d->opt.role==Q36_DISTRIBUTED_WORKER && d->info.nano && d->peer.mtp && d->peer.prompt;
+}
+
 bool q36_dist_enabled(const q36_dist_options *opt) {
     return opt && opt->role != Q36_DISTRIBUTED_NONE;
 }
@@ -466,10 +504,10 @@ int q36_dist_engine_open(q36_dist_engine **out, q36_engine *engine,
     if (!rc) rc = pthread_mutex_init(&d->mutex, &attr);
     pthread_mutexattr_destroy(&attr);
     if (rc) { free(d); return 1; }
-    if (opt->role == Q36_DISTRIBUTED_COORDINATOR) {
+    if (opt->listen_host) {
         d->listener = dist_endpoint(opt->listen_host, opt->listen_port, true);
         if (d->listener < 0) {
-            fprintf(stderr, "q36: cannot listen for pipeline worker at %s:%d\n", opt->listen_host, opt->listen_port);
+            fprintf(stderr, "q36: cannot listen for pipeline peer at %s:%d\n", opt->listen_host, opt->listen_port);
             q36_dist_engine_close(d);
             return 1;
         }
@@ -528,6 +566,52 @@ done:
     free(data);
     pthread_mutex_unlock(&d->mutex);
     return ok;
+}
+
+/* An older worker can still run inference with token replay. */
+bool q36_dist_nano_ready(q36_dist_session *s) {
+    q36_dist_engine *d=s->engine;
+    pthread_mutex_lock(&d->mutex);
+    bool ready=d->fd>=0 && s->generation==d->generation && d->peer.prompt;
+    pthread_mutex_unlock(&d->mutex);
+    return ready;
+}
+
+/* Only the coordinator opens a file. The worker streams its own layers
+ * in model order. The receiver derives every size from the loaded model. */
+int q36_dist_nano_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                        uint64_t bytes,q36_state_io io,void *ud) {
+    q36_dist_engine *d=s->engine;
+    uint8_t req[8],block[65536];
+    int rc=1;
+    pthread_mutex_lock(&d->mutex);
+    if (!d->info.nano || (!load && (d->fd<0 || s->generation!=d->generation))) goto done;
+    if (dist_session_ready(s,owner,NULL,0)) goto fail;
+    if (!d->peer.prompt) goto done;
+    dist_put(req,s->id);
+    dist_put(req+4,pos);
+    if (dist_send(d->fd,load ? DIST_LOAD_NANO : DIST_SAVE_NANO,req,sizeof(req),owner)) goto fail;
+    while (bytes) {
+        size_t n=bytes<sizeof(block) ? bytes : sizeof(block);
+        if ((load && io(ud,block,n)) || dist_io(d->fd,block,n,load,owner) ||
+            (!load && io(ud,block,n))) goto fail;
+        bytes-=n;
+    }
+    if (dist_result(s,owner,pos,NULL,NULL,0)) goto fail;
+    rc=0;
+    goto done;
+fail:
+    dist_disconnect(d);
+done:
+    pthread_mutex_unlock(&d->mutex);
+    return rc;
+}
+
+typedef struct { int fd; bool load; } dist_state;
+
+static int dist_state_io(void *ud,void *data,size_t bytes) {
+    dist_state *st=ud;
+    return !data || dist_io(st->fd,data,bytes,!st->load,NULL);
 }
 
 void q36_dist_session_clear_vision(q36_dist_session *s) {
@@ -605,6 +689,8 @@ typedef struct {
     const int *tokens;
     const q36_dist_vision *vision;
     float *input, *target;
+    q36_dist_overlap_fn next;
+    void *arg;
     uint32_t count, pos;
     bool final, done;
     int result;
@@ -717,6 +803,10 @@ static int dist_eval_span_body(q36_dist_session *s, q36_session *owner,
                 writing = receive = true;
             } else if (dist_send(d->fd, DIST_WORK, data, bytes, owner)) {
                 rc = dist_error(err, errlen, "pipeline send: %s", strerror(errno));
+                break;
+            }
+            if (prepared && prepared->next && !prepared->next(owner,hidden,prepared->arg)) {
+                rc = dist_error(err,errlen,"pipeline lookahead failed");
                 break;
             }
             uint32_t slot = tail++ % 64;
@@ -968,6 +1058,21 @@ int q36_dist_session_eval(q36_dist_session *s, q36_session *owner,
     return rc;
 }
 
+/* The caller holds the route lock. Only confirmed tokens cross the wire.
+ * The prefix buffer can be reused as soon as its frame has been sent. */
+int q36_dist_session_overlap(q36_dist_session *s, q36_session *owner,
+        int token, uint32_t pos, float *prefix, float *target, float *logits,
+        q36_dist_overlap_fn next, void *arg, char *err, size_t errlen) {
+    q36_dist_engine *d=s->engine;
+    if (d->fd<0 || s->generation!=d->generation) return 0;
+    dist_prefill job={.input=prefix,.target=target,.final=true,.next=next,.arg=arg};
+    if (dist_eval_span_body(s,owner,&token,1,pos,0,logits,NULL,&job,NULL,err,errlen)) {
+        dist_disconnect(d);
+        return -1;
+    }
+    return 1;
+}
+
 int q36_dist_session_verify_cap(q36_dist_session *s) {
     q36_dist_engine *d=s->engine;
     if (!d->info.lookup || !d->peer.lookup) return 2;
@@ -1109,6 +1214,13 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             q36_session_free(s->session);
             free(s);
             rc = dist_worker_result(fd, id, 0, NULL, 0);
+        } else if ((type==DIST_SAVE_NANO || type==DIST_LOAD_NANO) && bytes==8 &&
+                   s && !s->spec && d->info.nano && d->peer.prompt) {
+            uint32_t pos=dist_get(data+4);
+            dist_state st={fd,type==DIST_LOAD_NANO};
+            rc=!pos || pos>=s->ctx ||
+               q36_session_nano_state(s->session,pos,st.load,dist_state_io,&st);
+            if (!rc) rc=dist_worker_result(fd,id,pos,NULL,0);
         } else if ((type == DIST_SAVE_PROMPT || type == DIST_RESTORE_PROMPT) &&
                    bytes == 8 && s && !s->spec && d->info.prompt && d->peer.prompt) {
             uint32_t pos = dist_get(data + 4);
@@ -1143,7 +1255,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 vision.rope_delta = (int32_t)dist_get(data + 28);
             }
             uint64_t image_end = vision.image_start + (uint64_t)vision.grid_width * vision.grid_height;
-            bool raw = !d->info.mtp_worker && (flags & DIST_ROWS) &&
+            bool raw = !d->info.nano && !d->info.mtp_worker && (flags & DIST_ROWS) &&
                 dist_hidden_width(&d->info) > d->info.n_embd;
             bool block = raw || d->info.mtp_worker;
             uint32_t limit=d->info.lookup && d->peer.lookup ? Q36_DIST_VERIFY_MAX : 2u;
@@ -1160,7 +1272,7 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
                 ((flags & DIST_RESET) && pos) ||
                 ((flags & DIST_ROWS) && !d->peer.mtp) ||
                 ((flags & DIST_BEGIN) && (!(flags & DIST_SPEC) || s->spec || !pos)) ||
-                ((flags & DIST_SPEC) && (!d->peer.mtp || !d->info.speculation ||
+                ((flags & DIST_SPEC) && (d->info.nano || !d->peer.mtp || !d->info.speculation ||
                     (block ? n<2 || n>limit : n!=1) ||
                     !(flags & DIST_ROWS) || (flags & DIST_RESET) || (!(flags & DIST_BEGIN) && !s->spec))) ||
                 (block && (flags & DIST_SPEC) && !(flags & DIST_BEGIN)) ||
@@ -1219,11 +1331,13 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
 int q36_dist_run(q36_engine *engine) {
     q36_dist_engine *d = q36_engine_distributed(engine);
     if (!d || d->opt.role != Q36_DISTRIBUTED_WORKER) return 1;
-    fprintf(stderr, "q36: pipeline worker layers %u:output, coordinator %s:%d\n",
-            d->info.layer_start, d->opt.coordinator_host, d->opt.coordinator_port);
+    fprintf(stderr, "q36: pipeline worker layers %u:output, %s %s:%d\n",
+            d->info.layer_start, d->opt.listen_host ? "listening on" : "coordinator",
+            d->opt.listen_host ? d->opt.listen_host : d->opt.coordinator_host,
+            d->opt.listen_host ? d->opt.listen_port : d->opt.coordinator_port);
     for (;;) {
-        int fd = dist_endpoint(d->opt.coordinator_host, d->opt.coordinator_port, false);
-        if (fd < 0) { struct timespec t = {1, 0}; nanosleep(&t, NULL); continue; }
+        int fd = dist_peer(d);
+        if (fd < 0) continue;
         char err[256] = {0};
         int hello = dist_hello(d, fd, NULL, err, sizeof(err));
         if (hello) {
@@ -1237,6 +1351,7 @@ int q36_dist_run(q36_engine *engine) {
             }
             return 1;
         }
+        if (d->info.nano && d->peer.mtp) dist_prefill_socket(fd);
         fprintf(stderr, "q36: pipeline worker connected%s\n", d->peer.steering ? " with steering" : "");
         dist_worker_loop(d, fd, err, sizeof(err));
         if (d->peer.steering) q36_engine_set_steering_bank(d->engine, NULL);
@@ -1262,8 +1377,9 @@ void q36_dist_usage(FILE *fp) {
         "\nDistributed inference (two-stage TCP pipeline):\n"
         "  --role coordinator|worker\n"
         "  --layers A:B       Inclusive layers; use A:output for the worker.\n"
-        "  --listen HOST PORT Coordinator TCP bind address.\n"
+        "  --listen HOST PORT TCP bind address for either stage.\n"
         "  --coordinator HOST PORT  Worker connects to this IP or hostname.\n"
+        "  --worker HOST PORT       Coordinator connects to this IP or hostname.\n"
         "  --dist-prefill-chunk N   Maximum tokens per pipeline chunk.\n"
         "  --dist-prefill-window N  Chunks in flight, 1..64 (default 2).\n"
         "  --mtp-worker             Run the Qwen4 predictor on the worker (set on both stages).\n"
@@ -1275,11 +1391,12 @@ q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
         int argc, char **argv, q36_dist_options *opt, char *err, size_t errlen) {
     bool role = !strcmp(arg, "--role"), layers = !strcmp(arg, "--layers");
     bool listen_arg = !strcmp(arg, "--listen"), coord = !strcmp(arg, "--coordinator");
+    bool worker = !strcmp(arg, "--worker");
     bool chunk = !strcmp(arg, "--dist-prefill-chunk"), window = !strcmp(arg, "--dist-prefill-window");
     if (!strcmp(arg, "--debug")) { opt->debug = true; return Q36_DIST_CLI_MATCHED; }
     if (!strcmp(arg, "--mtp-worker")) { opt->mtp_worker = true; return Q36_DIST_CLI_MATCHED; }
-    if (!role && !layers && !listen_arg && !coord && !chunk && !window) return Q36_DIST_CLI_NOT_MATCHED;
-    int needed = listen_arg || coord ? 2 : 1;
+    if (!role && !layers && !listen_arg && !coord && !worker && !chunk && !window) return Q36_DIST_CLI_NOT_MATCHED;
+    int needed = listen_arg || coord || worker ? 2 : 1;
     if (*index + needed >= argc) goto invalid;
     const char *value = argv[++*index];
     uint32_t n;
@@ -1299,14 +1416,15 @@ q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
         if (!opt->layers.has_output && (!dist_u32(colon + 1, &opt->layers.end) ||
             opt->layers.end < opt->layers.start)) goto invalid;
         opt->layers.set = true;
-    } else if (listen_arg || coord) {
+    } else if (listen_arg || coord || worker) {
         if (!*value || !dist_u32(argv[++*index], &n) || !n || n > 65535) goto invalid;
+        if (opt->listen_host || opt->coordinator_host || opt->worker_host) goto invalid;
         if (listen_arg) {
-            if (opt->listen_host) goto invalid;
             opt->listen_host = value; opt->listen_port = (int)n;
-        } else {
-            if (opt->coordinator_host) goto invalid;
+        } else if (coord) {
             opt->coordinator_host = value; opt->coordinator_port = (int)n;
+        } else {
+            opt->worker_host = value; opt->worker_port = (int)n;
         }
     } else {
         if (!dist_u32(value, &n) || !n || n > (window ? 64u : 8192u)) goto invalid;
@@ -1323,7 +1441,7 @@ int q36_dist_prepare_engine_options(const q36_dist_options *opt,
         q36_engine_options *engine, char *err, size_t errlen) {
     if (!opt) return 0;
     if (!q36_dist_enabled(opt)) {
-        if (opt->layers.set || opt->listen_host || opt->coordinator_host ||
+        if (opt->layers.set || opt->listen_host || opt->coordinator_host || opt->worker_host ||
             opt->prefill_chunk || opt->prefill_window || opt->mtp_worker)
             return dist_error(err, errlen, "distributed options require --role");
         return 0;
@@ -1331,14 +1449,17 @@ int q36_dist_prepare_engine_options(const q36_dist_options *opt,
     if (!opt->layers.set || (opt->role != Q36_DISTRIBUTED_COORDINATOR && opt->role != Q36_DISTRIBUTED_WORKER) ||
         opt->prefill_window > 64 || opt->prefill_chunk > 8192)
         return dist_error(err, errlen, "pipeline role requires a valid --layers range");
+    int port = opt->listen_host ? opt->listen_port :
+               opt->worker_host ? opt->worker_port : opt->coordinator_port;
+    if (!!opt->listen_host + !!opt->worker_host + !!opt->coordinator_host != 1 ||
+        port < 1 || port > 65535)
+        return dist_error(err, errlen, "provide one pipeline endpoint with a valid port");
     if (opt->role == Q36_DISTRIBUTED_COORDINATOR) {
-        if (!opt->listen_host || opt->listen_port < 1 || opt->listen_port > 65535 ||
-            opt->coordinator_host || opt->layers.start || opt->layers.has_output)
-            return dist_error(err, errlen, "coordinator requires --layers 0:N --listen HOST PORT");
-    } else if (!opt->coordinator_host || opt->coordinator_port < 1 || opt->coordinator_port > 65535 ||
-               opt->listen_host || !opt->layers.start || !opt->layers.has_output ||
+        if (opt->coordinator_host || opt->layers.start || opt->layers.has_output)
+            return dist_error(err, errlen, "coordinator requires --layers 0:N and --listen or --worker");
+    } else if (opt->worker_host || !opt->layers.start || !opt->layers.has_output ||
                opt->prefill_chunk || opt->prefill_window)
-        return dist_error(err, errlen, "worker requires --layers N:output --coordinator HOST PORT");
+        return dist_error(err, errlen, "worker requires --layers N:output and --listen or --coordinator");
     if (engine) engine->distributed = *opt;
     return 0;
 }

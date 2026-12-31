@@ -709,7 +709,7 @@ static const char muse_days[]="<|begin_of_text|>The first five days of the week 
 static bool test_vector_case_selected(const char *id) {
     const char *filter = test_case_override ? test_case_override : getenv("Q36_TEST_VECTOR_CASE");
     char buf[256];
-    if (!filter || !filter[0]) return strncmp(id,"muse_",5)!=0;
+    if (!filter || !filter[0]) return strncmp(id,"muse_",5)!=0 && strncmp(id,"nemochonk_",10)!=0;
     snprintf(buf, sizeof(buf), "%s", filter);
     for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
         while (*tok && isspace((unsigned char)*tok)) tok++;
@@ -5370,6 +5370,29 @@ static void test_mtp_lookup(void) {
     TEST_ASSERT(q36_q4_mtp_lookup(history,27,11,draft,4)==4);
     TEST_ASSERT(!memcmp(draft,want,sizeof(want)));
 
+    /* A short suffix needs two agreeing continuations. A single
+     * occurrence or a disagreement must leave the predictor in charge. */
+    int twice[] = {1,2,3,4,5,6,7,8,9,10,11,0,1,2,3,4,5,6,7,8,9,10,11,99,1,2,3};
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,15,4,block,8));
+    TEST_ASSERT(q36_q4_mtp_lookup(twice,27,4,block,8)==8);
+    TEST_ASSERT(!memcmp(block,twice+3,sizeof(block)));
+    TEST_ASSERT(!q36_mtp_lookup(twice,27,4,block,8));
+    twice[22]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(twice,27,4,block,8));
+
+    /* A longer passage can supply just the agreed prefix. The caller
+     * must verify only those rows, leaving the branch to the target. */
+    int branch[51];
+    for (int i=0;i<51;i++) branch[i]=i%20;
+    branch[39]=-1;
+    branch[36]=99;
+    block[5]=-1;
+    TEST_ASSERT(q36_q4_mtp_lookup(branch,51,11,block,8)==5);
+    TEST_ASSERT(!memcmp(block,branch+11,5*sizeof(int)) && block[5]==-1);
+    TEST_ASSERT(!q36_mtp_lookup(branch,51,11,block,8));
+    branch[34]=99;
+    TEST_ASSERT(!q36_q4_mtp_lookup(branch,51,11,block,8));
+
     /* Two passages share the last 16 tokens, then branch in the draft.
      * An earlier token can disambiguate them for DSpark. */
     int passages[65];
@@ -7076,6 +7099,8 @@ static void test_llama_parity_case(q36_engine *engine,
     const struct llama_vocab *vocab;
     test_llama_progress progress = {0};
     const int guard_threads = test_reference_threads();
+    const int forced[] = {12345,12345,4321,1024,32768};
+    bool teacher = !strcmp(tc->id,"nemochonk_fixed");
 
     TEST_ASSERT(engine != NULL);
     TEST_ASSERT(llama_model != NULL);
@@ -7087,6 +7112,11 @@ static void test_llama_parity_case(q36_engine *engine,
     }
     if (tc->rendered) {
         rendered=test_strdup(tc->rendered);
+    } else if (q36_engine_is_nemochonk(engine)) {
+        const char *fmt="<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]%s[/INST]";
+        size_t n=strlen(fmt)+strlen(prompt_text)+1;
+        rendered=test_xcalloc(n,1);
+        snprintf(rendered,n,fmt,prompt_text);
     } else if (q36_engine_is_muse(engine)) {
         char date[16];
         time_t now=time(NULL);
@@ -7126,12 +7156,13 @@ static void test_llama_parity_case(q36_engine *engine,
     vocab = llama_model_get_vocab(llama_model);
     TEST_ASSERT(test_llama_tokenize_exact(vocab, rendered, &llama_tokens, &llama_len));
     TEST_ASSERT(prompt.len == llama_len);
+    if (prompt.len!=llama_len) goto done;
     for (int i = 0; i < prompt.len && i < llama_len; i++) {
         if (prompt.v[i] == (int)llama_tokens[i]) continue;
         fprintf(stderr, "q36-test: %s %s prompt token mismatch at %d q36=%d llama=%d\n",
                 test_name, tc->id, i, prompt.v[i], (int)llama_tokens[i]);
         TEST_ASSERT(false);
-        break;
+        goto done;
     }
     TEST_ASSERT(q36_session_create(&session, engine, tc->ctx) == 0);
     TEST_ASSERT(session != NULL);
@@ -7182,10 +7213,15 @@ static void test_llama_parity_case(q36_engine *engine,
         TEST_ASSERT(llama_logits != NULL);
         if (!q36_logits || !llama_logits) break;
         result = test_compare_logits(q36_logits, llama_logits, q36_qwen35_n_vocab());
+        if (teacher) {
+            TEST_ASSERT(result.rms<=1e-4f);
+            TEST_ASSERT(result.max_abs<=1e-3f);
+        }
         if (strict_gate) test_logit_comparison_assert_strict(test_name, tc->id, step, &result);
         else test_logit_comparison_assert_loose(test_name, tc->id, step, &result);
         if (step + 1 < tc->steps) {
-            int token = q36_session_argmax(session);
+            int token = teacher && step<(int)(sizeof(forced)/sizeof(*forced)) ?
+                forced[step] : q36_session_argmax(session);
             TEST_ASSERT(token >= 0);
             TEST_ASSERT(q36_session_eval(session, token, err, sizeof(err)) == 0);
             test_llama_batch_set_one(&batch, (llama_token)token, prompt.len + step, true);
@@ -7264,6 +7300,7 @@ static struct llama_model *test_llama_load_model(q36_engine *engine, struct llam
 
 static void test_llama_parity_seq(void) {
     static const test_llama_case cases[] = {
+        {"nemochonk_fixed", NULL, 6, 4096, "<s>"},
         {"muse_cities", NULL, 1, 4096, muse_cities},
         {"muse_days", NULL, 4, 4096, muse_days},
         {"short_italian_fact", "tests/test-vectors/qwen3.6-35b-a3b/prompts/short_italian_fact.txt", 4, 4096, NULL},
@@ -7296,6 +7333,7 @@ static void test_llama_parity_seq(void) {
     if (!q36_engine_is_inkling(engine) && !q36_engine_is_muse(engine)) {
         const struct llama_vocab *vocab = llama_model_get_vocab(llama_model);
         const char *samples[] = {"123 ٤٢", "It's I'LL DON'T", "Été. 对不对？",
+                                 "20261228 1000 １２３４５６７", "L'Italia è qui.\n",
                                  "  \r\n\n hello!?\n.. world  ", "a<|im_end|>b",
                                  "/* comment */\n    if (ok) {\n        foo();\n    }\n"};
         for (size_t i = 0; i < sizeof(samples)/sizeof(*samples); i++) {
@@ -7512,6 +7550,37 @@ static void test_tool_call_quality(void) {
 }
 
 static void test_qwen4_thinking(q36_engine *engine) {
+    const char *call = "<tool_call>\n<function=read>";
+    size_t pos = strlen("<tool_call>");
+    for (int i = 0; i < 10; i++) {
+        int token = q36_qwen4_function_token(engine, call, pos);
+        if (token < 0) break;
+        size_t n = 0;
+        char *piece = q36_token_text(engine, token, &n);
+        TEST_ASSERT(n && !strncmp(piece, call+pos, n));
+        free(piece);
+        pos += n;
+    }
+    TEST_ASSERT(pos == strlen("<tool_call>\n<function"));
+    TEST_ASSERT(q36_qwen4_function_token(engine, call, strlen(call)) < 0);
+
+    q36_tokens custom = {0};
+    q36_encode_chat_prompt(engine, "Keep this instruction.", "Hello", Q36_THINK_HIGH, &custom);
+    char *text = render_tokens_text(engine, &custom, NULL);
+    TEST_ASSERT(!strcmp(text, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                              "<|im_start|>system\nKeep this instruction.<|im_end|>\n"
+                              "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>"));
+    free(text);
+    q36_tokens_free(&custom);
+
+    q36_chat_begin_mode(engine, &custom, Q36_THINK_HIGH);
+    q36_chat_append_message(engine, &custom, "user", "First");
+    q36_chat_append_message(engine, &custom, "assistant", "Second");
+    q36_chat_append_message(engine, &custom, "developer", "Keep this instruction.");
+    q36_chat_append_message(engine, &custom, "user", "Third");
+    TEST_ASSERT(q36_chat_append_assistant_prefix(engine, &custom, Q36_THINK_HIGH) == 0);
+    q36_tokens_free(&custom);
+
     static const struct {
         const char *option;
         q36_think_mode mode;
@@ -7546,6 +7615,10 @@ static void test_qwen4_thinking(q36_engine *engine) {
         int start = chat.len;
         start += q36_chat_append_assistant_prefix(engine, &chat, cases[i].mode);
         TEST_ASSERT(chat.len == r.prompt.len && !memcmp(chat.v, r.prompt.v, chat.len * sizeof(int)));
+        text = render_tokens_text(engine, &chat, NULL);
+        TEST_ASSERT((strstr(text, "You are a helpful assistant.") != NULL) ==
+                    (cases[i].mode != Q36_THINK_NONE));
+        free(text);
         chat.len = start;
         request_free(&r);
     }

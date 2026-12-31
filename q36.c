@@ -102,6 +102,17 @@ enum {
 #define MUSE_LOGIT_SCALE 0.1961161345243454f
 #define MUSE_SOFTCAP 20.0f
 
+enum {
+    NC_L=40, NC_SPARSE=8, NC_MAX_BATCH=4096, NC_D=3072, NC_VOCAB=262144,
+    NC_H=16, NC_HD=256, NC_Q=NC_H*NC_HD, NC_IH=4, NC_ID=128, NC_TOP=2048,
+    NC_G=24, NC_K=128, NC_V=64, NC_INNER=NC_G*NC_V, NC_CONV=NC_G*(4*NC_K+3*NC_V),
+    NC_E=512, NC_USED=10, NC_F=4096, NC_LATENT=768, NC_DENSE=12288,
+    NC_REC=3*NC_CONV+NC_INNER*NC_K, NC_ROW=2*NC_HD+NC_ID, NC_FP8_ROW=NC_ROW+5*4
+};
+#define NC_EPS 1e-5f
+#define NC_INDEX_EPS 1e-6f
+#define NC_SCALE 3.16f
+
 typedef enum {
     Q36_VARIANT_35B_A3B,
     Q36_VARIANT_27B,
@@ -109,6 +120,7 @@ typedef enum {
     Q36_VARIANT_INKLING,
     Q36_VARIANT_QWEN4_35B,
     Q36_VARIANT_MUSE,
+    Q36_VARIANT_NEMOCHONK,
 } q36_variant;
 
 static bool q36_variant_is_qwen4(q36_variant variant) {
@@ -307,6 +319,7 @@ static const gguf_type_info gguf_types[] = {
     [26] = {"i32", 1, 4},
     [29] = {"iq1_m", 256, 56},
     [30] = {"bf16", 1, 2},
+    [39] = {"mxfp4", 32, 17},
     [40] = {"nvfp4", 64, 36},
     [41] = {"q1_0", 128, 18},
     [42] = {"q2_0", 64, 18},
@@ -333,6 +346,7 @@ enum {
     Q36_TENSOR_I32 = 26,
     Q36_TENSOR_IQ1_M = 29,
     Q36_TENSOR_BF16 = 30,
+    Q36_TENSOR_MXFP4 = 39,
     Q36_TENSOR_NVFP4 = 40,
     Q36_TENSOR_Q1_0 = 41,
     Q36_TENSOR_Q2_0 = 42,
@@ -521,6 +535,7 @@ typedef struct q36_vocab {
     int image_pad_id;
     int video_pad_id;
     bool inkling_tokenizer;
+    bool tekken;
     bool qwen4_tokenizer;
     int content_text_id;
     bool add_bos;
@@ -621,6 +636,8 @@ static const char *q36_dump_names[Q36_DUMP_COUNT] = {
 };
 
 struct q36_engine {
+    struct nc_weights *nc;
+    q36_engine *nc_draft;
     struct ink_weights *ink;
     struct ink_dspark_weights *dspark;
     struct muse_dflash *dflash;
@@ -638,6 +655,7 @@ struct q36_engine {
     uint64_t lora_bytes;
     q36_model vision_model;
     struct muse_vision *muse_vision;
+    struct nc_vision *nc_vision;
     uint32_t vision_ple_token;
     q36_vocab vocab;
     q36_weights weights;
@@ -915,6 +933,7 @@ enum {
     Q36_PAYLOAD_VERSION_INK_VULKAN = 6,
     Q36_PAYLOAD_VERSION_INK_STATE = 7,
     Q36_PAYLOAD_VERSION_MUSE = 8,
+    Q36_PAYLOAD_VERSION_NANO = 9,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
 };
@@ -923,6 +942,7 @@ static void q36_session_reset_runtime(q36_session *s);
 static int sample_argmax(const float *logits, uint32_t n_vocab);
 #ifndef Q36_NO_GPU
 static int sample_argmax_margin(const float *logits, uint32_t n_vocab, int excluded_id, float *margin);
+static float *session_sampling_logits(q36_session *s,float *raw,const int *pending,int n);
 
 static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
                                  int count, int eos, int excluded,
@@ -1063,6 +1083,7 @@ const char *q36_kv_cache_type_name(q36_kv_cache_type type) {
     case Q36_KV_CACHE_Q8_0: return "q8_0";
     case Q36_KV_CACHE_Q4_0: return "q4_0";
     case Q36_KV_CACHE_AUTO: return "auto";
+    case Q36_KV_CACHE_E4M3: return "fp8-e4m3";
     default: return "unknown";
     }
 }
@@ -1454,7 +1475,7 @@ const char *q36_think_mode_name(q36_think_mode mode) {
     case Q36_THINK_MINIMAL: return "minimal";
     case Q36_THINK_NONE: return "none";
     case Q36_THINK_HIGH: return "high";
-    case Q36_THINK_MAX: return "max";
+    case Q36_THINK_MAX: case Q36_THINK_NATIVE_MAX: return "max";
     case Q36_THINK_LOW: return "low";
     case Q36_THINK_MEDIUM: return "medium";
     case Q36_THINK_XHIGH: return "xhigh";
@@ -1478,6 +1499,11 @@ bool q36_parse_think_option(const char *name, q36_think_mode *mode) {
 
 /* Resolve native aliases before applying the long-context Think Max limit. */
 q36_think_mode q36_model_think_mode(q36_engine *e, q36_think_mode mode) {
+    if (mode == Q36_THINK_NATIVE_MAX) mode = Q36_THINK_MAX;
+    if (q36_engine_is_nemochonk(e)) {
+        if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
+        if (mode == Q36_THINK_MAX || mode == Q36_THINK_XHIGH) return Q36_THINK_NATIVE_MAX;
+    }
     if (q36_engine_is_qwen4(e)) {
         if (mode == Q36_THINK_MEDIUM) return Q36_THINK_HIGH;
         if (mode == Q36_THINK_MAX) return Q36_THINK_XHIGH;
@@ -1701,13 +1727,13 @@ static uint64_t q36_q4_index_bytes(uint32_t tokens, bool fp8) {
     return 3*128*sizeof(float)+(uint64_t)(tokens/4)*128*(fp8 ? 1 : sizeof(float));
 }
 
-enum { Q36_Q4_SPAN_BATCH = 256 };
+enum { Q36_Q4_SPAN = 128, Q36_Q4_SPAN_BATCH = 256 };
 
 static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool qwen4,
                                    uint32_t *score_stride, uint32_t *span_stride) {
     uint32_t selected=ctx<2051 ? ctx : 2051;
     uint32_t score=(ctx/4+1)*sizeof(float);
-    uint32_t span=((selected+127)/128)*Q36_N_HEAD*258*sizeof(float);
+    uint32_t span=((selected+Q36_Q4_SPAN-1)/Q36_Q4_SPAN)*Q36_N_HEAD*258*sizeof(float);
     if (qwen4) {
         score=(score+15u)&~15u;
         uint32_t limit=score>span ? score : span;
@@ -1719,6 +1745,26 @@ static uint64_t q36_q4_score_bytes(uint32_t ctx, uint32_t rows, bool qwen4,
     uint64_t index_bytes=(uint64_t)rows*score;
     uint64_t span_bytes=(uint64_t)(rows<Q36_Q4_SPAN_BATCH ? rows : Q36_Q4_SPAN_BATCH)*span;
     return index_bytes>span_bytes ? index_bytes : span_bytes;
+}
+
+/* A row keeps the residual, shared result, router logits, and one
+ * quantized UP and one DOWN result per route until the ordered sum. */
+enum {
+    NC_ROUTE_TILE=32, NC_TILE=8, NC_MID=NC_TILE*NC_DENSE, NC_PACKED=NC_MID/256*Q36_VK_Q8_K_BYTES,
+    NC_LATENT_Q=(NC_LATENT/256*Q36_VK_Q8_K_BYTES+255)&~255,
+    NC_UP_Q=(NC_F/256*Q36_VK_Q8_K_BYTES+255)&~255,
+    NC_BATCH_BYTES=(4*NC_D+2*NC_E)*4+NC_LATENT_Q+NC_USED*(NC_UP_Q+4*NC_LATENT)
+};
+
+static unsigned nc_batch(unsigned cap,unsigned ctx) {
+    if (!cap) cap=q36_parse_env_u32("Q36_VK_PREFILL_CHUNK",NC_MAX_BATCH);
+    if (cap>NC_MAX_BATCH) cap=NC_MAX_BATCH;
+    return cap<ctx ? cap : ctx;
+}
+
+static unsigned nc_score_count(unsigned ctx) {
+    unsigned n=NC_TILE*NC_H*NC_TOP;
+    return n<ctx ? ctx : n;
 }
 
 q36_context_memory q36_context_memory_estimate_configured(
@@ -1734,6 +1780,18 @@ q36_context_memory q36_context_memory_estimate_configured(
 #endif
     if (ctx_size <= 0) return m;
     bool hybrid = q36_resolve_kv(backend, &cache_type_k, &cache_type_v);
+    if (g_q36_shape.variant==Q36_VARIANT_NEMOCHONK) {
+        m.prefill_cap=backend==Q36_BACKEND_VULKAN ? nc_batch(prefill_chunk,ctx_size) : 1;
+        m.raw_cap=ctx_size;
+        m.raw_bytes=(uint64_t)ctx_size*NC_SPARSE*(backend==Q36_BACKEND_VULKAN ? NC_FP8_ROW : NC_ROW*2);
+        m.compressed_bytes=(NC_L-NC_SPARSE)*NC_REC*sizeof(float);
+        m.scratch_bytes=(2*NC_VOCAB+NC_TOP)*sizeof(float);
+        if (backend==Q36_BACKEND_VULKAN) m.scratch_bytes+=4*(NC_VOCAB+nc_score_count(ctx_size)+(NC_TILE-1)*NC_TOP+
+            NC_ROUTE_TILE*(NC_D+2*NC_LATENT)+NC_TILE*(NC_D+NC_CONV+NC_INNER+4*NC_G+NC_Q)+NC_PACKED/4+
+            NC_TILE*(NC_ID*(1+NC_IH)+NC_IH)+NC_MID)+(uint64_t)m.prefill_cap*NC_BATCH_BYTES;
+        m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
+        return m;
+    }
     if (g_q36_shape.variant==Q36_VARIANT_MUSE) {
         uint32_t window=ctx_size<MUSE_WINDOW ? ctx_size : MUSE_WINDOW;
         m.prefill_cap=1;
@@ -1850,6 +1908,37 @@ q36_context_memory q36_context_memory_estimate_configured(
         m.scratch_bytes = q36_cpu_prefill_scratch_bytes(m.prefill_cap);
     }
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+    return m;
+}
+
+/* The worker keeps one previous state. The coordinator can also have
+ * an unconfirmed prefix in flight while the worker commits a token. */
+static unsigned nc_banks(const q36_engine *e) {
+    if (e->nc_draft) return e->ssd_streaming ? 2 : 3;
+    return q36_dist_nano_worker_mtp(e->dist) ? 2 : 1;
+}
+
+/* A resident NemoChonk stage allocates history only for its own layers.
+ * Both stages have their own scratch buffers and sparse selection workspace. */
+q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, uint32_t prefill_chunk) {
+    if (e->nc) prefill_chunk=e->activation_dump_prefix ? 1 : e->prefill_cap_override;
+    q36_context_memory m=q36_context_memory_estimate_configured(e->backend,ctx_size,prefill_chunk,
+            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_k,
+            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_v);
+    if (!e->nc || e->backend!=Q36_BACKEND_VULKAN || ctx_size<=0) return m;
+    m.raw_bytes=m.compressed_bytes=0;
+    for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
+        if (e->weights.layer[i].kind==Q36_LAYER_RECURRENT) m.compressed_bytes+=NC_REC*4;
+        else m.raw_bytes+=(uint64_t)ctx_size*NC_FP8_ROW;
+    }
+    uint64_t recurrent=m.compressed_bytes/(NC_REC*4);
+    m.scratch_bytes+=recurrent*(nc_banks(e)-1)*(NC_INNER*NC_K+NC_CONV)*4;
+    if (e->nc_draft) {
+        q36_context_memory draft=q36_engine_context_memory(e->nc_draft,ctx_size,NC_TILE);
+        m.scratch_bytes+=draft.scratch_bytes+(e->ssd_streaming ? 2 : 5)*NC_D*4;
+        m.raw_bytes+=draft.raw_bytes;
+    }
+    m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
     return m;
 }
 
@@ -2439,6 +2528,7 @@ static void q36_topk_indices(const float *x, uint32_t n, uint32_t k, uint32_t *i
     }
     for (uint32_t i = 0; i < n; i++) {
         float v = x[i];
+        if (k && v <= val[k-1]) continue;
         for (uint32_t j = 0; j < k; j++) {
             if (v > val[j]) {
                 for (uint32_t t = k - 1; t > j; t--) {
@@ -2479,10 +2569,6 @@ static void q36_dequantize_row_iq2_s(const q36_block_iq2_s *x, float *y, uint64_
 static void q36_dequantize_row_iq3_s(const q36_block_iq3_s *x, float *y, uint64_t k);
 static void q36_dequantize_row_iq4_xs(const q36_block_iq4_xs *x, float *y, uint64_t k);
 static void q36_dequantize_row_iq1_m(const q36_block_iq1_m *x, float *y, uint64_t k);
-
-static const uint8_t *q36_iq2xxs_grid_at(uint32_t idx) {
-    return q36_iq2xxs_grid + (size_t)idx * 8u;
-}
 
 static const uint8_t *q36_iq2xs_grid_at(uint32_t idx) {
     return (const uint8_t *)&q36_iq2xs_grid[idx];
@@ -2818,29 +2904,9 @@ static void q36_dequantize_row_q6_k(const q36_block_q6_k *x, float *y, uint64_t 
 }
 
 static void q36_dequantize_row_iq2_xxs(const q36_block_iq2_xxs *x, float *y, uint64_t k) {
-    uint64_t nb;
     if ((k % Q36_QK_K) != 0) q36_die("iq2_xxs row size mismatch");
-    nb = k / Q36_QK_K;
-    for (uint64_t i = 0; i < nb; i++) {
-        const float d = q36_f16_to_f32(x[i].d);
-        for (uint32_t ib32 = 0; ib32 < Q36_QK_K / 32; ++ib32) {
-            uint32_t aux32[2];
-            const uint8_t *aux8;
-            memcpy(aux32, x[i].qs + 4 * ib32, 2 * sizeof(uint32_t));
-            aux8 = (const uint8_t *)aux32;
-            {
-                const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
-                for (int l = 0; l < 4; ++l) {
-                    const uint8_t *grid = q36_iq2xxs_grid_at(aux8[l]);
-                    const uint8_t signs = q36_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
-                    for (int j = 0; j < 8; ++j) {
-                        y[j] = db * (float)grid[j] * ((signs & q36_kmask_iq2xs[j]) ? -1.0f : 1.0f);
-                    }
-                    y += 8;
-                }
-            }
-        }
-    }
+    for (uint64_t i=0;i<k/Q36_QK_K;i++)
+        q36_iq2xxs_unpack(y+i*Q36_QK_K,(const uint8_t *)x[i].qs,q36_f16_to_f32(x[i].d));
 }
 
 static void q36_dequantize_row_iq2_xs(const q36_block_iq2_xs *x, float *y, uint64_t k) {
@@ -3298,7 +3364,8 @@ bool q36_quant_dot_q8_k(uint32_t type, const void *packed, const void *activatio
     if (!row || !q || !out || (n % Q36_QK_K) != 0 || !q36_tensor_type_supports_q8k_dot(type)) return false;
 #if defined(__AVX2__) && defined(__FMA__)
     switch (type) {
-    case Q36_TENSOR_Q4_K: *out=q36_q4k_avx2(packed,q,n); return true;
+    case Q36_TENSOR_Q4_K: *out=q36_q45k_avx2(packed,q,n,false); return true;
+    case Q36_TENSOR_Q5_K: *out=q36_q45k_avx2(packed,q,n,true); return true;
     case Q36_TENSOR_IQ2_S: *out=q36_iqs_avx2(Q36_TENSOR_IQ2_S,row,q,n); return true;
     case Q36_TENSOR_IQ3_S: *out=q36_iqs_avx2(Q36_TENSOR_IQ3_S,row,q,n); return true;
     case Q36_TENSOR_IQ3_XXS: *out=q36_iqs_avx2(Q36_TENSOR_IQ3_XXS,row,q,n); return true;
@@ -4858,6 +4925,7 @@ static void q36_model_drop_pages(const q36_model *m) {
 #endif
 }
 
+#include "q36_vision_stream.inc"
 #include "q36_muse_vision.inc"
 
 enum { INK_V_WIDTH = 1024, INK_V_FF = 4096, INK_V_LAYERS = 23, INK_V_POS = 32 };
@@ -5835,7 +5903,7 @@ static Q36_MAYBE_UNUSED bool q36_engine_owns_tensor(const q36_engine *e, const q
         if (i == 4 || i >= t->name.len || t->name.ptr[i] != '.') return false;
         return (layer == Q36_N_LAYER && e->mtp_ready) ||
                (layer >= e->layer_start && layer <= e->layer_end) ||
-               (e->layer_end + 1u < Q36_N_LAYER &&
+               (!e->nc && e->layer_end + 1u < Q36_N_LAYER &&
                 t == e->weights.layer[e->layer_end + 1u].attn_norm);
     }
     if (t == e->weights.token_embd) return e->layer_start == 0;
@@ -5979,9 +6047,11 @@ static q36_gpu_stream_expert_table q36_stream_expert_table_make(const q36_model 
 #ifndef Q36_NO_GPU
 static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
     uint64_t recommended = q36_gpu_recommended_working_set_size();
-    /* The remaining 20% belongs to the OS and driver. Reserve graph/KV state
-     * explicitly, plus a bounded staging margin independent of context size. */
+    /* Leave room for the OS and driver before reserving context and staging.
+     * NemoChonk's bounded host queue fits with 2.38 GiB free on the BC-250. */
     uint64_t budget = recommended / 5 * 4;
+    if (e->variant==Q36_VARIANT_NEMOCHONK && recommended>=(14ull<<30))
+        budget=recommended/100*84;
     uint64_t reserve = 256ull * 1024 * 1024;
     if (e->lora) reserve += e->lora_bytes;
     if (e->mtp_ready) reserve += e->mtp_embedded ? e->mtp_embedded_bytes : e->mtp_model.size;
@@ -6430,6 +6500,9 @@ static void q36_streaming_lock_static_weights(q36_engine *e) {
 static bool ink_vk_pack_weight(const q36_engine *e, const q36_tensor *t);
 
 static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
+    if (e->variant==Q36_VARIANT_NEMOCHONK)
+        return t->ndim==2 && t->dim[1]%8==0 && q36_gpu_nc_packed() &&
+               (t->type==Q36_TENSOR_Q8_0 || (t->type>=Q36_TENSOR_Q4_K && t->type<=Q36_TENSOR_Q6_K));
     bool pipeline_q4=e->variant==Q36_VARIANT_QWEN4_35B && e->routed_quant_bits==4 &&
         !e->ssd_streaming && q36_dist_enabled(&e->distributed) && q36_gpu_qwen4_native();
     if (e->variant==Q36_VARIANT_QWEN4_35B && !e->ssd_streaming && t->ndim==2 &&
@@ -6438,7 +6511,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
         if (t->dim[0]==512 && t->dim[1]==2048 && q36_str_contains(t->name,".ffn_down_shexp.weight"))
             return true;
         /* The two-pass HC kernel for the FP16 pipeline reads GGUF blocks directly. */
-        if (pipeline_q4 && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
+        if ((!pipeline_q4 || e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16) &&
             t->dim[0]==256 && t->dim[1]==8192 && q36_str_contains(t->name,".hc_"))
             return true;
     }
@@ -6466,7 +6539,7 @@ static bool q36_vulkan_pack_weight(const q36_engine *e, const q36_tensor *t) {
             (t->dim[1]==128 || t->dim[1]==512) && q36_gpu_inkling_tiled(0)) return true;
         if (!e->ssd_streaming && t->ndim==2 && t->dim[1]%8==0 && q36_gpu_qwen4_k_shape(t->type,t->dim[0])>=0)
             return true;
-        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==22))
+        if (!e->ssd_streaming && t->ndim==3 && (t->type==16 || t->type==17 || t->type==18 || t->type==21 || t->type==22))
             return q36_gpu_inkling_tiled(0);
     }
     return ink_vk_pack_weight(e,t);
@@ -6518,7 +6591,7 @@ static void *q36_prewarm_reader_main(void *arg) {
     const q36_engine *e = r->e;
     /* The resident 35B trunk already occupies most of the BC-250's RAM. */
     const uint64_t window = (e->backend == Q36_BACKEND_VULKAN &&
-        (e->variant == Q36_VARIANT_QWEN4_35B || e->variant == Q36_VARIANT_MUSE) ? 64ull : 512ull) * 1024 * 1024;
+        (e->nc || e->variant == Q36_VARIANT_QWEN4_35B || e->variant == Q36_VARIANT_MUSE) ? 64ull : 512ull) * 1024 * 1024;
     const size_t chunk = 4u * 1024 * 1024;
     char *buf = malloc(chunk);
     uint64_t read_bytes = 0;
@@ -6531,6 +6604,10 @@ static void *q36_prewarm_reader_main(void *arg) {
             while ((staged = __atomic_load_n(&r->staged, __ATOMIC_RELAXED)) < read_bytes &&
                    read_bytes - staged > window) {
                 usleep(2000);
+            }
+            if (staged==UINT64_MAX) {
+                free(buf);
+                return NULL;
             }
             size_t n = t->bytes - off < chunk ? (size_t)(t->bytes - off) : chunk;
             if (pread(e->model.fd, buf, n, (off_t)(t->abs_offset + off)) < 0) break;
@@ -6573,7 +6650,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
         if (cached) {
 #ifdef MADV_DONTNEED
             /* Release complete source pages after staging the weights on UMA. */
-            if ((e->ink || e->variant == Q36_VARIANT_MUSE || e->variant == Q36_VARIANT_QWEN4_35B) && t->bytes >= (1u<<20)) {
+            if ((e->nc || e->ink || e->variant == Q36_VARIANT_MUSE || e->variant == Q36_VARIANT_QWEN4_35B) && t->bytes >= (1u<<20)) {
                 size_t page = (size_t)getpagesize();
                 uint64_t begin = ((t->abs_offset+page-1)/page)*page;
                 uint64_t end = (t->abs_offset+t->bytes)/page*page;
@@ -6589,7 +6666,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
             resident_tensors++;
         } else {
             complete = false;
-            if (input_fd >= 0) break;
+            if (input_fd >= 0 || e->nc) break;
         }
         __atomic_add_fetch(&reader.staged, t->bytes, __ATOMIC_RELAXED);
     }
@@ -6633,6 +6710,7 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
 #include "q36_qwen4_loop.inc"
 #include "q36_inkling_model.inc"
 #include "q36_muse_model.inc"
+#include "q36_nemochonk_model.inc"
 
 static void config_validate_model(const q36_model *m) {
     char key[128];
@@ -6643,6 +6721,10 @@ static void config_validate_model(const q36_model *m) {
     q36_str arch = required_string(m, "general.architecture");
     q36_str tok_model = required_string(m, "tokenizer.ggml.model");
     q36_str tok_pre = required_string(m, "tokenizer.ggml.pre");
+    if (q36_streq(arch,"nemochonk")) {
+        nc_config(m);
+        return;
+    }
     if (q36_streq(arch, "muse-glimmer")) {
         muse_config(m);
         return;
@@ -6756,7 +6838,9 @@ static void model_summary(const q36_model *m) {
     printf("gguf:  v%u, %" PRIu64 " metadata keys, %" PRIu64 " tensors\n", m->version, m->n_kv, m->n_tensors);
     printf("layers: %u\n", Q36_N_LAYER);
     printf("train context: %" PRIu64 "\n", ctx_train);
-    printf("attention: heads=%u kv_heads=%u head_dim=%u full_interval=%u\n",
+    if (g_q36_shape.variant==Q36_VARIANT_NEMOCHONK)
+        printf("attention: %d recurrent, %d sparse MQA, top_k=%d\n",NC_L-NC_SPARSE,NC_SPARSE,NC_TOP);
+    else printf("attention: heads=%u kv_heads=%u head_dim=%u full_interval=%u\n",
            Q36_N_HEAD, Q36_N_HEAD_KV, Q36_N_HEAD_DIM, Q36_FULL_ATTENTION_INTERVAL);
     if (Q36_MODEL_DENSE) printf("ffn: dense, width=%u\n", Q36_N_FF_SHARED);
     else printf("experts: count=%u used=%u ff=%u shared_ff=%u\n",
@@ -10435,7 +10519,10 @@ static bool q36_mtp_pick(q36_session *s, int excluded_id, int *token, float *mar
 #include "q36_qwen4.inc"
 enum { INK_DSPARK_MAX_PAUSE=12 };
 #include "q36_muse.inc"
+#include "q36_nemochonk.inc"
+#include "q36_nemochonk_vision.inc"
 #include "q36_muse_gpu.inc"
+#include "q36_nemochonk_gpu.inc"
 #include "q36_inkling.inc"
 #include "q36_inkling_gpu.inc"
 
@@ -10443,9 +10530,12 @@ static bool q36_forward_token_cpu(q36_session *s, int token, uint32_t pos, bool 
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s->engine->variant==Q36_VARIANT_MUSE && s->engine->backend==Q36_BACKEND_VULKAN)
         return muse_gpu_forward(s,&token,1,pos,compute_logits);
+    if (s->engine->nc && s->engine->backend==Q36_BACKEND_VULKAN)
+        return nc_gpu_forward(s,&token,1,pos,NULL,NULL,compute_logits ? s->logits : NULL);
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN)
         return ink_vk_forward(s,&token,NULL,1,pos,compute_logits);
 #endif
+    if (s->engine->nc) return nc_forward(s,token,pos,compute_logits);
     if (s->engine->variant==Q36_VARIANT_MUSE) return muse_forward(s,token,pos,compute_logits);
     if (s->engine->ink) return ink_forward(s, token, pos, compute_logits);
     if (q36_variant_is_qwen4(s->engine->variant)) return q36_q4_forward(s, token, pos, compute_logits);
@@ -10801,6 +10891,24 @@ static void vocab_load(q36_vocab *vocab, const q36_model *model) {
         if (!cursor_string(&c, &merge)) q36_die(c.error);
         table_put(&vocab->merge_rank, merge, (int)i);
     }
+    if (g_q36_shape.variant==Q36_VARIANT_NEMOCHONK) {
+        if (vocab->n_vocab!=NC_VOCAB) q36_die("invalid NemoChonk vocabulary");
+        vocab->tekken=vocab->inkling_tokenizer=true;
+        vocab->add_bos=true;
+        vocab->bos_id=vocab_lookup(vocab,"<s>");
+        vocab->eos_id=vocab_lookup(vocab,"</s>");
+        vocab->im_start_id=vocab_lookup(vocab,"[INST]");
+        vocab->im_end_id=vocab_lookup(vocab,"[/INST]");
+        vocab->think_start_id=vocab_lookup(vocab,"[THINK]");
+        vocab->think_end_id=vocab_lookup(vocab,"[/THINK]");
+        vocab->vision_start_id=vocab_lookup(vocab,"[IMG_BREAK]");
+        vocab->vision_end_id=vocab_lookup(vocab,"[IMG_END]");
+        vocab->image_pad_id=vocab_lookup(vocab,"[IMG]");
+        vocab->video_pad_id=-1;
+        config_expect_u32("tokenizer.ggml.bos_token_id",required_u32(model,"tokenizer.ggml.bos_token_id"),vocab->bos_id);
+        config_expect_u32("tokenizer.ggml.eos_token_id",required_u32(model,"tokenizer.ggml.eos_token_id"),vocab->eos_id);
+        return;
+    }
     if (g_q36_shape.variant==Q36_VARIANT_MUSE) {
         if (vocab->n_vocab!=MUSE_VOCAB) q36_die("invalid Muse vocabulary");
         vocab->inkling_tokenizer=true;
@@ -11014,6 +11122,17 @@ void q36_chat_append_message(q36_engine *e, q36_tokens *tokens, const char *role
     if (!role) role = "user";
     if (!content) content = "";
     if (!strcmp(role, "developer")) role = "system";
+    if (e->nc) {
+        bool user=!strcmp(role,"user"), system=!strcmp(role,"system");
+        bool assistant=!strcmp(role,"assistant");
+        if (!assistant)
+            q36_tokens_push(tokens,vocab_lookup(&e->vocab,user ? "[INST]" :
+                                system ? "[SYSTEM_PROMPT]" : "[TOOL_RESULTS]"));
+        bpe_tokenize_text(&e->vocab,content,tokens);
+        q36_tokens_push(tokens,assistant ? e->vocab.eos_id : vocab_lookup(&e->vocab,
+                        user ? "[/INST]" : system ? "[/SYSTEM_PROMPT]" : "[/TOOL_RESULTS]"));
+        return;
+    }
     if (e->variant==Q36_VARIANT_MUSE) {
         muse_message(e,tokens,role,content);
         return;
@@ -11078,6 +11197,17 @@ int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,
     }
     bool qwen4 = e->vocab.qwen4_tokenizer;
     bool tool = !strcmp(role, "tool") || (qwen4 && !strcmp(role, "function"));
+    if (e->nc) {
+        if (!tool && strcmp(role,"user")) goto invalid;
+        q36_tokens_push(tokens,tool ? vocab_lookup(&e->vocab,"[TOOL_RESULTS]") : e->vocab.im_start_id);
+        for (size_t i=0;i<=image_count;i++) {
+            if (parts[i]) bpe_tokenize_text(&e->vocab,parts[i],tokens);
+            if (i<image_count && !q36_prompt_append_vision(e,tokens,spans+i,images+i,err,errlen))
+                return 0;
+        }
+        q36_tokens_push(tokens,tool ? vocab_lookup(&e->vocab,"[/TOOL_RESULTS]") : e->vocab.im_end_id);
+        return 1;
+    }
     if (e->variant == Q36_VARIANT_MUSE) {
         if (strcmp(role, "user")) goto invalid;
         muse_message_begin(e,tokens,role);
@@ -11127,7 +11257,7 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
                                     q36_vision_embedding *embedding,
                                     char *err, size_t errlen) {
     if (!e || !tokens || !span || !embedding) return 0;
-    if (e->variant == Q36_VARIANT_MUSE) {
+    if (e->nc || e->variant == Q36_VARIANT_MUSE) {
         const char *parts[] = {NULL,content};
         return q36_chat_append_multimodal_message(e,tokens,role ? role : "user",
                                                   parts,embedding,1,span,err,errlen);
@@ -11149,7 +11279,63 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
     return 1;
 }
 
+/* Keep the effort header intact. Supply a default only for plain text
+ * reasoning chats without instructions from the caller. */
+static int qwen4_default_instruction(q36_engine *e, const q36_tokens *chat,
+                                     int old, q36_tokens *prefix, bool thinking) {
+    if (chat->len <= old+1 || chat->v[old] != e->vocab.im_start_id) return old;
+    if (thinking) {
+        int user = vocab_lookup(&e->vocab,"user");
+        int assistant = vocab_lookup(&e->vocab,"assistant");
+        if (chat->v[old+1] != user) return old;
+        for (int i = old+2; i < chat->len; i++) {
+            if (chat->v[i] == e->vocab.vision_start_id) return old;
+            if (chat->v[i] == e->vocab.im_start_id && i+1 < chat->len &&
+                chat->v[i+1] != user && chat->v[i+1] != assistant) return old;
+        }
+    } else if (chat->v[old+1] != vocab_lookup(&e->vocab,"system")) return old;
+    int start = prefix->len;
+    q36_chat_append_message(e, prefix, "system",
+        "You are a helpful assistant. Prefer the simplest interpretation supported by the user’s message.");
+    if (!thinking) {
+        /* Changing back to direct answers also drops the implicit message. */
+        int n = prefix->len-start;
+        if (old+n <= chat->len && !memcmp(chat->v+old,prefix->v+start,n*sizeof(int))) old += n;
+        prefix->len = start;
+    }
+    return old;
+}
+
 int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_think_mode think_mode) {
+    if (e->nc) {
+        /* One settings block governs the whole conversation. A Tab change
+         * must update it before the session checks the cached prefix. */
+        int at=0;
+        while (at<tokens->len && tokens->v[at]!=e->vocab.im_start_id) at++;
+        if (at==tokens->len) return 0;
+        int start=at;
+        if (at && tokens->v[at-1]==vocab_lookup(&e->vocab,"[/MODEL_SETTINGS]")) {
+            int open=vocab_lookup(&e->vocab,"[MODEL_SETTINGS]");
+            while (start && tokens->v[start-1]!=open) start--;
+            if (!start) return 0;
+            start--;
+        }
+        q36_think_mode mode=q36_model_think_mode(e,think_mode);
+        const char *level=mode==Q36_THINK_NONE ? "low" : q36_think_mode_name(mode);
+        char text[96];
+        snprintf(text,sizeof(text),"[MODEL_SETTINGS]{\"reasoning_effort\": \"%s\"}[/MODEL_SETTINGS]",level);
+        q36_tokens prefix={0};
+        q36_tokenize_rendered_chat(e,text,&prefix);
+        int n=tokens->len, shift=prefix.len-(at-start);
+        if (shift) {
+            for (int j=0;j<shift;j++) q36_tokens_push(tokens,0);
+            memmove(tokens->v+at+shift,tokens->v+at,(n-at)*sizeof(int));
+            tokens->len=n+shift;
+        }
+        memcpy(tokens->v+start,prefix.v,prefix.len*sizeof(int));
+        q36_tokens_free(&prefix);
+        return shift;
+    }
     if (e->variant==Q36_VARIANT_MUSE) {
         int shift=q36_muse_prepare_system(e,tokens,think_mode,NULL);
         q36_tokenize_rendered_chat(e,"<|start|>assistant",tokens);
@@ -11165,9 +11351,14 @@ int q36_chat_append_assistant_prefix(q36_engine *e, q36_tokens *tokens, q36_thin
             qwen4_effort_message(e,&prefix,efforts[i]);
             int old = prefix.len;
             if (tokens->len < old || memcmp(tokens->v,prefix.v,old*sizeof(int))) continue;
-            if (!strcmp(efforts[i],effort)) break;
-            prefix.len = 0;
-            qwen4_effort_message(e,&prefix,effort);
+            bool same = !strcmp(efforts[i],effort);
+            if (same && think_mode == Q36_THINK_NONE) break;
+            if (!same) {
+                prefix.len = 0;
+                qwen4_effort_message(e,&prefix,effort);
+            }
+            old = qwen4_default_instruction(e,tokens,old,&prefix,think_mode != Q36_THINK_NONE);
+            if (same && old == prefix.len) break;
             shift = prefix.len-old;
             int len = tokens->len;
             for (int j = old; j < prefix.len; j++) q36_tokens_push(tokens,0);
@@ -11342,13 +11533,13 @@ char *q36_token_text(q36_engine *e, int token, size_t *len) {
 /* Convert native chat framing only for display. Transcripts, logprobs and
  * checkpoint replay keep the model's original tokens. */
 char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *thinking, size_t *len) {
-    if (!e || !e->ink || !thinking) return q36_token_text(e,token,len);
+    if (!e || (!e->ink && !e->nc) || !thinking) return q36_token_text(e,token,len);
     const q36_vocab *v = &e->vocab;
     const char *piece = "";
     if (token == v->think_start_id) {
         if (show_thinking) piece = "<think>";
         *thinking = true;
-    } else if (token == v->im_end_id || token == v->content_text_id) {
+    } else if (token == v->think_end_id || (e->ink && token == v->content_text_id)) {
         if (show_thinking && *thinking) piece = "</think>";
         *thinking = false;
     } else if (token != v->im_start_id && (show_thinking || !*thinking)) {
@@ -11360,6 +11551,7 @@ char *q36_chat_token_text(q36_engine *e, int token, bool show_thinking, bool *th
 
 bool q36_engine_is_muse(q36_engine *e) { return e && e->variant==Q36_VARIANT_MUSE; }
 bool q36_engine_is_inkling(q36_engine *e) { return e && e->ink; }
+bool q36_engine_is_nemochonk(q36_engine *e) { return e && e->nc; }
 int q36_token_think_start(q36_engine *e) { return e ? e->vocab.think_start_id : -1; }
 int q36_token_think_end(q36_engine *e) { return e ? e->vocab.think_end_id : -1; }
 
@@ -11872,6 +12064,15 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
     }
     q36_model *m = &e->vision_model;
     model_open(m, path, false);
+    if (e->nc) {
+        if (!nc_vision_open(e)) {
+            fprintf(stderr,"q36: expected NemoChonk Nano Pixtral F16 vision projector\n");
+            return false;
+        }
+        e->vision_ready=true;
+        fprintf(stderr,"q36: streaming NemoChonk vision weights from %s\n",path);
+        return true;
+    }
     if (e->variant == Q36_VARIANT_MUSE) {
         if (!muse_vision_open(e)) {
             fprintf(stderr, "q36: expected Muse Glimmer 1.5 Q4_K_M vision projector\n");
@@ -12099,6 +12300,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     config_validate_model(&e->model);
+    bool use_mtp=opt->mtp_path && (g_q36_shape.variant!=Q36_VARIANT_NEMOCHONK ||
+                                  (e->mtp_draft_tokens>1 && !getenv("Q36_MTP_SPEC_DISABLE")));
     e->layer_start = 0;
     e->layer_end = Q36_N_LAYER - 1u;
     if (q36_dist_enabled(&e->distributed)) {
@@ -12116,7 +12319,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
              (e->layer_start != 0 || e->distributed.layers.has_output || e->layer_end + 1u >= Q36_N_LAYER)) ||
             (e->distributed.role == Q36_DISTRIBUTED_WORKER &&
              (e->layer_start == 0 || !e->distributed.layers.has_output)) ||
-            (opt->mtp_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
+            (use_mtp && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN || opt->ssd_streaming)) ||
             (opt->vision_path && (opt->distributed.role != Q36_DISTRIBUTED_COORDINATOR ||
                 opt->backend != Q36_BACKEND_VULKAN)) ||
@@ -12167,6 +12370,77 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     if (!q36_load_directional_steering(e) || !q36_load_activation_dump(e)) {
         q36_engine_close(e);
         return 1;
+    }
+    if (e->variant==Q36_VARIANT_NEMOCHONK) {
+        bool vk=e->backend==Q36_BACKEND_VULKAN;
+        if (q36_dist_enabled(&e->distributed) && e->ssd_streaming) {
+            fprintf(stderr,"q36: NemoChonk pipelines require two resident stages. Remove --ssd-streaming on both boards.\n");
+            q36_engine_close(e);
+            return 1;
+        }
+        if (e->distributed.mtp_worker || (use_mtp && (!vk || e->activation_dump_prefix ||
+            e->distributed.role==Q36_DISTRIBUTED_WORKER || !strcmp(opt->mtp_path,opt->model_path)))) {
+            fprintf(stderr,"q36: NemoChonk MTP needs a separate head on the Vulkan coordinator or SSD engine without activation dumps\n");
+            q36_engine_close(e);
+            return 1;
+        }
+        if (e->backend==Q36_BACKEND_METAL || (opt->vision_path && !vk) ||
+            (e->ssd_streaming || q36_dist_enabled(&e->distributed))!=vk || opt->directional_steering_file ||
+            e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts ||
+            (!vk && (e->cache_type_k!=Q36_KV_CACHE_F16 || e->cache_type_v!=Q36_KV_CACHE_F16))) {
+            fprintf(stderr,"q36: NemoChonk requires CPU text inference, streamed Vulkan or a Vulkan pipeline\n");
+            q36_engine_close(e);
+            return 1;
+        }
+        nc_bind(e);
+        if (!q36_load_vision(e,opt->vision_path)) {
+            q36_engine_close(e);
+            return 1;
+        }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (vk) {
+            if (use_mtp) {
+                model_open(&e->mtp_model,opt->mtp_path,true);
+                q36_engine *draft=e->nc_draft=xcalloc(1,sizeof(*draft));
+                if (!nc_head_bind(draft,&e->mtp_model) || draft->model.n_tensors!=27) {
+                    fprintf(stderr,"q36: expected a shared-table Nano IQ2_XXS MTP head\n");
+                    q36_engine_close(e);
+                    return 1;
+                }
+                if (e->ssd_streaming) {
+                    e->mtp_draft_tokens=2;
+                    if (!e->mtp_margin) e->mtp_margin=3;
+                }
+                fprintf(stderr,"q36: NemoChonk MTP %s, one-token lookahead\n",opt->mtp_path);
+            }
+            /* A resident pair can start the suffix while the prefix board
+             * works on the next chunk. SSD batches favor expert reuse. */
+            if (!e->ssd_streaming && !e->prefill_cap_override)
+                e->prefill_cap_override=q36_parse_env_u32("Q36_VK_PREFILL_CHUNK",64);
+            if (e->distributed.role==Q36_DISTRIBUTED_COORDINATOR && !e->distributed.prefill_window)
+                e->distributed.prefill_window=3;
+            e->cache_type_k=e->cache_type_v=Q36_KV_CACHE_E4M3;
+            if (!nc_gpu_open(e)) {
+                fprintf(stderr,"q36: unable to allocate NemoChonk weights or expert cache\n");
+                q36_engine_close(e);
+                return 1;
+            }
+        }
+#endif
+        vocab_load(&e->vocab,&e->model);
+        e->routed_quant_bits=2;
+        e->cpu_prefill_cap=1;
+        q36_cpu_threads_reserve(e->n_threads);
+        if (q36_dist_enabled(&e->distributed)) {
+            q36_dist_model_info info;
+            q36_engine_distributed_info(e,&info);
+            if (q36_dist_engine_open(&e->dist,e,&e->distributed,&info)) {
+                q36_engine_close(e);
+                return 1;
+            }
+        }
+        *out=e;
+        return 0;
     }
     if (e->variant == Q36_VARIANT_MUSE) {
         if (e->backend==Q36_BACKEND_METAL || ((opt->mtp_path || opt->vision_path) && e->backend!=Q36_BACKEND_VULKAN) ||
@@ -12496,13 +12770,22 @@ void q36_engine_close(q36_engine *e) {
 #ifndef Q36_NO_GPU
     q36_gpu_tensor_free(e->activation_dump_gpu);
     q36_gpu_tensor_free(e->session_batch_logits);
+#ifndef Q36_METAL
+    if (e->nc) nc_cache_free(e->nc->cache);
+#endif
     if (q36_backend_uses_graph(e->backend)) q36_gpu_cleanup();
 #endif
     free(e->dspark);
     free(e->dflash);
+    if (e->nc_draft) {
+        free(e->nc_draft->nc);
+        free(e->nc_draft);
+    }
+    free(e->nc);
     free(e->ink);
     free(e->q4_mtp);
     vocab_free(&e->vocab);
+    free(e->nc_vision);
     free(e->muse_vision);
     model_close(&e->vision_model);
     if (!e->mtp_embedded) model_close(&e->mtp_model);
@@ -12538,11 +12821,12 @@ static int q36_engine_vision_encode(q36_engine *e, q36_image *image,
         return 0;
     }
     bool qwen4 = e->variant == Q36_VARIANT_QWEN4_35B;
-    if ((e->ink || qwen4 || e->variant==Q36_VARIANT_MUSE) ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
+    if ((e->nc || e->ink || qwen4 || e->variant==Q36_VARIANT_MUSE) ? e->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(e)) {
         if (err && errlen) snprintf(err, errlen, "vision requires the Vulkan backend");
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e->nc) return nc_vision_encode(e,image,out,err,errlen);
     if (e->variant==Q36_VARIANT_MUSE) return muse_vision_encode(e,image,out,err,errlen);
     if (qwen4 || q36_dist_enabled(&e->distributed)) {
         if (!q36_gpu_vision_stream_init(e->vision_model.max_tensor_bytes)) {
@@ -12579,6 +12863,11 @@ int q36_engine_vision_encode_memory(q36_engine *e,
     return ok;
 }
 
+static int nc_image_token(const q36_vocab *v,const q36_vision_embedding *img,uint32_t i) {
+    if (i+1==img->token_count) return v->vision_end_id;
+    return (i+1)%img->grid_width ? v->image_pad_id : v->vision_start_id;
+}
+
 int q36_prompt_append_vision(q36_engine *e, q36_tokens *prompt,
                              q36_vision_span *span,
                              q36_vision_embedding *embedding,
@@ -12589,11 +12878,16 @@ int q36_prompt_append_vision(q36_engine *e, q36_tokens *prompt,
         if (err && errlen) snprintf(err, errlen, "invalid vision prompt");
         return 0;
     }
-    q36_tokens_push(prompt, e->vocab.vision_start_id);
+    if (e->nc && (embedding->grid_width<2 || (uint64_t)embedding->grid_width*
+                  embedding->grid_height!=embedding->token_count)) {
+        if (err && errlen) snprintf(err,errlen,"invalid NemoChonk image grid");
+        return 0;
+    }
+    if (!e->nc) q36_tokens_push(prompt, e->vocab.vision_start_id);
     span->token_start = (uint32_t)prompt->len;
     for (uint32_t i = 0; i < embedding->token_count; i++)
-        q36_tokens_push(prompt, e->vocab.image_pad_id);
-    q36_tokens_push(prompt, e->vocab.vision_end_id);
+        q36_tokens_push(prompt, e->nc ? nc_image_token(&e->vocab,embedding,i) : e->vocab.image_pad_id);
+    if (!e->nc) q36_tokens_push(prompt, e->vocab.vision_end_id);
     span->embedding = *embedding;
     memset(embedding, 0, sizeof(*embedding));
     return 1;
@@ -12618,6 +12912,7 @@ int q36_engine_set_power(q36_engine *e, int power_percent) {
 }
 
 const char *q36_engine_model_name(q36_engine *e) {
+    if (e && e->nc) return "nemochonk-nano-95b-a7b";
     if (e && e->variant==Q36_VARIANT_MUSE) return "muse-glimmer-1.5";
     if (e && e->ink) return "inkling-2-mini";
     if (e && e->variant == Q36_VARIANT_QWEN4_35B) return "qwen4-35b-a3b";
@@ -12635,6 +12930,7 @@ const char *q36_engine_external_ngram_path(const q36_engine *e) {
 }
 
 int q36_engine_model_id(q36_engine *e) {
+    if (e && e->nc) return 9;
     /* Different dense weights must never restore each other's KV state. */
     if (e && e->variant == Q36_VARIANT_QWEN4_35B) return 7;
     if (e && e->variant==Q36_VARIANT_MUSE) return 8;
@@ -12659,7 +12955,11 @@ void q36_apply_sampling_defaults(q36_engine *e, q36_think_mode mode, q36_samplin
     float temperature = 1, top_p = 0.95f, min_p = 0, presence = 0;
     int top_k = 20;
 
-    if (model == Q36_VARIANT_MUSE) {
+    if (model==Q36_VARIANT_NEMOCHONK) {
+        top_k=0;
+        top_p=1;
+        min_p=0.005f;
+    } else if (model == Q36_VARIANT_MUSE) {
         top_k = 64;
     } else if (model == Q36_VARIANT_INKLING) {
         top_k = 0;
@@ -12849,7 +13149,15 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0 || ctx_size > Q36_CONTEXT_ALLOC_MAX) return 1;
     uint64_t reserved = 0;
 #ifndef Q36_NO_GPU
-    if (!e->ink && e->variant != Q36_VARIANT_MUSE && e->variant != Q36_VARIANT_FLASH_NEXT && e->backend != Q36_BACKEND_CPU &&
+#ifndef Q36_METAL
+    if (e->nc && e->backend==Q36_BACKEND_VULKAN && !e->ssd_streaming &&
+        !nc_memory_fits("session",nc_session_memory(e,ctx_size))) return 1;
+    if (e->nc && e->ssd_streaming && !nc_reserve_session(e,ctx_size,&reserved)) {
+        fprintf(stderr,"q36: insufficient memory for NemoChonk context and expert cache\n");
+        return 1;
+    }
+#endif
+    if (!e->nc && !e->ink && e->variant != Q36_VARIANT_MUSE && e->variant != Q36_VARIANT_FLASH_NEXT && e->backend != Q36_BACKEND_CPU &&
         !q36_streaming_reserve_session(e, ctx_size, &reserved)) {
         fprintf(stderr, "q36: requested context leaves insufficient SSD streaming memory\n");
         return 1;
@@ -12866,7 +13174,16 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     memset(s->logits, 0, (size_t)Q36_N_VOCAB * sizeof(*s->logits));
     s->logits_host_valid = true;
     s->gpu_top2_valid = false;
-    if (e->variant==Q36_VARIANT_MUSE) {
+    if (e->nc) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) {
+            s->runtime=nc_gpu_create(e,ctx_size);
+            if (s->runtime && reserved && e->nc->auto_batch)
+                s->reserved_context_bytes=reserved=nc_session_memory(e,ctx_size);
+        } else
+#endif
+        s->runtime=xcalloc(1,sizeof(nc_state));
+    } else if (e->variant==Q36_VARIANT_MUSE) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend==Q36_BACKEND_VULKAN) s->runtime=muse_gpu_create(e,ctx_size);
         else
@@ -12949,7 +13266,13 @@ void q36_session_free(q36_session *s) {
     s->engine->live_sessions--;
     q36_tokens_free(&s->ink_batches);
     q36_tokens_free(&s->checkpoint);
-    if (s->engine->variant==Q36_VARIANT_MUSE) {
+    if (s->engine->nc) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) nc_gpu_free(s->runtime);
+        else
+#endif
+        nc_free(s->runtime);
+    } else if (s->engine->variant==Q36_VARIANT_MUSE) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend==Q36_BACKEND_VULKAN) muse_gpu_free(s->runtime);
         else
@@ -12999,6 +13322,7 @@ static bool q36_session_reserve_kv(q36_session *s, uint32_t need,
         return muse_gpu_reserve(s,need,rows);
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) return ink_vk_reserve(s,need);
 #endif
+    if (s->engine->nc) return s->engine->backend==Q36_BACKEND_VULKAN || nc_reserve(s,need);
     if (s->engine->variant==Q36_VARIANT_MUSE) return muse_reserve(s,need);
     if (s->engine->ink) return ink_reserve(s, need);
     if (q36_variant_is_qwen4(s->engine->variant)) return q36_q4_reserve(s->runtime, need,s->ctx_size);
@@ -13136,7 +13460,8 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
             bool vk=s->engine->backend==Q36_BACKEND_VULKAN;
             if (vk) {
-                n=s->engine->variant==Q36_VARIANT_MUSE ? ((muse_gpu *)s->runtime)->batch :
+                n=s->engine->nc ? ((nc_gpu *)s->runtime)->cap :
+                  s->engine->variant==Q36_VARIANT_MUSE ? ((muse_gpu *)s->runtime)->batch :
                   s->engine->ink ? ink_vk_batch(s->engine->prefill_cap_override) : q36_q4_gpu_prefill_cap(s->engine);
                 uint32_t remaining=prompt->len-i;
                 if (ple) {
@@ -13160,7 +13485,9 @@ static int q36_session_prefill_range(q36_session *s, const q36_tokens *prompt, i
                     uint32_t room=(uint32_t)s->ctx_size-reserve;
                     reserve+=room<Q36_GPU_QWEN4_BATCH_DEFAULT ? room : Q36_GPU_QWEN4_BATCH_DEFAULT;
                 }
-                ok=q36_session_reserve_kv(s,reserve,i) && (s->engine->ink ?
+                ok=q36_session_reserve_kv(s,reserve,i) && (s->engine->nc ?
+                   nc_gpu_forward(s,prompt->v+i,n,i,NULL,NULL,logits ? s->logits : NULL) :
+                   s->engine->ink ?
                    ink_vk_forward(s,prompt->v+i,NULL,n,i,logits) :
                    s->engine->variant==Q36_VARIANT_MUSE ? muse_gpu_forward(s,prompt->v+i,n,i,logits) :
                    q36_q4_gpu_forward_batch(s,prompt->v+i,n,i,logits,0,Q36_N_LAYER-1,NULL,NULL,NULL,NULL));
@@ -13351,6 +13678,11 @@ q36_prefix_match q36_session_prefix(q36_session *s, const q36_tokens *prompt,
         return m;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,keep)) {
+        m.reusable=keep;
+        m.window="mtp";
+        return m;
+    }
     int saved=session_saved_prompt(s);
     if (saved && saved<=keep) {
         m.reusable=saved;
@@ -13393,6 +13725,13 @@ static int session_begin_sync(q36_session *s, int keep, int len, char *err, size
         return 0;
     }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,keep)) {
+        if (nc_rewind_one(s,keep)) return 0;
+        q36_session_invalidate(s);
+        if (s->dist) return 0; /* The pipeline restarts from the empty checkpoint. */
+        if (err && errlen) snprintf(err,errlen,"could not rewind NemoChonk MTP");
+        return 1;
+    }
     if (session_saved_prompt(s)) {
         bool rewind=keep!=s->checkpoint.len;
         if (rewind && s->dist) {
@@ -13475,7 +13814,9 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     bool ink = s->engine->ink != NULL;
     bool qwen4 = s->engine->variant == Q36_VARIANT_QWEN4_35B;
     bool muse = s->engine->variant == Q36_VARIANT_MUSE;
-    if ((ink || qwen4 || muse) ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
+    bool nano = s->engine->nc != NULL;
+    unsigned wrapper = nano ? 0 : 1;
+    if ((nano || ink || qwen4 || muse) ? s->engine->backend != Q36_BACKEND_VULKAN : !q36_engine_uses_vulkan_runtime(s->engine)) {
         if (err && errlen) snprintf(err, errlen, "vision prompts require the Vulkan backend");
         return 1;
     }
@@ -13494,21 +13835,23 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
             !span->embedding.grid_width || !span->embedding.grid_height ||
             (uint64_t)span->embedding.grid_width * span->embedding.grid_height !=
                 span->embedding.token_count ||
-            span->token_start == 0 || span->token_start - 1u < previous_end ||
-            end >= (uint64_t)prompt->len ||
-            prompt->v[span->token_start - 1] != s->engine->vocab.vision_start_id ||
-            prompt->v[end] != s->engine->vocab.vision_end_id) {
+            span->token_start < previous_end + wrapper || end + wrapper > (uint64_t)prompt->len ||
+            (nano ? span->embedding.grid_width<2 :
+             (prompt->v[span->token_start-1] != s->engine->vocab.vision_start_id ||
+              prompt->v[end] != s->engine->vocab.vision_end_id))) {
             if (err && errlen) snprintf(err, errlen, "malformed vision span");
             return 1;
         }
         for (uint64_t i = span->token_start; i < end; i++) {
-            if (prompt->v[i] != s->engine->vocab.image_pad_id) {
+            int id=nano ? nc_image_token(&s->engine->vocab,&span->embedding,i-span->token_start) :
+                           s->engine->vocab.image_pad_id;
+            if (prompt->v[i] != id) {
                 if (err && errlen) snprintf(err, errlen, "vision span does not cover image tokens");
                 return 1;
             }
         }
         if (end <= (uint64_t)pos) first_image++;
-        previous_end = end + 1;
+        previous_end = end + wrapper;
     }
 
     if (session_begin_sync(s, pos, prompt->len, err, errlen)) return 1;
@@ -13521,6 +13864,17 @@ int q36_session_sync_vision(q36_session *s, const q36_tokens *prompt,
     s->vision_spans = identities;
     s->vision_state = true;
     s->vision_count = first_image;
+
+    /* Nano uses ordinary 1D positions. Only the coordinator needs pixels,
+     * and both the base and draft consume the same rows during prefill. */
+    if (nano) {
+        memcpy(identities,images,image_count*sizeof(*images));
+        s->vision_count=image_count;
+        int rc=q36_session_prefill_range(s,prompt,pos,err,errlen);
+        for (size_t k=0;k<image_count;k++) identities[k].embedding.data=NULL;
+        if (rc) q36_session_invalidate(s);
+        return rc;
+    }
 
     if (s->dist) {
         int rc = q36_dist_session_set_vision(s->dist, images, image_count, err, errlen);
@@ -13660,6 +14014,12 @@ q36_session_rewrite_result q36_session_rewrite_from_common(q36_session *s, const
         if (err && errlen) snprintf(err, errlen, "invalid rewrite arguments");
         return Q36_SESSION_REWRITE_ERROR;
     }
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (nc_can_rewind(s,common) && !nc_rewind_one(s,common)) {
+        q36_session_invalidate(s);
+        return Q36_SESSION_REWRITE_REBUILD_NEEDED;
+    }
+#endif
     if (q36_session_rewrite_requires_rebuild(s->checkpoint.len, prompt->len, common)) {
         if (err && errlen) snprintf(err, errlen, "checkpoint suffix cannot be rewound");
         return Q36_SESSION_REWRITE_REBUILD_NEEDED;
@@ -13688,6 +14048,12 @@ static bool q36_session_ensure_logits_host(q36_session *s) {
     if (s->logits_host_valid) return true;
 #ifndef Q36_NO_GPU
 #if !defined(Q36_METAL)
+    if (s->engine->nc_draft && s->gpu_top2_valid) {
+        nc_gpu *g=s->runtime;
+        s->logits_host_valid=q36_gpu_tensor_read(g->logits,0,s->logits,NC_VOCAB*4) &&
+                             q36_all_finite(s->logits,NC_VOCAB);
+        return s->logits_host_valid;
+    }
     if (s->engine->ink && s->engine->backend==Q36_BACKEND_VULKAN) {
         ink_vk *g=s->runtime;
         if (!s->gpu_top2_valid || !g || !q36_gpu_tensor_read(g->buf[IV_LOGITS],0,s->logits,INK_VOCAB*4)) return false;
@@ -14352,13 +14718,14 @@ static int q36_q4_mtp_step(q36_session *s, int first, int budget, int eos, int e
     if (count<2 || !s->checkpoint_valid || !pos || (uint32_t)first>=Q36_N_VOCAB ||
         first==eos || (boundary && boundary(ud,first))) goto single;
 
-    /* A matching passage supplies the entire draft. On fresh text the
+    /* Matching passages supply their shared continuation. On fresh text the
      * embedded predictor proposes just one token for the pair verifier. */
     int copied=0;
     if (batched && count>2 && s->engine->mtp_margin<=0 && !getenv("Q36_MTP_LOOKUP_OFF")) {
         int cap=s->dist ? q36_dist_session_verify_cap(s->dist) : (int)g->batch_cap;
         if (count>cap) count=cap;
         if (count>2) copied=q36_q4_mtp_lookup(s->checkpoint.v,pos,first,tokens,count);
+        if (copied) count=copied;
     }
     /* A rejected pair costs more than a target step. After six misses
      * probe every fourth token, but always verify a matching passage. */
@@ -14645,6 +15012,32 @@ static int q36_session_eval_speculative_body(q36_session *s, int first_token,
     if (!s || !accepted || accepted_cap <= 0 || max_tokens <= 0) return 0;
     e = s->engine;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e && e->nc && e->mtp_ready) {
+        nc_gpu *g=s->runtime;
+        accepted[0]=first_token;
+        int cap=e->mtp_draft_tokens;
+        if (cap>accepted_cap) cap=accepted_cap;
+        if (cap>max_tokens) cap=max_tokens;
+        if (cap>s->ctx_size-s->checkpoint.len) cap=s->ctx_size-s->checkpoint.len;
+        if (cap<2 || !s->checkpoint_valid || !s->checkpoint.len || g->frontier!=(unsigned)s->checkpoint.len ||
+            first_token==eos_token || (!s->dist && (g->cap<2 || (boundary && boundary(ud,first_token)))))
+            return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
+        unsigned before=g->proposed;
+        bool carry=max_tokens>cap && s->ctx_size-s->checkpoint.len>cap;
+        int keep=s->dist ? nc_verify_dual(s,accepted,cap,eos_token,excluded_id,carry,boundary,ud,err,errlen)
+                         : nc_verify_ssd(s,accepted,excluded_id);
+        if (!keep) return q36_session_eval_internal(s,first_token,err,errlen) ? -1 : 1;
+        if (keep<1) {
+            if (err && errlen) snprintf(err,errlen,"NemoChonk MTP verification failed at %d",s->checkpoint.len);
+            s->checkpoint_valid=false;
+            return -1;
+        }
+        int tried=g->proposed-before;
+        if (tried) q36_mtp_stats_add(tried,keep-1,keep==tried+1,tried+1,0);
+        for (int i=0;i<keep;i++) q36_tokens_push(&s->checkpoint,accepted[i]);
+        s->checkpoint_valid=true;
+        return keep;
+    }
     if (e && (e->q4_mtp || e->distributed.mtp_worker) && !s->vision_state) {
         uint32_t previous=q36_gpu_submit_limit(128);
         int n=q36_q4_mtp_step(s,first_token,max_tokens,eos_token,excluded_id,
@@ -14885,6 +15278,18 @@ static void q36_session_reset_runtime(q36_session *s) {
     s->slice_spec_n = 0;
     s->logits_host_valid = false;
     s->gpu_top2_valid = false;
+    if (s->engine->nc) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) {
+            nc_gpu *g=s->runtime;
+            g->reset=true;
+            g->frontier=g->trial=g->pending=g->undo=0;
+        }
+        else
+#endif
+        nc_reset(s->runtime);
+        return;
+    }
     if (s->engine->variant==Q36_VARIANT_MUSE) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend==Q36_BACKEND_VULKAN) {
@@ -15249,6 +15654,9 @@ static void ink_encode_prefix(const q36_session *s,int *ids,int n) {
 void q36_session_rewind(q36_session *s, int pos) {
     q36_tokens prefix = {0};
     if (!s) return;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (pos>0 && nc_can_rewind(s,pos) && nc_rewind_one(s,pos)) return;
+#endif
     if (s->vision_state) {
         q36_session_invalidate(s);
         return;
@@ -15283,6 +15691,14 @@ int q36_session_pos(q36_session *s) {
 
 uint64_t q36_session_vision_kv_bytes(const q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->checkpoint_valid && s->engine->nc && s->engine->backend==Q36_BACKEND_VULKAN) {
+        uint64_t tokens=0;
+        unsigned layers=0;
+        for (size_t i=0;i<s->vision_count;i++) tokens+=s->vision_spans[i].embedding.token_count;
+        for (unsigned i=s->engine->layer_start;i<=s->engine->layer_end;i++)
+            if (s->engine->weights.layer[i].kind!=Q36_LAYER_RECURRENT) layers++;
+        return tokens*layers*NC_FP8_ROW;
+    }
     if (s && s->checkpoint_valid && s->engine->variant == Q36_VARIANT_MUSE &&
         s->engine->backend == Q36_BACKEND_VULKAN && !s->dist) {
         const muse_gpu *g = s->runtime;
@@ -15306,6 +15722,13 @@ uint64_t q36_session_vision_kv_bytes(const q36_session *s) {
 
 uint64_t q36_session_kv_bytes(const q36_session *s) {
     if (!s || !s->runtime) return 0;
+    if (s->engine->nc) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+        if (s->engine->backend==Q36_BACKEND_VULKAN) return ((nc_gpu *)s->runtime)->bytes;
+#endif
+        const nc_state *st=s->runtime;
+        return sizeof(st->rec)+(uint64_t)st->cap*NC_SPARSE*NC_ROW*sizeof(uint16_t);
+    }
     uint64_t bytes = 0;
     if (s->engine->variant==Q36_VARIANT_MUSE) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
@@ -16009,8 +16432,12 @@ bool q36_session_enable_muse_disk_cache(q36_session *s) {
     return false;
 }
 
+#include "q36_nemochonk_state.inc"
+
 uint64_t q36_session_payload_bytes(q36_session *s) {
     if (!s || s->vision_state) return 0;
+    uint64_t nano=nc_save_size(s);
+    if (nano) return nano;
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
@@ -16151,6 +16578,8 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
         q36_payload_set_err(err, errlen, "image-conditioned checkpoints are not persistent");
         return 1;
     }
+    uint64_t nano=nc_save_size(s);
+    if (nano) return nc_snapshot_save(s,(nc_stream){.fp=fp,.left=nano},err,errlen);
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
@@ -16391,6 +16820,8 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         if (err && errlen) snprintf(err, errlen, "unsupported session payload format");
         return 1;
     }
+    if (version==Q36_PAYLOAD_VERSION_NANO)
+        return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (version == Q36_PAYLOAD_VERSION_MUSE)
         return muse_disk_load(s, fp, third, remaining, err, errlen);
@@ -16598,6 +17029,23 @@ int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *
         if (err && errlen) snprintf(err, errlen, "invalid snapshot save arguments");
         return 1;
     }
+    /* RAM snapshots are optional. Keep the token fallback when copying a
+     * long cache would crowd out inference. Disk payloads stream directly. */
+    uint64_t native=nc_save_size(s);
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (native>snap->cap && s->engine->backend==Q36_BACKEND_VULKAN &&
+        native>nc_uma_budget(q36_gpu_uma_available())) native=0;
+#endif
+    if (native && native<=(128ull<<20)) {
+        if (snap->cap<native) {
+            snap->ptr=xrealloc(snap->ptr,native);
+            snap->cap=native;
+        }
+        snap->len=0;
+        if (nc_snapshot_save(s,(nc_stream){.ptr=snap->ptr,.left=native},err,errlen)) return 1;
+        snap->len=native;
+        return 0;
+    }
     bytes = sizeof(hdr) + (uint64_t)s->checkpoint.len * sizeof(int32_t);
     if (snap->cap < bytes) {
         snap->ptr = xrealloc(snap->ptr, (size_t)bytes);
@@ -16624,6 +17072,9 @@ int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, 
         return 1;
     }
     hdr = (const q36_payload_header *)snap->ptr;
+    if (hdr->magic==Q36_PAYLOAD_MAGIC && hdr->version==Q36_PAYLOAD_VERSION_NANO)
+        return nc_snapshot_load(s,hdr->n_tokens,(nc_stream){.ptr=snap->ptr+sizeof(*hdr),
+            .left=snap->len-sizeof(*hdr),.load=true},err,errlen);
     if (hdr->magic != Q36_PAYLOAD_MAGIC ||
         (hdr->version != Q36_PAYLOAD_VERSION_TOKEN_ONLY && hdr->version != Q36_PAYLOAD_VERSION_INK_BATCHES))
     {
@@ -16717,7 +17168,7 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     memset(info, 0, sizeof(*info));
     info->n_layers = Q36_N_LAYER;
     info->n_embd = Q36_N_EMBD;
-    info->n_hidden = Q36_N_EMBD * (q36_variant_is_qwen4(e->variant) ? 4u : 1u);
+    info->n_hidden = Q36_N_EMBD * (e->nc ? 3u : q36_variant_is_qwen4(e->variant) ? 4u : 1u);
     info->n_vocab = Q36_N_VOCAB;
     info->layer_start = e->layer_start;
     info->layer_end = e->layer_end;
@@ -16725,6 +17176,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
 #ifndef Q36_NO_GPU
     if (q36_engine_uses_vulkan_runtime(e)) info->prefill_cap = q36_engine_gpu_prefill_cap(e);
 #endif
+    if (e->nc && e->backend==Q36_BACKEND_VULKAN)
+        info->prefill_cap=e->activation_dump_prefix ? 1 : nc_batch(e->prefill_cap_override,e->context_size);
     if (e->ink && e->backend==Q36_BACKEND_VULKAN) info->prefill_cap=ink_vk_batch(e->prefill_cap_override);
     if (e->variant==Q36_VARIANT_MUSE && e->backend==Q36_BACKEND_VULKAN)
         info->prefill_cap=muse_batch(e->prefill_cap_override,e->context_size);
@@ -16734,10 +17187,12 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
         (e->distributed.role == Q36_DISTRIBUTED_WORKER || info->directions);
     info->mtp = e->mtp_ready && e->distributed.role!=Q36_DISTRIBUTED_WORKER;
     info->mtp_worker = e->distributed.mtp_worker;
-    info->vision = e->backend == Q36_BACKEND_VULKAN &&
+    info->vision = !e->nc && e->backend == Q36_BACKEND_VULKAN &&
         (e->distributed.role == Q36_DISTRIBUTED_WORKER ?
             e->variant != Q36_VARIANT_FLASH_NEXT : e->vision_ready);
-    info->speculation = q36_engine_uses_vulkan_runtime(e) &&
+    info->nano = e->nc != NULL;
+    if (info->nano) info->prompt=true;
+    info->speculation = (info->nano || q36_engine_uses_vulkan_runtime(e)) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;
     if (q36_variant_is_qwen4(e->variant)) {
         info->prefill_cap=1;
@@ -16752,7 +17207,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
             (e->distributed.role==Q36_DISTRIBUTED_WORKER || (info->mtp && e->mtp_draft_tokens>2));
 #endif
     }
-    info->fingerprint = q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
+    info->fingerprint = e->nc ? nc_model_key(e) :
+        q36_model_fingerprint(&e->model, e->variant == Q36_VARIANT_QWEN4_35B);
 }
 
 q36_dist_engine *q36_engine_distributed(q36_engine *e) { return e ? e->dist : NULL; }
@@ -16777,6 +17233,8 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
 
 bool q36_session_layer_slice_prompt(q36_session *s, uint32_t pos, bool restore) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->nc && s->engine->backend==Q36_BACKEND_VULKAN)
+        return restore && nc_restore_one(s,pos);
     if (!q36_engine_is_qwen4(s->engine) || s->engine->backend!=Q36_BACKEND_VULKAN ||
         s->slice_spec_active || !pos || pos>s->slice_pos) return false;
     q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
@@ -16808,7 +17266,7 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
     for (uint32_t i = 0; i < n_tokens; i++)
         if (tokens[i] < 0 || tokens[i] >= (int)Q36_N_VOCAB) goto fail;
     if (!q36_session_reserve_kv(s, pos0 + n_tokens, pos0)) goto fail;
-    s->vision_state = vision != NULL;
+    s->vision_state = vision != NULL || (s->engine->nc && s->vision_count);
     s->rope_delta = vision ? vision->rope_delta : 0;
 #ifndef Q36_NO_GPU
     const float *embeddings = NULL;
@@ -16823,6 +17281,14 @@ int q36_session_eval_layer_slice(q36_session *s, const int *tokens,
             positions[3u*i + 2u] = base + (offset + i) % vision->grid_width;
         }
         if (vision->embeddings) embeddings = vision->embeddings + (uint64_t)offset * Q36_N_EMBD;
+    }
+#endif
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->nc) {
+        if (vision || s->engine->backend!=Q36_BACKEND_VULKAN ||
+            !nc_gpu_forward(s,tokens,n_tokens,pos0,input_hidden,output_hidden,output_logits ? logits : NULL)) goto fail;
+        s->slice_pos+=n_tokens;
+        return 0;
     }
 #endif
     if (q36_variant_is_qwen4(s->engine->variant)) {
@@ -16906,6 +17372,14 @@ int q36_session_read_final_hidden(q36_session *s, uint32_t n_tokens,
         float *hidden, char *err, size_t errlen) {
     if (!s || s->engine->ink || !s->runtime || !hidden || !n_tokens ||
         s->engine->layer_end + 1u != Q36_N_LAYER) goto fail;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s->engine->nc) {
+        nc_gpu *g=s->runtime;
+        if (s->engine->backend!=Q36_BACKEND_VULKAN || n_tokens>g->cap || !nc_gpu_final(s) ||
+            !q36_gpu_tensor_read(g->x,0,hidden,NC_D*4)) goto fail;
+        return 0;
+    }
+#endif
     if (q36_variant_is_qwen4(s->engine->variant)) {
         q36_q4_state *st = s->runtime;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
@@ -16947,6 +17421,14 @@ int q36_session_project_logits(q36_session *s, const float *hidden,
         float *logits, char *err, size_t errlen) {
     if (!s || s->engine->ink || !s->runtime || !hidden || (!logits && !s->slice_spec_active)) goto fail;
     q36_engine *e = s->engine;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (e->nc) {
+        nc_gpu *g=s->runtime;
+        if (!logits || e->backend!=Q36_BACKEND_VULKAN ||
+            !q36_gpu_tensor_write(g->x,0,hidden,NC_D*4) || !nc_gpu_project(s,logits)) goto fail;
+        return 0;
+    }
+#endif
     if (q36_variant_is_qwen4(e->variant)) {
         if (!logits) goto fail;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
@@ -17010,6 +17492,7 @@ fail:
 int q36_session_read_final_rows(q36_session *s, uint32_t count,
         float *hidden, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->nc) return nc_final_rows(s,count,hidden) ? 0 : 1;
     if (s && s->engine->distributed.mtp_worker && s->slice_spec_active &&
         count && count==s->slice_spec_n && hidden) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
@@ -17048,6 +17531,7 @@ int q36_session_read_final_rows(q36_session *s, uint32_t count,
 int q36_session_pipeline_mtp_catchup(q36_session *s, const int *tokens,
         uint32_t count, uint32_t pos, const float *hidden, char *err, size_t errlen) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (s && s->engine->nc) return nc_catchup(s,tokens,count,pos,hidden) ? 0 : 1;
     if (s && s->engine->q4_mtp && tokens && count) {
         q36_q4_gpu *g=((q36_q4_state *)s->runtime)->gpu;
         if (count>g->batch_cap) goto fail;

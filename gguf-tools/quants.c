@@ -12,6 +12,7 @@
  */
 
 #include "quants.h"
+#include "../q36_iq_tables.h"
 
 #include <assert.h>
 #include <float.h>
@@ -994,6 +995,14 @@ static void q36q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *qu
         q2[2 * ib + 1] |= (uint32_t)l << 28;
     }
     memcpy(y + qs_off, q2, QK_K / 4);
+}
+
+void q36q_unpack_iq2_xxs(const uint8_t *src,float *dst,size_t blocks) {
+    for (size_t i=0;i<blocks;i++,src+=66,dst+=QK_K) {
+        uint16_t scale;
+        memcpy(&scale,src,sizeof(scale));
+        q36_iq2xxs_unpack(dst,src+2,q36q_f16_to_f32(scale));
+    }
 }
 
 static size_t q36q_quantize_iq2_xxs(const float *src, void *dst, int64_t start,

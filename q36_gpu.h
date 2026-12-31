@@ -74,6 +74,32 @@ int q36_gpu_muse_op(q36_gpu_tensor *out, q36_gpu_tensor *q,
     q36_gpu_tensor *k, q36_gpu_tensor *v, q36_gpu_tensor *gate,
     const uint32_t params[8], uint32_t gx, uint32_t gy, uint32_t gz);
 int q36_gpu_dspark_supported(void);
+enum {
+    NC_EXPAND=1,NC_READ,NC_WRITE,NC_CONVOLVE,NC_L2,NC_DELTA,NC_GATE,NC_NORM,
+    NC_PACK,NC_ROUND,NC_INDEX,NC_SELECT,NC_SCORE,NC_SOFTMAX,NC_VALUE,NC_ACT,NC_ADD,
+    NC_Q8,NC_SUM,NC_ROUTE,NC_MXFP4,NC_CONVOLVE4,NC_DELTA2,NC_INDEX2,NC_INDEX4,NC_INDEX8,NC_VALUE4,NC_OPS
+};
+int q36_gpu_nc_op(unsigned op,unsigned gx,unsigned gy,unsigned n,float weight,
+                  q36_gpu_tensor *a,q36_gpu_tensor *b,q36_gpu_tensor *c,
+                  q36_gpu_tensor *d,q36_gpu_tensor *e);
+enum { NC_GROUP=6,NC_STREAM_GROUP=7 };
+typedef struct {
+    unsigned n,first,group;
+    q36_gpu_tensor *latent[10],*act[10],*out[10];
+} q36_gpu_nc_batch;
+bool q36_gpu_nc_grouped(void);
+int q36_gpu_nc_expert(q36_gpu_tensor *out,q36_gpu_tensor *q8,q36_gpu_tensor *bank,
+                       uint64_t offset,unsigned type,unsigned width,unsigned rows,
+                       q36_gpu_tensor *routes,unsigned tokens,const q36_gpu_nc_batch *batch);
+void q36_gpu_nc_cache_stats(unsigned used,unsigned size,uint64_t hits,uint64_t misses,
+                            uint64_t loads,uint64_t evictions);
+bool q36_gpu_nc_packed(void);
+int q36_gpu_nc_latent_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned n,unsigned stride);
+int q36_gpu_nc_act_q8(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,const q36_gpu_nc_batch *batch);
+q36_gpu_tensor *q36_gpu_nc_panel(q36_gpu_tensor *out,q36_gpu_tensor *x,unsigned width,unsigned tokens);
+int q36_gpu_nc_k(q36_gpu_tensor *out,q36_gpu_tensor *x,q36_gpu_tensor *weight,
+                 unsigned type,unsigned width,unsigned rows,unsigned tokens,unsigned out_stride);
+int q36_gpu_submit(void);
 int q36_gpu_dflash_op(q36_gpu_tensor *out, const q36_gpu_tensor *b,
     const q36_gpu_tensor *c, const q36_gpu_tensor *d, const uint32_t params[8],
     unsigned gx, unsigned gy, unsigned gz);
@@ -154,6 +180,10 @@ float q36_gpu_host_softplus(float x);
 q36_gpu_tensor *q36_gpu_tensor_alloc(uint64_t bytes);
 /* Persistent storage whose rows are written before use. */
 q36_gpu_tensor *q36_gpu_tensor_alloc_uninitialized(uint64_t bytes);
+q36_gpu_tensor *q36_gpu_kv_alloc(uint64_t bytes, uint64_t limit);
+bool q36_gpu_kv_paged(const q36_gpu_tensor *t);
+bool q36_gpu_kv_extend(q36_gpu_tensor *t, uint64_t bytes);
+void *q36_gpu_kv_span(q36_gpu_tensor *t, uint64_t off, uint64_t *len);
 /* Output-only scratch. Contents are undefined until a GPU command writes it. */
 q36_gpu_tensor *q36_gpu_tensor_alloc_scratch(uint64_t bytes);
 q36_gpu_tensor *q36_gpu_tensor_view(const q36_gpu_tensor *base, uint64_t offset, uint64_t bytes);
@@ -171,7 +201,7 @@ int q36_gpu_tensor_copy(q36_gpu_tensor *dst, uint64_t dst_offset,
 int q36_gpu_muse_vision_mm(q36_gpu_tensor *out, const q36_gpu_tensor *x,
                            const q36_gpu_tensor *weight, const uint32_t params[8]);
 int q36_gpu_muse_vision_attn(q36_gpu_tensor *out, const q36_gpu_tensor *qkv,
-                             unsigned w, unsigned h, bool windowed);
+                             unsigned w, unsigned h, unsigned mode);
 int q36_gpu_vision_stream_init(uint64_t max_weight_bytes);
 void q36_gpu_vision_stream_release(void);
 int q36_gpu_vision_matmul_f16_disk(q36_gpu_tensor *out, int fd,
@@ -217,6 +247,8 @@ void q36_gpu_set_streaming_expert_cache_layout(uint64_t gate_bytes,
                                                uint64_t down_bytes);
 #ifndef Q36_METAL
 void q36_gpu_qwen4_stream_cache_layout(uint64_t gate, uint64_t up, uint64_t down);
+uint64_t q36_gpu_uma_available(void);
+void q36_gpu_set_uma_reserve(uint64_t bytes);
 #endif
 uint64_t q36_gpu_recommended_working_set_size(void);
 uint32_t q36_gpu_stream_expert_cache_configured_count(void);

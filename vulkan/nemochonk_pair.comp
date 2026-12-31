@@ -1,0 +1,106 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions=["SPV_KHR_fma"],capabilities=[6030],id=4427)
+float fused(float a,float b,float c);
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Weight { uint w[]; };
+layout(binding=1) readonly buffer Words { uvec4 xv[]; };
+layout(binding=1) readonly buffer Input { uint x[]; };
+layout(binding=2) writeonly buffer Output { float y[]; };
+layout(constant_id=0) const uint KEY=12+64*3072;
+layout(push_constant) uniform Params { uint stride; };
+
+// Adjacent eight-row tiles share an eight-token activation panel.
+// Operation 35 packs each pair of signed Q8 codes in one word.
+void main() {
+    const uint blocks=(KEY/64)%16384/256;
+    const uint tiles=KEY>=(1u<<20) ? 4 : 2;
+    const bool q5=KEY%64==13;
+    const uint M=q5 ? 2 : 4;
+    uint j=gl_LocalInvocationIndex%8,r=gl_LocalInvocationIndex/8;
+    uint tile=tiles*gl_WorkGroupID.x;
+    precise float acc[tiles][8],off[tiles][4];
+    [[unroll]] for(uint u=0;u<tiles;u++) {
+        [[unroll]] for(uint t=0;t<8;t++) acc[u][t]=0;
+        [[unroll]] for(uint t=0;t<M;t++) off[u][t]=0;
+    }
+    for(uint b=0;b<blocks;b++) {
+        uint panel=b*1096;
+        [[unroll]] for(uint u=0;u<tiles;u++) {
+            uint base=((tile+u)*blocks+b)*(q5 ? 352 : 288)+r;
+            vec2 scale=unpackHalf2x16(w[base]);
+            uint lo=w[base+8],hi=w[base+16],mid=w[base+24];
+            uint sc0=lo&0x3f3f3f3fu,sc1=(mid&0x0f0f0f0fu)|((lo>>2)&0x30303030u);
+            uint mn0=hi&0x3f3f3f3fu,mn1=((mid>>4)&0x0f0f0f0fu)|((hi>>2)&0x30303030u);
+            uint high=q5 ? w[base+32+8*j] : 0;
+            vec2 total[4];
+            [[unroll]] for(uint t=0;t<4;t++) total[t]=vec2(0);
+            [[unroll]] for(uint g=0;g<8;g++) {
+                float s=float(((g<4 ? sc0 : sc1)>>(8*(g%4)))&255u);
+                uint l=w[base+8*j+(q5 ? 96 : 32)+64*(g/2)];
+                uint v=l>>(4*(g%2));
+                if(q5) {
+                    uint bits=g<4 ? high<<(4-g) : high>>(g-4);
+                    v=(v&0x0f0f0f0fu)|(bits&0x10101010u);
+                }
+                uint mask=q5 ? 0x00ff00ffu : 0x000f000fu;
+                i16vec2 even=unpackInt2x16(int(v&mask));
+                i16vec2 odd=unpackInt2x16(int((v>>8)&mask));
+                // Four products fit int16. The scaled integer sum is exact in
+                // binary32 even for Q5_K (32 * 128 * 31 * 63 < 2^24).
+                [[unroll]] for(uint t=0;t<4;t++) {
+                    uvec4 a=xv[panel/4+2+32*g+8*t+j];
+                    i16vec2 d=i16vec2(0);
+                    d+=even.xx*unpackInt2x16(int(a.x));
+                    d+=odd.xx*unpackInt2x16(int(a.y));
+                    d+=even.yy*unpackInt2x16(int(a.z));
+                    d+=odd.yy*unpackInt2x16(int(a.w));
+                    total[t]=fma(vec2(s),vec2(d),total[t]);
+                }
+            }
+            [[unroll]] for(uint t=0;t<8;t++) {
+                float xd=uintBitsToFloat(x[panel+t]);
+                acc[u][t]=fused(scale.x*xd,total[t/2][t%2],acc[u][t]);
+            }
+            // Each lane owns M tokens for the minimum correction. Q5_K
+            // needs the full integer sum before scaling. Q4_K keeps four
+            // separate accumulators until the final floating-point reduction.
+            [[unroll]] for(uint t=0;t<M;t++) {
+                uint tok=t+M*(j/M);
+                float m=0;
+                [[unroll]] for(uint i=0;i<4/M;i++) {
+                    uint p=j%M+i*M;
+                    uint mins=(p<2 ? mn0 : mn1)>>(16*(p%2));
+                    int z=int(x[panel+1032+tok+8*p]);
+                    m+=float(mins&255)*bitfieldExtract(z,0,16)+float((mins>>8)&255)*(z>>16);
+                }
+                if(q5) m+=subgroupShuffleXor(m,1);
+                float xd=uintBitsToFloat(x[panel+tok]);
+                off[u][t]=fused(-scale.y*xd,m,off[u][t]);
+            }
+        }
+    }
+    // At each reduction keep the tokens whose next bit matches the lane.
+    // This preserves the 4,2,1 sum order and lets every lane store a token.
+    [[unroll]] for(uint u=0;u<tiles;u++) {
+        [[unroll]] for(uint k=4;k!=0;k>>=1) {
+            [[unroll]] for(uint t=0;t<4;t++) if(t<k) {
+                precise float a=acc[u][t],b=acc[u][t+k];
+                a+=subgroupShuffleXor(a,k);
+                b+=subgroupShuffleXor(b,k);
+                acc[u][t]=(j&k)==0 ? a : b;
+                if(!q5 && k<4) {
+                    precise float c=off[u][t],d=off[u][t+k];
+                    c+=subgroupShuffleXor(c,k);
+                    d+=subgroupShuffleXor(d,k);
+                    off[u][t]=(j&k)==0 ? c : d;
+                }
+            }
+        }
+        float m=q5 && (j&1)!=0 ? off[u][1] : off[u][0];
+        y[j*stride+(tile+u)*8+r]=acc[u][0]+m;
+    }
+}

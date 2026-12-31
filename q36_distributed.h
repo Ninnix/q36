@@ -19,7 +19,7 @@ typedef struct {
     uint32_t n_layers, n_embd, n_vocab, prefill_cap, context_size;
     uint32_t n_hidden; /* Residual wire width; zero uses n_embd. */
     uint32_t layer_start, layer_end;
-    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup, steering, prompt;
+    bool speculation, mtp, mtp_worker, vision, short_prefill, lookup, steering, prompt, nano;
     const float *directions;
     uint64_t fingerprint;
 } q36_dist_model_info;
@@ -30,6 +30,7 @@ typedef struct {
     const float *embeddings;
 } q36_dist_vision;
 
+bool q36_dist_nano_worker_mtp(const q36_dist_engine *d);
 bool q36_dist_enabled(const q36_dist_options *opt);
 void q36_dist_usage(FILE *fp);
 q36_dist_cli_parse_result q36_dist_parse_cli_arg(const char *arg, int *index,
@@ -44,6 +45,11 @@ int q36_dist_session_create(q36_dist_session **out, q36_dist_engine *engine, int
 void q36_dist_session_free(q36_dist_session *d);
 void q36_dist_session_lock(q36_dist_session *d);
 void q36_dist_session_unlock(q36_dist_session *d);
+bool q36_dist_nano_ready(q36_dist_session *s);
+typedef int (*q36_state_io)(void *ud,void *data,size_t bytes);
+int q36_session_nano_state(q36_session *s,unsigned pos,bool load,q36_state_io io,void *ud);
+int q36_dist_nano_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                        uint64_t bytes,q36_state_io io,void *ud);
 bool q36_dist_session_prompt(q36_dist_session *d, q36_session *owner, uint32_t pos, bool restore);
 int q36_dist_session_set_vision(q36_dist_session *d, const q36_vision_span *images,
         size_t count, char *err, size_t errlen);
@@ -53,6 +59,10 @@ int q36_dist_session_sync(q36_dist_session *d, q36_session *owner,
         char *err, size_t errlen);
 int q36_dist_session_eval(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, int token, float *logits, char *err, size_t errlen);
+typedef bool (*q36_dist_overlap_fn)(q36_session *, float *, void *);
+int q36_dist_session_overlap(q36_dist_session *s, q36_session *owner,
+        int token, uint32_t pos, float *prefix, float *target, float *logits,
+        q36_dist_overlap_fn next, void *arg, char *err, size_t errlen);
 int q36_dist_session_verify_cap(q36_dist_session *s);
 int q36_dist_session_speculate(q36_dist_session *d, q36_session *owner,
         const q36_tokens *checkpoint, const int *tokens, uint32_t count,

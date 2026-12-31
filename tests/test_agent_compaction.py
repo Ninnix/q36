@@ -27,6 +27,7 @@ parser.add_argument("--ctx", type=int, default=4096)
 parser.add_argument("--think", action="store_true")
 parser.add_argument("--tokens", type=int, default=1800)
 parser.add_argument("--mtp", action="store_true")
+parser.add_argument("--resident", action="store_true", help="Keep weights resident on Vulkan")
 parser.add_argument("--dspark", type=Path)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--long-tool-only", action="store_true",
@@ -53,7 +54,8 @@ if args.prefix_file:
 if args.dspark:
     cmd += ["--mtp", str(args.dspark.resolve())]
 else:
-    cmd += ["--ssd-streaming"]
+    if not args.resident:
+        cmd += ["--ssd-streaming"]
     if args.mtp:
         cmd += ["--mtp"]
 (out / "command.json").write_text(json.dumps(cmd))
@@ -67,7 +69,9 @@ results = []
 error_begin = 0
 
 def tr():
-    return trace.read_text() if trace.exists() else ""
+    # One token can contain only part of a UTF-8 character. The oracle
+    # reconstructs the output from the hex field of each trace record.
+    return trace.read_text(errors="backslashreplace") if trace.exists() else ""
 
 def collect(seconds=0.2):
     global pending
@@ -145,7 +149,7 @@ def new():
     send("/new")
     wait(lambda: b"Save current session?" in raw[start:], "new save prompt")
     os.write(master,b"n\r")
-    wait(idle,"new completed")
+    wait(lambda: b"Agent, context" in raw[start:] and idle(), "new completed")
 
 try:
     wait(lambda: "agent worker ready" in tr() and idle(), "ready", 240)
@@ -201,7 +205,7 @@ try:
         r"generation finished tool_round=\d+ generated=(\d+) carried=(\d+)", part)]
     assert generated and all(n + carried <= args.tokens for n, carried in generated), generated
     assert "generation context boundary:" in part, "mid-generation compaction was not exercised"
-    assert "qwen tool done calls=" not in part, "resumption lost the no-tools instruction"
+    assert "qwen_tool done calls=" not in part, "resumption lost the no-tools instruction"
     output = bytearray()
     active = False
     for line in part.splitlines():
@@ -225,14 +229,25 @@ try:
                       "".join(f"if (value_{i}() != {i*i}) return 1;\n" for i in range(120)) +
                       "return 0;\n}\n")
     executable = project / "oracle"
-    subprocess.run(["cc", str(project / "generated.c"), str(oracle), "-o", str(executable)],
-                   check=True, timeout=60)
-    subprocess.run([str(executable)], check=True, timeout=10)
-    turn(" apple" * (args.ctx + 1000), "oversized-input", allow_error=True)
-    assert results[-1]["error"], "oversized input was not rejected"
+    # Check recovery even when the preceding code did not compile.
+    coding = subprocess.run(["cc", str(project / "generated.c"), str(oracle), "-o", str(executable)],
+                            timeout=60)
+    if coding.returncode == 0:
+        coding = subprocess.run([str(executable)], timeout=10)
+    for label in ("oversized-input", "oversized-retry"):
+        turn(" apple" * (args.ctx + 1000), label, allow_error=True)
+        assert b"user message is too large for --ctx" in raw[error_begin:], label
+        assert not results[-1]["prefills"] and not results[-1]["compacted"], label
     turn("Use bash to write AFTER_REJECTION to after-rejection.txt, then stop.",
          "after-rejection")
-    assert (project / "after-rejection.txt").read_text().strip() == "AFTER_REJECTION"
+    written = project / "after-rejection.txt"
+    assert written.is_file(), "agent did not write the file after rejecting oversized input"
+    assert written.read_text().strip() == "AFTER_REJECTION"
+    if "qwen4-35b" in args.model.resolve().name.lower():
+        clocks = re.findall(r" datetime-context=(.*)", tr())
+        assert len(clocks) == 3 and len(set(clocks)) == 1, "session time changed the prompt"
+        assert "Q36_SESSION_START" in clocks[0]
+    coding.check_returncode()
     if args.prefix_file:
         initial = None
         block = bytearray()

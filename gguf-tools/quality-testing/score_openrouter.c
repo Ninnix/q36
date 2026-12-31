@@ -584,7 +584,7 @@ static void usage(const char *argv0) {
             "options:\n"
             "  --vulkan | --cpu\n"
             "  --threads N\n"
-            "  -ctk TYPE, -ctv TYPE (f16, q8_0, q4_0; default f16)\n"
+            "  -ctk TYPE, -ctv TYPE (auto, f16, q8_0, q4_0, default f16)\n"
             "  --ssd-streaming\n"
             "  --ssd-streaming-cache-experts N|NGB\n"
             "  --ssd-streaming-cold\n"
@@ -631,8 +631,11 @@ int main(int argc, char **argv) {
             opt.backend = Q36_BACKEND_CPU;
         } else if (!strcmp(a, "-ctk") || !strcmp(a, "-ctv")) {
             q36_kv_cache_type *type = a[3] == 'k' ? &opt.cache_type_k : &opt.cache_type_v;
-            if (argi == argc || !q36_parse_kv_cache_type(argv[argi++], type))
-                die("cache type must be f16, q8_0, or q4_0");
+            if (argi == argc) die("missing cache type");
+            const char *value = argv[argi++];
+            if (!strcmp(value, "auto")) *type = Q36_KV_CACHE_AUTO;
+            else if (!q36_parse_kv_cache_type(value, type))
+                die("cache type must be auto, f16, q8_0, or q4_0");
         } else if (!strcmp(a, "--assistant-prefix")) {
             if (argi == argc) die("--assistant-prefix requires an argument");
             assistant_prefix = argv[argi++];

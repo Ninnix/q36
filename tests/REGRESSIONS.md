@@ -99,6 +99,35 @@ browser startup and checks Google result links and a real page visit.
 
 The two image fixtures contain synthetic ticket text and colored geometric shapes.
 
+## Qwen4 35B-A3B
+
+Use the [Qwen4 model and projector](../docs/MODELS.md#qwen4-35b-a3b)
+for the resident Vulkan checks. Each command needs its own output directory.
+
+```sh
+model=gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+vision=gguf/Qwen4-35B-A3B-mmproj-F16.gguf
+out=$(mktemp -d)
+python3 tests/test_server_vision.py --resident --model "$model" --vision "$vision" \
+  --ctx 16384 --pi "$(command -v pi)" --output "$out/vision"
+python3 tests/test_agent_sessions.py --resident --model "$model" --vision "$vision" \
+  --output "$out/sessions"
+python3 tests/test_agent_compaction.py --resident --model "$model" \
+  --ctx 8192 --think --tokens 6000 --output "$out/compaction"
+python3 tests/test_agent_compaction.py --resident --model "$model" \
+  --ctx 8192 --mtp --tokens 2400 --output "$out/compaction-mtp"
+```
+
+The MTP run compiles the response and checks 120 functions across
+compaction. It submits two oversized messages and verifies that the next
+request writes the expected file. It also checks that the time instructions
+are identical across three fresh Qwen4 sessions.
+
+Pi uses the model ID from `/v1/models`. It checks Chat Completions,
+Responses and Messages, including prompt reuse after image reads and edits.
+For text clients, see the [client setup](../docs/CLIENTS.md) and
+[first prompt tests](../docs/TESTING.md).
+
 ## Muse Glimmer 1.5
 
 Stop the server after the [client checks](../docs/CLIENTS.md#muse-glimmer-15).

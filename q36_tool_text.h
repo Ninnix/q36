@@ -4,6 +4,20 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+#include "q36.h"
+
+/* Once Qwen4 opens a tool call, only the XML framing is fixed. Stop
+ * before '=' since it can share a token with the function name. */
+static inline int q36_qwen4_function_token(q36_engine *e, const char *raw, size_t len) {
+    static const char prefix[] = "<tool_call>\n<function";
+    if (len < sizeof("<tool_call>")-1 || len >= sizeof(prefix)-1 ||
+        memcmp(raw, prefix, len) || !q36_engine_is_qwen4(e)) return -1;
+    q36_tokens t = {0};
+    q36_tokenize_text(e, prefix + len, &t);
+    int token = t.len ? t.v[0] : -1;
+    q36_tokens_free(&t);
+    return token;
+}
 
 /* Tool bodies are not HTML. Escape only their own closing delimiter and
  * spellings that would otherwise collide with that escape. */

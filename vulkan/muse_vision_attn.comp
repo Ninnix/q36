@@ -1,38 +1,45 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 
 // A group handles 16 queries from one patch row. Its left edge is a
 // multiple of 16, so all active queries share the same 32x32 window.
 layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0) readonly buffer QKV { vec4 qkv[]; };
 layout(binding=1) writeonly buffer Output { vec2 outv[]; };
-layout(push_constant) uniform Params { uint w,h,windowed; } p;
-shared vec4 q[16][25], k[16][25], v[16][25];
+layout(push_constant) uniform Params { uint w,h,mode; } p;
+shared vec4 q[16][33], k[16][33], v[16][33];
 shared float score[16][17];
 shared float factor[16], denom[16];
 
 void main() {
     uint i=gl_LocalInvocationID.x, j=gl_LocalInvocationID.y;
     uint x=gl_WorkGroupID.x*16, y=gl_WorkGroupID.y, head=gl_WorkGroupID.z;
-    uint left=p.windowed!=0 ? x/32*32 : 0;
-    uint top=p.windowed!=0 ? y/32*32 : 0;
-    uint width=p.windowed!=0 ? min(32,p.w-left) : p.w;
-    uint height=p.windowed!=0 ? min(32,p.h-top) : p.h;
-    uint plane=p.w*p.h*384;
-    uint dst=(y*p.w+min(x+j,p.w-1))*384+head*24;
-    for (uint d=i;d<24;d+=16) q[j][d]=qkv[dst+d];
-    vec2 acc[3]=vec2[3](vec2(0),vec2(0),vec2(0));
+    uint left=p.mode==1 ? x/32*32 : 0;
+    uint top=p.mode==1 ? y/32*32 : 0;
+    uint width=p.mode==1 ? min(32,p.w-left) : p.w;
+    uint height=p.mode==1 ? min(32,p.h-top) : p.h;
+    uint dim=p.mode==2 ? 32 : 24;
+    uint plane=p.w*p.h*16*dim;
+    uint dst=(y*p.w+min(x+j,p.w-1))*16*dim+head*dim;
+    for (uint d=i;d<dim;d+=16) q[j][d]=qkv[dst+d];
+    vec2 acc[4]=vec2[4](vec2(0),vec2(0),vec2(0),vec2(0));
     float high=-3.4e38, z=0;
     for (uint base=0;base<width*height;base+=16) {
         uint a=min(base+j,width*height-1);
-        uint src=((top+a/width)*p.w+left+a%width)*384+head*24;
-        for (uint d=i;d<24;d+=16) {
+        uint src=((top+a/width)*p.w+left+a%width)*16*dim+head*dim;
+        for (uint d=i;d<dim;d+=16) {
             k[j][d]=qkv[plane+src+d];
             v[j][d]=qkv[2*plane+src+d];
         }
         barrier();
         float s=0;
-        for (uint d=0;d<24;d++) s+=dot(q[j][d],k[i][d]);
-        score[j][i]=base+i<width*height ? s*0.102062072616 : -3.4e38;
+        // Keep Muse's fixed reduction order and Nano's original loop on RADV.
+        if (p.mode==2) {
+            [[dont_unroll]] for (uint d=0;d<32;d++) s+=dot(q[j][d],k[i][d]);
+        } else {
+            for (uint d=0;d<24;d++) s+=dot(q[j][d],k[i][d]);
+        }
+        score[j][i]=base+i<width*height ? s*(p.mode==2 ? 0.088388347648 : 0.102062072616) : -3.4e38;
         barrier();
         if (i==0) {
             float old=high;
@@ -46,7 +53,7 @@ void main() {
             denom[j]=z;
         }
         barrier();
-        for (uint d=0;d<3;d++) {
+        for (uint d=0;d<dim/8;d++) {
             acc[d]*=factor[j];
             for (uint a=0;a<16;a++) {
                 vec4 val=v[a][i/2+d*8];
@@ -56,5 +63,5 @@ void main() {
         barrier();
     }
     if (x+j<p.w)
-        for (uint d=0;d<3;d++) outv[dst*2+d*16+i]=acc[d]/denom[j];
+        for (uint d=0;d<dim/8;d++) outv[dst*2+d*16+i]=acc[d]/denom[j];
 }

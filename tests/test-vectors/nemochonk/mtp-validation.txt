@@ -1,0 +1,12 @@
+A recipe serves five people with 375 grams of flour and 250 ml of water. Scale it for twelve people, showing the arithmetic.
+Write a Go function that removes duplicate strings from a slice while preserving their first occurrence. Explain its complexity.
+Compare the benefits of a fixed gear and a geared bicycle for a commuter in a hilly city.
+Inventa l'inizio di una favola che abbia per protagonisti un vecchio faro e una gabbiana curiosa.
+Write three unit tests in Python for a function that converts a time from 24-hour to 12-hour format.
+Erkläre in einfachen Worten, warum der Mond bei Vollmond am hellsten erscheint.
+Create a short YAML configuration example for two services with different resource limits and a shared volume.
+Design a classroom activity to explain fractions to ten-year-old students using colored paper.
+List the first ten triangular numbers, then derive the general formula using a drawing made of text.
+Write a polite response to a customer whose delayed parcel arrived with a broken handle. Offer two ways to resolve the issue.
+给初学者解释什么是递归，并且用一个简单的例子说明。
+Design an SQLite schema to track a library's books and borrowers. Include constraints and an index.

@@ -2,9 +2,10 @@
 
 [README](../README.md) | [Models](MODELS.md) | [Performance](PERFORMANCE.md#mtp-measurements)
 
-MTP is opt-in. It drafts several tokens and verifies them against the target
-model. Plain decoding remains the default; speedups depend on the prompt,
-context, and accepted draft length.
+MTP drafts tokens and verifies them against the target model. Plain decoding
+is the default. Speedups depend on the prompt, context and accepted draft
+length. For separate heads, see [Inkling](#inkling-2-mini-on-the-bc-250),
+[Muse](#muse-glimmer-15-on-the-bc-250) and [NemoChonk](#nemochonk-nano-on-the-bc-250).
 
 ## Enable MTP
 
@@ -12,7 +13,7 @@ The Qwen3.6 `q36-q2` download includes its MTP support in the main GGUF;
 enable it explicitly with `--mtp`.
 Embedded heads are supported in 41-block MoE GGUFs and in both supported
 65-block Qwen3.8-27B GGUFs. Use `--mtp` without a filename to select the
-embedded head, or `--mtp FILE` for a separate support GGUF. In `q36`,
+embedded head, or `--mtp FILE` for a separate support GGUF. For Qwen in `q36`,
 `q36-server`, and `q36-agent`, this enables the tuned BC-250 configuration:
 up to eight tokens, adaptive draft confidence (`--mtp-margin 0`), and
 opportunistic sampling. Explicit depth, margin, and sampling options override
@@ -23,7 +24,8 @@ the resident GPU weight cache.
 A tool call can end or change sampling inside a speculative block, and
 restoring that boundary requires replaying the context. With Qwen4 35B the
 server therefore drafts only plain text, reasoning and argument values, and
-evaluates every token containing `<` or `>` alone. For other models it uses
+evaluates every token containing `<` or `>` alone. NemoChonk drafts around its
+own tool markup outside batched mode. For other models the server uses
 ordinary decoding when a request includes tools.
 
 The MoE build `gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf` retains the
@@ -132,11 +134,18 @@ See [calibration](../gguf-tools/README.md#muse-glimmer-15-dflash2) and
 
 On resident Vulkan, `--mtp` in the CLI, server and agent
 sets an eight-token maximum. The GGUF's one-layer predictor normally
-proposes one token alongside the seed. When the last 12–16 tokens,
-including the seed, match an earlier passage with an unambiguous
-continuation, the engine can copy a longer draft from history. When a
-16-token match overlaps the current position, the engine extends the
-repeating pattern through the draft.
+proposes one token alongside the seed. With zero margin the engine can
+also copy a draft from history. It looks for the longest matching suffix,
+counting the seed as part of both the match and the draft.
+
+- A 4–11-token suffix needs at least two earlier matches. All equally
+  long matches must agree on the entire draft.
+- For 12–16 matching tokens, one occurrence suffices. If equally long
+  matches diverge, the engine can use their shared prefix when it covers
+  at least four draft tokens.
+- If a 16-token match overlaps the current position, the engine extends
+  the repeating pattern through the draft.
+
 The target verifies every proposed token and stops at the first mismatch.
 
 The pair verifier retains the seed's recurrent state. For longer drafts
@@ -166,6 +175,50 @@ It commits the accepted prefix on both boards.
   --ctx-start 128 --ctx-max 4096 --step-mul 2 --gen-tokens 96 --warmup
 ```
 
+## NemoChonk Nano on the BC-250
+
+Nano requires `--mtp FILE` on Vulkan. [Download the 350M draft](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF)
+or [build it locally](../gguf-tools/README.md#nemochonk-nano-mtp).
+This 342 MB head shares the Unsloth target's disk-backed embedding and
+resident output matrix. Its attention layer uses the same [FP8 cache](KV_CACHE.md#nemochonk-nano).
+
+```sh
+./download_model.sh nemochonk
+./download_model.sh nemochonk-mtp
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+head=$base-MTP-IQ2_XXS-350M.gguf
+./q36 --vulkan --ssd-streaming -t 12 -m "$base-UD-IQ2_XXS.gguf" \
+  --ctx 262144 --mtp "$head" --mtp-draft 2 --mtp-margin 3 \
+  --temp 0 -n 128 -p "Write a Python function to merge two sorted lists."
+```
+
+On [one board](SSD_STREAMING.md#nemochonk-nano), the target verifies the
+seed and one guess together to share expert reads. A draft margin of zero
+selects the default gap of 3 between the two highest logits. A larger gap
+skips more uncertain guesses. Compare against plain decode on your prompts.
+Short requests or frequent rejections can erase the speedup.
+
+On a [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), pass
+`--mtp "$head" --mtp-draft 8` only to the coordinator. The coordinator
+can run one token ahead while the worker finishes the current token.
+A block can contain up to eight tokens. The worker sees only confirmed
+tokens. Nano does not support `--mtp-worker` or use the SSD margin here.
+
+Omit `--mtp`, pass `--mtp-draft 1` or set `Q36_MTP_SPEC_DISABLE=1` to leave
+the Nano head unopened. In `q36-bench` the draft limit defaults to 1,
+so set `--mtp-draft 2` on SSD or `--mtp-draft 8` on the resident pair.
+With [vision](MODELS.md#vision) enabled, the target
+and draft consume the same projected image rows during prefill.
+
+The agent and non-batched server can use Nano MTP with tools. Verification
+stops at native thinking and tool controls, possible JSON endings and EOS.
+Tool requests with `ignore_eos` or a frequency penalty use ordinary decoding
+on the server.
+
+Use `--temp 0` for [greedy parity tests](TESTING.md#nemochonk-live-mtp).
+Set `Q36_MTP_PROFILE=1` to print counters at session close. The `reused`
+count tracks matches across blocks separately from in-block acceptance.
+
 ## Sampling
 
 Opportunistic sampling is the default with `--mtp` at a positive temperature:
@@ -183,7 +236,8 @@ have no effect on later samples. Accepting greedy tails changes the sampling
 distribution. The next block samples again from the last committed target
 state. Target logits, KV updates and rejection rollback use the same
 verifier as greedy MTP. This also works in `q36-agent` and in `q36-server`
-for non-batched text requests without tools or a frequency penalty.
+for non-batched text requests without a frequency penalty. Tool requests
+are supported on the Nano path described above.
 Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.
@@ -204,7 +258,8 @@ block-length decisions. Target acceptance still checks every proposed token.
 ## Backend limits
 
 The row-batched verifier described above is the resident Vulkan path.
-SSD streaming and other MoE tensor mixes use scalar verification. The server
+Nano uses the two schedules described above. Other SSD and MoE tensor
+mixes use scalar verification. The server
 disables MTP with `--batched-session`; choose speculation for one session or
 batched serving for several.
 

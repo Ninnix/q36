@@ -4,25 +4,34 @@
 
 ## Precision
 
-On resident Vulkan, omit both `-ctk` and `-ctv` to let the CLI, server,
+On Vulkan, omit both `-ctk` and `-ctv` to let the CLI, server,
 agent, benchmark or evaluator choose the layout after reading the model.
-The table lists the defaults in key/value order.
+The table lists resident defaults in key/value order. Nano uses the same
+format for SSD streaming and resident pipelines.
 
 | Model | Global attention | Sliding window |
 | --- | --- | --- |
 | Glimmer 1.5 | Q4_1/Q4_1 | F16/F16 |
 | Inkling 2 Mini | Q4_0/Q4_0 | Q8_0/Q8_0 |
+| [NemoChonk Nano](#nemochonk-nano) | E4M3FN K, V and sparse index | — |
 | Qwen4-35B-A3B | NVFP4/NVFP4 with an FP8 sparse index | — |
 | Qwen3.6 MoE, Qwen3.8 27B and Flash Next | Q8_0/Q4_0 | — |
 
 On Qwen4, `-ctk q4_0 -ctv q4_0` selects uniform Q4_0 with an FP32 index.
 Both this layout and the NVFP4 default use 576 bytes per token per
-attention layer for the main cache. The default fits one E4M3 scale
-per 16 E2M1 values, rotates index queries and pooled keys in groups
-of 128 and rounds both to E4M3.
+attention layer for the main cache. The default stores one E4M3 scale
+per 16 E2M1 values. The encoder tries up to 16 scales per block. It
+minimizes squared error with a penalty for attenuation along the original
+key direction or a change in the squared length of a value vector.
+Both UD-IQ2_XXS and UD-Q4_K_M use the same encoder.
+The sparse index rotates queries and pooled keys in groups of 128 and
+rounds both to E4M3.
 Each completed group of four tokens uses 128 bytes in the index instead
 of 512. The three staging rows stay in FP32. With the index enabled, the
 ten attention layers use 380 MiB at 65,536 slots, down from 440 MiB.
+
+The default reads NVFP4 keys and values from the first token during prefill,
+decode and speculative verification, including distributed inference.
 The context estimate includes the index. The benchmark's K/V byte counter
 reports the main cache only.
 
@@ -52,9 +61,9 @@ A long reply can still require a full copy of both windows. The session
 byte count includes only saved pages, while the capacity estimate budgets
 for the worst case.
 
-Resident Metal defaults to Q8_0/Q4_0. CPU and SSD streaming default to
-F16/F16. On resident Vulkan, setting either flag disables the hybrid
-layout. Choose `f16`, `q8_0` or `q4_0` independently for keys and values
+Resident Metal defaults to Q8_0/Q4_0. CPU and non-Nano SSD streaming
+default to F16/F16. On Vulkan models with configurable caches, setting
+either flag disables the hybrid layout. Choose `f16`, `q8_0` or `q4_0` independently for keys and values
 across all layers. An omitted key type then defaults to Q8_0 and an
 omitted value type to Q4_0.
 
@@ -97,11 +106,37 @@ are recorded in the Vulkan checkpoint layout.
 Checkpoints also identify the hybrid layout. Changing layouts requires a
 fresh prefill. Qwen3.6 retains its 262144-token native context.
 
+## NemoChonk Nano
+
+On Vulkan, Nano fixes K, V and the sparse index keys to the
+[checkpoint’s FP8 format](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json#L24-L34).
+Leave `-ctk` and `-ctv` unset. Each group of 128 E4M3FN values has one
+FP32 power-of-two scale. As in Mistral's vLLM fork, the
+[K/V writer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py#L45-L66)
+rounds scales up and the [indexer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py#L55-L56)
+floors query and key peaks at `1e-10`. The BC-250 decodes FP8 in the shader
+and computes attention in FP32. Q8_0 projection weights are independent
+of the KV format. The CPU reference uses F16 throughout the cache.
+
+Each of eight sparse layers needs 528 bytes for K and V together plus
+132 bytes for the index per token. The 32 recurrent layers use a fixed
+30.19 MiB of FP32 state per session. At 262,144 tokens, target KV and
+index rows occupy 1,320 MiB. A separate [MTP head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250)
+adds one 165 MiB draft cache at that length.
+
+- [One board](SSD_STREAMING.md#nemochonk-nano) allocates the requested
+  capacity up front and can temporarily use unfilled rows for expert weights.
+- [Two boards](DISTRIBUTED.md#nemochonk-nano-95b-a7b) store only their own
+  layers. The documented splits place four sparse layers on each board
+  (660 MiB apiece at full length). The draft cache stays on the coordinator.
+  In-place growth avoids copying the previous allocation when extending
+  a layer. It does not reduce the final bytes per token.
+
 ## BC-250 results for the hybrid defaults
 
-The December 2026 tests used resident Vulkan weights on a BC-250 with
-the graphics queue and a 1,500 MHz ceiling. Qwen4 used UD-IQ2_XXS,
-Inkling used GSQ-RCO-IQ3_S and Glimmer used UD-IQ3_XXS. The comparisons
+The December 2026 tests used resident Vulkan weights on a BC-250.
+Qwen4 used UD-IQ2_XXS on the compute queue. Inkling used GSQ-RCO-IQ3_S
+and Glimmer used UD-IQ3_XXS on the graphics queue. The comparisons
 below separate the effect of rotation from the change in cache format.
 
 ### Space at a fixed context
@@ -134,28 +169,38 @@ to 0.281789. Qwen4 already used rotation in the baseline.
 The next comparison uses 100 saved OpenRouter continuations per model.
 Scores are mean negative log likelihood per target token in nats.
 Lower is better. The QuarkStar Q8/Q4 control includes the rotation and
-encoder fixes. The llama.cpp control used revision `66ec941`.
+encoder fixes. The llama.cpp control used revision `333ab2e` for
+[Qwen4](../gguf-tools/quality-testing/README.md#qwen4-35b-a3b-against-alibaba)
+and `66ec941` for the other models.
 
 | Model | Targets | QuarkStar Q8/Q4 | Hybrid | llama.cpp Q8/Q4 | Hybrid PPL change vs QuarkStar Q8/Q4 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4 | 2,312 | 0.336660 | 0.333806 | 0.333507 | −0.285% |
+| Qwen4 | 2,312 | 0.362972 | 0.365663 | 0.366903 | +0.269% |
 | Inkling | 4,517 | 0.688547 | 0.687487 | 0.686140 | −0.106% |
 | Glimmer | 2,462 | 0.281789 | 0.278086 | 0.279310 | −0.370% |
 
-Only Glimmer's improvement over the updated Q8/Q4 control excluded
-zero in a paired 95% bootstrap interval. All three comparisons with
-llama.cpp included zero. On five separate Glimmer continuations crossing
+Only Glimmer's improvement over the Q8/Q4 control excluded zero in a
+paired 95% bootstrap interval. Qwen4's interval ranged from −1.19% to
++1.73%. On five separate Glimmer continuations crossing
 the sliding window, perplexity rose 2.30% versus Q8/Q4. Across those
 five, the 100 short cases and three code excerpts it changed by +0.009%.
 The short scores alone cannot establish long-context quality.
 
 The short [CPU F16 parity checks](TESTING.md) required the same winner
-and at least 4/5, 15/20 and 40/64 shared tokens. Qwen4 passed 9/9 steps
-with a minimum of 58/64, Inkling 9/9 with 54/64 and Glimmer 27/27 with
-46/64. Glimmer ran the same three prompts with three template dates.
+and at least 4/5, 15/20 and 40/64 shared tokens. Both Qwen4 models passed
+9/9 steps. Minimum overlaps were 4/5, 15/20 and 45/64 on one BC-250
+with UD-IQ2_XXS and 4/5, 15/20 and 43/64 on two with UD-Q4_K_M.
+Inkling passed 9/9 with a minimum of 54/64 and Glimmer 27/27 with 46/64.
+Glimmer ran the same three prompts with three template dates.
 These fixtures informed tuning and serve as regression tests.
 
 ### Throughput
+
+On one BC-250, Qwen4 UD-IQ2_XXS with the default cache processed a
+2,048-token story prompt at 490.1 tokens/s and decoded at 67.0 tokens/s.
+With MTP enabled, prefill reached 473.0 tokens/s and decode reached
+142.3 tokens/s. These are medians from six warmed runs per mode with
+128 greedy output tokens.
 
 The [speed tests](../SPEEDUP.md) timed the last 2,048 prefill tokens
 of a 32,768-token repeated story and 128 greedy output tokens with
@@ -164,7 +209,6 @@ The Q8/Q4 runs used `994b292`. The two builds were measured separately.
 
 | Model | Q8/Q4 prefill | Hybrid prefill | Q8/Q4 MTP decode | Hybrid MTP decode |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen4 | 434.48 | 426.65 | 126.47 | 126.55 |
 | Inkling | 209.50 | 205.39 | 80.60 | 78.99 |
 | Glimmer | 129.96 | 129.27 | 30.92 | 38.38 |
 
@@ -402,6 +446,14 @@ Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
 `cache=disk-replay` with chunk progress, other slots keep decoding, and a
 retry resumes an interrupted replay. API cached-token counts exclude
 replayed tokens; `disk_cached_tokens` in a trace includes them.
+
+NemoChonk Nano text sessions use version 9. They save the token IDs,
+next-token logits, recurrent state and occupied KV and index rows. With
+MTP, the checkpoint also holds the draft cache and last hidden vector.
+On two boards the coordinator includes the worker's layers in the same file.
+Changing between CPU and Vulkan or changing the draft head causes a replay
+of the saved tokens. A different target GGUF invalidates the checkpoint.
+The [agent restores image sessions](AGENT.md#saved-sessions) from saved images.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

@@ -11,6 +11,7 @@ import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / 'download_model.sh').read_text()
 PAYLOAD = b'GGUF test weights\n'
+PREVIOUS = b'GGUF previous weights\n'
 FILES = dict(re.findall(r'^(\w+_FILE)="([^"]+)"$', SOURCE, re.M))
 TARGETS = {
     'q36-q2': ['Q2_FILE'],
@@ -27,6 +28,9 @@ TARGETS = {
     'inkling2-mini': ['INKLING_FILE'],
     'inkling2-mini-dspark': ['INKLING_DSPARK_FILE'],
     'inkling2-mini-vision': ['INKLING_VISION_FILE'],
+    'nemochonk': ['NEMOCHONK_FILE'],
+    'nemochonk-mtp': ['NEMOCHONK_MTP_FILE'],
+    'nemochonk-vision': ['NEMOCHONK_VISION_FILE'],
     'qwen36-vision': ['VISION_FILE'],
     'qwen38-vision': ['DENSE_VISION_FILE'],
 }
@@ -50,6 +54,9 @@ class DownloadModel(unittest.TestCase):
         source = re.sub(r'expected_bytes=\d+', f'expected_bytes={len(PAYLOAD)}', SOURCE)
         source = re.sub(r'expected_sha=[0-9a-f]{64}',
                         f'expected_sha={hashlib.sha256(PAYLOAD).hexdigest()}', source)
+        source = re.sub(r'previous_bytes=\d+', f'previous_bytes={len(PREVIOUS)}', source)
+        source = re.sub(r'previous_sha=[0-9a-f]{64}',
+                        f'previous_sha={hashlib.sha256(PREVIOUS).hexdigest()}', source)
         self.script.write_text(source)
         curl = self.bin / 'curl'
         curl.write_text(f'#!{sys.executable}\n' + '''import os
@@ -125,6 +132,7 @@ with out.open('ab') as dst:
                     self.assertFalse(self.link.is_symlink())
                     repo = {
                         'inkling2-mini-vision': 'unsloth/Inkling-2-Mini-GGUF',
+                        'nemochonk-vision': 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF',
                         'qwen36-vision': 'unsloth/Qwen3.6-35B-A3B-GGUF',
                         'qwen38-vision': 'unsloth/Qwen3.8-27B-GGUF',
                         'qwen4-vision': 'unsloth/Qwen4-35B-A3B-GGUF',
@@ -136,6 +144,13 @@ with out.open('ab') as dst:
                     self.assertEqual(self.log.read_text().splitlines()[-1],
                                      'https://huggingface.co/Ninnix96/Inkling-2-Mini-DSpark-GGUF'
                                      '/resolve/main/Inkling-2-Mini-DSpark-333M.gguf')
+                elif target == 'nemochonk-mtp':
+                    self.assertFalse(self.link.is_symlink())
+                    self.assertEqual(self.log.read_text().splitlines()[-1],
+                                     'https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF'
+                                     '/resolve/main/NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-350M.gguf')
+                    self.assertIn('--mtp-draft 2 --mtp-margin 3', result.stdout)
+                    self.assertIn('--mtp-draft 8 on the coordinator only', result.stdout)
                 else:
                     self.assertEqual(self.link.resolve(), self.out / FILES[keys[0]])
                     if target in ('q36-q2', 'q36-q4'):
@@ -165,6 +180,10 @@ with out.open('ab') as dst:
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF'
                                          '/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf')
+                    elif target == 'nemochonk':
+                        self.assertEqual(self.log.read_text().splitlines()[-1],
+                                         'https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'
+                                         '/resolve/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf')
                     elif target == 'inkling2-mini':
                         self.assertEqual(self.log.read_text().splitlines()[-1],
                                          'https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF'
@@ -178,6 +197,8 @@ with out.open('ab') as dst:
     def test_companions_keep_link_and_show_matching_model(self):
         self.link.symlink_to('previous.gguf')
         for target, model in [('qwen38-vision', 'DENSE_FILE'),
+                              ('nemochonk-mtp', 'NEMOCHONK_FILE'),
+                              ('nemochonk-vision', 'NEMOCHONK_FILE'),
                               ('inkling2-mini-vision', 'INKLING_FILE'),
                               ('inkling2-mini-dspark', 'INKLING_FILE')]:
             with self.subTest(target=target):
@@ -194,6 +215,22 @@ with out.open('ab') as dst:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.log.read_text().splitlines()), len(first) + 1)
         self.assertEqual(self.link.resolve(), self.out / FILES['QWEN4_Q4_FILE'])
+
+    def test_qwen4_upgrade(self):
+        model = self.out / FILES['QWEN4_FILE']
+        (self.out / FILES['QWEN4_ENGRAM_FILE']).write_bytes(PAYLOAD)
+        model.write_bytes(b'X' + PREVIOUS[1:])
+        self.assert_rejected(self.run_model('qwen4-35b'), 'Incorrect file size')
+        self.assertFalse(self.log.exists())
+        model.write_bytes(PREVIOUS)
+        self.env['CURL_MODE'] = 'interrupt'
+        self.assertEqual(self.run_model('qwen4-35b').returncode, 18)
+        self.assertEqual(model.read_bytes(), PREVIOUS)
+        del self.env['CURL_MODE']
+        self.assertEqual(self.run_model('qwen4-35b').returncode, 0)
+        self.assertEqual(model.read_bytes(), PAYLOAD)
+        self.assertEqual(self.link.resolve(), model)
+        self.assertEqual([Path(url).name for url in self.log.read_text().splitlines()], [model.name]*2)
 
     def test_bad_existing_files(self):
         out = self.out / FILES['Q2_FILE']

@@ -13,9 +13,34 @@ to change it; pass `-m FILE` to select a supported GGUF. Run from the
 repository root. For Apple Silicon and smaller Macs, see [Metal](METAL.md#server-and-agent).
 
 Resident Vulkan uses [hybrid KV caches](KV_CACHE.md#precision) for
-Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Other models use Q8_0
-keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
+Qwen4-35B-A3B, Glimmer 1.5 and Inkling 2 Mini. Qwen3.6 and Qwen3.8 use
+Q8_0 keys and Q4_0 values. Pass `-ctk q8_0 -ctv q4_0` to use that pair on
 any of the three hybrid models.
+
+### NemoChonk Nano
+
+On one BC-250, start the server with SSD streaming. On two boards, use
+the [resident coordinator and worker](DISTRIBUTED.md#nemochonk-nano-95b-a7b)
+and run `q36-server` on the coordinator. Both modes use [native FP8](KV_CACHE.md#nemochonk-nano).
+
+```sh
+./download_model.sh nemochonk
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+./q36-server --vulkan --ssd-streaming -m "$base-UD-IQ2_XXS.gguf" --ctx 65536
+```
+
+In another terminal, try a request at [low effort](#thinking-modes).
+
+```sh
+curl -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk-nano-95b-a7b","reasoning_effort":"low",
+       "messages":[{"role":"user","content":"What is 2 + 2? Give only the number."}],
+       "temperature":0,"max_tokens":256}'
+```
+
+For [vision or MTP](MODELS.md#optional-nano-downloads), add the corresponding
+file option to the server command. The worker needs only the target GGUF.
 
 ## APIs
 
@@ -329,7 +354,9 @@ Start with the matching language model and `--vision FILE`; see
 [models and vision](MODELS.md#vision). OpenAI chat and Responses accept inline
 PNG/JPEG data URIs. Anthropic accepts base64 image sources. Remote image URLs
 are rejected. Vision execution currently requires Vulkan. For
-[Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector.
+[Muse Glimmer](MODELS.md#muse-vision), use the Q4_K_M projector. For
+[NemoChonk Nano](MODELS.md#vision), use `./download_model.sh nemochonk-vision`
+and pass its F16 projector to the SSD server or resident coordinator.
 
 On Muse, resending the same images and editing the end of the conversation
 can reuse the live KV or the saved prompt window. The server compares each
@@ -369,6 +396,7 @@ thinking controls. A switch between modes keeps explicit settings.
 | All Qwen models, thinking disabled | 0.7 | 0.8 | 20 | 0 | 1.5 |
 | Inkling 2 Mini | 1 | 1 | 0 | 0 | 0 |
 | Muse Glimmer 1.5 | 1 | 0.95 | 64 | 0 | 0 |
+| [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#usage-guidelines) | 1 | 1 | 0 | 0.005 | 0 |
 
 Presence penalty subtracts a fixed amount from each token's logit once it
 appears in the current reply. The CLI and agent accept `--presence-penalty`
@@ -394,6 +422,12 @@ and Responses also accept `reasoning.effort` and
 | Qwen3.8 | xhigh | low, medium. Minimal maps to low and high to xhigh. |
 | Qwen3.6-35B-A3B | on | Positive efforts enable thinking. |
 | Inkling 2 Mini | high | minimal, low, medium, xhigh. Max maps to xhigh. |
+| NemoChonk Nano | high | low, max. Minimal maps to low, medium to high and xhigh to max. |
+
+NemoChonk accepts `"reasoning_effort":"max"` even at short contexts.
+QuarkStar sets the native `[MODEL_SETTINGS]` block before the first user
+message. Changing effort can require a new prefill. The model has no native
+off level, so disabling thinking requests `low` and hides the reasoning.
 
 All models accept `none` and `off`. Clients can also disable thinking with
 `enable_thinking: false`, `think: false`, `thinking: false`,
@@ -401,6 +435,12 @@ All models accept `none` and `off`. Clients can also disable thinking with
 Qwen4 puts the effort in the first system message and closes the opening
 `<think>` immediately when off. Changing the level can require a fresh prefill.
 OpenAI chat returns reasoning in `reasoning_content` and the answer in `content`.
+
+For Qwen4 reasoning chats that start with a user message and have no tools
+or images, QuarkStar supplies a short system instruction to prefer the
+simplest interpretation supported by the message. Supply a system message
+to set your own instructions. Direct answers use the original effort header
+without this default.
 
 Numeric effort strings map `"0"` to off, `"1"`–`"33"` to low, `"34"`–`"66"`
 to medium, and `"67"`–`"100"` to xhigh. On Qwen3.6 and Qwen3.8, `max`
@@ -474,14 +514,11 @@ the response. If changing the checkpoint requires a full rebuild, the server
 waits for the next request and uses its actual history to select a live or
 disk prefix. This avoids an extra prefill before the client gets the result.
 
-During generation, the server also treats native Qwen syntax differently from
-payload. When the model is emitting stable protocol structure — tool,
-function, and parameter tags — sampling is forced to `temperature=0` so
-the tool call stays parseable. This greedy mode does **not** apply to
-argument values: string contents inside the arguments JSON, including file
-contents and edit text, use the request's normal sampling settings. That
-separation is important: deterministic decoding is helpful for syntax, but
-can create repeated text when applied to long code or file bodies.
+The server decodes native Qwen tool tags at `temperature=0`. Once Qwen4
+emits `<tool_call>` in a chat with tools enabled, the server supplies the
+newline and `<function` prefix. The model chooses the function and its
+arguments. String values, including file contents and edit text, use the
+request's normal sampling settings.
 
 ## Disk KV cache
 

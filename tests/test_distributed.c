@@ -59,6 +59,31 @@ int q36_session_layer_slice_reset(q36_session *s, char *err, size_t errlen) {
     s->mtp_pos = 0;
     return 0;
 }
+int q36_session_nano_state(q36_session *s,unsigned pos,bool load,q36_state_io io,void *ud) {
+    if (!load && pos!=s->pos) return 1;
+    /* Exercise a payload that crosses the transfer block boundary. */
+    float rows[16391];
+    if (!load) for (unsigned i=0;i<16391;i++) rows[i]=s->state+i;
+    if (io(ud,rows,sizeof(rows))) return 1;
+    if (load) {
+        for (unsigned i=0;i<16391;i++) assert(rows[i]==rows[0]+i);
+        s->pos=pos;
+        s->state=rows[0];
+    }
+    return 0;
+}
+static int copy_state(void *ud,void *data,size_t bytes) {
+    unsigned char **p=ud;
+    memcpy(*p,data,bytes);
+    *p+=bytes;
+    return 0;
+}
+static int read_state(void *ud,void *data,size_t bytes) {
+    unsigned char **p=ud;
+    memcpy(data,*p,bytes);
+    *p+=bytes;
+    return 0;
+}
 bool q36_session_layer_slice_prompt(q36_session *s, uint32_t pos, bool restore) {
     if (s->spec || !pos || pos != (restore ? s->prompt_pos : s->pos)) return false;
     if (restore) {
@@ -228,6 +253,21 @@ static void test_options(void) {
     char *worker[] = {"q36", "--role", "worker", "--layers", "20:output", "--coordinator", "::1", "9911"};
     memset(&opt, 0, sizeof(opt));
     assert(!parse(8, worker, &opt) && opt.layers.has_output);
+    worker[5] = "--listen";
+    memset(&opt, 0, sizeof(opt));
+    assert(!parse(8, worker, &opt) && opt.listen_port == 9911);
+    good[5] = "--worker";
+    memset(&opt, 0, sizeof(opt));
+    assert(!parse(12, good, &opt) && opt.worker_port == 9911);
+    opt.listen_host = "127.0.0.1";
+    opt.listen_port = 9911;
+    assert(q36_dist_prepare_engine_options(&opt, NULL, NULL, 0));
+    worker[5] = "--worker";
+    memset(&opt, 0, sizeof(opt));
+    assert(parse(8, worker, &opt));
+    good[5] = "--coordinator";
+    memset(&opt, 0, sizeof(opt));
+    assert(parse(12, good, &opt));
     const char *bad[][4] = {
         {"q36", "--layers", "-1:20", NULL}, {"q36", "--layers", "3:2", NULL},
         {"q36", "--layers", "0:", NULL}, {"q36", "--layers", "0:4294967296", NULL},
@@ -243,6 +283,12 @@ static void test_options(void) {
     }
 }
 
+static bool next_prefix(q36_session *s,float *prefix,void *arg) {
+    int *token=arg;
+    char err[128];
+    return !q36_session_eval_layer_slice(s,token,1,s->pos,0,1,NULL,prefix,false,NULL,NULL,err,sizeof(err));
+}
+
 static void test_pipeline(uint32_t window, uint32_t width) {
     int fds[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
@@ -254,8 +300,12 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_dist_engine worker = {.fd=fds[1], .engine=&engine,
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32, .layer_start=2, .layer_end=3}};
     bool steer = width == 8;
+    if (width==6) {
+        coord.info.nano=worker.info.nano=true;
+        coord.info.mtp=worker.peer.mtp=true;
+    }
     coord.peer.steering = worker.peer.steering = steer;
-    coord.info.prompt = coord.peer.prompt = worker.info.prompt = worker.peer.prompt = steer;
+    coord.info.prompt = coord.peer.prompt = worker.info.prompt = worker.peer.prompt = steer || width==6;
     engine.dist = &worker;
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
@@ -271,7 +321,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     assert(!q36_dist_session_sync(a, &owner, &empty, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == (steer ? 91 : 84) && logits[1] == -logits[0] && owner.pos == 7 && owner.progress == 7);
     assert(owner.batches == 3 && owner.largest_batch == 3);
-    assert(q36_dist_session_prompt(a, &owner, 7, false) == steer);
+    assert(q36_dist_session_prompt(a, &owner, 7, false) == (steer || width==6));
     if (steer) assert(!q36_session_set_directional_steering(&owner,0,0.25f));
     assert(!q36_dist_session_eval(a, &owner, &prompt, 8, logits, err, sizeof(err)));
     assert(logits[0] == (steer ? 127.25f : 120) && owner.pos == 8 && owner.progress == 7);
@@ -298,6 +348,26 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_tokens prefix = {.v=tokens, .len=3};
     assert(!q36_dist_session_sync(a, &owner, &prefix, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 35);
+    if (coord.info.nano) {
+        float rows[16391],frame[6],hidden[2];
+        unsigned char *p=(unsigned char *)rows;
+        assert(!q36_dist_nano_state(a,&owner,5,false,sizeof(rows),copy_state,&p));
+        assert(rows[0]==35 && rows[16390]==35+16390);
+        assert(owner.mtp_pos==5 && next_prefix(&owner,frame,tokens+5));
+        q36_dist_session_lock(a);
+        assert(q36_dist_session_overlap(a,&owner,6,5,frame,hidden,logits,next_prefix,tokens+6,err,sizeof(err))==1);
+        assert(logits[0]==56 && hidden[1]==-56 && frame[0]==28);
+        assert(q36_dist_session_overlap(a,&owner,7,6,frame,hidden,logits,NULL,NULL,err,sizeof(err))==1);
+        assert(logits[0]==84 && hidden[1]==-84);
+        q36_dist_session_unlock(a);
+        p=(unsigned char *)rows;
+        assert(!q36_dist_nano_state(a,&owner,5,true,sizeof(rows),read_state,&p));
+        owner.pos=owner.mtp_pos=5;
+        owner.state=15;
+        assert(!q36_dist_session_eval(a,&owner,&prompt,6,logits,err,sizeof(err)));
+        assert(logits[0]==56);
+        assert(!q36_dist_session_sync(a,&owner,&empty,&prompt,logits,err,sizeof(err)));
+    }
     /* Invalid work tears down the route; a partial local stage is never committed. */
     if (steer) owner.ffn = NAN;
     assert(q36_dist_session_eval(a, &owner, &prompt, steer ? 6 : -1, logits, err, sizeof(err)));
@@ -587,11 +657,12 @@ static void test_tcp_endpoint(const char *bind_host, const char *connect_host) {
     int port = address.ss_family == AF_INET6 ?
         ntohs(((struct sockaddr_in6 *)&address)->sin6_port) :
         ntohs(((struct sockaddr_in *)&address)->sin_port);
-    int client = dist_endpoint(connect_host, port, false);
+    q36_dist_engine coord = {.opt={.worker_host=connect_host, .worker_port=port}};
+    q36_dist_engine worker = {.listener=listener, .opt={.listen_host=bind_host, .listen_port=port}};
+    int client = dist_peer(&coord);
     assert(client >= 0 && (fcntl(client, F_GETFD) & FD_CLOEXEC));
-    int peer = accept(listener, NULL, NULL);
+    int peer = dist_peer(&worker);
     assert(peer >= 0);
-    dist_socket_options(peer);
     assert(fcntl(peer, F_GETFD) & FD_CLOEXEC);
 
     char payload[] = "TCP pipeline";
@@ -651,6 +722,7 @@ int main(void) {
     test_legacy_peer();
     test_pipeline(1,2);
     test_pipeline(3,2);
+    test_pipeline(2,6);
     test_pipeline(1,8);
     test_pipeline(3,8);
     test_vision(false);

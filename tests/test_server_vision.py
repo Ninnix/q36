@@ -119,7 +119,8 @@ def main():
                 except (OSError, urllib.error.URLError):
                     assert time.monotonic() < deadline, 'server startup timed out'
                     time.sleep(0.2)
-            if model == 'muse-glimmer-1.5':
+            nano = model == 'nemochonk-nano-95b-a7b'
+            if nano or model == 'muse-glimmer-1.5':
                 fixtures = Path(__file__).with_name('vision-fixtures')
                 for name in ('spatial', 'text'):
                     images[name] = base64.b64encode((fixtures / (name + '.png')).read_bytes()).decode()
@@ -128,7 +129,7 @@ def main():
                 if maps.exists():
                     assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped at startup'
 
-                def muse(parts, limit=192, **options):
+                def vision_chat(parts, limit=192, **options):
                     content = [{'type': 'text', 'text': p} if isinstance(p, str) else p for p in parts]
                     return request('/v1/chat/completions', {
                         'messages': [{'role': 'system', 'content': 'Be concise.'},
@@ -140,26 +141,33 @@ def main():
                     return int(re.findall(rf'vision image={index} start=(\d+)', lines)[-1])
 
                 prompt = 'Name the colors and shapes at top left, top right and bottom.'
-                shapes = muse([image_part('spatial', 'chat'), prompt])
+                shapes = vision_chat([image_part('spatial', 'chat'), prompt])
                 answer = visible(shapes).lower()
                 assert all(x in answer for x in ('blue', 'circle', 'red', 'triangle', 'green', 'square')), answer
-                ticket = muse([image_part('text', 'chat'), 'Read the access code.'])
+                ticket = vision_chat([image_part('text', 'chat'), 'Read the access code.'])
                 assert 'MINT-731' in visible(ticket).upper(), ticket
                 assert cached(ticket) < image_start(0), 'different image reused a conditioned prefix'
                 red, blue = image_part('red', 'chat'), image_part('blue', 'chat')
                 pair = ['First: ', red, ' Second: ', blue, ' Name the colors in order.']
-                both = muse(pair)
+                both = vision_chat(pair)
                 answer = visible(both).lower()
                 assert 0 <= answer.find('red') < answer.find('blue'), answer
-                second = image_start(1)
-                changed = muse(pair[:3] + [red, pair[-1]], 1)
-                assert cached(changed) == second - 1, 'same pad tokens, different pixels'
-                removed = muse(pair[:3] + ['none'], 1)
-                assert image_start(0) < cached(removed) <= second - 1, 'removed only second image'
-                swapped = muse(['First: ', blue, ' Second: ', red, pair[-1]])
+                if not nano:
+                    second = image_start(1)
+                    changed = vision_chat(pair[:3] + [red, pair[-1]], 1)
+                    assert cached(changed) == second - 1, 'same pad tokens, different pixels'
+                    removed = vision_chat(pair[:3] + ['none'], 1)
+                    assert image_start(0) < cached(removed) <= second - 1, 'removed only second image'
+                swapped = vision_chat(['First: ', blue, ' Second: ', red, pair[-1]])
                 answer = visible(swapped).lower()
                 assert cached(swapped) < image_start(0) and 0 <= answer.find('blue') < answer.find('red'), swapped
-                repeated = muse([image_part('text', 'chat'), 'What is the train number?'])
+                if nano:
+                    assert 'vision embedding cache hit' in (out / 'server.log').read_text()
+                    if maps.exists():
+                        assert str(Path(args.vision).resolve()) not in maps.read_text(), 'projector still mapped'
+                    print('PASS Nano spatial, OCR, image order, identity and embedding reuse')
+                    return
+                repeated = vision_chat([image_part('text', 'chat'), 'What is the train number?'])
                 assert '482' in visible(repeated), repeated
                 assert 'vision embedding cache hit' in (out / 'server.log').read_text()
 
@@ -195,8 +203,8 @@ def main():
                 # A retry now needs the saved window, including DFlash when enabled.
                 if args.ctx >= 4096:
                     prefix = [red, ' wind water rain snow light day' * 430]
-                    long = muse(prefix + [' List the numbers from one to a thousand.'], 520, ignore_eos=True)
-                    edited = muse(prefix + [' Name the color in one word.'])
+                    long = vision_chat(prefix + [' List the numbers from one to a thousand.'], 520, ignore_eos=True)
+                    edited = vision_chat(prefix + [' Name the color in one word.'])
                     assert cached(edited) >= long['usage']['prompt_tokens'] - 24, edited
                     assert 'red' in visible(edited).lower(), edited
                     log = (out / 'server.log').read_text().rsplit('prompt start', 1)[-1]
@@ -206,13 +214,16 @@ def main():
                 print('PASS Muse spatial, OCR, image identity, interleaved images, embedding reuse and tool results')
                 return
             qwen4 = model == 'qwen4-35b-a3b'
+            # Inkling counts its private reasoning against the output limit.
+            inkling = model == 'inkling-2-mini'
+            answer_tokens = 512 if inkling else 16
             question = 'Name the dominant color of the most recent image. Answer with one lowercase word.'
             for api, endpoint, key, limit in [('chat', '/v1/chat/completions', 'messages', 'max_tokens'),
                                                ('responses', '/v1/responses', 'input', 'max_output_tokens'),
                                                ('anthropic', '/v1/messages', 'messages', 'max_tokens')]:
                 text_type = 'input_text' if api == 'responses' else 'text'
                 messages = [{'role': 'user', 'content': [image_part('red', api), {'type': text_type, 'text': question}]}]
-                body = {key: messages, limit: 16, 'temperature': 0, 'think': False,
+                body = {key: messages, limit: answer_tokens, 'temperature': 0, 'think': False,
                         'model': model + '-nothink'}
                 first = request(endpoint, body)
                 assert 'red' in visible(first).lower(), (api, visible(first))
@@ -263,7 +274,7 @@ def main():
                 else:
                     messages = [{'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'image-test', 'name': 'read', 'input': {}}]},
                                 {'content': [{'type': 'tool_result', 'tool_use_id': 'image-test', 'content': [image_part('blue', api), text]}], 'role': 'user'}]
-                response = request(endpoint, {key: messages, limit: 16, 'temperature': 0, 'think': False})
+                response = request(endpoint, {key: messages, limit: answer_tokens, 'temperature': 0, 'think': False})
                 assert 'blue' in visible(response).lower(), (api, visible(response))
                 print('PASS', api, 'image tool result', flush=True)
             # A complete pending call-ID set authenticates a tool-only continuation.
@@ -290,7 +301,7 @@ def main():
                                   'Use the image from the checkpoint tool if it provides an image, otherwise use my image.')
                     body = {key: [{'role': 'user', 'content': [image_part('red', api),
                                                                {'type': text_type, 'text': prompt}]}],
-                            'tools': [tool], limit: 128, 'temperature': 0, 'think': qwen4}
+                            'tools': [tool], limit: 512 if inkling else 128, 'temperature': 0, 'think': qwen4}
                     first = request(endpoint, body)
                     if api == 'chat':
                         calls = first['choices'][0]['message'].get('tool_calls', [])

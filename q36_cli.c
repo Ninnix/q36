@@ -99,28 +99,28 @@ static void usage(FILE *fp) {
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
+        "      Use a Nano MTP, Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --prefix-file FILE\n"
         "      Preload complete USER:/ASSISTANT: conversation pairs.\n"
         "  --vision FILE\n"
         "      Vision projector matching the loaded model (Vulkan).\n"
         "  --mtp-draft N\n"
-        "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
+        "      MTP block limit (default 8). Nano on SSD uses pairs. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"
         "      Sample block boundaries and accept greedy tails. Default with --mtp.\n"
         "      This changes the sampling distribution at positive temperature.\n"
         "  --no-mtp-opportunistic\n"
         "      Sample every token at positive temperature; keep greedy MTP.\n"
         "  --mtp-margin F\n"
-        "      Minimum recursive-draft confidence. Default: 0 (adaptive depth)\n"
+        "      Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.\n"
         "  -c, --ctx N\n"
         "      Context size allocated for the session. Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
         "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
         "      Use f16, q8_0 or q4_0 values across all layers.\n"
-        "      Omit both flags for model-specific KV on resident Vulkan.\n"
-        "      Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
+        "      Omit both flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.\n"
+        "      Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.\n"
         "  --metal | --vulkan\n"
         "      Use Metal on Apple Silicon or Vulkan on Linux/BC-250.\n"
         "  --cpu\n"
@@ -192,9 +192,9 @@ static void usage(FILE *fp) {
         "  --think-minimal | --think-low | --think-medium | --think | --think-xhigh\n"
         "      Select reasoning effort. The default is high.\n"
         "  --think-max\n"
-        "      Use xhigh on Qwen4 and Inkling. Qwen3.x Think Max requires at least 98304 context tokens.\n"
+        "      Use max on NemoChonk or xhigh on Qwen4 and Inkling. Qwen3.x Think Max requires at least 98304 context tokens.\n"
         "  --nothink\n"
-        "      Request direct replies and hide native Inkling reasoning.\n"
+        "      Request direct replies and hide native Inkling or NemoChonk reasoning.\n"
         "\n"
         "Interactive commands:\n"
         "  /help\n"
@@ -320,12 +320,9 @@ static q36_backend default_backend(void) {
 #endif
 }
 
-static void log_context_memory(q36_backend backend, int ctx_size,
-                               uint32_t prefill_chunk,
-                               q36_kv_cache_type cache_type_k,
-                               q36_kv_cache_type cache_type_v) {
-    q36_context_memory m = q36_context_memory_estimate_configured(
-            backend, ctx_size, prefill_chunk, cache_type_k, cache_type_v);
+static void log_context_memory(q36_engine *engine, q36_backend backend,
+                               int ctx_size, uint32_t prefill_chunk) {
+    q36_context_memory m = q36_engine_context_memory(engine, ctx_size, prefill_chunk);
     const uint64_t kv_bytes = m.raw_bytes + m.compressed_bytes;
     const bool color = q36_log_is_tty(stderr);
     const char *green = color ? "\x1b[32m" : "";
@@ -596,6 +593,7 @@ static void build_prompt(q36_engine *engine, const cli_generation_options *gen, 
         !strncmp(prompt,"<|message_system|>",18) || !strncmp(prompt,"<|message_user|>",16) ||
         !strncmp(prompt,"<|message_model|>",17) || !strncmp(prompt,"<|message_tool|>",16)) :
         q36_engine_is_muse(engine) ? prompt && !strncmp(prompt,"<|begin_of_text|>",17) :
+        q36_engine_is_nemochonk(engine) ? prompt && !strncmp(prompt,"<s>",3) :
         is_rendered_chat_prompt(prompt);
     if (rendered) {
         if (gen->prefix.count) {
@@ -1097,8 +1095,8 @@ static void print_repl_help(void) {
     puts("  /help          Show this help.");
     puts("  /think         Use normal thinking mode.");
     puts("  /think-minimal, /think-low, /think-medium, /think-xhigh   Select reasoning effort.");
-    puts("  /think-max     Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max at 98304 context tokens.");
-    puts("  /nothink       Disable thinking mode.");
+    puts("  /think-max     Use max on NemoChonk, xhigh on Qwen4 and Inkling, or Qwen3.x Think Max from 98304 tokens.");
+    puts("  /nothink       Request direct replies. NemoChonk hides reasoning at low effort.");
     puts("  /clear         Clear the current chat history.");
     puts("  /ctx N         Set context size for following prompts.");
     puts("  /loop MODE     Choose loop passes for following prompts: auto, 1, 2 or 3 (needs --loop-file).");
@@ -1501,10 +1499,8 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                     fprintf(stderr, "q36: /ctx must not exceed %d\n", Q36_CONTEXT_MAX);
                 } else {
                     cfg->gen.ctx_size = ctx_size;
-                    log_context_memory(cfg->engine.backend, cfg->gen.ctx_size,
-                                       cfg->engine.prefill_chunk,
-                                       cfg->engine.cache_type_k,
-                                       cfg->engine.cache_type_v);
+                    log_context_memory(engine, cfg->engine.backend, cfg->gen.ctx_size,
+                                       cfg->engine.prefill_chunk);
                     rc = repl_chat_set_ctx(engine, &chat, cfg->gen.ctx_size);
                     if (rc != 0) {
                         linenoiseFree(line);
@@ -2014,10 +2010,8 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (!cfg.inspect) {
-        log_context_memory(cfg.engine.backend, cfg.gen.ctx_size,
-                           cfg.engine.prefill_chunk,
-                           cfg.engine.cache_type_k,
-                           cfg.engine.cache_type_v);
+        log_context_memory(engine, cfg.engine.backend, cfg.gen.ctx_size,
+                           cfg.engine.prefill_chunk);
         cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
     }
     int rc = 0;

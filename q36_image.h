@@ -29,6 +29,8 @@ typedef struct {
 
 int q36_image_decode_memory(q36_image *out, const uint8_t *encoded,
                             size_t encoded_len, char *error, size_t error_cap);
+int q36_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap);
 int q36_image_decode_file(q36_image *out, const char *path,
                           char *error, size_t error_cap);
 void q36_image_free(q36_image *image);
@@ -37,6 +39,8 @@ int q36_image_preprocess_qwen3vl(q36_image_patches *out,
                                  const q36_image *image,
                                  uint32_t max_patches,
                                  char *error, size_t error_cap);
+int q36_image_preprocess_nemochonk(q36_image_patches *out, const q36_image *image,
+                                   char *error, size_t error_cap);
 int q36_image_preprocess_muse(q36_image_patches *out, const q36_image *image,
                               char *error, size_t error_cap);
 int q36_image_preprocess_inkling(q36_image_patches *out,

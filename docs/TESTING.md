@@ -15,11 +15,16 @@ Build for the BC-250, then run the model-free tests and isolated GPU kernels:
 make vulkan-bc250
 make test
 make test-vulkan
+make test-agent-api
 ```
 
+`make test-agent-api` exercises the optional [remote agent](AGENT.md#optional-chat-completions-endpoint)
+against a local mock server. It requires a build with libcurl. Set
+`Q36_AGENT_LOCAL_MODEL` to a supported GGUF to test switching back to local inference.
+
 With `spirv-val` installed, `make test-tensor-ops` checks the shaders shared
-by Qwen4 and Inkling without loading a model. Both test targets above include
-this check. Run `make -B test-tensor-ops` after switching shader compilers.
+by Qwen4 and Inkling without loading a model. `make test` and `make test-vulkan`
+include this check. Run `make -B test-tensor-ops` after switching shader compilers.
 
 To check the first resident prompt, run these commands from the repository
 root. Each invocation runs the server, agent, CLI, benchmark and evaluator
@@ -37,10 +42,12 @@ request and successful generation. The benchmark uses a single 2,048-token
 frontier. The evaluator runs one question and checks that it reached decode
 regardless of the grade.
 
-With the release Q2 model downloaded, run generation and CPU/Vulkan parity:
+For generation and CPU/Vulkan parity, select the Qwen3.6 fixture model
+explicitly so a different default GGUF cannot change the test.
 
 ```sh
-make test-model
+./download_model.sh q36-q2
+Q36_TEST_MODEL=gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf make test-model
 ```
 
 `make test-release` runs the release sequence, including reference vectors,
@@ -50,12 +57,241 @@ server, agent, long-context, and hardware checks. Distributed inference is
 outside that release scope; see its [validation guide](DISTRIBUTED.md#validation).
 For Apple Silicon checks, see [Metal](METAL.md#regression-checks).
 
+## NemoChonk Nano 95B-A7B
+
+Run the checks separately from the repository root. Start with the
+weight-free CPU tests, then [download the Unsloth target](MODELS.md#nemochonk-nano-95b-a7b)
+for session and Vulkan tests.
+
+```sh
+make test-nemochonk
+./download_model.sh nemochonk
+make test-nemochonk-session
+make test-nemochonk-vulkan
+```
+
+For the optional CPU comparison, build a static CPU version of llama.cpp
+with NemoChonk support. The reference run used commit
+`075e6c75d97b12089026c8cfa78256ae3ba183da`.
+
+```sh
+make test-nemochonk-llama-parity LLAMA_CPP_DIR=/path/to/llama.cpp LLAMA_BUILD_DIR=/path/to/llama.cpp/build
+```
+
+The CPU check compares tokenization and full logits using identical weights,
+the IDs `1 12345 12345 4321 1024 32768` and three short prompts. The
+12-thread reference run matched llama.cpp exactly at all 15 positions.
+
+Vulkan uses [FP8](KV_CACHE.md#nemochonk-nano) and the CPU uses F16.
+The Vulkan test requires KL divergence below 0.05 nats and a GPU choice
+within 0.1 of the best CPU logit. Single-board and distributed Vulkan
+must agree bit for bit.
+
+For a three-way check, start the [19/21 worker](DISTRIBUTED.md#nemochonk-nano-95b-a7b).
+On the coordinator run the following command using its own address.
+Omit the address and port for CPU and single-board Vulkan only.
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+make tests/test_nemochonk_vk
+Q36_NC_TEST_PROMPTS=1 Q36_VK_MEMORY_REPORT=1 \
+  ./tests/test_nemochonk_vk "$model" 192.168.1.10 9911
+```
+
+`Q36_NC_TEST_PROMPTS=1` adds the three short prompts and forces the CPU's
+token choices on both Vulkan runs. On the reference BC-250 pair, Vulkan
+matched the single board at all 15 positions. CPU and Vulkan agreed on
+all 15 top choices, with a maximum KL divergence of 0.021979 nats.
+
+### NemoChonk live MTP
+
+Download the [350M head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250).
+The first invocation tests SSD streaming. The second requires a resident
+worker with a 262,144-token context. Use the coordinator’s own address.
+
+```sh
+make tests/test_nemochonk_vk q36-bench
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+target=$base-UD-IQ2_XXS.gguf
+head=$base-MTP-IQ2_XXS-350M.gguf
+Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head"
+# With a resident worker already running, use the coordinator's address.
+Q36_MTP_PROFILE=1 ./tests/test_nemochonk_vk "$target" "$head" 192.168.1.10 9911
+```
+
+The Vulkan test first compares the draft's FP8 cache after batched
+prefill and scalar replay, including index keys and scales. It generates
+48 ordinary greedy tokens, resets the session and repeats with speculation.
+It compares all token IDs and all 262,144 FP32 logits byte for byte at
+each block end. Both acceptance and rejection must occur. The SSD test
+uses a low confidence threshold to exercise rejections. The resident
+test also checks prefix reuse across blocks and stops at the token limit.
+The first accepted pair exercises one-token rewind, regeneration, a disk
+checkpoint, a divergent token and native restore. The remaining blocks
+check continuation against ordinary decode. Use `Q36_NC_TEST_EXPERTS=N`
+to cap the test's SSD expert count without reducing the context.
+
+The default test prefix is 19 layers. For the 18/22 split, start the
+worker with `--layers 18:output` and set `Q36_NC_TEST_PREFIX=18` on the
+coordinator. Set `Q36_NC_TEST_GROW=1` for a 4,088-token prompt.
+Ordinary decode then crosses the initial 4,096-row boundary. Speculative
+replay uses the enlarged buffers and checks token IDs and full logits
+against the ordinary run.
+
+### NemoChonk resident capacity
+
+The BC-250 pair used the Unsloth UD-IQ2_XXS model, 64-row prefill
+chunks and native FP8 K, V and index rows. MTP used the 350M head
+and `--mtp-draft 8` on the coordinator. Each timing used 8,192
+story tokens and 64 greedy output tokens. All generated IDs and full
+pre-decode logit dumps matched. Both MTP splits accepted 54 of 57
+in-block proposals and reused six prefixes across calls.
+
+| Resident layers | Prefill tok/s | Decode tok/s | Coordinator KV rows | Worker KV rows |
+| --- | ---: | ---: | ---: | ---: |
+| 19/21 plain, paged | 288.74 | 46.62 | 262,144 | 262,144 |
+| 19/21 MTP, flat | 288.25 | 80.01 | 147,456 | 262,144 |
+| 19/21 MTP, paged | 288.93 | 80.15 | 163,840 | 262,144 |
+| 18/22 MTP, paged | 282.49 | 74.88 | 262,144 | 262,144 |
+
+The KV columns show the last allocation reached by a probe that wrote
+successive 16,384-row increments. Capacity varies with desktop activity.
+In the 18/22 MTP run with all nine caches allocated before timing, the
+worker had only 553 MiB of available RAM left.
+Use `Q36_VK_MEMORY_REPORT=1` on both stages.
+
+### NemoChonk SSD comparisons
+
+Run the [scheduler checks](SSD_STREAMING.md#nemochonk-nano) on one BC-250.
+The script starts a fresh process for each configuration and compares the
+full prompt logits. The [test cases](../tests/test_nemochonk_ssd.py) cover
+the expert cache, routing predictions,
+asynchronous reads, resident expert execution, UP/DOWN overlap, direct I/O,
+eviction and prefill batching.
+
+```sh
+make q36-bench
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+python3 tests/test_nemochonk_ssd.py "$model"
+```
+
+Compare plain and speculative throughput with the same model, prompt,
+context and generation length. Remove the last line and its preceding
+backslash for plain decode.
+
+```sh
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+Q36_SSD_PROFILE=1 Q36_MTP_PROFILE=1 ./q36-bench --vulkan -t 12 \
+  -m "$base-UD-IQ2_XXS.gguf" --ssd-streaming --prompt-file tests/long_context_story_prompt.txt \
+  --ctx-start 2049 --ctx-max 2049 --ctx-alloc 262144 --gen-tokens 128 \
+  --mtp "$base-MTP-IQ2_XXS-350M.gguf" --mtp-draft 2 --mtp-margin 3
+```
+
+### NemoChonk long prefill
+
+On a [resident pair](DISTRIBUTED.md#nemochonk-nano-95b-a7b), start the
+19/21 worker, then run this on the coordinator. Replace `host` with its
+own address. Use a fresh directory per build and compare the `logits`
+arrays at each of the five frontiers.
+
+```sh
+host=192.168.1.10
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+out=$(mktemp -d)
+story=tests/long_context_story_prompt.txt
+cat "$story" "$story" > "$out/long.txt"
+./q36-bench --vulkan -t 12 -m "$model" --role coordinator --layers 0:18 \
+  --listen "$host" 9911 --prompt-file "$out/long.txt" --ctx-alloc 262144 \
+  --ctx-start 2048 --step-mul 2 --ctx-max 32768 --gen-tokens 0 \
+  --dump-frontier-logits-dir "$out"
+```
+
+### NemoChonk vision and agent sessions
+
+With the target and MTP head downloaded, run the server and agent tests
+one at a time. Use a fresh output directory for each run. Omit
+`--mtp FILE` to test vision without speculation.
+
+```sh
+./download_model.sh nemochonk-vision
+make q36-server q36-agent q36_agent_test
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+out=$(mktemp -d)
+python3 tests/test_server_vision.py --model "$base-UD-IQ2_XXS.gguf" \
+  --vision "$base-mmproj-F16.gguf" --mtp "$base-MTP-IQ2_XXS-350M.gguf" \
+  --ctx 262144 --output "$out/vision"
+./q36_agent_test --nano "$base-UD-IQ2_XXS.gguf"
+python3 tests/test_agent_sessions.py --model "$base-UD-IQ2_XXS.gguf" \
+  --vision "$base-mmproj-F16.gguf" --compact --output "$out/sessions"
+```
+
+These cover image encoding, cache isolation, native chat and tool
+boundaries, session restore and compaction. When changing the shared
+vision shaders, compare Muse as well as Nano. Check full image embeddings
+and greedy replies in addition to OCR and spatial assertions.
+
+### NemoChonk MTP replay
+
+Use the [head builder](../gguf-tools/README.md#nemochonk-nano-mtp) to
+prepare the original BF16 file and all six compact heads. The replay
+compares the same target states and greedy labels across sizes.
+
+```sh
+make tests/nemochonk_mtp
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+target=$base-UD-IQ2_XXS.gguf
+src=gguf/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
+tool=./tests/nemochonk_mtp
+dir=$(mktemp -d)
+"$tool" capture "$target" "$dir/dev" 128 < tests/test-vectors/nemochonk/mtp.txt
+"$tool" capture "$target" "$dir/validation" 80 < tests/test-vectors/nemochonk/mtp-validation.txt
+# Join the rows under one eight-byte trace header.
+{ cat "$dir/dev"; tail -c +9 "$dir/validation"; } > "$dir/states"
+"$tool" bench "$src" - "$dir/states" > "$dir/original"
+"$tool" bench "$src" "$target" "$dir/states" > "$dir/shared"
+for size in 920 800 500 400 350 300; do
+    "$tool" bench "$base-MTP-IQ2_XXS-${size}M.gguf" "$target" "$dir/states" > "$dir/$size"
+done
+```
+
+The binary trace contains prompt information. The capture command creates a
+new file and refuses to overwrite an existing trace. The second argument to
+`bench` selects the embedding and vocabulary matrices. Use `-` for the
+original head's own BF16 tables. Standard output contains prompt number,
+position, target ID and draft ID. Each prompt warms its own draft attention
+history before scoring starts.
+
+**Greedy** counts exact top-1 matches at every labeled position. **Accepted**
+simulates one-token speculation. A match consumes the next position, so
+the next proposal comes two positions later. The draft KV history still
+advances at every position. **ms/row** includes the full vocabulary
+projection, readback and greedy selection, excluding prompt rows and the
+first scored row. This measures standalone draft cost and excludes target verification.
+
+On one BC-250 the development set produced 2,047 predictions. It was
+used to select the channel budgets and projection precisions. The final
+12 prompts added 960 validation predictions after selection. The table
+shows combined results with validation acceptance reported separately.
+The source row uses the original BF16 tables and MXFP4 experts. The
+shared row uses the same block with the target's Q4_K and Q5_K tables.
+
+| Draft | GGUF MB | Greedy | Accepted | Validation accepted | ms/row | Peak Vulkan GB |
+|---|---:|---:|---:|---:|---:|---:|
+| Unsloth original | 5113.1 | 71.10% | 1233/1785 (69.08%) | 411/553 (74.32%) | 5.589 | 4.198 |
+| Unsloth shared | 5113.1 | 71.40% | 1237/1782 (69.42%) | 409/556 (73.56%) | 2.769 | 2.604 |
+| IQ2_XXS 920M | 919.2 | 70.67% | 1224/1794 (68.23%) | 406/557 (72.89%) | 2.279 | 1.651 |
+| IQ2_XXS 800M | 796.5 | 71.20% | 1234/1784 (69.17%) | 412/551 (74.77%) | 2.251 | 1.528 |
+| IQ2_XXS 500M | 497.7 | 69.47% | 1219/1798 (67.80%) | 408/555 (73.51%) | 2.309 | 1.230 |
+| IQ2_XXS 400M | 393.9 | 68.47% | 1208/1808 (66.81%) | 397/564 (70.39%) | 2.259 | 1.126 |
+| IQ2_XXS 350M | 342.0 | 67.71% | 1203/1814 (66.32%) | 401/561 (71.48%) | 2.261 | 1.074 |
+| IQ2_XXS 300M | 290.1 | 66.71% | 1185/1831 (64.72%) | 397/565 (70.27%) | 2.249 | 1.022 |
+
 ## Capability evaluation
 
 `q36-eval` is a real-model integration benchmark, not a leaderboard runner.
 Its 92 embedded questions are a regression subset: 25 GPQA Diamond, 25
 curated SuperGPQA, 25 AIME 2025, and 17 COMPSEC cases. It loads the GGUF,
-renders Qwen3.6 chat prompts, streams sampled tokens in a TUI, grades the final
+renders the loaded model’s chat prompts, streams sampled tokens in a TUI, grades the final
 answers, and prints prompt-token, generated-token, and pass/fail results.
 
 ```sh
@@ -100,7 +336,7 @@ up before they become long generation failures.
 Run the tracked reference comparison with:
 
 ```sh
-make test-reference
+Q36_TEST_MODEL=gguf/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf make test-reference
 ```
 
 For a resident Vulkan cache comparison, run the same fixtures once with

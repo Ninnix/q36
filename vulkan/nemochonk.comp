@@ -1,0 +1,352 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "reference_math.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128,local_size_x_id=1) in;
+layout(constant_id=0) const uint op=1;
+layout(binding=0) buffer A { float a[]; };
+layout(binding=1) buffer B { float b[]; };
+layout(binding=2) readonly buffer C { float c[]; };
+layout(binding=3) readonly buffer D { float d[]; };
+layout(binding=4) readonly buffer E { float e[]; };
+layout(push_constant) uniform Params { uint n; float weight; };
+
+#define j gl_LocalInvocationIndex
+#define i gl_GlobalInvocationID.x
+#define g gl_WorkGroupID.x
+shared float tmp[128];
+
+float reduce(float v,bool peak) {
+    float x=peak ? subgroupMax(v) : subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) tmp[gl_SubgroupID]=x;
+    barrier();
+    x=tmp[0];
+    for(uint k=1;k<gl_NumSubgroups;k++) x=peak ? max(x,tmp[k]) : x+tmp[k];
+    return x;
+}
+
+float sum(float v) { return reduce(v,false); }
+float silu(float v) { return v/(1+exp(-v)); }
+
+// Each cache row has five groups of 128 E4M3FN bytes and five FP32 scales.
+float scale(float v,bool indexer) {
+    float m=reduce(abs(v),true);
+    // Mistral floors only the indexer peak. An all-zero K/V group has scale zero.
+    if (indexer) m=max(m,1e-10);
+    return uintBitsToFloat((floatBitsToUint(m/448)+0x7fffffu)&0x7f800000u);
+}
+uint encode(float v) {
+    float x=min(abs(v),448);
+    uint s=(floatBitsToUint(v)>>24)&128u;
+    if (x<0.015625) return s|uint(roundEven(x*512));
+    uint p=(floatBitsToUint(x)>>23)-120;
+    return s|(8*p+uint(roundEven(x/uintBitsToFloat((p+120)<<23)*8)-8));
+}
+float decode(uint v) {
+    return unpackHalf2x16(((v&127u)<<7)|((v&128u)<<8)).x*256;
+}
+float cached(uint row,uint k) {
+    uint base=row*165;
+    return decode(floatBitsToUint(c[base+k/4])>>(8*(k%4)))*c[base+160+k/128];
+}
+uint pos(uint row,uint t) { return n>2048 ? floatBitsToUint(d[row*2048+t]) : t; }
+
+// Each head keeps its own subgroup reduction. Share one barrier for
+// all four partial sums. Only lane zero consumes the result.
+shared vec4 heads[128];
+vec4 sum_heads(vec4 v) {
+    vec4 part=subgroupAdd(v);
+    if (subgroupElect()) heads[gl_SubgroupID]=part;
+    barrier();
+    vec4 total=heads[0];
+    if (j==0) for(uint k=1;k<gl_NumSubgroups;k++) total+=heads[k];
+    return total;
+}
+
+shared uint bits[1024];
+uint ordered(float v) {
+    uint z=floatBitsToUint(v==0 ? 0 : v);
+    return (z>>31)!=0 ? ~z : z^0x80000000u;
+}
+
+// Each pass selects a byte of the cutoff. Count four histograms in
+// parallel, then find the winning group of 16 bins before scanning it.
+void select_keys() {
+    uint len=n+g,base_in=g*(n+gl_NumWorkGroups.x-1);
+    uint base_out=(uint(weight)+g)*2048;
+    uint cut=0,mask=0,left=2048;
+    for(int shift=24;shift>=0;shift-=8) {
+        for(uint k=j;k<1024;k+=gl_WorkGroupSize.x) bits[k]=0;
+        barrier();
+        for(uint t=j;t<len;t+=gl_WorkGroupSize.x) {
+            uint v=ordered(b[base_in+t]);
+            if((v&mask)==cut) atomicAdd(bits[256*(j%4)+((v>>shift)&255)],1);
+        }
+        barrier();
+        for(uint k=j;k<256;k+=gl_WorkGroupSize.x)
+            bits[k]+=bits[256+k]+bits[512+k]+bits[768+k];
+        barrier();
+        if(j<16) {
+            uint total=0;
+            [[unroll]] for(uint k=0;k<16;k++) total+=bits[16*j+k];
+            bits[256+j]=total;
+        }
+        barrier();
+        int group=15;
+        for(;group>0;group--) {
+            if(bits[256+group]>=left) break;
+            left-=bits[256+group];
+        }
+        bool full=false;
+        for(int k=16*group+15;k>=16*group;k--) {
+            uint total=bits[k];
+            if(total>=left) {
+                cut|=uint(k)<<shift;
+                full=total==left;
+                break;
+            }
+            left-=total;
+        }
+        // All keys in this bucket fit. No lower bit can change the set.
+        if (full) break;
+        mask|=255u<<shift;
+        barrier();
+    }
+    // Count winners and ties separately so equal scores stay in causal order.
+    uint outidx=0;
+    for(uint base=0;base<len;base+=gl_WorkGroupSize.x) {
+        uint t=base+j;
+        uint v=t<len ? ordered(b[base_in+t]) : 0;
+        uint flag=v>cut ? 1 : v==cut ? 65536 : 0;
+        uint rank=subgroupInclusiveAdd(flag);
+        barrier();
+        if (gl_SubgroupInvocationID==gl_SubgroupSize-1u) bits[gl_SubgroupID]=rank;
+        barrier();
+        uint total=0;
+        for(uint k=0;k<gl_NumSubgroups;k++) {
+            if(k<gl_SubgroupID) rank+=bits[k];
+            total+=bits[k];
+        }
+        if (v>cut || (v==cut && (rank>>16)<=left))
+            a[base_out+outidx+(rank&65535u)+min(rank>>16,left)-1]=uintBitsToFloat(t);
+        uint ties=min(total>>16,left);
+        outidx+=(total&65535u)+ties;
+        left-=ties;
+    }
+}
+
+uint fp4byte(uint k) { return bitfieldExtract(floatBitsToUint(c[k/4]),int(k%4)*8,8); }
+
+void main() {
+    if (op==1) {
+        a[i]=b[i/3];
+    } else if (op==2) {
+        a[i]=fma(c[2],b[3*i+2],fma(c[1],b[3*i+1],c[0]*b[3*i]));
+    } else if (op==3) {
+        float x=a[3*i],y=a[3*i+1],z=a[3*i+2];
+        for(uint k=0;k<3;k++)
+            a[3*i+k]=fma(c[3*k+2],z,fma(c[3*k+1],y,c[3*k]*x))+d[k]*b[i];
+    } else if (op==4 || op==22) {
+        // The extra slots keep the three inputs preceding a tentative
+        // token and, on the coordinator, the previous committed token.
+        uint ring=op==22 ? 4u+uint(weight)/16u : 3u;
+        for(uint r=0;r<uint(weight)%16u;r++) {
+            uint at=r*16896+i;
+            float v=a[at]*c[4*i+3];
+            for(uint k=0;k<3;k++) v+=b[((n+r+k)%ring)*16896+i]*c[4*i+k];
+            b[((n+r+3)%ring)*16896+i]=a[at];
+            a[at]=silu(v);
+        }
+    } else if (op==5) {
+        uint at=i+(g/96)*4608;
+        float v=a[at];
+        a[at]=v*inversesqrt(sum(v*v)+1e-6);
+    } else if (op==6 || op==23) {
+        // Carry the state in registers across adjacent prompt rows. The
+        // decay and all three updates still execute in token order.
+        uint h=g/64,idx=g*128+j;
+        uint banks=op==23 ? uint(weight) : 0u;
+        float v=a[idx+(banks&3u)*1536u*128u];
+        for(uint r=0;r<n;r++) {
+            uint base=r*16896;
+            float t=d[r*96+h]+e[h];
+            v*=exp(c[h]*(t>20 ? t : log(1+exp(t))));
+            for(uint k=0;k<3;k++) {
+                float key=b[base+(k+1)*3072+h*128+j];
+                float beta=1/(1+exp(-d[r*96+24+k*24+h]));
+                float diff=(b[base+12288+k*1536+g]-sum(v*key))*beta;
+                v=fma(diff,key,v);
+            }
+            float y=sum(v*b[base+h*128+j])*inversesqrt(128.);
+            if (j==0) b[base+12288+g]=y;
+            // Keep the seed state if the second token fails verification.
+            if ((banks&16u)!=0 && r==0) a[idx+(banks&3u)*1536u*128u]=v;
+        }
+        a[idx+((banks>>2u)&3u)*1536u*128u]=v;
+    } else if (op==7) {
+        uint k=g*64+j;
+        float v=j<64 ? b[(g/24)*15360+12288+k]*silu(c[k]) : 0;
+        float inv=inversesqrt(sum(v*v)/64+1e-5);
+        if (j<64) a[k]=v*inv*d[k%1536];
+    } else if (op==8) {
+        uint off=g*n;
+        float total=0;
+        for(uint k=j;k<n;k+=128) total+=b[off+k];
+        float mean=sum(total)/n;
+        total=0;
+        for(uint k=j;k<n;k+=128) { float v=b[off+k]-mean; total+=v*v; }
+        float inv=inversesqrt(sum(total)/n+1e-6);
+        for(uint k=j;k<n;k+=128) a[off+k]=(b[off+k]-mean)*inv*c[k]+d[k];
+    } else if (op==9) {
+        uint row=gl_WorkGroupID.y;
+        float v=g<2 ? b[row*256+i] : g<4 ? c[row*256+i-256] : d[row*128+j];
+        float s=scale(v,g==4);
+        bits[j]=s==0 ? 0 : encode(v/s);
+        barrier();
+        if (j==0) a[(n+row)*165+160+g]=s;
+        if (j%4==0) a[(n+row)*165+i/4]=uintBitsToFloat(bits[j]|(bits[j+1]<<8)|(bits[j+2]<<16)|(bits[j+3]<<24));
+    } else if (op==10) {
+        float v=a[i],s=scale(v,true);
+        a[i]=decode(encode(v/s))*s;
+    } else if (op==11 || op==24 || op==25 || op==26) {
+        // Reuse a decoded key across causal queries in the same tile.
+        uint batch=op==11 ? 1 : 2u<<(op-24),row=gl_WorkGroupID.y*batch;
+        uint t=g+gl_WorkGroupID.z*gl_NumWorkGroups.x;
+        if (t>=n+row+batch-1) return;
+        float v=cached(t,512+j),w=0;
+        if (gl_WorkGroupSize.x==64) w=cached(t,576+j);
+        [[unroll]] for (uint r=0;r<batch;r++) {
+            uint q=uint(weight)+row+r;
+            vec4 dots;
+            for(uint k=0;k<4;k++) dots[k]=b[q*512+128*k+j]*v;
+            if(gl_WorkGroupSize.x==64) {
+                vec4 hi;
+                for(uint k=0;k<4;k++) hi[k]=b[q*512+128*k+64+j]*w;
+                dots=subgroupAdd(dots)+subgroupAdd(hi);
+            } else dots=sum_heads(dots);
+            if (j==0 && t<n+row+r) {
+                float score=0;
+                for(uint k=0;k<4;k++) score+=max(0,dots[k])*d[q*4+k];
+                a[(row+r)*(n+gl_NumWorkGroups.y*batch-1)+t]=score*inversesqrt(512.);
+            }
+        }
+    } else if (op==12) {
+        select_keys();
+    } else if (op==13) {
+        // Four query heads share a decoded key.
+        if (g>=n+gl_WorkGroupID.y/4) return;
+        uint t=pos(gl_WorkGroupID.y/4,g);
+        float x=cached(t,j),y=cached(t,j+128);
+        vec4 dots;
+        [[unroll]] for(uint k=0;k<4u;k++) {
+            uint h=gl_WorkGroupID.y*4u+k;
+            dots[k]=b[256*h+j]*x+b[256*h+j+128]*y;
+        }
+        if(gl_WorkGroupSize.x==64) {
+            float u=cached(t,j+64),v=cached(t,j+192);
+            vec4 hi;
+            [[unroll]] for(uint k=0;k<4u;k++) {
+                uint h=gl_WorkGroupID.y*4u+k;
+                hi[k]=b[256*h+j+64]*u+b[256*h+j+192]*v;
+            }
+            dots=subgroupAdd(dots)+subgroupAdd(hi);
+        } else dots=sum_heads(dots);
+        dots/=16;
+        if (j==0) for(uint k=0;k<4;k++) a[2048*(gl_WorkGroupID.y*4+k)+g]=dots[k];
+    } else if (op==14) {
+        uint row=gl_WorkGroupID.y,len=min(n+row,2048),base=(row*16+g)*2048;
+        float m=-3.4e38;
+        for(uint t=j;t<len;t+=128) m=max(m,a[base+t]);
+        m=reduce(m,true);
+        float total=0;
+        for(uint t=j;t<len;t+=128) total+=(a[base+t]=exp(a[base+t]-m));
+        float inv=1/sum(total);
+        for(uint t=j;t<len;t+=128) a[base+t]*=inv;
+    } else if (op==15) {
+        float v=0;
+        // Issue independent cache loads together but keep the serial FMA order.
+        const uint STEP=20;
+        uint row=gl_WorkGroupID.y,len=min(n+row,2048),t=0;
+        uint base=2048*(row*16+i/256);
+        for(;t+STEP<=len;t+=STEP) {
+            uint rows[STEP];
+            float vals[STEP],scores[STEP];
+            [[unroll]] for(uint k=0;k<STEP;k++) rows[k]=t+k;
+            if (n>2048) {
+                [[unroll]] for(uint k=0;k<STEP;k++) rows[k]=floatBitsToUint(d[row*2048+t+k]);
+            }
+            [[unroll]] for(uint k=0;k<STEP;k++) {
+                vals[k]=cached(rows[k],256+i%256);
+                scores[k]=b[base+t+k];
+            }
+            [[unroll]] for(uint k=0;k<STEP;k++) v=fma(scores[k],vals[k],v);
+        }
+        for(;t<len;t++) v=fma(b[base+t],cached(pos(row,t),256+i%256),v);
+        a[row*4096+i]=v;
+    } else if (op==27) {
+        // Four heads walk the same positions. Decode each FP8 value once
+        // and preserve the original accumulation order within each head.
+        uint row=gl_WorkGroupID.y,len=min(n+row,2048),t=0;
+        uint base=2048*(row*16+i/256*4);
+        const uint STEP=24;
+        vec4 v=vec4(0);
+        for(;t+STEP<=len;t+=STEP) {
+            uint rows[STEP];
+            float vals[STEP];
+            vec4 scores[STEP];
+            [[unroll]] for(uint k=0;k<STEP;k++) rows[k]=pos(row,t+k);
+            [[unroll]] for(uint k=0;k<STEP;k++) {
+                vals[k]=cached(rows[k],256+i%256);
+                for(uint h=0;h<4;h++) scores[k][h]=b[base+2048*h+t+k];
+            }
+            [[unroll]] for(uint k=0;k<STEP;k++) v=fma(scores[k],vec4(vals[k]),v);
+        }
+        for(;t<len;t++) {
+            float x=cached(pos(row,t),256+i%256);
+            for(uint h=0;h<4;h++) v[h]=fma(b[base+2048*h+t],x,v[h]);
+        }
+        for(uint h=0;h<4;h++) a[row*4096+(i/256*4+h)*256+i%256]=v[h];
+    } else if (op==16) {
+        float v=16*tanh(max(a[i],0)/16);
+        a[i]=v*v;
+    } else if (op==17) {
+        a[i]=fma(b[i],weight,n==0 ? 0 : a[i]);
+    } else if (op==18) {
+        // GGML divides by the original peak before rounding the Q8_0 scale.
+        // Each group writes four padded blocks for matmul_q8_0_decode_q36.
+        float v=b[i];
+        tmp[j]=abs(v);
+        barrier();
+        for(uint k=16;k>0;k>>=1) {
+            if (j%32<k) tmp[j]=max(tmp[j],tmp[j+k]);
+            barrier();
+        }
+        float peak=tmp[j&~31u];
+        float inv=peak==0 ? 0 : float(127.0LF/double(peak));
+        bits[j]=uint(int(roundEven(v*inv)))&255u;
+        barrier();
+        uint base=i/32*9;
+        if (j%32==0) a[base]=uintBitsToFloat(q36_half(q36_div(peak,127)));
+        if (j%4==0) a[base+1+(j%32)/4]=uintBitsToFloat(bits[j]|(bits[j+1]<<8)|(bits[j+2]<<16)|(bits[j+3]<<24));
+    } else if (op==19) {
+        float acc=0;
+        uint row=i/768;
+        for(uint k=0;k<n;k++) acc=fma(b[(row*n+k)*768+i%768],c[row*512+k],acc);
+        a[i]=acc;
+    } else if (op==21) {
+        // Original MXFP4 draft. Each byte pairs lanes 16 apart.
+        const float lut[16]=float[16](0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+        uint rank=gl_WorkGroupID.y,expert=floatBitsToUint(d[rank])>>16;
+        uint base=(expert*gl_NumWorkGroups.x+g)*(n/32)*17;
+        float acc=0;
+        for(uint k=j;k<n/2;k+=128) {
+            uint p=base+k/16*17,q=fp4byte(p+1+k%16);
+            uint x=(n==768 ? 0 : rank*n)+k/16*32+k%16;
+            acc+=exp2(float(fp4byte(p))-128)*(lut[q&15]*b[x]+lut[q>>4]*b[x+16]);
+        }
+        acc=sum(acc);
+        if(j==0) a[rank*gl_NumWorkGroups.x+g]=acc;
+    }
+}

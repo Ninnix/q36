@@ -2,6 +2,7 @@
 #define Q36_IQ_TABLES_H
 
 #include <stdint.h>
+#include <string.h>
 
 static const uint8_t q36_kmask_iq2xs[8] = {
       1,   2,   4,   8,  16,  32,  64, 128,
@@ -63,6 +64,22 @@ static const uint8_t q36_iq2xxs_grid[] =
     "\031\010\010\053\010\053\031\053\010\010\053\010\031\053\031\053\053\010\010\010\010\010\053\053\010\010\031\031\010\010\053\053\031\031\010\053\010\010\053\053\031\053\010\010\031\010\053\053"
     "\010\010\010\010\053\010\053\053\010\053\031\010\010\031\053\053\010\010\031\031\010\053\053\053\010\031\010\010\031\053\053\053"
 ;
+
+/* Both inference and draft calibration need the actual grid values,
+ * including the implicit eighth sign of each group. */
+static inline void q36_iq2xxs_unpack(float *y,const uint8_t *qs,float scale) {
+    for (int i=0;i<8;i++,qs+=8) {
+        uint32_t control;
+        memcpy(&control,qs+4,sizeof(control));
+        float d=scale*(0.5f+(control>>28))*0.25f;
+        for (int k=0;k<4;k++) {
+            const uint8_t *grid=q36_iq2xxs_grid+8*qs[k];
+            uint8_t signs=q36_ksigns_iq2xs[(control>>(7*k))&127];
+            for (int j=0;j<8;j++)
+                *y++=d*grid[j]*((signs&q36_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+        }
+    }
+}
 
 static const uint64_t q36_iq2s_grid[1024] = {
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08, 0x0808080808082b2b, 0x0808080808190819,

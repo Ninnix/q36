@@ -1,0 +1,84 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=256) in;
+layout(constant_id=0) const uint op=1;
+layout(binding=0) writeonly buffer A { uint ids[]; };
+layout(binding=1) readonly buffer B { uint scores[]; };
+layout(binding=2) buffer C { uint scratch[]; };
+layout(push_constant) uniform Params { uint n,rows,offset,shift; };
+
+shared uint bits[1024];
+
+uint ordered(uint v) {
+    if ((v&0x7fffffffu)==0) v=0;
+    return (v>>31)!=0 ? ~v : v^0x80000000u;
+}
+
+void main() {
+    uint j=gl_LocalInvocationIndex,g=gl_WorkGroupID.x,row=gl_WorkGroupID.y;
+    uint wave=gl_SubgroupID,lane=gl_SubgroupInvocationID;
+    uint len=n+row,step=(len+31)/32,start=g*step,end=min(start+step,len);
+    uint src=row*(n+rows-1),base=row*8194,state=base+8192;
+    uint cut=shift==24 ? 0 : scratch[state];
+    uint left=shift==24 ? 2048 : scratch[state+1];
+    if (op==1) {
+        uint mask=~(0xffffffffu>>(24-shift));
+        for (uint k=j;k<1024;k+=256) bits[k]=0;
+        barrier();
+        for (uint t=start+j;t<end;t+=256) {
+            uint v=ordered(scores[src+t]);
+            if ((v&mask)==cut) atomicAdd(bits[256*(j%4)+((v>>shift)&255)],1);
+        }
+        barrier();
+        scratch[base+256*g+j]=bits[j]+bits[j+256]+bits[j+512]+bits[j+768];
+    } else if (op==2) {
+        // Exactly one bucket contains the remaining rank, even on ties.
+        uint bin=255-j,total=0;
+        for (uint k=0;k<32;k++) total+=scratch[base+256*k+bin];
+        uint prior=subgroupExclusiveAdd(total);
+        if (lane==63) bits[wave]=prior+total;
+        memoryBarrierBuffer();
+        barrier();
+        for (uint k=0;k<wave;k++) prior+=bits[k];
+        if (prior<left && left<=prior+total) {
+            scratch[state]=cut|(bin<<shift);
+            scratch[state+1]=left-prior;
+        }
+    } else if (op==3) {
+        // At most 8192 entries per stripe. Pack winners and ties locally.
+        uint count=0;
+        for (uint t=start+j;t<end;t+=256) {
+            uint v=ordered(scores[src+t]);
+            count+=v>cut ? 1 : v==cut ? 65536 : 0;
+        }
+        count=subgroupAdd(count);
+        if (lane==0) bits[wave]=count;
+        barrier();
+        if (j==0) scratch[base+g]=bits[0]+bits[1]+bits[2]+bits[3];
+    } else {
+        // Unpack before summing across stripes. All 262144 scores may tie.
+        uint count=lane<g ? scratch[base+lane] : 0;
+        uint prior=subgroupAdd(count&65535u);
+        uint ties=min(left,subgroupAdd(count>>16));
+        uint dst=(row+offset)*2048+prior+ties;
+        left-=ties;
+        for (uint t0=start;t0<end;t0+=256) {
+            uint t=t0+j,v=t<end ? ordered(scores[src+t]) : 0;
+            uint rank=subgroupInclusiveAdd(v>cut ? 1u : v==cut ? 65536u : 0u);
+            barrier();
+            if (lane==63) bits[wave]=rank;
+            barrier();
+            uint total=0;
+            for (uint k=0;k<4;k++) {
+                if (k<wave) rank+=bits[k];
+                total+=bits[k];
+            }
+            if (v>cut || (v==cut && (rank>>16)<=left))
+                ids[dst+(rank&65535u)+min(rank>>16,left)-1]=t;
+            ties=min(left,total>>16);
+            dst+=(total&65535u)+ties;
+            left-=ties;
+        }
+    }
+}

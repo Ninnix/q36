@@ -54,14 +54,27 @@ void operand(uint block,uint blocks,uint tile,uint row,uint lane,bool second,out
 #ifdef Q36_Q8_VERIFY_PAIR
 void main() {
     uint lid=gl_LocalInvocationID.x, lane=lid%8, blocks=p.width/32;
-#ifdef Q36_SHARED_PAIR
-    uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/16)+lid/16;
-    bool up_side=(lid&8u)!=0;
-#else
     uint row=gl_WorkGroupID.x*(Q36_Q8_GROUP/8)+lid/8;
-    const bool up_side=false;
-#endif
     if (row>=p.rows) return;
+#ifdef Q36_SHARED_PAIR
+    // Each lane reads both projections and reuses the input for gate and
+    // up. Splitting a wave by projection serializes the two weight loads.
+    precise vec4 v=vec4(0);
+    for (uint base=0;base<blocks;base+=16) [[unroll]] for (uint k=0;k<16;k++) {
+        uint b=base+k;
+        int gate,up_weight;
+        float dg,du;
+        operand(b,blocks,row/8,row%8,lane,false,gate,dg);
+        operand(b,blocks,row/8,row%8,lane,true,up_weight,du);
+        [[unroll]] for (uint t=0;t<NT;t++) {
+            uint a=(t*blocks+b)*9;
+            float d=unpackHalf2x16(x[a]).x;
+            int value=int(x[a+1+lane]);
+            v[t*2]=ink_fma(dg*d,float(dotPacked4x8EXT(gate,value)),v[t*2]);
+            v[t*2+1]=ink_fma(du*d,float(dotPacked4x8EXT(up_weight,value)),v[t*2+1]);
+        }
+    }
+#else
     float seed=0, proposal=0;
     // Expose four independent weight loads without changing the order
     // of either FMA chain. All Qwen4 widths have a multiple of eight blocks.
@@ -69,7 +82,7 @@ void main() {
         uint b=base+k;
         int w;
         float scale;
-        operand(b,blocks,row/8,row%8,lane,up_side,w,scale);
+        operand(b,blocks,row/8,row%8,lane,false,w,scale);
         uint a=b*9;
         float da=scale*unpackHalf2x16(x[a]).x;
         seed=ink_fma(da,float(dotPacked4x8EXT(w,int(x[a+1+lane]))),seed);
@@ -80,18 +93,19 @@ void main() {
         }
     }
     precise vec2 v=vec2(seed,proposal);
+#endif
     v+=subgroupShuffleXor(v,4);
     v+=subgroupShuffleXor(v,2);
     v+=subgroupShuffleXor(v,1);
-#ifdef Q36_SHARED_PAIR
-    vec2 other=subgroupShuffleXor(v,8);
-    if (lane==0 && !up_side) { y[row]=swiglu(v.x,other.x); y[p.route+row]=swiglu(v.y,other.y); }
-#else
     if (lane==0) {
+#ifdef Q36_SHARED_PAIR
+        y[row]=swiglu(v.x,v.y);
+        if (NT==2) y[p.route+row]=swiglu(v.z,v.w);
+#else
         y[row]=v.x;
         if (NT==2) y[p.route+row]=v.y;
-    }
 #endif
+    }
 }
 #else
 // Share each weight across the prompt tile. Only the eight ordered FMA
@@ -118,6 +132,35 @@ shared float scales[panel*tokens];
 // Eight rows share eight packed inputs. Four lanes keep the two halves of
 // each CPU dot product live until its original horizontal reduction.
 #ifdef Q36_Q8_WIDE
+#ifdef Q36_Q8_PACKED_WEIGHTS
+// The HC input is only eight Q8 blocks. Read it directly for two adjacent
+// weight tiles, preserving the eight independent sums used by decode.
+void hc16() {
+    uint lid=gl_LocalInvocationID.x, r=(lid/4)%8, t=lid/32, lane=lid%4;
+    uint tile=gl_WorkGroupID.x*2, first=gl_WorkGroupID.y*32;
+    vec4 lo[2],hi[2];
+    [[unroll]] for (uint j=0;j<2;j++) { lo[j]=vec4(0); hi[j]=vec4(0); }
+    [[unroll]] for (uint b=0;b<8;b++) {
+        [[unroll]] for (uint j=0;j<2;j++) {
+            uint base=((tile+j)*8+b)*68;
+            float d=unpackHalf2x16(w[base+64+r/2]>>(16*(r%2))).x;
+            int a=int(w[base+8*r+lane]), c=int(w[base+8*r+lane+4]);
+            [[unroll]] for (uint h=0;h<4;h++) {
+                uint at=((first+t+h*8)*8+b)*9;
+                float factor=d*unpackHalf2x16(x[at]).x;
+                lo[j][h]=ink_fma(factor,float(dotPacked4x8EXT(a,int(x[at+1+lane]))),lo[j][h]);
+                hi[j][h]=ink_fma(factor,float(dotPacked4x8EXT(c,int(x[at+5+lane]))),hi[j][h]);
+            }
+        }
+    }
+    [[unroll]] for (uint j=0;j<2;j++) {
+        precise vec4 v=lo[j]+hi[j];
+        v+=subgroupShuffleXor(v,2);
+        v+=subgroupShuffleXor(v,1);
+        if (lane==0) [[unroll]] for (uint h=0;h<4;h++) y[(first+t+8*h)*p.route+8*(tile+j)+r]=v[h];
+    }
+}
+#endif
 void matrix8() {
     uint lid=gl_LocalInvocationID.x, r=(lid/4)%8, t=lid/32, lane=lid%4;
     uint row0=gl_WorkGroupID.x*8, first=gl_WorkGroupID.y*32, blocks=p.width/32;
@@ -203,6 +246,9 @@ void matrix8() {
 
 void main() {
 #ifndef Q36_Q8_DECODE
+#if defined(Q36_Q8_WIDE) && defined(Q36_Q8_PACKED_WEIGHTS)
+    if (NT==16) { hc16(); return; }
+#endif
     if (NT==8 && p.rows>64) { matrix8(); return; }
 #endif
 #ifdef Q36_SHARED_PAIR

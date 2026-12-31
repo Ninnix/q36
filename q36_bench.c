@@ -98,8 +98,8 @@ static void usage(FILE *fp) {
         "                         Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
         "                         Use f16, q8_0 or q4_0 values across all layers.\n"
-        "                         Omit both flags for model-specific KV on resident Vulkan.\n"
-        "                         Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
+        "                         Omit both flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.\n"
+        "                         Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
         "  --lora FILE            Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
@@ -562,9 +562,7 @@ static int next_frontier(const bench_config *c, int cur) {
 static void log_context_memory(const bench_config *c, q36_engine *engine) {
     q36_dist_model_info info;
     q36_engine_distributed_info(engine, &info);
-    q36_context_memory m = q36_context_memory_estimate_configured(
-            c->backend, c->ctx_alloc, info.prefill_cap,
-            c->cache_type_k, c->cache_type_v);
+    q36_context_memory m = q36_engine_context_memory(engine, c->ctx_alloc, info.prefill_cap);
     fprintf(stderr,
             "q36-bench: context buffers %.2f MiB (scratch=%.2f MiB, raw=%.2f MiB, compressed=%.2f MiB, ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)\n",
             (double)m.total_bytes / (1024.0 * 1024.0),
@@ -746,7 +744,11 @@ int main(int argc, char **argv) {
             break;
         }
 
-        if (cfg.gen_tokens > 0 &&
+        /* A native Nano snapshot can hold both stages. The final decode
+         * has no following prefix to restore. */
+        if (frontier == cfg.ctx_max && q36_engine_is_nemochonk(engine))
+            q36_session_snapshot_free(&snap);
+        else if (cfg.gen_tokens > 0 &&
             q36_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
             fprintf(stderr, "q36-bench: snapshot at %d failed: %s\n", frontier, err);
             rc = 1;

@@ -1,4 +1,5 @@
 #include "q36.h"
+#include "q36_image.h"
 #include "q36_distributed.h"
 #include "q36_tool_text.h"
 #include "q36_prompt_prefix.h"
@@ -86,11 +87,18 @@ typedef struct {
     q36_engine_options engine;
     agent_generation_options gen;
     const char *chdir_path;
+    const char *api_base;
+    bool tokens_set,seed_set;
     bool non_interactive;
     bool edit_upto;
     bool loop_escaping;
     int loop_passes, loop_switch_max;
 } agent_config;
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+} agent_image_file;
 
 typedef enum {
     AGENT_WORKER_IDLE,
@@ -107,15 +115,18 @@ typedef enum {
     AGENT_THINK_FOUR_LEVELS,
     AGENT_THINK_QWEN4,
     AGENT_THINK_INKLING,
+    AGENT_THINK_NEMOCHONK,
 } agent_think_profile;
 
 typedef struct {
     agent_worker_state state;
+    bool api;
     int prefill_done;
     int prefill_total;
     unsigned prefill_label;
     double prefill_tps;
     int generated;
+    int compact_hidden;
     double gen_tps;
     bool greedy_sampling;
     int ctx_used;
@@ -161,8 +172,11 @@ typedef struct {
     q36_engine *engine;
     agent_config *cfg;
     q36_session *session;
+    struct agent_api *api, *connection;
+    char *local_path;
     q36_tokens transcript;
     q36_vision_span *images;
+    agent_image_file *files;
     size_t image_count;
     size_t image_cap;
     agent_chatlog chatlog;
@@ -194,7 +208,6 @@ typedef struct {
     int requested_power;
     int progress_base;
     double progress_started_at;
-    int last_system_prompt_reminder_at;
     bool refresh_tools;
     char *cmd_text;
     agent_status status;
@@ -215,6 +228,7 @@ typedef struct {
     bool queued_user_drain_answered;
     char *queued_user_drain_text;
     bool datetime_context_injected;
+    bool input_rejected;
     agent_hints hints;
     bool thinking_enabled;
     char more_path[PATH_MAX];
@@ -322,6 +336,7 @@ typedef struct {
     size_t part_count;
     size_t part_cap;
     q36_vision_embedding *images;
+    agent_image_file *files;
     size_t image_count;
     size_t image_cap;
 } agent_tool_observation;
@@ -496,11 +511,19 @@ static void *xrealloc(void *ptr, size_t n) {
     return p;
 }
 
+static void agent_images_free(q36_vision_span *images, agent_image_file *files, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        q36_vision_embedding_free(&images[i].embedding);
+        free(files[i].data);
+    }
+    free(images);
+    free(files);
+}
+
 static void agent_worker_images_clear(agent_worker *w) {
     if (!w) return;
-    for (size_t i = 0; i < w->image_count; i++)
-        q36_vision_embedding_free(&w->images[i].embedding);
-    free(w->images);
+    agent_images_free(w->images,w->files,w->image_count);
+    w->files = NULL;
     w->images = NULL;
     w->image_count = 0;
     w->image_cap = 0;
@@ -508,15 +531,18 @@ static void agent_worker_images_clear(agent_worker *w) {
 
 static void agent_worker_images_append(agent_worker *w,
                                        q36_vision_span *spans,
-                                       size_t count) {
+                                       agent_image_file *files, size_t count) {
     if (!count) return;
     if (w->image_count + count > w->image_cap) {
         size_t cap = w->image_cap ? w->image_cap : 4;
         while (cap < w->image_count + count) cap *= 2;
         w->images = xrealloc(w->images, cap * sizeof(w->images[0]));
+        w->files = xrealloc(w->files, cap * sizeof(*w->files));
         w->image_cap = cap;
     }
     memcpy(w->images + w->image_count, spans, count * sizeof(spans[0]));
+    memcpy(w->files + w->image_count, files, count * sizeof(*files));
+    memset(files, 0, count * sizeof(*files));
     w->image_count += count;
     memset(spans, 0, count * sizeof(spans[0]));
 }
@@ -621,6 +647,8 @@ static bool agent_slash_command_known(const char *cmd) {
            !strcmp(cmd, "/quit") ||
            !strcmp(cmd, "/exit") ||
            !strcmp(cmd, "/new") ||
+           agent_slash_command_with_args(cmd, "/connect") ||
+           agent_slash_command_with_args(cmd, "/local") ||
            agent_slash_command_with_args(cmd, "/power") ||
            agent_slash_command_with_args(cmd, "/steer") ||
            agent_slash_command_with_args(cmd, "/loop") ||
@@ -710,7 +738,7 @@ static agent_config parse_options(int argc, char **argv) {
     };
 
     bool steering_scale_set = false;
-    bool ctx_set = false;
+    bool ctx_set = false, model_set = false;
     bool cache_type_k_set = false;
     bool cache_type_v_set = false;
     bool mtp_embedded = false;
@@ -754,6 +782,9 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
+            model_set = true;
+        } else if (!strcmp(arg, "--api")) {
+            c.api_base = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
@@ -783,6 +814,7 @@ static agent_config parse_options(int argc, char **argv) {
             }
             cache_type_v_set = true;
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
+            c.tokens_set = true;
             c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--thinking-budget")) {
             c.gen.thinking_budget = parse_int(need_arg(&i, argc, argv, arg), arg);
@@ -802,6 +834,7 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
             c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--seed")) {
+            c.seed_set = true;
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strncmp(arg, "--", 2) && q36_parse_think_option(arg + 2, &c.gen.think_mode)) {
             c.gen.think_mode_set = true;
@@ -897,6 +930,10 @@ static agent_config parse_options(int argc, char **argv) {
         }
     }
 
+    if (c.api_base && (!model_set || !*c.api_base || !*c.engine.model_path || mtp_embedded)) {
+        fprintf(stderr, "q36-agent: --api BASE_URL requires --model MODEL_ID and excludes embedded --mtp\n");
+        exit(2);
+    }
     if (mtp_embedded) c.engine.mtp_path = c.engine.model_path;
     c.gen.mtp_opportunistic = mtp_opportunistic < 0 ?
         c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 : mtp_opportunistic;
@@ -927,17 +964,9 @@ static agent_config parse_options(int argc, char **argv) {
     return c;
 }
 
-static void log_context_memory(q36_backend backend,
-                               int         ctx_size,
-                               uint32_t    prefill_chunk,
-                               q36_kv_cache_type cache_type_k,
-                               q36_kv_cache_type cache_type_v) {
-    q36_context_memory m =
-        q36_context_memory_estimate_configured(backend,
-                                               ctx_size,
-                                               prefill_chunk,
-                                               cache_type_k,
-                                               cache_type_v);
+static void log_context_memory(q36_engine *engine, q36_backend backend,
+                               int ctx_size, uint32_t prefill_chunk) {
+    q36_context_memory m = q36_engine_context_memory(engine, ctx_size, prefill_chunk);
     const uint64_t kv_bytes = m.raw_bytes + m.compressed_bytes;
     const bool color = q36_log_is_tty(stderr);
     const char *green = color ? "\x1b[32m" : "";
@@ -974,6 +1003,11 @@ static void agent_resolve_thinking_config(agent_config *cfg, bool qwen38) {
 static q36_think_mode agent_next_think_mode(q36_think_mode mode, agent_think_profile profile) {
     if (profile == AGENT_THINK_TOGGLE)
         return mode == Q36_THINK_NONE ? Q36_THINK_HIGH : Q36_THINK_NONE;
+    if (profile == AGENT_THINK_NEMOCHONK) {
+        if (mode == Q36_THINK_LOW) return Q36_THINK_HIGH;
+        if (mode == Q36_THINK_HIGH) return Q36_THINK_NATIVE_MAX;
+        return Q36_THINK_LOW;
+    }
     switch (mode) {
     case Q36_THINK_NONE: return profile == AGENT_THINK_INKLING ? Q36_THINK_MINIMAL : Q36_THINK_LOW;
     case Q36_THINK_XHIGH: return profile == AGENT_THINK_FOUR_LEVELS ? Q36_THINK_LOW : Q36_THINK_NONE;
@@ -1328,6 +1362,7 @@ static const char agent_tools_prompt_after_edit[] =
     "      \"type\": \"object\",\n"
     "      \"properties\": {\n"
     "        \"path\": {\"type\": \"string\"},\n"
+    "        \"final_newline\": {\"type\": \"boolean\", \"description\": \"If true, append a newline if missing.\"},\n"
     "        \"content\": {\"type\": \"string\"}\n"
     "      },\n"
     "      \"required\": [\"path\", \"content\"]\n"
@@ -1459,8 +1494,6 @@ static const char agent_qwen_tool_syntax_reminder[] =
     "</function>\n"
     "</tool_call>\n";
 
-#define AGENT_SYSTEM_PROMPT_REMINDER_TOKENS 50000
-
 static const char agent_hints_prompt[] =
     "The user enabled programming hints. Occasionally explain a useful concept "
     "behind the current work: a design choice, failure mechanism, trade-off, "
@@ -1517,20 +1550,6 @@ static void agent_worker_append_hints_context(agent_worker *w) {
     pthread_mutex_unlock(&w->mu);
 }
 
-static char *agent_build_system_prompt_reminder(bool edit_upto, bool vision) {
-    char *tools = agent_build_tools_prompt(edit_upto, vision);
-    const char *start = "\n\n[System prompt reminder follows.]\n";
-    const char *end = "[End system prompt reminder.]\n\n";
-    size_t len = strlen(start) + strlen(tools) + strlen(end) + 1;
-    char *out = xmalloc(len);
-    out[0] = '\0';
-    strcat(out, start);
-    strcat(out, tools);
-    strcat(out, end);
-    free(tools);
-    return out;
-}
-
 static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
                                        const char *extra, bool *thinking,
                                        bool edit_upto) {
@@ -1549,6 +1568,22 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
         buf_free(&list);
         buf_free(&sys);
         free(plain);
+        free(tools);
+        return;
+    }
+    if (q36_engine_is_nemochonk(engine)) {
+        char *tools=agent_build_tools_prompt(edit_upto,q36_engine_has_vision(engine));
+        char *schemas=strstr(tools,"<tools>");
+        if (schemas) *schemas=0;
+        char *extra_text=agent_chat_control_text(extra,thinking);
+        buf sys={0};
+        buf_puts(&sys,"You are a coding agent in a local workspace. Use the declared tools for file and system work.");
+        const char *instructions=strstr(tools,"Read defaults to a bounded chunk:");
+        if (instructions) buf_printf(&sys,"\n\n%s",instructions);
+        if (*extra_text) buf_printf(&sys,"\n\n%s",extra_text);
+        q36_chat_append_message(engine,tokens,"system",sys.ptr);
+        buf_free(&sys);
+        free(extra_text);
         free(tools);
         return;
     }
@@ -1575,18 +1610,63 @@ static void agent_append_system_prompt(q36_engine *engine, q36_tokens *tokens,
                                              q36_engine_has_vision(engine));
     q36_chat_append_message(engine, tokens, "system", prompt);
     free(prompt);
+    /* Only the built-in example contains trusted control tokens. */
+    if (q36_engine_is_qwen4(engine))
+        q36_tokenize_rendered_chat(engine,
+            "<|im_start|>system\nPerform requested actions with tools before reporting success. "
+            "Check the tool result first. For example, to write a file ending in a newline, use\n"
+            "<tool_call>\n<function=write>\n<parameter=path>\nexample.txt\n</parameter>\n"
+            "<parameter=final_newline>\ntrue\n</parameter>\n"
+            "<parameter=content>\nHello\n</parameter>\n</function>\n</tool_call><|im_end|>\n", tokens);
 }
 
 static void agent_worker_note_system_prompt_seen(agent_worker *w) {
-    w->last_system_prompt_reminder_at = w->transcript.len;
     w->refresh_tools = false;
+    w->input_rejected = false;
+}
+
+static int agent_special_token_id(q36_engine *engine, const char *rendered) {
+    q36_tokens t = {0};
+    q36_tokenize_rendered_chat(engine, rendered, &t);
+    int id = t.len == 1 ? t.v[0] : -1;
+    q36_tokens_free(&t);
+    return id;
+}
+
+static void agent_nano_tools(agent_worker *w,q36_tokens *out) {
+    char *tools=agent_build_tools_prompt(w->cfg->edit_upto,q36_engine_has_vision(w->engine));
+    char *schemas=strstr(tools,"<tools>");
+    if (schemas) nano_append_tools(w->engine,out,schemas+strlen("<tools>"));
+    free(tools);
+}
+
+/* Nano declares tools once, before settings. Switching a text session to
+ * vision therefore changes the prefix and all following image positions. */
+static void agent_nano_refresh_tools(agent_worker *w) {
+    q36_tokens *t=&w->transcript, next={0};
+    int open=agent_special_token_id(w->engine,"[AVAILABLE_TOOLS]");
+    int close=agent_special_token_id(w->engine,"[/AVAILABLE_TOOLS]");
+    int start=0,end;
+    while (start<t->len && t->v[start]!=open) start++;
+    for (end=start;end<t->len && t->v[end]!=close;end++);
+    if (end==t->len) return;
+    for (int i=0;i<start;i++) q36_tokens_push(&next,t->v[i]);
+    agent_nano_tools(w,&next);
+    int shift=next.len-end-1;
+    for (int i=end+1;i<t->len;i++) q36_tokens_push(&next,t->v[i]);
+    for (size_t i=0;i<w->image_count;i++)
+        if (w->images[i].token_start>(unsigned)end) w->images[i].token_start+=shift;
+    q36_tokens_free(t);
+    *t=next;
 }
 
 /* A tool update extends the restored KV prefix. Replacing the leading system
  * prompt would require prefilling the entire saved conversation again. */
 static void agent_worker_refresh_tools(agent_worker *w) {
     bool vision = q36_engine_has_vision(w->engine);
-    if (q36_engine_is_muse(w->engine)) {
+    if (q36_engine_is_nemochonk(w->engine)) {
+        agent_nano_refresh_tools(w);
+    } else if (q36_engine_is_muse(w->engine)) {
         agent_append_system_prompt(w->engine,&w->transcript,w->cfg->gen.system,
                                    &w->thinking_enabled,w->cfg->edit_upto);
     } else if (q36_engine_is_inkling(w->engine)) {
@@ -1596,7 +1676,8 @@ static void agent_worker_refresh_tools(agent_worker *w) {
         free(tools);
     } else if (vision) {
         buf note = {0};
-        buf_puts(&note, "Vision is enabled in this run. The following tool is available "
+        buf_puts(&note, "Vision is enabled. To inspect a local image, call view_image "
+                        "with the file path in the path parameter. This tool is available "
                         "in addition to the tools already declared.\n\n<tools>\n");
         buf_puts(&note, agent_tools_prompt_vision);
         buf_puts(&note, "</tools>");
@@ -1608,61 +1689,41 @@ static void agent_worker_refresh_tools(agent_worker *w) {
     agent_worker_note_system_prompt_seen(w);
 }
 
-static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
-    if (w->datetime_context_injected) return;
-
-    time_t now = time(NULL);
+static void agent_local_time(time_t t, char *out, size_t cap) {
     struct tm tm;
-    localtime_r(&now, &tm);
-
-    char when[128];
-    if (strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S %Z", &tm) == 0)
-        snprintf(when, sizeof(when), "%lld", (long long)now);
-
-    char msg[256];
-    snprintf(msg, sizeof(msg),
-             "Current local date and time at session start: %s. "
-             "Use this only when date or time matters.", when);
-    q36_chat_append_message(w->engine, &w->transcript, "system", msg);
-    agent_trace_text(w, "datetime-context", msg, strlen(msg));
-    w->datetime_context_injected = true;
+    if (!localtime_r(&t, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M:%S %Z", &tm))
+        snprintf(out, cap, "%lld", (long long)t);
 }
 
-/* Refresh the trusted tool prompt in very long sessions. */
-static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
-    if (w->last_system_prompt_reminder_at <= 0) {
-        agent_worker_note_system_prompt_seen(w);
-        return;
+/* Nano's clock is a system message. It must precede the tool list and the
+ * one settings block, including after a compaction or a warm cache hit. */
+static void agent_session_context(agent_worker *w, q36_tokens *out) {
+    /* A changing timestamp changes Qwen4's summaries even in greedy mode. */
+    const char *msg = "Use bash to check local time when it matters. Run `date` for the current "
+                      "local time, or `echo \"$Q36_SESSION_START\"` for the local date and time at "
+                      "session start.";
+    char context[256];
+    if (!q36_engine_is_qwen4(w->engine)) {
+        char when[128];
+        agent_local_time(w->session_created_at ? (time_t)w->session_created_at : time(NULL), when, sizeof(when));
+        snprintf(context, sizeof(context),
+                 "Current local date and time at session start: %s. "
+                 "Use this only when date or time matters.", when);
+        msg = context;
     }
-    if (w->transcript.len - w->last_system_prompt_reminder_at <
-        AGENT_SYSTEM_PROMPT_REMINDER_TOKENS)
-    {
-        return;
+    q36_chat_append_message(w->engine, out, "system", msg);
+    if (out == &w->transcript) agent_trace_text(w, "datetime-context", msg, strlen(msg));
+    if (q36_engine_is_nemochonk(w->engine)) {
+        agent_nano_tools(w,out);
+        q36_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
     }
+}
 
-    if (q36_engine_is_inkling(w->engine) || q36_engine_is_muse(w->engine)) {
-        agent_append_system_prompt(w->engine, &w->transcript, w->cfg->gen.system,
-                                   &w->thinking_enabled, w->cfg->edit_upto);
-        agent_worker_note_system_prompt_seen(w);
-        return;
-    }
-    char *reminder = agent_build_system_prompt_reminder(w->cfg->edit_upto,
-                                                        q36_engine_has_vision(w->engine));
-    agent_publish_system_status(w, "Re-injecting system prompt reminder...");
-    agent_trace(w, "system prompt reminder injected at transcript=%d",
-                w->transcript.len);
-    q36_chat_append_message(w->engine, &w->transcript, "system", reminder);
-    free(reminder);
-
-    const char *extra = w->cfg->gen.system;
-    if (extra && extra[0]) {
-        bool thinking = w->thinking_enabled;
-        char *plain = agent_chat_control_text(extra, &thinking);
-        if (plain[0])
-            q36_chat_append_message(w->engine, &w->transcript, "system", plain);
-        free(plain);
-    }
-    agent_worker_note_system_prompt_seen(w);
+static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
+    if (w->datetime_context_injected) return;
+    if (!w->session_created_at) w->session_created_at = (uint64_t)time(NULL);
+    agent_session_context(w, &w->transcript);
+    w->datetime_context_injected = true;
 }
 
 /* Wake the UI thread after changing worker-visible state.  The byte in
@@ -2118,6 +2179,16 @@ static void agent_qwen_tool_start(agent_qwen_tool_parser *p) {
     p->search_len = 0;
     agent_qwen_tool_raw_append(p, start, strlen(start));
     p->parse_pos = strlen(start);
+}
+
+/* Qwen4 sometimes jumps straight from the last parameter to </tool_call>.
+ * A partial tag or an unfinished argument must still fail strict parsing. */
+static bool agent_qwen_missing_function_end(const agent_qwen_tool_parser *p,
+                                             const char *text, size_t len) {
+    static const char end[] = "</tool_call>";
+    return p->state == AGENT_QWEN_TOOL_STRUCTURAL && p->current.name &&
+           p->current.argc && p->parse_pos == p->raw_len &&
+           len == sizeof(end)-1 && !memcmp(text, end, len);
 }
 
 static void agent_qwen_tool_feed(agent_qwen_tool_parser *p, const char *s, size_t n) {
@@ -4250,6 +4321,7 @@ static void worker_begin_prefill(agent_worker *w, agent_worker_state state,
     w->status.prefill_total = total - cached;
     w->status.prefill_tps = 0.0;
     w->status.generated = 0;
+    w->status.compact_hidden = 0;
     w->status.gen_tps = 0.0;
     w->status.greedy_sampling = false;
     agent_wake_locked(w);
@@ -4569,10 +4641,14 @@ typedef struct {
     char *title;
     uint64_t created_at;
     char sha[41];
+    q36_vision_span *images;
+    agent_image_file *files;
+    size_t count;
 } agent_kv_session_meta;
 
 static void agent_kv_session_meta_free(agent_kv_session_meta *m) {
     free(m->title);
+    agent_images_free(m->images,m->files,m->count);
     memset(m, 0, sizeof(*m));
 }
 
@@ -4701,10 +4777,11 @@ static void agent_kv_identity_sha(const q36_kvstore_entry *hdr,
 static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, size_t len) {
     bool inkling = q36_engine_is_inkling(engine);
     bool muse = q36_engine_is_muse(engine);
-    const char *role = muse ? "<|start|>system<|message|>" :
+    bool nano = q36_engine_is_nemochonk(engine);
+    const char *role = nano ? "[AVAILABLE_TOOLS]" : muse ? "<|start|>system<|message|>" :
                        inkling ? "<|message_system|>tool_declare<|content_xml|>" :
                                 "<|im_start|>system\n";
-    const char *close = muse ? "<|eot|>" : inkling ? "<|end_message|>" : "<|im_end|>";
+    const char *close = nano ? "[/AVAILABLE_TOOLS]" : muse ? "<|eot|>" : inkling ? "<|end_message|>" : "<|im_end|>";
     const char *name = inkling || muse ? "\"name\":\"view_image\"" : "\"name\": \"view_image\"";
     bool vision = false;
     const char *p = text, *limit = text + len;
@@ -4717,7 +4794,7 @@ static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, 
             const char *tag="// Function schemas\n";
             schemas=agent_memmem(p,(size_t)(end-p),tag,strlen(tag));
             schemas_end=schemas ? end : NULL;
-        } else if (!inkling) {
+        } else if (!inkling && !nano) {
             if ((size_t)(end - p) == sizeof(agent_vision_unavailable) - 1 &&
                 !memcmp(p, agent_vision_unavailable, sizeof(agent_vision_unavailable) - 1))
                 vision = false;
@@ -4730,6 +4807,84 @@ static bool agent_saved_tools_have_vision(q36_engine *engine, const char *text, 
         p = end + strlen(close);
     }
     return vision;
+}
+
+/* Image sessions carry the exact tokens and original files instead of KV.
+ * Re-tokenizing rendered text loses control-token boundaries. Keep the title
+ * at the usual offset so listing sessions never needs the vision engine. */
+static uint64_t agent_image_payload_size(agent_worker *w, const q36_tokens *t) {
+    uint64_t size = 8 + (uint64_t)t->len*4;
+    for (size_t i=0;i<w->image_count;i++) {
+        if (!w->files[i].data || !w->files[i].len ||
+            w->files[i].len > Q36_IMAGE_MAX_ENCODED_BYTES) return 0;
+        size += 8 + w->files[i].len;
+    }
+    return size;
+}
+
+static bool agent_image_payload_write(agent_worker *w, FILE *fp, const q36_tokens *t) {
+    uint8_t head[8] = {'I','M','G',1};
+    q36_kvstore_le_put32(head+4,w->image_count);
+    if (fwrite(head,1,8,fp)!=8) return false;
+    for (int i=0;i<t->len;i++) {
+        q36_kvstore_le_put32(head,t->v[i]);
+        if (fwrite(head,1,4,fp)!=4) return false;
+    }
+    for (size_t i=0;i<w->image_count;i++) {
+        agent_image_file file=w->files[i];
+        q36_kvstore_le_put32(head,w->images[i].token_start);
+        q36_kvstore_le_put32(head+4,file.len);
+        if (fwrite(head,1,8,fp)!=8 || fwrite(file.data,1,file.len,fp)!=file.len) return false;
+    }
+    return true;
+}
+
+static bool agent_image_payload_read(agent_worker *w, FILE *fp, const q36_kvstore_entry *hdr,
+                                     agent_kv_session_meta *meta, char *err, size_t errlen) {
+    if (!meta || !q36_engine_has_vision(w->engine)) {
+        snprintf(err,errlen,"reopening an image session requires --vision FILE");
+        return false;
+    }
+    uint8_t head[8];
+    uint64_t bytes=hdr->payload_bytes, fixed=8+(uint64_t)hdr->tokens*4;
+    q36_tokens t={0};
+    bool ok=false;
+    if (hdr->tokens > (uint32_t)q36_session_ctx(w->session) || bytes<fixed ||
+        fread(head,1,8,fp)!=8 || memcmp(head,"IMG\1",4)) goto done;
+    uint32_t count=q36_kvstore_le_get32(head+4);
+    bytes-=fixed;
+    if (!count || count>hdr->tokens || count>bytes/9) goto done;
+    uint32_t vocab=q36_engine_vocab_size(w->engine);
+    for (uint32_t i=0;i<hdr->tokens;i++) {
+        if (fread(head,1,4,fp)!=4 || q36_kvstore_le_get32(head)>=vocab) goto done;
+        q36_tokens_push(&t,q36_kvstore_le_get32(head));
+    }
+    meta->images=calloc(count,sizeof(*meta->images));
+    meta->files=calloc(count,sizeof(*meta->files));
+    if (!meta->images || !meta->files) goto done;
+    meta->count=count;
+    uint64_t end=0;
+    for (unsigned i=0;i<count;i++) {
+        if (bytes<8 || fread(head,1,8,fp)!=8) goto done;
+        q36_vision_span *span=meta->images+i;
+        agent_image_file *file=meta->files+i;
+        span->token_start=q36_kvstore_le_get32(head);
+        file->len=q36_kvstore_le_get32(head+4);
+        if (span->token_start<end || span->token_start>=hdr->tokens ||
+            !file->len || file->len>Q36_IMAGE_MAX_ENCODED_BYTES || file->len>bytes-8) goto done;
+        file->data=malloc(file->len);
+        if (!file->data || fread(file->data,1,file->len,fp)!=file->len ||
+            !q36_engine_vision_encode_memory(w->engine,file->data,file->len,
+                                             &span->embedding,err,errlen)) goto done;
+        bytes-=8+file->len;
+        end=(uint64_t)span->token_start+span->embedding.token_count;
+        if (end>hdr->tokens) goto done;
+    }
+    if (!bytes) ok=q36_session_sync_vision(w->session,&t,meta->images,count,err,errlen)==0;
+done:
+    q36_tokens_free(&t);
+    if (!ok && err && errlen && !err[0]) snprintf(err,errlen,"invalid image session");
+    return ok;
 }
 
 /* Load a KV file and optionally verify either its session identity or exact
@@ -4791,11 +4946,14 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     }
 
     char load_err[160] = {0};
-    if (ok && hdr.payload_bytes == 0) {
+    if (ok && (hdr.ext_flags & Q36_KVSTORE_EXT_SESSION_IMAGES)) {
+        ok=agent_image_payload_read(w,fp,&hdr,meta_out,err,err_len);
+        if (!ok) q36_session_invalidate(w->session);
+    } else if (ok && hdr.payload_bytes == 0) {
         q36_tokens rebuilt = {0};
         q36_tokenize_rendered_chat(w->engine, text, &rebuilt);
         expected_tokens = (uint32_t)rebuilt.len;
-        if (agent_worker_sync_tokens(w, &rebuilt, true, err, err_len) != 0) {
+        if (q36_session_sync(w->session, &rebuilt, err, err_len) != 0) {
             q36_session_invalidate(w->session);
             ok = false;
         }
@@ -4821,7 +4979,6 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
             q36_tokens_copy(loaded_tokens, live);
         }
         if (meta_out) {
-            agent_kv_session_meta_free(meta_out);
             meta_out->has_title_trailer = has_title;
             meta_out->legacy_identity = !has_title;
             q36_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
@@ -4849,7 +5006,7 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
                                uint64_t session_created_at,
                                char *err, size_t err_len) {
     const q36_tokens *live = q36_session_tokens(w->session);
-    if (!agent_tokens_equal(live, tokens)) {
+    if ((!session_title || !w->image_count) && !agent_tokens_equal(live, tokens)) {
         snprintf(err, err_len, "live KV state does not match session transcript");
         return false;
     }
@@ -4883,7 +5040,9 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     if (sha_out) memcpy(sha_out, sha, sizeof(sha));
 
     char save_err[160] = {0};
-    uint64_t payload_bytes = q36_session_payload_bytes(w->session);
+    bool images = session_identity && w->image_count;
+    uint64_t payload_bytes = images ? agent_image_payload_size(w,tokens) :
+                                      q36_session_payload_bytes(w->session);
     if (!payload_bytes) {
         snprintf(err, err_len, "session has no valid KV payload");
         free(text);
@@ -4915,7 +5074,8 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     uint8_t h[Q36_KVSTORE_FIXED_HEADER];
     q36_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
                             q36_kvstore_reason_code(reason),
-                            session_identity ? Q36_KVSTORE_EXT_SESSION_TITLE : 0,
+                            (session_identity ? Q36_KVSTORE_EXT_SESSION_TITLE : 0) |
+                            (images ? Q36_KVSTORE_EXT_SESSION_IMAGES : 0),
                             (uint32_t)tokens->len, 0,
                             (uint32_t)q36_session_ctx(w->session),
                             created_at, now, payload_bytes);
@@ -4928,7 +5088,8 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
               fwrite(text, 1, text_len, fp) == text_len;
     off_t payload_start = ok ? ftello(fp) : -1;
     ok = payload_start >= 0 &&
-         q36_session_save_payload(w->session, fp, save_err, sizeof(save_err)) == 0 &&
+         (images ? agent_image_payload_write(w,fp,tokens) :
+                   q36_session_save_payload(w->session, fp, save_err, sizeof(save_err)) == 0) &&
          ftello(fp) - payload_start == (off_t)payload_bytes &&
          (!session_identity ||
           agent_kv_write_title_trailer(fp, session_title, save_err, sizeof(save_err))) &&
@@ -4962,7 +5123,8 @@ static void agent_worker_build_system_tokens(agent_worker *w, q36_tokens *out, b
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system, &thinking,
                                w->cfg->edit_upto);
     q36_muse_prepare_system(w->engine,out,mode,"google_search");
-    q36_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+    if (!q36_engine_is_nemochonk(w->engine))
+        q36_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
 }
 
 static void agent_publish_system_status(agent_worker *w, const char *msg) {
@@ -5332,13 +5494,7 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
         snprintf(err, err_len, "nothing to save");
         return false;
     }
-    if (w->image_count) {
-        snprintf(err, err_len,
-                 "sessions containing images cannot be saved yet");
-        return false;
-    }
-
-    if (agent_worker_sync_tokens(w, &w->transcript, false, err, err_len) != 0)
+    if (!w->image_count && agent_worker_sync_tokens(w, &w->transcript, false, err, err_len) != 0)
         return false;
     if (!agent_mkdir_p(w->cache_dir)) {
         snprintf(err, err_len, "failed to create %s", w->cache_dir);
@@ -6041,7 +6197,39 @@ static char *agent_muse_history(const char *text,size_t *len) {
     return buf_take(&history);
 }
 
+static char *agent_nano_history(agent_worker *w, const q36_tokens *t, size_t *len) {
+    q36_engine *e=w->engine;
+    int user=agent_special_token_id(e,"[INST]"), reply=agent_special_token_id(e,"[/INST]");
+    int tool=agent_special_token_id(e,"[TOOL_RESULTS]"), result=agent_special_token_id(e,"[/TOOL_RESULTS]");
+    int system=agent_special_token_id(e,"[SYSTEM_PROMPT]");
+    enum {SKIP,USER,TOOL,ASSISTANT} role=SKIP;
+    native_tool_stream stream={0};
+    buf history={0};
+    for (int i=0;i<t->len;i++) {
+        int id=t->v[i];
+        if (id==user || id==tool || id==system || id==reply || id==result || id==q36_token_eos(e)) {
+            if (role==TOOL) buf_puts(&history,"</tool_result>");
+            if (role!=SKIP) buf_puts(&history,"<|im_end|>\n");
+            native_tool_reset(&stream);
+            stream.chat=(q36_chat_stream){0};
+            role=id==user ? USER : id==tool ? TOOL : id==reply || id==result ? ASSISTANT : SKIP;
+            if (role==ASSISTANT) buf_puts(&history,"<|im_start|>assistant\n");
+            else if (role!=SKIP) buf_puts(&history,"<|im_start|>user\n");
+            if (role==TOOL) buf_puts(&history,"<tool_result>");
+        } else if (role!=SKIP) {
+            size_t n;
+            char *piece=role==ASSISTANT ? nano_tool_piece(&stream,e,id,false,&n) : q36_token_text(e,id,&n);
+            buf_append(&history,piece,n);
+            free(piece);
+        }
+    }
+    native_tool_reset(&stream);
+    *len=history.len;
+    return buf_take(&history);
+}
+
 static char *agent_history_text(agent_worker *w, const q36_tokens *t, size_t *len) {
+    if (q36_engine_is_nemochonk(w->engine)) return agent_nano_history(w,t,len);
     if (q36_engine_is_inkling(w->engine)) return agent_inkling_history(w, t, len);
     char *text = q36_kvstore_render_tokens_text(w->engine, t, len);
     if (text && q36_engine_is_muse(w->engine)) {
@@ -6423,6 +6611,15 @@ static bool agent_worker_strip_session(agent_worker *w, const char *prefix,
         return false;
     }
 
+    if (hdr.ext_flags & Q36_KVSTORE_EXT_SESSION_IMAGES) {
+        if (sha_out) memcpy(sha_out,sha,41);
+        if (tokens_out) *tokens_out=hdr.tokens;
+        free(title);
+        free(text);
+        free(path);
+        return true;
+    }
+
     q36_tokens stripped_tokens = {0};
     q36_tokenize_rendered_chat(w->engine, text, &stripped_tokens);
     uint32_t stripped_token_count = (uint32_t)stripped_tokens.len;
@@ -6537,6 +6734,12 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         w->chatlog = log;
         w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
         agent_worker_images_clear(w);
+        w->images=meta.images;
+        w->files=meta.files;
+        w->image_count=w->image_cap=meta.count;
+        meta.images=NULL;
+        meta.files=NULL;
+        meta.count=0;
         q36_tokens_free(&w->transcript);
         w->transcript = loaded;
         free(w->session_title);
@@ -6553,7 +6756,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         w->user_activity = true;
         w->session_dirty = false;
         w->status.state = AGENT_WORKER_IDLE;
-        w->status.ctx_used = w->transcript.len;
+        if (!w->api) w->status.ctx_used = w->transcript.len;
         w->status.ctx_size = w->cfg->gen.ctx_size;
         w->status.prefill_tps = 0.0;
         w->status.greedy_sampling = false;
@@ -6967,8 +7170,19 @@ static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     if (!path || !path[0]) return xstrdup("Tool error: write requires path\n");
     if (!content) return xstrdup("Tool error: write requires content\n");
     size_t len = strlen(content);
+    char *terminated = NULL;
+    if ((!len || content[len-1] != '\n') &&
+        agent_parse_bool_default(agent_tool_arg_value(call, "final_newline"), false)) {
+        terminated = xmalloc(len + 2);
+        memcpy(terminated, content, len);
+        terminated[len++] = '\n';
+        terminated[len] = '\0';
+        content = terminated;
+    }
     char err[256];
-    if (agent_replace_file(path, content, len, NULL, 0, err, sizeof(err)) != 0) {
+    int rc = agent_replace_file(path, content, len, NULL, 0, err, sizeof(err));
+    free(terminated);
+    if (rc != 0) {
         agent_buf b = {0};
         agent_buf_puts(&b, "Tool error: ");
         agent_buf_puts(&b, err);
@@ -7883,6 +8097,17 @@ static void test_agent_thinking_budget_modes(void) {
     q36_chat_apply_thinking_control("<|think_off|>", &w.thinking_enabled);
     agent_cycle_think_mode(&w);
     AGENT_TEST_ASSERT(cfg.gen.think_mode == Q36_THINK_LOW);
+
+    cfg.gen.ctx_size = 4096;
+    cfg.gen.think_mode = Q36_THINK_HIGH;
+    w.status.think_profile = AGENT_THINK_NEMOCHONK;
+    const char *nano[] = {"max", "low", "high"};
+    for (size_t i = 0; i < sizeof(nano)/sizeof(*nano); i++) {
+        agent_cycle_think_mode(&w);
+        AGENT_TEST_ASSERT(!strcmp(q36_think_mode_name(agent_worker_think_mode(&w)), nano[i]));
+        AGENT_TEST_ASSERT(w.status.think_mode == agent_worker_think_mode(&w));
+        AGENT_TEST_ASSERT(cfg.gen.thinking_budget == 8000);
+    }
 }
 
 static void test_agent_mtp_options(void) {
@@ -8894,10 +9119,20 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     const char *log_path = w->chatlog.path;
     size_t nenv = 0;
     while (environ[nenv]) nenv++;
-    char **env = xmalloc((nenv + 2) * sizeof(*env));
+    char **env = xmalloc((nenv + 3) * sizeof(*env));
+    char start[160] = "Q36_SESSION_START=";
+    size_t keylen = strlen(start);
     size_t n = 0;
     for (size_t i = 0; i < nenv; i++)
-        if (strncmp(environ[i], "Q36_CHAT_LOG=", 13)) env[n++] = environ[i];
+        if ((!w->connection || (strncmp(environ[i], "Q36_API_KEY=", 12) &&
+                                strncmp(environ[i], "OPENAI_API_KEY=", 15) &&
+                                strncmp(environ[i], "OPENROUTER_API_KEY=", 19))) &&
+            strncmp(environ[i], "Q36_CHAT_LOG=", 13) &&
+            strncmp(environ[i], start, keylen)) env[n++] = environ[i];
+    if (w->session_created_at) {
+        agent_local_time((time_t)w->session_created_at, start + keylen, sizeof(start) - keylen);
+        env[n++] = start;
+    }
     agent_buf binding = {0};
     if (log_path) {
         agent_buf_puts(&binding, "Q36_CHAT_LOG=");
@@ -9339,8 +9574,10 @@ static void agent_tool_observation_add_image(agent_tool_observation *obs,
     if (obs->image_count == obs->image_cap) {
         size_t cap = obs->image_cap ? obs->image_cap * 2 : 2;
         obs->images = xrealloc(obs->images, cap * sizeof(obs->images[0]));
+        obs->files = xrealloc(obs->files, cap * sizeof(*obs->files));
         obs->image_cap = cap;
     }
+    obs->files[obs->image_count] = (agent_image_file){0};
     obs->images[obs->image_count++] = *embedding;
     memset(embedding, 0, sizeof(*embedding));
     if (obs->part_count == obs->part_cap) {
@@ -9357,6 +9594,8 @@ static void agent_tool_observation_free(agent_tool_observation *obs) {
     for (size_t i = 0; i < obs->image_count; i++)
         q36_vision_embedding_free(&obs->images[i]);
     free(obs->parts);
+    for (size_t i=0;i<obs->image_count;i++) free(obs->files[i].data);
+    free(obs->files);
     free(obs->images);
     memset(obs, 0, sizeof(*obs));
 }
@@ -9377,9 +9616,12 @@ static void agent_tool_view_image(agent_worker *w,
     q36_vision_embedding embedding = {0};
     char err[256] = {0};
     char expanded[PATH_MAX];
+    agent_image_file file = {0};
     int encoded = agent_expand_home_path(path, expanded, sizeof(expanded)) &&
-        q36_engine_vision_encode_file(w->engine, expanded, &embedding, err, sizeof(err));
+        q36_image_read_file(expanded, &file.data, &file.len, err, sizeof(err)) &&
+        q36_engine_vision_encode_memory(w->engine, file.data, file.len, &embedding, err, sizeof(err));
     if (!encoded) {
+        free(file.data);
         agent_tool_observation_puts(obs, "Tool error: view_image failed: ");
         agent_tool_observation_puts(obs, err[0] ? err : "unable to decode image");
         agent_tool_observation_puts(obs, "\n");
@@ -9390,6 +9632,7 @@ static void agent_tool_view_image(agent_worker *w,
     snprintf(shown, sizeof(shown), "\n[tool:view_image] %s\n", path);
     agent_publish(w, shown, strlen(shown));
     agent_tool_observation_add_image(obs, &embedding);
+    obs->files[obs->image_count-1] = file;
     char meta[PATH_MAX + 192];
     snprintf(meta, sizeof(meta),
              "\nImage observation attached (%ux%u, %u visual tokens).\n",
@@ -9546,11 +9789,13 @@ static agent_tool_observation agent_execute_tool_observation(
 typedef struct {
     char call[41];
     char result[41];
+    char reply[41];
 } agent_tool_step;
 
 static void agent_tool_step_key(agent_tool_step *step, const agent_tool_call *call) {
     /* These tools advance a cursor or wait for an existing job. */
-    if (!call->name || !strcmp(call->name, "more") || !strcmp(call->name, "bash_status")) return;
+    if (!call->name || !strcmp(call->name, "more") || !strcmp(call->name, "bash_status") ||
+        !strcmp(call->name, "bash_stop") || !strcmp(call->name, "view_image")) return;
     agent_buf key = {0};
     agent_buf_append(&key, call->name, strlen(call->name) + 1);
     for (int i = 0; i < call->argc; i++) {
@@ -9563,6 +9808,7 @@ static void agent_tool_step_key(agent_tool_step *step, const agent_tool_call *ca
 
 static void agent_tool_step_result(agent_tool_step *step, const char *result) {
     const char *body = "Tool result 1 (bash):\nbash job=";
+    if (!strncmp(result,"bash job=",9)) body="bash job=";
     if (!strncmp(result, body, strlen(body))) {
         const char *header_end = strchr(result + strlen(body), '\n');
         const char *done = strstr(result + strlen(body), " status=done ");
@@ -9579,7 +9825,7 @@ static bool agent_tool_loop(const agent_tool_step recent[6], const agent_tool_st
     if (!next->call[0]) return false;
     for (int period = 1; period <= 3; period++) {
         const agent_tool_step *cycle = recent + 6 - period * 2;
-        if (strcmp(cycle[0].call, next->call)) continue;
+        if (strcmp(cycle[0].call, next->call) || strcmp(cycle[0].reply, next->reply)) continue;
         int i = 0;
         while (i < period && cycle[i].result[0] &&
                !memcmp(&cycle[i], &cycle[i + period], sizeof(*cycle))) i++;
@@ -9587,6 +9833,15 @@ static bool agent_tool_loop(const agent_tool_step recent[6], const agent_tool_st
     }
     return false;
 }
+
+static void agent_tool_record(agent_tool_step recent[6], const agent_tool_step *step) {
+    memmove(recent,recent+1,5*sizeof(*recent));
+    recent[5]=*step;
+}
+
+static const char agent_tool_loop_warning[] =
+    "Tool skipped because these calls keep returning the same results. "
+    "Try a different approach or explain what is blocking progress.\n";
 
 static void agent_vision_spans_free(q36_vision_span *spans, size_t count) {
     if (!spans) return;
@@ -9717,7 +9972,7 @@ static bool agent_tool_observation_commit(agent_worker *w,
         return false;
     q36_tokens_free(&w->transcript);
     w->transcript = next;
-    agent_worker_images_append(w, spans, obs->image_count);
+    agent_worker_images_append(w, spans, obs->files, obs->image_count);
     free(spans);
     return true;
 }
@@ -9757,18 +10012,10 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
 /* Decide when to compact before an ordinary turn or before appending a large
  * tool result.  The fixed free-token threshold is capped proportionally for
  * smaller contexts so tests with tiny contexts still compact rather than fail. */
-static bool agent_worker_should_compact(agent_worker *w) {
-    int ctx = w->cfg->gen.ctx_size, used = w->transcript.len;
+static bool agent_worker_should_compact(agent_worker *w, int extra) {
+    int ctx = w->cfg->gen.ctx_size, used = w->transcript.len + extra;
     return agent_context_should_compact(ctx, used) ||
            (used > 0 && ctx - used <= agent_compact_reserve_tokens(w) + 128);
-}
-
-static int agent_special_token_id(q36_engine *engine, const char *rendered) {
-    q36_tokens t = {0};
-    q36_tokenize_rendered_chat(engine, rendered, &t);
-    int id = t.len == 1 ? t.v[0] : -1;
-    q36_tokens_free(&t);
-    return id;
 }
 
 static bool agent_header_matches(const q36_tokens *header, const int *at, int left) {
@@ -9819,7 +10066,22 @@ static int agent_compact_tail_start(agent_worker *w, const q36_tokens *history,
                                     int sys_len, int summary_bottom) {
     q36_tokens user = {0}, assistant = {0}, wrapped = {0};
     q36_engine *e = w->engine;
-    if (q36_engine_is_muse(e)) {
+    if (q36_engine_is_nemochonk(e)) {
+        int budget = agent_compact_tail_budget(w->cfg->gen.ctx_size);
+        int target = history->len - budget;
+        if (target < sys_len) target = sys_len;
+        if (target > summary_bottom) target = summary_bottom;
+        int inst = agent_special_token_id(e, "[INST]");
+        int after = agent_special_token_id(e, "[/TOOL_RESULTS]");
+        int best = -1, result = -1;
+        for (int i = sys_len; i < history->len && i <= summary_bottom; i++) {
+            if (i < history->len - 2*budget) continue;
+            if (history->v[i] == inst && (best < 0 || abs(i-target) < abs(best-target))) best = i;
+            if (i < summary_bottom && history->v[i] == after &&
+                (result < 0 || abs(i+1-target) < abs(result-target))) result = i+1;
+        }
+        return best >= 0 ? best : result >= 0 ? result : target;
+    } else if (q36_engine_is_muse(e)) {
         q36_tokenize_rendered_chat(e, "<|start|>user<|message|>", &user);
         q36_tokenize_rendered_chat(e, "<|start|>assistant", &assistant);
     } else if (q36_engine_is_inkling(e)) {
@@ -9901,6 +10163,7 @@ static bool agent_compact_keep_token(agent_compact_output *out, int token) {
 
 /* Native models can start directly in the public text channel. */
 static void agent_summary_prefix(q36_engine *e, q36_tokens *t) {
+    if (q36_engine_is_nemochonk(e)) return;
     if (q36_engine_is_inkling(e))
         q36_tokenize_rendered_chat(e, "<|message_model|><|content_text|>", t);
     else if (q36_engine_is_muse(e))
@@ -9924,16 +10187,57 @@ static int agent_compact_reserve_tokens(agent_worker *w) {
 }
 
 static int agent_compact_image_boundary(const q36_vision_span *images, size_t count,
-                                        int pos) {
+                                        int pos, int wrapper) {
     for (size_t i = 0; i < count; i++) {
         const q36_vision_span *span = &images[i];
-        int wrapper = 1;
         int start = (int)span->token_start - wrapper;
         uint64_t end = (uint64_t)span->token_start +
                        span->embedding.token_count + (unsigned)wrapper;
         if (pos > start && (uint64_t)pos < end) return start;
     }
     return pos;
+}
+
+/* Only complete reasoning inside earlier assistant messages is disposable.
+ * Source positions refer to the unmodified transcript until the rebuild
+ * succeeds. A tool payload or a resumed response is never edited. */
+static int agent_nano_clean_tail(q36_engine *e, q36_tokens *t, int start, int end,
+                                 q36_vision_span *images, size_t count) {
+    int user = agent_special_token_id(e, "[INST]");
+    int result = agent_special_token_id(e, "[TOOL_RESULTS]");
+    int system = agent_special_token_id(e, "[SYSTEM_PROMPT]");
+    int reply = agent_special_token_id(e, "[/INST]");
+    int after = agent_special_token_id(e, "[/TOOL_RESULTS]");
+    int call = agent_special_token_id(e, "[TOOL_CALLS]");
+    int open = -1, write = start;
+    bool assistant = false;
+    size_t image = 0;
+    for (int i = start; i < t->len; i++) {
+        int id = t->v[i];
+        if (image < count && images[image].token_start == (uint32_t)i) {
+            images[image++].token_start = write;
+            open = -1;
+        }
+        if (i < end) {
+            if (id == reply || id == after) {
+                assistant = true;
+                open = -1;
+            } else if (id == user || id == system || id == result || id == call || id == q36_token_eos(e)) {
+                assistant = false;
+                open = -1;
+            } else if (assistant && id == q36_token_think_start(e)) {
+                open = write;
+            } else if (id == q36_token_think_end(e) && open >= 0) {
+                write = open;
+                open = -1;
+                continue;
+            }
+        }
+        t->v[write++] = id;
+    }
+    int removed = t->len - write;
+    t->len = write;
+    return removed;
 }
 
 /* Perform the full compaction exchange and rebuild the live Q36 session from
@@ -9948,6 +10252,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
     q36_tokens sys = {0};
     agent_worker_build_system_tokens(w, &sys, w->thinking_enabled);
+    if (q36_engine_is_nemochonk(w->engine)) agent_session_context(w, &sys);
     if (bottom <= sys.len) {
         q36_tokens_free(&sys);
         return true;
@@ -9978,11 +10283,12 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(prompt_text);
     bool inkling = q36_engine_is_inkling(w->engine);
     bool muse = q36_engine_is_muse(w->engine);
+    bool nano = q36_engine_is_nemochonk(w->engine);
     agent_summary_prefix(w->engine, &summary_suffix);
     int summary_bottom = history.len;
     if (summary_bottom > ctx - summary_suffix.len - summary_budget - 16)
         summary_bottom = ctx - summary_suffix.len - summary_budget - 16;
-    summary_bottom = agent_compact_image_boundary(w->images, w->image_count, summary_bottom);
+    summary_bottom = agent_compact_image_boundary(w->images, w->image_count, summary_bottom, !nano);
     if (summary_bottom <= sys.len) {
         snprintf(err, err_len, "context too small to summarize this conversation; use a larger --ctx");
         q36_tokens_free(&summary_suffix);
@@ -9996,16 +10302,20 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_tokens_append_range(&prompt, &w->transcript, 0, summary_bottom);
     /* A bounded prefix may end inside a user message, thinking, or code.
      * Close it only in the private summary prompt; the real tail is untouched. */
-    int im_start = agent_special_token_id(w->engine, muse ? "<|start|>" :
+    int im_start = agent_special_token_id(w->engine, nano ? "[INST]" : muse ? "<|start|>" :
                                           inkling ? "<|message_model|>" : "<|im_start|>");
-    int im_end = muse ? q36_token_eos(w->engine) :
+    int im_end = (muse || nano) ? q36_token_eos(w->engine) :
                  agent_special_token_id(w->engine, inkling ? "<|end_message|>" : "<|im_end|>");
-    int think_start = agent_special_token_id(w->engine, inkling ? "<|content_thinking|>" : "<think>");
+    int think_start = q36_token_think_start(w->engine);
     int think_end = q36_token_think_end(w->engine);
     int user = inkling ? agent_special_token_id(w->engine, "<|message_user|>") : im_start;
-    int sys_id = inkling ? agent_special_token_id(w->engine, "<|message_system|>") : im_start;
-    int tool = inkling ? agent_special_token_id(w->engine, "<|message_tool|>") : im_start;
+    int sys_id = nano ? agent_special_token_id(w->engine, "[SYSTEM_PROMPT]") : inkling ? agent_special_token_id(w->engine, "<|message_system|>") : im_start;
+    int tool = nano ? agent_special_token_id(w->engine, "[TOOL_RESULTS]") : inkling ? agent_special_token_id(w->engine, "<|message_tool|>") : im_start;
+    int user_end = nano ? agent_special_token_id(w->engine, "[/INST]") : -1;
+    int tool_end = nano ? agent_special_token_id(w->engine, "[/TOOL_RESULTS]") : -1;
+    int system_end = nano ? agent_special_token_id(w->engine, "[/SYSTEM_PROMPT]") : -1;
     bool message_open = false, think_open = false, assistant = false;
+    int close = -1;
     for (int i = 0; i < prompt.len; i++) {
         int token = prompt.v[i];
         if (token == im_start || token == user || token == sys_id || token == tool) {
@@ -10013,12 +10323,22 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             think_open = false;
             assistant = token == im_start;
         }
+        if (nano) {
+            if (token == user) close = user_end;
+            if (token == tool) close = tool_end;
+            if (token == sys_id) close = system_end;
+            if (token == user_end || token == tool_end) close = im_end;
+            if (token == im_end || token == system_end) close = -1;
+        }
         if (token == im_end) { message_open = false; think_open = false; }
         if (token == think_start) think_open = true;
         if (token == think_end) think_open = false;
         if (token == q36_token_eos(w->engine)) assistant = false;
     }
-    if (message_open) {
+    if (nano) {
+        if (think_open) q36_tokens_push(&prompt, think_end);
+        if (close >= 0) q36_tokens_push(&prompt, close);
+    } else if (message_open) {
         if (!inkling && !muse && think_open) q36_tokenize_rendered_chat(w->engine, "</think>\n", &prompt);
         q36_tokenize_rendered_chat(w->engine, muse ? "<|eot|>" :
                                    inkling ? "<|end_message|>" : "<|im_end|>\n", &prompt);
@@ -10044,7 +10364,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         think_budget = AGENT_COMPACT_SUMMARY_MAX_TOKENS;
     agent_compact_output out = {.think_start = q36_token_think_start(w->engine),
                                 .think_end = q36_token_think_end(w->engine)};
-    int tool_id = agent_special_token_id(w->engine, inkling ? "<|content_invoke_tool_json|>" :
+    int tool_id = agent_special_token_id(w->engine, nano ? "[TOOL_CALLS]" : inkling ? "<|content_invoke_tool_json|>" :
                                          muse ? "<|eom|>" : "<tool_call>");
 
     q36_session_set_progress(w->session, worker_progress_cb, w);
@@ -10053,7 +10373,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     size_t summary_images = 0;
     while (summary_images < w->image_count &&
            (uint64_t)w->images[summary_images].token_start +
-           w->images[summary_images].embedding.token_count < (uint64_t)summary_bottom)
+           w->images[summary_images].embedding.token_count + !nano <= (uint64_t)summary_bottom)
         summary_images++;
     int sync_rc = agent_session_sync(w, &prompt, w->images, summary_images,
                                     true, err, err_len);
@@ -10127,12 +10447,14 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
         w->status.generated = out.visible + out.hidden;
+        w->status.compact_hidden = out.hidden;
         w->status.gen_tps = dt > 0.0 ? (double)w->status.generated / dt : 0.0;
         w->status.greedy_sampling = false;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
     q36_tokens_free(&prompt);
+    agent_trace(w,"compaction tokens summary=%d thinking=%d budget=%d",out.visible,out.hidden,summary_budget);
     if (!summary.len || strspn(summary.ptr, " \t\r\n") == summary.len) {
         if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         snprintf(err, err_len, "empty compaction summary; keeping the previous conversation");
@@ -10147,7 +10469,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     }
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
     int tail_start = agent_compact_tail_start(w, &history, sys.len, summary_bottom);
-    tail_start = agent_compact_image_boundary(w->images, w->image_count, tail_start);
+    tail_start = agent_compact_image_boundary(w->images, w->image_count, tail_start, !nano);
     q36_tokens compacted = {0};
     q36_tokens_copy(&compacted, &sys);
     if (inkling) q36_chat_append_assistant_prefix(w->engine, &compacted, agent_worker_think_mode(w));
@@ -10160,6 +10482,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         agent_buf_puts(&summary_msg, "\n");
     agent_buf_puts(&summary_msg, "[End compacted summary. Recent conversation continues verbatim below.]\n\n");
     q36_chat_append_message(w->engine, &compacted, "user", summary_msg.ptr);
+    if (nano) q36_chat_append_assistant_prefix(w->engine, &compacted, agent_worker_think_mode(w));
     free(summary_msg.ptr);
     free(summary.ptr);
 
@@ -10174,7 +10497,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             if (w->transcript.v[i] == think_end) in_think = false;
         }
         resumed_start = compacted.len;
-        if (inkling)
+        if (nano) {
+            if (in_think) q36_tokens_push(&compacted, think_start);
+        } else if (inkling)
             q36_tokenize_rendered_chat(w->engine, in_think ? "<|message_model|><|content_thinking|>" :
                                       "<|message_model|><|content_text|>", &compacted);
         else {
@@ -10195,23 +10520,6 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     if (open_assistant && resumed_start < 0)
         resumed_start = tail_dst_start + *open_assistant - tail_start;
     agent_tokens_append_range(&compacted, &w->transcript, tail_start, bottom);
-    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
-    if (keep_call && compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
-        /* Too little completed history. Let the caller retry a smaller edit. */
-        q36_tokens_free(&compacted);
-        q36_tokens_free(&sys);
-        q36_session_invalidate(w->session);
-        return true;
-    }
-    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
-        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
-        q36_tokens_free(&compacted);
-        q36_tokens_free(&sys);
-        q36_session_invalidate(w->session);
-        return false;
-    }
-
-
     q36_vision_span *old_images = w->images;
     size_t old_image_count = w->image_count;
     size_t old_image_cap = w->image_cap;
@@ -10242,6 +10550,34 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         }
     }
 
+    if (nano) {
+        int end = resumed_start >= 0 ? resumed_start : compacted.len;
+        int removed = agent_nano_clean_tail(w->engine, &compacted, tail_dst_start, end,
+                                             new_images, new_image_count);
+        if (resumed_start >= 0) resumed_start -= removed;
+        agent_trace(w, "compaction removed_thinking=%d", removed);
+    }
+    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
+    if (keep_call && compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
+        /* Too little completed history. Let the caller retry a smaller edit. */
+        free(new_images);
+        free(kept_images);
+        q36_tokens_free(&compacted);
+        q36_tokens_free(&sys);
+        q36_session_invalidate(w->session);
+        return true;
+    }
+    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
+        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
+        free(new_images);
+        free(kept_images);
+        q36_tokens_free(&compacted);
+        q36_tokens_free(&sys);
+        q36_session_invalidate(w->session);
+        return false;
+    }
+
+
     if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
         bottom, compacted.len, bottom - tail_start);
@@ -10265,8 +10601,13 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         q36_tokens_free(&sys);
         return false;
     }
+    size_t kept = 0;
     for (size_t i = 0; i < old_image_count; i++) {
-        if (!kept_images[i]) q36_vision_embedding_free(&old_images[i].embedding);
+        if (kept_images[i]) w->files[kept++] = w->files[i];
+        else {
+            free(w->files[i].data);
+            q36_vision_embedding_free(&old_images[i].embedding);
+        }
     }
     free(old_images);
     free(kept_images);
@@ -10303,11 +10644,15 @@ static bool agent_worker_user_fits(agent_worker *w, const q36_tokens *message,
                                    char *err, size_t err_len) {
     q36_tokens sys = {0};
     agent_worker_build_system_tokens(w, &sys, w->thinking_enabled);
+    if (q36_engine_is_nemochonk(w->engine)) agent_session_context(w, &sys);
     int ctx = w->cfg->gen.ctx_size;
     bool ok = message->len < ctx - sys.len - 4;
     q36_tokens_free(&sys);
-    if (!ok) snprintf(err, err_len,
-        "user message is too large for --ctx %d; use a larger context or a smaller message", ctx);
+    if (!ok) {
+        w->input_rejected = true;
+        snprintf(err, err_len,
+            "user message is too large for --ctx %d; use a larger context or a smaller message", ctx);
+    }
     return ok;
 }
 
@@ -10321,6 +10666,7 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
         ok = agent_worker_compact(w, "make room for incoming user message", err, err_len);
         if (ok && message.len >= ctx - w->transcript.len - 4) {
             snprintf(err, err_len, "user message does not fit after compaction; use a larger --ctx");
+            w->input_rejected = true;
             ok = false;
         }
     }
@@ -10334,7 +10680,23 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
         if (ferror(w->chatlog.fp)) {
             snprintf(err, err_len, "writing chat log: %s", strerror(errno));
             ok = false;
-        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+        }
+    }
+    /* The model never saw the rejected input. Mark the gap once, without
+     * forcing another compaction or retaining any of the rejected text. */
+    if (ok && w->input_rejected && q36_engine_is_qwen4(w->engine)) {
+        q36_tokens note = {0};
+        q36_chat_append_message(w->engine, &note, "system",
+            "The previous message did not fit in the context. No action was taken for that message. "
+            "Use the tools defined above for local file and system work. "
+            "To call a tool, emit a <tool_call> block with a <function=...> and its parameters.");
+        if (!agent_worker_should_compact(w, note.len + message.len))
+            agent_tokens_append_range(&w->transcript, &note, 0, note.len);
+        q36_tokens_free(&note);
+    }
+    if (ok) {
+        w->input_rejected = false;
+        agent_tokens_append_range(&w->transcript, &message, 0, message.len);
     }
     q36_tokens_free(&message);
     return ok;
@@ -10342,7 +10704,7 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
 
 static bool agent_worker_compact_if_needed(agent_worker *w, const char *reason,
                                            char *err, size_t err_len) {
-    if (!agent_worker_should_compact(w)) return true;
+    if (!agent_worker_should_compact(w, 0)) return true;
     return agent_worker_compact(w, reason, err, err_len);
 }
 
@@ -10358,6 +10720,7 @@ static bool agent_mtp_boundary_text(const char *text, size_t len) {
 
 static bool agent_mtp_boundary(void *ud, int token) {
     q36_engine *engine = ud;
+    if (q36_engine_is_nemochonk(engine)) return nano_mtp_boundary(ud,token);
     if (token == q36_token_eos(engine)) return true;
     size_t len = 0;
     char *text = q36_token_text(engine, token, &len);
@@ -10430,7 +10793,13 @@ static void worker_emit_generated_token(agent_worker *w, int token,
     size_t text_len = 0;
     char *text = q36_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
-    if (q36_engine_is_muse(w->engine)) {
+    if (q36_engine_is_nemochonk(w->engine)) {
+        free(text);
+        native_tool_stream *native=&stream->parser->native;
+        bool reasoning=native->chat.thinking;
+        text=nano_tool_piece(native,w->engine,token,stream->renderer->format_thinking,&text_len);
+        agent_stream_native_text(stream,text,text_len,reasoning && native->chat.thinking);
+    } else if (q36_engine_is_muse(w->engine)) {
         native_tool_stream *native=&stream->parser->native;
         bool reasoning=native->chat.body && native->chat.thinking;
         free(text);
@@ -10668,7 +11037,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     }
     if (!w->session_title) {
         w->session_title = agent_session_title_from_prompt(user_content, 0);
-        w->session_created_at = (uint64_t)time(NULL);
+        if (!w->session_created_at) w->session_created_at = (uint64_t)time(NULL);
         agent_session_identity_sha(w->session_title, w->session_created_at,
                                    w->session_sha);
     }
@@ -10693,6 +11062,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     int consecutive_failures = 0;
     int carried_generation = 0;
     bool inkling = q36_engine_is_inkling(w->engine);
+    bool nano = q36_engine_is_nemochonk(w->engine);
     int excluded_token = -1;
     agent_tool_step recent_tools[6] = {0};
     bool warned_tool_loop = false;
@@ -10713,7 +11083,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
         if (!resume_assistant) {
             excluded_token = -1;
-            agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
         q36_think_mode think_mode = agent_worker_think_mode(w);
@@ -10791,7 +11160,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
 
         bool use_color = isatty(STDOUT_FILENO) != 0;
-        bool in_think = resume_assistant ? resume_in_think : q36_session_in_think(w->session);
+        bool in_think = resume_assistant ? resume_in_think : !nano && q36_session_in_think(w->session);
         resume_assistant = false;
         agent_token_renderer renderer = {
             .engine = w->engine,
@@ -10804,7 +11173,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             .last_output_newline = true,
         };
         agent_qwen_tool_parser qwen_tool = {.state = AGENT_QWEN_TOOL_SEARCH};
-        if (inkling || q36_engine_is_muse(w->engine))
+        if (inkling || nano || q36_engine_is_muse(w->engine))
             qwen_tool.native.chat.thinking = in_think;
         agent_stream_renderer stream = {
             .renderer = &renderer,
@@ -10865,7 +11234,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             bool hard_close = in_think && !context_limited && generated + 1 >= max_tokens;
             bool close_thinking = close_rank > 0 || hard_close;
             if (inkling && close_thinking) excluded_token = q36_token_think_start(w->engine);
-            int token = close_thinking ? think_close_id :
+            int framing = stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                qwen_tool.state == AGENT_QWEN_TOOL_STRUCTURAL ?
+                q36_qwen4_function_token(w->engine, qwen_tool.raw, qwen_tool.raw_len) : -1;
+            int token = close_thinking ? think_close_id : framing >= 0 ? framing :
                 worker_sample_with_mode(w, cfg, greedy_sampling, excluded_token, &rng);
             if (close_rank > 0)
                 agent_trace(w,
@@ -10882,6 +11254,23 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
             size_t text_len = 0;
             char *text = q36_token_text(w->engine, token, &text_len);
+            if (stream.qwen_tool_active && !stream.qwen_tool_ignored &&
+                agent_qwen_missing_function_end(&qwen_tool, text, text_len) &&
+                q36_engine_is_qwen4(w->engine)) {
+                q36_tokens end = {0};
+                q36_tokenize_text(w->engine, "</function>\n", &end);
+                /* Reserve the last slot for the sampled tool terminator. */
+                int rc = 0;
+                if (end.len < max_tokens-generated)
+                    rc = worker_accept_generated_tokens(w, &end, &generated, t0, &stream, err, sizeof(err));
+                q36_tokens_free(&end);
+                if (rc) {
+                    free(text);
+                    agent_qwen_tool_parser_free(&qwen_tool);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+            }
             if (cfg->edit_upto &&
                 agent_edit_upto_forcer_should_replace(&upto_forcer, &qwen_tool,
                                                        text, text_len))
@@ -11024,6 +11413,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 w->transcript.len = assistant_start;
                 q36_session_invalidate(w->session);
             }
+            bool continued_think = nano ? qwen_tool.native.chat.thinking : stream.in_think;
             agent_qwen_tool_parser_free(&qwen_tool);
             agent_trace(w, "generation context boundary: generated=%d partial_tool=%d",
                         generated, partial_tool);
@@ -11047,7 +11437,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             } else {
                 resume_assistant = true;
                 resume_start = open_assistant;
-                resume_in_think = stream.in_think;
+                resume_in_think = continued_think;
             }
             continue;
         }
@@ -11089,8 +11479,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
         agent_tool_step step = {0};
-        if ((inkling || q36_engine_is_muse(w->engine)) && got_tool && !early_tool_error && qwen_tool.calls.len == 1)
+        pthread_mutex_lock(&w->mu);
+        bool escape = cfg->loop_escaping;
+        pthread_mutex_unlock(&w->mu);
+        if (!escape) {
+            memset(recent_tools, 0, sizeof(recent_tools));
+            warned_tool_loop = false;
+        }
+        if (escape && got_tool && !early_tool_error && qwen_tool.calls.len == 1 &&
+            !carried_generation && assistant_start < w->transcript.len) {
             agent_tool_step_key(&step, &qwen_tool.calls.v[0]);
+            q36_kvstore_sha1_bytes_hex(w->transcript.v + assistant_start,
+                (size_t)(w->transcript.len - assistant_start) * sizeof(int), step.reply);
+        }
         bool tool_loop = agent_tool_loop(recent_tools, &step);
         bool stop_tool_loop = tool_loop && warned_tool_loop;
         if (tool_loop || early_tool_error || malformed_tool) {
@@ -11100,9 +11501,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
         if (tool_loop) {
             observation.name = qwen_tool.calls.v[0].name;
-            agent_tool_observation_puts(&observation,
-                "Tool skipped because these calls keep returning the same results. "
-                "Try a different approach or explain what is blocking progress.\n");
+            agent_tool_observation_puts(&observation,agent_tool_loop_warning);
             agent_trace(w, "skipped repeated tool call name=%s", observation.name);
             warned_tool_loop = true;
         } else if (early_tool_error) {
@@ -11115,7 +11514,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         } else if (malformed_tool) {
             bool muse = q36_engine_is_muse(w->engine);
             agent_tool_observation_puts(
-                &observation, muse ? "Tool error: invalid Muse tool call: " :
+                &observation, nano ? "Tool error: invalid NemoChonk tool call: " :
+                              muse ? "Tool error: invalid Muse tool call: " :
                               inkling ? "Tool error: invalid Inkling tool call: " :
                                         "Tool error: invalid Qwen tool call: ");
             agent_tool_observation_puts(
@@ -11124,7 +11524,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             if (stream.qwen_tool_in_think)
                 agent_tool_observation_puts(&observation,
                     "Close thinking with </think> before retrying the tool call.\n");
-            if (!inkling && !muse) agent_tool_observation_puts(
+            if (!inkling && !muse && !nano) agent_tool_observation_puts(
                 &observation, agent_qwen_tool_syntax_reminder);
         } else {
             agent_tool_observation_free(&observation);
@@ -11133,12 +11533,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_buf observed_text = {0};
         for (size_t i = 0; i < observation.part_count; i++)
             agent_buf_puts(&observed_text, observation.parts[i].text ? observation.parts[i].text : "");
-        if ((inkling || q36_engine_is_muse(w->engine)) && !tool_loop) {
+        if (!tool_loop) {
             if (step.call[0] && !observation.image_count)
                 agent_tool_step_result(&step, observed_text.ptr ? observed_text.ptr : "");
-            memmove(recent_tools, recent_tools + 1, 5 * sizeof(*recent_tools));
-            recent_tools[5] = step;
-            if (step.result[0]) warned_tool_loop = false;
+            agent_tool_record(recent_tools,&step);
+            warned_tool_loop = false;
         }
         char *warning = agent_tool_response_add_warning(agent_buf_take(&observed_text),
                                                        &consecutive_failures);
@@ -11322,8 +11721,24 @@ static void worker_run_deferred_save(agent_worker *w) {
     agent_set_status(w, AGENT_WORKER_IDLE);
 }
 
+static void agent_set_profile(agent_worker *w, q36_engine *engine, agent_config *cfg) {
+    w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
+                              q36_engine_is_nemochonk(engine) ? AGENT_THINK_NEMOCHONK :
+                              q36_engine_is_qwen38(engine) || q36_engine_is_muse(engine) ? AGENT_THINK_FOUR_LEVELS :
+                              q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
+    w->status.think_mode = effective_think_mode(cfg);
+    w->status.thinking_budget = cfg->gen.thinking_budget;
+    w->thinking_enabled = w->status.think_mode != Q36_THINK_NONE;
+}
+
+#include "q36_agent_api.h"
+
 static void worker_run_deferred_compact(agent_worker *w) {
     if (!worker_take_compact_requested(w)) return;
+    if (w->api) {
+        if (api_compact(w) || worker_should_interrupt(w)) api_idle(w);
+        return;
+    }
     if (!agent_worker_has_user_session(w)) {
         agent_publishf(w, "\ncompact skipped: nothing to compact\n");
         return;
@@ -11378,10 +11793,10 @@ static void *worker_main(void *arg) {
                 w->cfg->engine.model_path ? w->cfg->engine.model_path : "",
                 w->cfg->gen.trace_path ? w->cfg->gen.trace_path : "");
     char init_err[160] = {0};
-    if (!agent_worker_reset_to_sysprompt(w, init_err, sizeof(init_err))) {
+    if (!w->api && !agent_worker_reset_to_sysprompt(w, init_err, sizeof(init_err))) {
         agent_set_error(w, init_err[0] ? init_err : "failed to initialize system prompt");
     }
-    agent_trace_tokens(w, "initial_system_prompt", &w->transcript, 0);
+    if (!w->api) agent_trace_tokens(w, "initial_system_prompt", &w->transcript, 0);
     pthread_mutex_lock(&w->mu);
     w->initialized = true;
     agent_wake_locked(w);
@@ -11413,7 +11828,8 @@ static void *worker_main(void *arg) {
         w->cmd_text = NULL;
         pthread_mutex_unlock(&w->mu);
 
-        worker_run_turn(w, cmd);
+        if (w->api) api_turn(w, cmd);
+        else worker_run_turn(w, cmd);
         free(cmd);
         worker_apply_pending_power(w);
         worker_run_deferred_compact(w);
@@ -11541,7 +11957,7 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
         w->out_len = 0;
         w->out_cap = 0;
     }
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = w->cfg->gen.ctx_size;
     w->status.power_percent = worker_status_power_locked(w);
     if (!w->active) w->status.think_mode = agent_worker_think_mode(w);
@@ -11552,7 +11968,7 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
 
 static void worker_get_status(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = w->cfg->gen.ctx_size;
     w->status.power_percent = worker_status_power_locked(w);
     if (!w->active) w->status.think_mode = agent_worker_think_mode(w);
@@ -11573,7 +11989,7 @@ static bool worker_is_idle(agent_worker *w) {
 
 static bool worker_is_initialized(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = w->cfg->gen.ctx_size;
     w->status.power_percent = worker_status_power_locked(w);
     if (status) *status = w->status;
@@ -11634,8 +12050,7 @@ static void agent_progress_append(char *buf, size_t len, size_t *pos,
 }
 
 static void build_prompt_text(const agent_status *st, char *buf, size_t len) {
-    (void)st;
-    snprintf(buf, len, "q36-agent> ");
+    snprintf(buf, len, "%s", st && st->api ? "q36-agent [API]> " : "q36-agent> ");
 }
 
 static void agent_progress_bar(int done, int total, double tps,
@@ -11709,6 +12124,13 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
     char power[32];
     agent_format_ctx_size(st->ctx_used, used, sizeof(used));
     agent_format_ctx_size(st->ctx_size, total_ctx, sizeof(total_ctx));
+    if (st->api) {
+        const char *phase = st->state == AGENT_WORKER_IDLE ? "ready" :
+                            st->state == AGENT_WORKER_ERROR ? st->error :
+                            st->state == AGENT_WORKER_COMPACTING ? "compacting" : "requesting";
+        snprintf(buf, len, "API | ctx %s/%s | %s", used, total_ctx, phase);
+        return;
+    }
     agent_power_status_suffix(st, power, sizeof(power));
 
     switch (st->state) {
@@ -11736,8 +12158,9 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
                      used, total_ctx, st->prefill_done, st->prefill_total,
                      st->prefill_tps, power);
         else
-            snprintf(buf, len, "ctx %s/%s | COMPACTING summary %d tokens %.1f t/s%s",
-                     used, total_ctx, st->generated, st->gen_tps, power);
+            snprintf(buf, len, "ctx %s/%s | COMPACTING thinking %d summary %d tokens %.1f t/s%s",
+                     used, total_ctx, st->compact_hidden, st->generated-st->compact_hidden,
+                     st->gen_tps, power);
         break;
     case AGENT_WORKER_SAVING:
         snprintf(buf, len, "ctx %s/%s | saving session%s", used, total_ctx, power);
@@ -12800,6 +13223,10 @@ static void editor_cancel_input_with_hint(agent_editor *ed,
 
 static void runtime_help(void) {
     puts("Commands:");
+    puts("  /connect HOST PORT [KEY [MODEL]]  Use a Chat Completions server at /v1.");
+    puts("  /connect BASE_URL MODEL [KEY]     Send this chat on the next request.");
+    puts("  /connect     Return to the last endpoint. Use - for no key or @Q36_API_KEY.");
+    puts("  /local [GGUF]  Return to local inference. Specify a file if started with --api.");
     puts("  /help        Show this help.");
     puts("  /save        Save the current session.");
     puts("  /compact     Compact the current session context now.");
@@ -12861,11 +13288,7 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     memset(w, 0, sizeof(*w));
     w->engine = engine;
     w->cfg = cfg;
-    w->status.think_profile = q36_engine_is_qwen4(engine) ? AGENT_THINK_QWEN4 :
-                              q36_engine_is_qwen38(engine) || q36_engine_is_muse(engine) ? AGENT_THINK_FOUR_LEVELS :
-                              q36_engine_is_inkling(engine) ? AGENT_THINK_INKLING : AGENT_THINK_TOGGLE;
-    w->status.think_mode = effective_think_mode(cfg);
-    w->status.thinking_budget = cfg->gen.thinking_budget;
+    agent_set_profile(w,engine,cfg);
     w->wake_fd[0] = -1;
     w->wake_fd[1] = -1;
     pthread_mutex_init(&w->mu, NULL);
@@ -12876,11 +13299,15 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
     int old_flags;
     set_nonblock(w->wake_fd[0], true, &old_flags);
     set_nonblock(w->wake_fd[1], true, &old_flags);
-    if (q36_session_create(&w->session, engine, cfg->gen.ctx_size) != 0) {
+    if (cfg->api_base) {
+        if (!api_open(w, cfg->api_base, cfg->engine.model_path, getenv("Q36_API_KEY"))) return -1;
+        w->status.api = true;
+        api_usage(w);
+    } else if (q36_session_create(&w->session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "q36-agent: session backend is required\n");
         return -1;
     }
-    q36_session_enable_inkling_disk_cache(w->session);
+    if (w->session) q36_session_enable_inkling_disk_cache(w->session);
     w->cache_dir = agent_default_cache_dir();
     if (!agent_mkdir_p(w->cache_dir)) {
         fprintf(stderr, "q36-agent: failed to create %s: %s\n",
@@ -12918,6 +13345,11 @@ static void agent_worker_free(agent_worker *w) {
     agent_bash_jobs_free(w);
     q36_web_free(w->web);
     q36_session_free(w->session);
+    api_free(w->connection);
+    if (w->local_path) {
+        q36_engine_close(w->engine);
+        free(w->local_path);
+    }
     q36_tokens_free(&w->transcript);
     agent_worker_images_clear(w);
     free(w->cache_dir);
@@ -13106,13 +13538,29 @@ static bool agent_prompt_yes_no(const char *prompt) {
     return agent_prompt_yes_no_ex(prompt, NULL, NULL);
 }
 
+/* A native save needs the API suffix in the local model's format. Keep
+ * the API selected so that saving does not change the next turn. */
+static bool agent_save_interactive(agent_worker *w, char *err, size_t cap) {
+#ifdef Q36_AGENT_CURL
+    if (w->api) {
+        if (!w->engine || !api_import(w, err, cap)) return false;
+        bool ok = agent_worker_save_session(w, err, cap);
+        w->api = w->connection;
+        w->status.api = true;
+        api_usage(w);
+        return ok;
+    }
+#endif
+    return agent_worker_save_session(w, err, cap);
+}
+
 /* Ask before discarding a dirty user session.  Fresh sessions that contain only
  * the system prompt are deliberately ignored. */
 static bool agent_maybe_save_before_leaving_session(agent_worker *w) {
     if (!agent_worker_needs_save(w)) return true;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return true;
     char err[160] = {0};
-    if (agent_worker_save_session(w, err, sizeof(err))) return true;
+    if (agent_save_interactive(w, err, sizeof(err))) return true;
     printf("save failed: %s\n", err);
     return agent_prompt_yes_no("Continue anyway? (y/n) ");
 }
@@ -13128,10 +13576,11 @@ typedef enum {
  * model/runtime resources instead of waiting for orderly teardown. */
 static agent_exit_save_result agent_maybe_save_before_exiting(agent_worker *w) {
     worker_pause(w);
+    if (w->api && !w->engine) return AGENT_EXIT_CLEAN;
     if (!agent_worker_needs_save(w)) return AGENT_EXIT_CLEAN;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return AGENT_EXIT_NOW;
     char err[160] = {0};
-    if (agent_worker_save_session(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
+    if (agent_save_interactive(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
     printf("save failed: %s\n", err);
     if (agent_prompt_yes_no("Continue anyway? (y/n) ")) return AGENT_EXIT_NOW;
     worker_resume(w);
@@ -13415,7 +13864,7 @@ resume_editor:
         {
             editor_take_queued_byte(&editor, '\t');
             pthread_mutex_lock(&worker.mu);
-            agent_cycle_think_mode(&worker);
+            if (!worker.api) agent_cycle_think_mode(&worker);
             agent_wake_locked(&worker);
             pthread_mutex_unlock(&worker.mu);
         }
@@ -13581,13 +14030,30 @@ resume_editor:
                     /* Empty input: just reopen the editor. */
                 } else if (!strcmp(cmd, "/help")) {
                     runtime_help();
+                } else if (agent_slash_command_with_args(cmd, "/connect") ||
+                           agent_slash_command_with_args(cmd, "/local")) {
+                    bool connect = cmd[1] == 'c';
+                    char *arg = cmd + (connect ? 8 : 6);
+                    arg += strspn(arg, " \t");
+                    if (busy || queue.len || initial_pending) {
+                        puts("Wait for the current turn and queued prompts to finish before switching.");
+                    } else if (connect) api_connect(&worker, arg);
+                    else api_local(&worker, arg);
+                } else if (worker.api && !busy && !strcmp(cmd, "/new")) {
+                    if (!worker.engine || agent_maybe_save_before_leaving_session(&worker))
+                        api_new(&worker);
+                } else if (worker.api && agent_slash_command_known(cmd) &&
+                           strcmp(cmd, "/compact") && strcmp(cmd, "/quit") && strcmp(cmd, "/exit") &&
+                           !agent_slash_command_with_args(cmd, "/loop-escaping") &&
+                           (strcmp(cmd, "/save") || busy || !worker.engine)) {
+                    puts("This command requires local inference. Use /local to return.");
                 } else if (!strcmp(cmd, "/save")) {
                     if (busy) {
                         worker_request_save(&worker);
                         printf("save scheduled at next safe point\n");
                     } else {
                         char err[160] = {0};
-                        if (!agent_worker_save_session(&worker, err, sizeof(err)))
+                        if (!agent_save_interactive(&worker, err, sizeof(err)))
                             printf("save failed: %s\n", err);
                     }
                 } else if (!strcmp(cmd, "/compact")) {
@@ -13868,7 +14334,7 @@ int main(int argc, char **argv) {
     }
     q36_engine *engine = NULL;
     cfg.engine.context_size = cfg.gen.ctx_size;
-    if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
+    if (!cfg.api_base && q36_engine_open(&engine, &cfg.engine) != 0) return 1;
     if (q36_engine_is_muse(engine) && !cfg.gen.think_mode_set) cfg.gen.think_mode = Q36_THINK_XHIGH;
     cfg.gen.think_mode = q36_model_think_mode(engine, cfg.gen.think_mode);
     agent_resolve_thinking_config(&cfg, q36_engine_is_qwen38(engine));
@@ -13880,11 +14346,9 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    log_context_memory(cfg.engine.backend,
+    if (engine) log_context_memory(engine, cfg.engine.backend,
                        cfg.gen.ctx_size,
-                       cfg.engine.prefill_chunk,
-                       cfg.engine.cache_type_k,
-                       cfg.engine.cache_type_v);
+                       cfg.engine.prefill_chunk);
 
     struct sigaction old_int;
     struct sigaction sa;

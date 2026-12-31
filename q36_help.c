@@ -156,9 +156,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
             "Allocated context tokens.");
     }
     opt(fp, c, "-ctk, --cache-type-k TYPE",
-        "Use f16, q8_0 or q4_0 keys across all layers. Omit both cache flags for model-specific KV on resident Vulkan.");
+        "Use f16, q8_0 or q4_0 keys across all layers. Omit both cache flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.");
     opt(fp, c, "-ctv, --cache-type-v TYPE",
-        "Use f16, q8_0 or q4_0 values across all layers. Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.");
+        "Use f16, q8_0 or q4_0 values across all layers. Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.");
     if (tool == Q36_HELP_SERVER) {
         opt(fp, c, "-n, --tokens N", "Default max output tokens when clients omit a limit.");
         opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
@@ -167,7 +167,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
     opt(fp, c, "--ssd-streaming", tool == Q36_HELP_AGENT ?
-        "SSD streaming with a 100000-token, F16 KV default unless explicitly overridden." :
+        "Stream routed experts from SSD. The default context is 100000 tokens." :
         "Use SSD-backed routed-expert streaming instead of full residency.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "Routed expert cache as a count or GiB budget.");
@@ -177,9 +177,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--prefill-chunk N",
         "GPU graph prefill chunk size. Default: auto (128 for resident Qwen4).");
     if (tool == Q36_HELP_Q36 || tool == Q36_HELP_AGENT || tool == Q36_HELP_SERVER) {
-        opt(fp, c, "--mtp [FILE]", "Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.");
-        opt(fp, c, "--mtp-draft N", "Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.");
-        opt(fp, c, "--mtp-margin F", "Draft confidence margin. Default: 0 (adaptive depth)");
+        opt(fp, c, "--mtp [FILE]", "Use a Nano MTP, Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.");
+        opt(fp, c, "--mtp-draft N", "MTP block limit (default 8). Nano on SSD uses pairs. Qwen4 uses pairs or a matching passage.");
+        opt(fp, c, "--mtp-margin F", "Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.");
         opt(fp, c, "--mtp-opportunistic", "Default with --mtp: sample block starts, accept greedy tails; biases sampling.");
         opt(fp, c, "--no-mtp-opportunistic", "Sample every token at positive temperature; keep greedy MTP.");
     }
@@ -215,8 +215,8 @@ static void print_sampling(FILE *fp, const help_colors *c, q36_help_tool tool, b
         opt(fp, c, "--presence-penalty F", "Subtract F once per distinct output token, from -2 to 2.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
     opt(fp, c, "--think-minimal, --think-low, --think-medium, --think, --think-xhigh", "Select reasoning effort.");
-    opt(fp, c, "--think-max", "Use xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
-    opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
+    opt(fp, c, "--think-max", "Use max on NemoChonk, xhigh on Qwen4 and Inkling, or Qwen3.x Think Max with at least 98304 context tokens.");
+    opt(fp, c, "--nothink", "Request direct replies. NemoChonk uses low effort and hides reasoning.");
     if (tool == Q36_HELP_EVAL)
         para(fp, c, "All models use temp=1, top-k=0, top-p=1 and min-p=0.05 by default.");
     else
@@ -291,6 +291,7 @@ static void print_cli_commands(FILE *fp, const help_colors *c) {
 
 static void print_agent_specific(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Options");
+    opt(fp, c, "--api BASE_URL -m MODEL_ID", "Use a Chat Completions endpoint with optional Q36_API_KEY. Tools run locally.");
     opt(fp, c, "--prefix-file FILE", "Prepend complete user/assistant pairs; retain them after reset and compaction.");
     opt(fp, c, "--vision FILE", "Enable view_image with a disk-streamed vision sidecar (Vulkan).");
     opt(fp, c, "-p, --prompt TEXT", "Submit an initial prompt after startup.");
@@ -311,6 +312,8 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
 
 static void print_agent_sessions(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Runtime Commands");
+    opt(fp, c, "/connect [BASE_URL MODEL [@Q36_API_KEY]]", "Send the current chat to this endpoint on the next request. No arguments reuses it.");
+    opt(fp, c, "/local [GGUF]", "Resume local inference with this chat.");
     opt(fp, c, "/loop-escaping [on|off]", "Show or change thinking loop recovery, even during generation.");
     opt(fp, c, "/hints on|off", "Enable or disable brief programming hints for this run.");
     opt(fp, c, "/save", "Save the current session in ~/.q36/kvcache.");
@@ -345,6 +348,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
 static void print_server_thinking(FILE *fp, const help_colors *c) {
     title(fp, c, "Server Thinking Defaults");
     para(fp, c, "Qwen4 supports none, low, high (default) and xhigh. Qwen3.8 defaults to xhigh. Qwen3.6 uses thinking on/off.");
+    para(fp, c, "NemoChonk supports low, high (default) and max. Off hides reasoning at low effort.");
     para(fp, c, "Set reasoning_effort or reasoning.effort. On Qwen4 and Inkling, max selects xhigh. Qwen3.x Think Max requires --ctx >= 98304.");
     para(fp, c, "thinking.budget_tokens starts adaptive thinking closure. Qwen3.8 maps budgets through 8k/16k/24k to low/medium/high, then xhigh.");
     para(fp, c, "Disable thinking with reasoning_effort=none, enable_thinking=false, think=false, thinking.type=disabled or chat_template_kwargs.enable_thinking=false.");
@@ -544,7 +548,7 @@ static void print_topic(FILE *fp, const help_colors *c, q36_help_tool tool, cons
     else if (tool == Q36_HELP_AGENT && streq(topic, "tools")) {
         title(fp, c, "Agent Tool System");
         para(fp, c, "The agent can read, search, write, edit, run bash, and browse through browser-backed web tools.");
-        para(fp, c, "Tool calls use Qwen's native function and parameter tags and render live in the terminal.");
+        para(fp, c, "Tool calls use the loaded model's native format and render live in the terminal.");
         para(fp, c, "Edit uses exact old/new replacement. --edit-upto enables unique head/tail anchored edits.");
         fputc('\n', fp);
     } else if (tool == Q36_HELP_BENCH && streq(topic, "benchmark")) print_bench_specific(fp, c);

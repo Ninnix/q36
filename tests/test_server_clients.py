@@ -109,7 +109,8 @@ def check_replay(url, model):
         print(f"PASS repeated tool result with {cached} cached tokens", flush=True)
 
 
-def configure(name, home, work, url, model, ctx, prompt):
+def configure(name, home, work, url, model, ctx, prompt, image=False):
+    inputs = ["text", "image"] if image else ["text"]
     if name.startswith("pi"):
         api = {"pi": "openai-completions", "pi-responses": "openai-responses",
                "pi-messages": "anthropic-messages"}[name]
@@ -119,7 +120,7 @@ def configure(name, home, work, url, model, ctx, prompt):
         config = {
             "api": api, "apiKey": "local",
             "baseUrl": url.removesuffix("/v1") if name == "pi-messages" else url,
-            "models": [{"id": model, "name": model, "input": ["text"], "reasoning": True,
+            "models": [{"id": model, "name": model, "input": inputs, "reasoning": True,
                         "thinkingLevelMap": {"off": "none"}, "contextWindow": ctx,
                         "maxTokens": 1024, "cost": dict(input=0, output=0, cacheRead=0, cacheWrite=0)}],
         }
@@ -135,7 +136,7 @@ def configure(name, home, work, url, model, ctx, prompt):
             (settings / "settings.json").write_text(json.dumps({"compaction": {
                 "enabled": False, "keepRecentTokens": 128, "reserveTokens": 1024}}))
             return cmd + ["--mode", "rpc", "--no-extensions", "--no-skills"]
-        return cmd + ["-p", prompt]
+        return cmd + ["-p", prompt] + (["@ticket.png"] if image else [])
     if name == "opencode":
         config = {
             "name": "QuarkStar", "package": "@ai-sdk/openai-compatible",
@@ -146,9 +147,14 @@ def configure(name, home, work, url, model, ctx, prompt):
                 "variants": [{"id": "none", "body": {"reasoning_effort": "none"}}],
             }},
         }
+        if image:
+            config["models"][model]["capabilities"]["input"] = inputs
         (work / "opencode.json").write_text(json.dumps({
             "model": "q36/" + model, "providers": {"q36": config}}))
-        return ["run", "--standalone", "--model", "q36/" + model + "#none", prompt]
+        cmd = ["run", "--standalone", "--model", "q36/" + model + "#none"]
+        if image:
+            cmd += ["--file", str(work / "ticket.png")]
+        return cmd + [prompt]
     if name == "openclaw":
         settings = home / ".openclaw"
         settings.mkdir(mode=0o700)
@@ -174,6 +180,7 @@ def configure(name, home, work, url, model, ctx, prompt):
                 "--thinking", "off", "--timeout", "240", "--json", "-m", prompt]
     settings = home / ".hermes"
     settings.mkdir()
+    vision = "  supports_vision: true\n" if image else ""
     (settings / "config.yaml").write_text(f"""model:
   default: {model}
   provider: custom
@@ -181,14 +188,14 @@ def configure(name, home, work, url, model, ctx, prompt):
   api_key: local
   api_mode: chat_completions
   context_length: {ctx}
-agent:
+{vision}agent:
   reasoning_effort: none
   max_turns: 4
 gateway:
   unmanaged_idle_exit_seconds: 5
 """)
     return ["chat", "--oneshot", "--reasoning", "none", "--toolsets", "file",
-            "--max-turns", "4", "-Q", "-q", prompt]
+            "--max-turns", "4", "-Q", "-q", prompt] + (["--image", str(work / "ticket.png")] if image else [])
 
 
 def pi_compact(cmd, work, env, size, prompt, trace):
@@ -283,7 +290,10 @@ def check(name, binary, url, model, ctx, prompt, args):
             check_trace(args, name, start, code)
             print("PASS Pi compaction and tool replay", flush=True)
             return
-        cmd = [binary.absolute(), *configure(name, home, work, url, model, ctx, prompt)]
+        if args.image:
+            (work / "ticket.png").write_bytes((Path(__file__).parent / "vision-fixtures/text.png").read_bytes())
+            prompt = "Read the attached ticket image. Give only the train number, gate and access code, no tools."
+        cmd = [binary.absolute(), *configure(name, home, work, url, model, ctx, prompt, args.image)]
         try:
             result = subprocess.run(cmd, env=env, cwd=work, stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=300)
@@ -299,9 +309,13 @@ def check(name, binary, url, model, ctx, prompt, args):
             data = json.loads(answer)
             answer = " ".join(p.get("text", "") for p in data["payloads"])
             assert data["meta"]["agentMeta"]["usage"]["cacheRead"] > 0, "OpenClaw cache miss"
-        if result.returncode or code not in answer:
+        expected = ("482", "C7", "MINT-731") if args.image else (code,)
+        if result.returncode or any(value not in answer for value in expected):
             raise SystemExit(f"{name} failed ({result.returncode})\n{result.stderr[-1000:]}\n"
                              f"{answer[-300:]}")
+        if args.image:
+            print(f"PASS {name} attached ticket OCR", flush=True)
+            return
         if args.trace:
             check_trace(args, name, start, code)
         print(f"PASS {name} file read and tool result", flush=True)
@@ -374,6 +388,7 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     for client in ("pi", "opencode", "hermes", "openclaw"):
         parser.add_argument("--" + client, type=Path)
+    parser.add_argument("--image", action="store_true", help="attach the OCR fixture to Pi, OpenCode or Hermes")
     parser.add_argument("--pi-all", action="store_true", help="also test Responses and Messages")
     parser.add_argument("--pi-compact", type=int, metavar="WORDS",
                         help="run Pi's native compact command on Muse after a synthetic archive")
@@ -383,6 +398,8 @@ def main():
     mode.add_argument("--save", type=Path, help="new directory for synthetic tool-result requests")
     mode.add_argument("--restore", type=Path, help="replay saved requests after restarting the server")
     args = parser.parse_args()
+    if args.image and (args.openclaw or args.save or args.restore or args.pi_compact or args.compact):
+        parser.error("--image uses a fresh Pi, OpenCode or Hermes conversation")
     if (args.save or args.restore) and not args.trace:
         parser.error("--save and --restore require --trace")
     if args.pi_compact is not None and (not args.pi or not args.trace or args.restore or args.pi_compact < 1):
@@ -397,7 +414,8 @@ def main():
         args.save.mkdir(mode=0o700)
     if model == "muse-glimmer-1.5":
         check_seed(url, model)
-    check_replay(url, model)
+    if not args.image:
+        check_replay(url, model)
     prompt = compact(url, model) if args.compact else PROMPT
     for name in ("pi", "opencode", "hermes", "openclaw"):
         binary = getattr(args, name)

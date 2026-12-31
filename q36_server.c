@@ -1140,12 +1140,6 @@ bad:
     return true;
 }
 
-static void append_raw_json_line(buf *b, const char *json) {
-    if (!json || !json[0]) return;
-    if (b->len) buf_putc(b, '\n');
-    buf_puts(b, json);
-}
-
 static char *openai_function_schema_from_tool(const char *raw) {
     const char *p = raw;
     json_ws(&p);
@@ -1178,7 +1172,7 @@ static char *openai_function_schema_from_tool(const char *raw) {
 
 static char *qwen_tool_parameters(const char *schema);
 
-static char *anthropic_function_schema_from_tool(const char *raw) {
+static char *flat_function_schema_from_tool(const char *raw, bool qwen4) {
     const char *p = raw;
     json_ws(&p);
     if (*p != '{') return NULL;
@@ -1196,7 +1190,8 @@ static char *anthropic_function_schema_from_tool(const char *raw) {
         p++;
         char **field = !strcmp(key, "name") ? &name :
                        !strcmp(key, "description") ? &description :
-                       !strcmp(key, "input_schema") ? &parameters : NULL;
+                       (!strcmp(key, "input_schema") || (qwen4 && !strcmp(key, "parameters"))) ?
+                       &parameters : NULL;
         free(key);
         if (field ? !json_raw_value_replace(&p, field) : !json_skip_value(&p)) goto done;
         json_ws(&p);
@@ -1364,7 +1359,7 @@ done:
 
 /* Qwen expects name/description/parameters. API transport controls must not
  * change the function definition presented to the model. */
-static bool parse_tools_value(const char **p, char **out, tool_schema_orders *orders) {
+static bool parse_tools_value(const char **p, char **out, tool_schema_orders *orders, bool qwen4) {
     json_ws(p);
     if (json_lit(p, "null")) {
         *out = xstrdup("");
@@ -1379,9 +1374,11 @@ static bool parse_tools_value(const char **p, char **out, tool_schema_orders *or
         char *raw = NULL;
         if (!json_raw_value(p, &raw)) goto bad;
         char *function = openai_function_schema_from_tool(raw);
-        if (!function) function = anthropic_function_schema_from_tool(raw);
+        if (!function) function = flat_function_schema_from_tool(raw, qwen4);
         const char *schema = function ? function : raw;
-        append_raw_json_line(&schemas, schema);
+        if (schemas.len) buf_putc(&schemas, '\n');
+        if (qwen4) buf_printf(&schemas, "{\"type\": \"function\", \"function\": %s}", schema);
+        else buf_puts(&schemas, schema);
         tool_schema_orders_add_json(orders, schema);
         free(function);
         free(raw);
@@ -2728,8 +2725,7 @@ static bool append_chat_content(q36_engine *e, request *r, const char *role,
     return ok;
 }
 
-static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
-                               const char *tools, chat_images *images) {
+static void qwen4_chat_header(q36_engine *e,request *r,const char *tools) {
     buf header = {0};
     buf_printf(&header,"Reasoning effort is set to %s.",q36_qwen4_effort(r->think_mode));
     if (tools && *tools) {
@@ -2747,20 +2743,50 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
         q36_tokenize_rendered_chat(e,"<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
                                     "{parameter-value}\n</parameter>\n</function>\n</tool_call>",&r->prompt);
     q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
+}
+
+static char *render_token_chat(q36_engine *e, request *r, const chat_msgs *msgs,
+                               const char *tools, chat_images *images) {
+    bool nano=q36_engine_is_nemochonk(e);
+    if (nano) {
+        q36_chat_begin_mode(e,&r->prompt,r->think_mode);
+        for (int i=0;i<msgs->len;i++) {
+            const chat_msg *m=msgs->v+i;
+            if (!strcmp(m->role,"system") || !strcmp(m->role,"developer"))
+                q36_chat_append_message(e,&r->prompt,"system",m->content);
+        }
+        nano_append_tools(e,&r->prompt,tools);
+    } else qwen4_chat_header(e,r,tools);
     if (r->continuation_count) r->native_tool_suffix = r->prompt.len;
     int last_query = last_chat_query(msgs);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = msgs->v+i;
+        if (nano && (!strcmp(m->role,"system") || !strcmp(m->role,"developer"))) continue;
         if (!strcmp(m->role,"assistant")) {
             char *reasoning = NULL, *content = assistant_message_parts(m,&reasoning);
-            q36_tokenize_rendered_chat(e,"<|im_start|>assistant\n<think>",&r->prompt);
-            if (r->preserve_thinking || i > last_query) q36_tokenize_text(e,reasoning,&r->prompt);
-            q36_tokenize_rendered_chat(e,"</think>",&r->prompt);
+            bool keep=r->preserve_thinking || i>last_query;
+            if (!nano || (keep && reasoning && *reasoning)) {
+                q36_tokenize_rendered_chat(e,nano ? "[THINK]" : "<|im_start|>assistant\n<think>",&r->prompt);
+                if (keep) q36_tokenize_text(e,reasoning,&r->prompt);
+                q36_tokenize_rendered_chat(e,nano ? "[/THINK]" : "</think>",&r->prompt);
+            }
             bool ok = append_chat_content(e, r, NULL, content, images);
             free(content);
             free(reasoning);
             if (!ok) return NULL;
-            for (int j = 0; j < m->calls.len; j++) {
+            /* Clients reserialize structured arguments. Keep the sampled
+             * whitespace for known calls so the image prefix stays usable. */
+            if (nano) {
+                for (int j=0;j<m->calls.len;j++) {
+                    const tool_call *tc=m->calls.v+j;
+                    q36_tokenize_rendered_chat(e,"[TOOL_CALLS]",&r->prompt);
+                    q36_tokenize_text(e,tc->name,&r->prompt);
+                    q36_tokenize_rendered_chat(e,"[ARGS]",&r->prompt);
+                    q36_tokenize_text(e,tc->arguments ? tc->arguments : "{}",&r->prompt);
+                }
+            } else if (m->calls.raw_tool_text) {
+                q36_tokenize_rendered_chat(e,m->calls.raw_tool_text,&r->prompt);
+            } else for (int j = 0; j < m->calls.len; j++) {
                 const tool_call *tc = m->calls.v+j;
                 buf body = {0};
                 buf_printf(&body,"\n<function=%s>\n",tc->name ? tc->name : "");
@@ -2771,7 +2797,7 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 q36_tokenize_rendered_chat(e,"</tool_call>",&r->prompt);
                 buf_free(&body);
             }
-            q36_tokenize_rendered_chat(e,"<|im_end|>\n",&r->prompt);
+            q36_tokenize_rendered_chat(e,nano ? "</s>" : "<|im_end|>\n",&r->prompt);
         } else if (m->result_count) {
             size_t pos = 0;
             for (size_t j = 0; j < m->result_count; j++) {
@@ -2790,7 +2816,8 @@ static char *render_qwen4_chat(q36_engine *e, request *r, const chat_msgs *msgs,
                 !append_chat_content(e,r,"user",m->content+pos,images)) return NULL;
         } else if (!append_chat_content(e,r,m->role,m->content,images)) return NULL;
     }
-    q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+    int shift=q36_chat_append_assistant_prefix(e,&r->prompt,r->think_mode);
+    for (size_t j=0;j<r->image_count;j++) r->images[j].token_start+=shift;
     return render_tokens_text(e,&r->prompt,NULL);
 }
 
@@ -2900,7 +2927,7 @@ static char *render_muse_chat(q36_engine *e,request *r,const chat_msgs *msgs,
 
 static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools, chat_images *images) {
-    if (q36_engine_is_qwen4(e)) return render_qwen4_chat(e,r,msgs,tools,images);
+    if (q36_engine_is_qwen4(e) || q36_engine_is_nemochonk(e)) return render_token_chat(e,r,msgs,tools,images);
     if (q36_engine_is_muse(e)) return render_muse_chat(e,r,msgs,tools,images);
     if (!q36_engine_is_inkling(e))
         return render_chat_prompt_text_model(msgs,tools,&r->tool_orders,r->think_mode,
@@ -2979,7 +3006,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
-        if (m->images.len && (q36_engine_is_inkling(e) || q36_engine_is_muse(e)) &&
+        if (m->images.len && (q36_engine_is_inkling(e) || q36_engine_is_muse(e) || q36_engine_is_nemochonk(e)) &&
             strcmp(m->role, "user") &&
             strcmp(m->role, "tool") && strcmp(m->role, "function")) {
             snprintf(err, errlen, "Images are supported in user and tool messages");
@@ -3028,7 +3055,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
-    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e)) {
+    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e) || q36_engine_is_nemochonk(e)) {
         chat_images images = {inputs, embeddings, count, err, errlen};
         r->prompt_text = render_request_chat(e,r,msgs,tools,&images);
         ok = r->prompt_text != NULL && r->image_count == count;
@@ -3115,7 +3142,7 @@ static bool parse_chat_request(q36_engine *e, server *s, const char *body, int d
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -3426,7 +3453,7 @@ static bool parse_responses_request(q36_engine *e, server *s, const char *body,
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -3565,7 +3592,7 @@ static bool parse_anthropic_request(q36_engine *e, server *s, const char *body, 
         } else if (!strcmp(key, "tools")) {
             free(tool_schemas);
             tool_schemas = NULL;
-            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+            if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders, q36_engine_is_qwen4(e))) {
                 free(key);
                 goto bad;
             }
@@ -4732,7 +4759,7 @@ typedef struct {
     qwen_tool_track_mode mode;
     qwen_tool_decode_state decode;
     const qwen_tool_syntax *syn;
-    size_t pos;
+    size_t start, pos;
 } qwen_tool_decode_tracker;
 
 
@@ -4882,25 +4909,17 @@ static void qwen_tool_decode_tracker_update(qwen_tool_decode_tracker *dt,
     if (!dt || !raw) return;
 
     for (;;) {
-        if (dt->mode == QWEN_TOOL_TRACK_DONE) {
-            size_t next = 0;
-            const qwen_tool_syntax *syn = NULL;
-            if (!qwen_tool_find_tool_start_from(raw, raw_len, dt->pos, &next, &syn)) return;
-            dt->pos = next;
-            dt->mode = QWEN_TOOL_TRACK_SEARCH;
-            continue;
-        }
-
-        if (dt->mode == QWEN_TOOL_TRACK_SEARCH) {
+        if (dt->mode == QWEN_TOOL_TRACK_SEARCH || dt->mode == QWEN_TOOL_TRACK_DONE) {
             size_t pos = 0;
             const qwen_tool_syntax *syn = NULL;
             if (!qwen_tool_find_tool_start_from(raw, raw_len, dt->pos, &pos, &syn)) {
                 size_t hold = qwen_tool_max_tool_start_len();
-                dt->pos = raw_len > hold ? raw_len - hold : 0;
+                if (raw_len > hold && raw_len - hold > dt->pos) dt->pos = raw_len - hold;
                 dt->decode = QWEN_TOOL_DECODE_OUTSIDE;
                 return;
             }
             dt->syn = syn;
+            dt->start = pos - strlen(syn->tool_calls_start);
             dt->pos = pos;
             dt->mode = QWEN_TOOL_TRACK_STRUCTURAL;
             dt->decode = QWEN_TOOL_DECODE_STRUCTURAL;
@@ -9726,7 +9745,7 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     bool ink = q36_engine_is_inkling(s->engine);
     int eos = q36_token_eos(s->engine), closing;
     char err[160] = {0};
-    if (q36_engine_is_muse(s->engine)) {
+    if (q36_engine_is_muse(s->engine) || q36_engine_is_nemochonk(s->engine)) {
         /* This closes the generated reply. Starting a new prefill here
          * would discard the saved prompt window before the client replies. */
         if ((!live->len || live->v[live->len-1]!=eos) &&
@@ -9802,7 +9821,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     const bool multimodal = j->req.image_count != 0;
     const bool inkling = q36_engine_is_inkling(s->engine);
     const bool muse = q36_engine_is_muse(s->engine);
-    const bool muse_image = multimodal && muse;
+    const bool nano = q36_engine_is_nemochonk(s->engine);
+    const bool image_in_prompt = multimodal && (muse || nano);
     /* Muse prefill and decode round differently. A seed must start from
      * the same prompt batches regardless of the previous conversation. */
     const bool replay = muse && j->req.seed != 0;
@@ -10046,7 +10066,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         /* Muse keeps the sampled turn. Only identities are needed to bind a
          * later tool result, even if generation takes thousands of tokens. */
-        if (muse_image) server_release_images(&j->req);
+        if (image_in_prompt) server_release_images(&j->req);
     }
     if (cold_store_len == prompt_for_sync->len) {
         if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
@@ -10176,7 +10196,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (inkling && close_rank && !j->req.ignore_eos)
             excluded_token = q36_token_think_start(s->engine);
         int drafted = q36_session_take_mtp_sample(slot->session);
-        int token = period || close_rank ? close :
+        int framing = greedy_tool_syntax ? q36_qwen4_function_token(s->engine,
+            text.ptr + qwen_tool_tracker.start, text.len - qwen_tool_tracker.start) : -1;
+        int token = period || close_rank ? close : framing >= 0 ? framing :
             drafted >= 0 && !greedy_tool_syntax ? drafted :
             greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
             q36_session_sample_penalized_excluding(slot->session, excluded_token,
@@ -10203,23 +10225,26 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[Q36_SERVER_BLOCK];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
+        bool native_tools_mtp = nano && j->req.has_tools && !j->req.ignore_eos;
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state,
-         * so Qwen4 blocks stop before any token that can cause it. */
+         * so Qwen4 blocks stop before any token that can cause it. NemoChonk
+         * has its own boundary, and no exact sampling inside a block. */
         const bool tools = j->req.has_tools;
         const bool exact = s->mtp_exact && sampling->temperature > 0.0f;
         const bool speculate =
-            (!multimodal || (muse_image && !j->req.ignore_eos)) && !period && excluded_token < 0 &&
-            (!tools || (q36_engine_is_qwen4(s->engine) &&
+            (!multimodal || (image_in_prompt && j->req.kind==REQ_CHAT && !j->req.ignore_eos)) &&
+            (!s->batched_mode || q36_engine_is_qwen4(s->engine)) && !period && excluded_token < 0 &&
+            (!tools || native_tools_mtp || (q36_engine_is_qwen4(s->engine) &&
                         qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len))) &&
             (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
-            !(exact && greedy_tool_syntax) &&
+            !(exact && (greedy_tool_syntax || nano)) &&
             frequency == 0 &&
             q36_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("Q36_MTP_SPEC_DISABLE") == NULL;
         int block_max = speculate ? max_tokens - completion : 1;
         /* Thinking closure is ranked at every token once the budget is spent. */
-        if (speculate && s->mtp_exact && in_think && j->req.thinking_budget > 0) {
+        if (speculate && (s->mtp_exact || native_tools_mtp) && in_think && j->req.thinking_budget > 0) {
             int to_close = j->req.thinking_budget - completion;
             block_max = to_close < 1 ? 1 : to_close < block_max ? to_close : block_max;
         }
@@ -10233,8 +10258,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (speculate && !s->batched_mode) {
             ntok = q36_session_eval_speculative_argmax_with_boundary(
                 slot->session, token, block_max, q36_token_eos(s->engine),
-                toks, Q36_SERVER_BLOCK, tools ? server_mtp_tool_boundary : NULL, s->engine,
-                err, sizeof(err));
+                toks, Q36_SERVER_BLOCK, native_tools_mtp ? nano_mtp_boundary : tools ? server_mtp_tool_boundary : NULL,
+                s->engine, err, sizeof(err));
+            if (native_tools_mtp && ntok > 1)
+                trace_event(s,trace_id,"native tool MTP block=%d",ntok);
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -10262,7 +10289,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 if (j->req.ignore_eos) break;
                 /* The next chat turn includes the closing marker. Removing
                  * a verified EOS here would replay the whole conversation. */
-                if (j->req.kind == REQ_CHAT && (muse || q36_engine_is_qwen4(s->engine)))
+                if (j->req.kind == REQ_CHAT && (muse || nano || q36_engine_is_qwen4(s->engine)))
                     kept++;
                 finish = "stop";
                 stop_decode = true;
@@ -10271,7 +10298,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
             size_t piece_len = 0;
             char *piece;
-            if (j->req.has_tools && muse)
+            if (j->req.has_tools && nano)
+                piece = nano_tool_piece(&native_tools,s->engine,token,show_thinking,&piece_len);
+            else if (j->req.has_tools && muse)
                 piece = muse_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
             else if (j->req.has_tools && inkling)
                 piece = inkling_tool_piece(&native_tools, s->engine, token, show_thinking, &piece_len);
@@ -10746,7 +10775,7 @@ static int job_slot_score(server_slot *slot, const job *j) {
     const request *r = &j->req;
     int common;
     if (q36_engine_is_muse(slot->srv->engine) || q36_engine_is_inkling(slot->srv->engine) ||
-        q36_engine_is_qwen4(slot->srv->engine))
+        q36_engine_is_qwen4(slot->srv->engine) || q36_engine_is_nemochonk(slot->srv->engine))
         common = q36_session_prefix(slot->session, &r->prompt, r->images, r->image_count).reusable;
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?
@@ -11573,12 +11602,9 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
-static void log_context_memory(q36_backend backend, int ctx_size,
-                               uint32_t prefill_chunk, int session_count,
-                               q36_kv_cache_type cache_type_k,
-                               q36_kv_cache_type cache_type_v) {
-    q36_context_memory m = q36_context_memory_estimate_configured(
-            backend, ctx_size, prefill_chunk, cache_type_k, cache_type_v);
+static void log_context_memory(q36_engine *engine, q36_backend backend,
+                               int ctx_size, uint32_t prefill_chunk, int session_count) {
+    q36_context_memory m = q36_engine_context_memory(engine, ctx_size, prefill_chunk);
     server_log(Q36_LOG_DEFAULT,
                "q36-server: context buffers %.2f MiB (ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)",
                (double)m.total_bytes / (1024.0 * 1024.0),
@@ -11633,24 +11659,24 @@ static void usage(FILE *fp) {
         "  -m, --model FILE\n"
         "      GGUF model path. Default: " Q36_DEFAULT_MODEL_PATH "\n"
         "  --mtp [FILE]\n"
-        "      Use a Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
+        "      Use a Nano MTP, Muse DFlash2, Inkling DSpark or Qwen MTP head. Omit FILE for embedded Qwen MTP.\n"
         "  --mtp-draft N\n"
-        "      Maximum MTP block size. Default: 8. Qwen4 uses pairs or a matching passage.\n"
+        "      MTP block limit (default 8). Nano on SSD uses pairs. Qwen4 uses pairs or a matching passage.\n"
         "  --mtp-opportunistic\n"
         "      Sample block boundaries and accept greedy tails. Default with --mtp.\n"
         "      This changes the sampling distribution at positive temperature.\n"
         "  --no-mtp-opportunistic\n"
         "      Sample every token at positive temperature; keep greedy MTP.\n"
         "  --mtp-margin F\n"
-        "      Minimum recursive-draft confidence. Default: 0 (adaptive depth)\n"
+        "      Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.\n"
         "  -c, --ctx N\n"
         "      Context size allocated at startup. Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
         "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
         "      Use f16, q8_0 or q4_0 values across all layers.\n"
-        "      Omit both flags for model-specific KV on resident Vulkan.\n"
-        "      Resident Metal defaults to q8_0/q4_0, CPU and SSD streaming to f16/f16.\n"
+        "      Omit both flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.\n"
+        "      Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.\n"
         "  --no-loop-escaping\n"
         "      Disable automatic recovery from repeated reasoning.\n"
         "  -n, --tokens N\n"
@@ -11712,6 +11738,7 @@ static void usage(FILE *fp) {
         "Thinking and sampling:\n"
         "  ignore_eos=true requires explicit temperature=0; stop strings and context limits still apply.\n"
         "  Set reasoning_effort or reasoning.effort. Qwen4 supports none, low, high (default) and xhigh.\n"
+        "  NemoChonk supports low, high (default) and max. Off hides reasoning at low effort.\n"
         "  Qwen3.8 defaults to xhigh. Inkling also supports minimal and medium.\n"
         "  Numeric reasoning_effort strings: 0 off; 1..33 low; 34..66 medium; 67..100 xhigh.\n"
         "  thinking.budget_tokens starts adaptive thinking closure and selects dense effort at 8k/16k/24k.\n"
@@ -12042,9 +12069,8 @@ int main(int argc, char **argv) {
     if (q36_engine_open(&engine, &cfg.engine) != 0) return 1;
 
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
-    log_context_memory(cfg.engine.backend, cfg.ctx_size,
-                       cfg.engine.prefill_chunk, slot_count,
-                       cfg.engine.cache_type_k, cfg.engine.cache_type_v);
+    log_context_memory(engine, cfg.engine.backend, cfg.ctx_size,
+                       cfg.engine.prefill_chunk, slot_count);
 
     server s;
     memset(&s, 0, sizeof(s));
@@ -12311,7 +12337,7 @@ static void test_tool_schema_order_from_openai_tools(void) {
     const char *p = json;
     char *schemas = NULL;
     tool_schema_orders orders = {0};
-    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders));
+    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders, false));
     TEST_ASSERT(schemas && strstr(schemas, "\"name\":\"edit\""));
     const tool_schema_order *order = tool_schema_orders_find(&orders, "edit");
     TEST_ASSERT(order != NULL);
@@ -12333,7 +12359,7 @@ static void test_anthropic_tool_schema_uses_qwen_fields(void) {
         "\"cache_control\":{\"type\":\"boolean\"}}}}]";
     char *schemas = NULL;
     tool_schema_orders orders = {0};
-    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders));
+    TEST_ASSERT(parse_tools_value(&p, &schemas, &orders, false));
     TEST_ASSERT(schemas && !strcmp(schemas,
         "{\"name\":\"write\",\"description\":\"Write input_schema text\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
@@ -12343,6 +12369,25 @@ static void test_anthropic_tool_schema_uses_qwen_fields(void) {
     TEST_ASSERT(!tool_schema_property_is_string(order, "cache_control"));
     free(schemas);
     tool_schema_orders_free(&orders);
+}
+
+static void test_qwen4_tool_signatures(void) {
+    const char *tools[] = {
+        "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{}}},\n"
+        " {\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":{}}}]",
+        "[{\"type\":\"function\",\"name\":\"read\",\"parameters\":{}},"
+        "{\"type\":\"function\",\"name\":\"write\",\"parameters\":{}}]",
+        "[{\"name\":\"read\",\"input_schema\":{}},{\"name\":\"write\",\"input_schema\":{}}]"
+    };
+    for (size_t i = 0; i < sizeof(tools) / sizeof(*tools); i++) {
+        const char *p = tools[i];
+        char *schemas = NULL;
+        TEST_ASSERT(parse_tools_value(&p, &schemas, NULL, true));
+        TEST_ASSERT(!strcmp(schemas,
+            "{\"type\": \"function\", \"function\": {\"name\":\"read\",\"parameters\":{}}}\n"
+            "{\"type\": \"function\", \"function\": {\"name\":\"write\",\"parameters\":{}}}"));
+        free(schemas);
+    }
 }
 
 static void test_anthropic_prompt_matches_openai_tool_result(void) {
@@ -12358,8 +12403,8 @@ static void test_anthropic_prompt_matches_openai_tool_result(void) {
         "\"eager_input_streaming\":true,\"cache_control\":{\"type\":\"ephemeral\"}}]";
     tool_schema_orders a = {0}, b = {0};
     char *schema_a = NULL, *schema_b = NULL;
-    TEST_ASSERT(parse_tools_value(&openai, &schema_a, &a));
-    TEST_ASSERT(parse_tools_value(&anthropic, &schema_b, &b));
+    TEST_ASSERT(parse_tools_value(&openai, &schema_a, &a, false));
+    TEST_ASSERT(parse_tools_value(&anthropic, &schema_b, &b, false));
     TEST_ASSERT(schema_a && schema_b && !strcmp(schema_a, schema_b));
 
     const char *messages_a =
@@ -13163,10 +13208,12 @@ static void test_api_thinking_controls_parse(void) {
         {"reasoning_effort", "\"off\"", Q36_THINK_NONE},
         {"reasoning_effort", "\"none\"", Q36_THINK_NONE},
         {"reasoning_effort", "\"low\"", Q36_THINK_LOW},
+        {"reasoning_effort", "\"max\"", Q36_THINK_MAX},
         {"reasoning_effort", "\"xhigh\"", Q36_THINK_XHIGH},
         {"reasoning_effort", "\"50\"", Q36_THINK_MEDIUM},
         {"reasoning_effort", "\"0\"", Q36_THINK_NONE},
         {"reasoning", "{\"effort\":\"none\"}", Q36_THINK_NONE},
+        {"reasoning", "{\"effort\":\"max\"}", Q36_THINK_MAX},
         {"reasoning", "{\"effort\":\"100\"}", Q36_THINK_XHIGH},
         {"reasoning", "{\"enabled\":false,\"effort\":\"high\"}", Q36_THINK_NONE},
         {"chat_template_kwargs", "{\"reasoning_effort\":\"low\"}", Q36_THINK_LOW},
@@ -13303,7 +13350,14 @@ static void test_inkling_repeated_tool(void) {
     TEST_ASSERT(!inkling_repeated_tool(&msgs));
 }
 
-static void test_inkling_tool_frames(void) {
+static void test_native_tool_frames(void) {
+    char *call=native_call_xml("view_image","{\"path\":\"a}b.png\"}");
+    TEST_ASSERT(call && strstr(call,"<function=view_image>") && strstr(call,"a}b.png"));
+    free(call);
+    TEST_ASSERT(!native_call_xml("view_image","{\"path\":"));
+    TEST_ASSERT(!native_call_xml("view_image","{\"path\":1}{}"));
+    TEST_ASSERT(!native_call_xml("bad>","{}"));
+    TEST_ASSERT(!native_call_xml("read","{\"bad>\":0}"));
     const char *json = "{\"args\":{\"path\":\"a/b\",\"whole\":true},\"name\":\"read\"}";
     char *xml = inkling_call_xml("read", json);
     TEST_ASSERT(xml && strstr(xml, "<function=read>") &&
@@ -13516,7 +13570,7 @@ static void test_tool_arguments_preserve_schema_strings(void) {
         "{\"name\":\"typed\",\"input_schema\":{\"properties\":{"
         "\"content\":{\"type\":\"integer\"}}}}]";
     char *prompt_schemas = NULL;
-    TEST_ASSERT(parse_tools_value(&schemas, &prompt_schemas, &r.tool_orders));
+    TEST_ASSERT(parse_tools_value(&schemas, &prompt_schemas, &r.tool_orders, false));
     free(prompt_schemas);
     const char *values[] = {
         "119", "119\n", "true", "false", "null", "{}", "[1, 2]",
@@ -14030,6 +14084,13 @@ static void test_qwen_tool_decode_state_separates_structure_and_payload(void) {
     qwen_tool_decode_tracker_init(&tracker);
     qwen_tool_decode_tracker_update(&tracker, done, strlen(done));
     TEST_ASSERT(tracker.decode == QWEN_TOOL_DECODE_OUTSIDE);
+
+    char second[256];
+    snprintf(second, sizeof(second), "%s\n" Q36_TOOL_CALLS_START, done);
+    for (size_t i = strlen(done)+1; i <= strlen(second); i++)
+        qwen_tool_decode_tracker_update(&tracker, second, i);
+    TEST_ASSERT(tracker.decode == QWEN_TOOL_DECODE_STRUCTURAL);
+    TEST_ASSERT(tracker.start == strlen(done)+1);
 }
 
 static void test_tool_memory_max_ids_prunes_oldest(void) {
@@ -16862,13 +16923,14 @@ static void q36_server_unit_tests_run(void) {
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();
-    test_inkling_tool_frames();
+    test_native_tool_frames();
     test_inkling_repeated_tool();
     test_render_drops_old_reasoning_without_tools();
     test_render_preserves_reasoning_with_tools();
     test_tool_schema_order_from_anthropic_schema();
     test_tool_schema_order_from_openai_tools();
     test_anthropic_tool_schema_uses_qwen_fields();
+    test_qwen4_tool_signatures();
     test_anthropic_prompt_matches_openai_tool_result();
     test_responses_input_parses_qwen_tool_continuation();
     test_responses_output_is_protocol_native();

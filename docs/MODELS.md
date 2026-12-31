@@ -3,7 +3,7 @@
 [README](../README.md#start-here) | [Distributed inference](DISTRIBUTED.md) | [SSD streaming](SSD_STREAMING.md)
 
 QuarkStar runs Qwen3.6-35B-A3B, dense Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B,
-Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for supported files.
+Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Nano GGUFs. Use the download targets below for supported files.
 `./download_model.sh --help` lists targets and options.
 
 ## Downloads
@@ -14,10 +14,13 @@ Inkling 2 Mini and Muse Glimmer 1.5 GGUFs. Use the download targets below for su
 | `q36-q4` | Qwen3.6-35B-A3B IQ4_XS/Q4_K | 19.05 GiB | Two-board pipeline or SSD streaming |
 | `q38-27b` | Qwen3.8-27B GSQ-RCO IQ3_XXS | 9.73 GiB | Resident dense model with embedded MTP |
 | `q38-27b-q6` | Qwen3.8-27B UD-Q6_K | 20.5 GiB | [Two-board pipeline](DISTRIBUTED.md#qwen38-27b-q6_k) or CPU |
-| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 33.6 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
+| `qwen4-35b` | Qwen4-35B-A3B UD-IQ2_XXS | 34.2 GB with Q8_0 engram | Default for Vulkan and CPU builds, with disk-backed n-grams |
 | `qwen4-35b-q4` | Qwen4-35B-A3B UD-Q4_K_M | 45.4 GB with Q8_0 engram | CPU, Vulkan SSD streaming, or [distributed Vulkan](DISTRIBUTED.md#qwen4-35b-a3b-ud-q4_k_m) |
 | `qwen4-vision` | Qwen4-35B-A3B F16 projector | 899 MB | Vulkan image requests |
 | `q38-fn` | Qwen3.8 Flash Next GSQ-RCO Coder IQ2_XXS | 50.8 GB, two shards | Two-board pipeline or SSD streaming |
+| `nemochonk` | [NemoChonk Nano 95B-A7B Preview UD-IQ2_XXS](#nemochonk-nano-95b-a7b) | 24.92 GiB | CPU, streamed Vulkan or two resident BC-250 stages |
+| `nemochonk-vision` | [NemoChonk Nano Pixtral F16 projector](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-F16.gguf) | 3.11 GiB | [Disk-streamed Vulkan vision](#vision) |
+| `nemochonk-mtp` | [NemoChonk Nano MTP IQ2_XXS 350M](https://huggingface.co/Ninnix96/NemoChonk-Nano-95B-A7B-Preview-MTP-GGUF) | 342 MB | [Default Vulkan draft head](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) |
 | `glimmer15` | [Muse Glimmer 1.5 30B UD-IQ3_XXS](#muse-glimmer-15-30b) | 12.22 GiB | CPU text chat and Vulkan text or image chat with file-backed embeddings |
 | `muse-vision` | Muse Glimmer 1.5 Q4_K_M projector | 1.55 GiB | Streams from disk for Vulkan image requests |
 | `muse-dflash2` | [Muse Glimmer 1.5 DFlash2 Q2-600M](https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF) | 596.8 MB | [Supported Vulkan draft head](SPECULATIVE_DECODING.md#muse-glimmer-15-on-the-bc-250) |
@@ -49,6 +52,41 @@ download explicitly, use `-m q36moe.gguf`.
 Qwen4, Qwen3.6 and both dense Qwen3.8 downloads include an MTP head. Enable it with
 `--mtp`; see [speculative decoding](SPECULATIVE_DECODING.md). Flash Next has
 no implemented MTP head.
+
+## NemoChonk Nano 95B-A7B
+
+Download the [Unsloth Preview UD-IQ2_XXS GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf).
+Pass `-m` explicitly. The default Linux model remains Qwen4.
+
+```sh
+./download_model.sh nemochonk
+base=gguf/NemoChonk-Nano-95B-A7B-Preview
+model=$base-UD-IQ2_XXS.gguf
+./q36 --vulkan --ssd-streaming -m "$model" --ctx 32768 -p "What is the capital of Italy?"
+```
+
+| Hardware | How to run Nano |
+| --- | --- |
+| CPU | Text reference with `./q36 --cpu -t 16 -m "$model" --ctx 4096 --temp 0 -n 16 -p "What is 2 + 2?"` |
+| One BC-250 | Use [SSD streaming](SSD_STREAMING.md#nemochonk-nano). The engine sizes the expert cache automatically. |
+| Two BC-250s | Use [two resident stages](DISTRIBUTED.md#nemochonk-nano-95b-a7b). Set the split explicitly on both boards. |
+
+Both Vulkan modes use the [native FP8 cache](KV_CACHE.md#nemochonk-nano)
+and read input embeddings on demand from the mapped GGUF. This saves a
+432 MiB Vulkan allocation. The CPU reference uses F16. Nano has no Metal
+or single-board resident Vulkan path.
+
+### Optional Nano downloads
+
+| Download | Enable on the single board or coordinator |
+| --- | --- |
+| `./download_model.sh nemochonk-mtp` | `--mtp "$base-MTP-IQ2_XXS-350M.gguf"` for [speculative decoding](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250) |
+| `./download_model.sh nemochonk-vision` | `--vision "$base-mmproj-F16.gguf"` for [disk-streamed vision](#vision) |
+
+The two files are independent. Omit `--mtp` to leave the draft head
+unopened. Use the same model and backend options with `q36-agent`,
+`q36-server`, `q36-bench` or `q36-eval`. See [agent effort levels](AGENT.md#generation-and-thinking),
+[server setup](SERVER.md#nemochonk-nano) and [parity checks](TESTING.md#nemochonk-nano-95b-a7b).
 
 ## Muse Glimmer 1.5 30B
 
@@ -156,8 +194,12 @@ Vulkan and CPU builds default to `gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.g
 For Q4, pass the first shard to `-m`. CPU and Vulkan read the engram rows from
 disk on demand. In a layer pipeline, the coordinator reads them at layer 1.
 
-An existing installation with the matching IQ4_NL second shard still works.
-When both files are present, the standalone Q8_0 engram takes precedence.
+On one BC-250 the UD-IQ2_XXS weights occupy 10.776 GiB in resident mode
+or 11.229 GiB with MTP, before context and scratch buffers. Resident mode
+keeps all routed experts in memory. [SSD streaming](SSD_STREAMING.md)
+can limit the expert cache at a substantial speed cost.
+
+The standalone Q8_0 engram takes precedence over a matching IQ4_NL shard.
 Set `Q36_QWEN4_ENGRAM` to an explicit file to use the 11.52 GB IQ4_NL table
 or to keep the shared Q8_0 file in a different directory.
 
@@ -166,9 +208,9 @@ Q36_QWEN4_ENGRAM=gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf \
   ./q36 --vulkan -m gguf/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
 ```
 
-The original [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XXS)
+The Unsloth [UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ2_XXS)
 and [UD-Q4_K_M](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
-directories contain the legacy IQ4_NL shards.
+directories contain the optional IQ4_NL shards.
 
 ### LoRA adapters
 
@@ -257,6 +299,27 @@ pipelines, SSD streaming, steering and Metal reject `--loop-file`.
 model and the loop file.
 
 ## Vision
+
+For [NemoChonk Nano](#nemochonk-nano-95b-a7b), add the Unsloth F16 projector
+to the downloaded UD-IQ2_XXS model.
+
+```sh
+./download_model.sh nemochonk-vision
+./q36 --vulkan --ssd-streaming --ctx 262144 \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-mmproj-F16.gguf
+```
+
+Try `/read tests/vision-fixtures/text.png What is the access code?`.
+Nano rounds the target dimensions before patch alignment and uses
+Mistral-compatible float32 area resampling. For comparison with the older
+llama.cpp cubic resize, set `Q36_NC_VISION_CUBIC=1` before starting the process.
+Use the same preprocessing mode when restoring an image session.
+Startup reads the GGUF metadata and keeps only tensor offsets and an open
+file descriptor. Image encoding reads at most 16 MiB of weights at a time
+and releases the staging buffer and activations after each image. The
+server can cache the resulting image embeddings. On a resident pair, pass
+`--vision` and the optional `--mtp FILE` only to the coordinator.
 
 For Qwen4-35B-A3B, download its F16 projector and pass it with the first model
 shard.

@@ -14,7 +14,8 @@ an encrypted tunnel.
 ## Prepare both machines
 
 Follow the [BC-250 setup](BC250.md) on each board, then build and download
-the same model from the repository root:
+the same model from the repository root. The example below uses Qwen3.6 Q4.
+For [NemoChonk Nano](#nemochonk-nano-95b-a7b), use `nemochonk` instead of `q36-q4`.
 
 ```sh
 make vulkan-bc250
@@ -52,6 +53,11 @@ On the coordinator:
 Either process can start first; the worker retries until the coordinator is
 ready. Keep both running. The coordinator opens the normal interactive chat.
 
+Either board can listen. To connect in the other direction, use
+`--listen HOST PORT` on the worker and `--worker HOST PORT` on the
+coordinator. Use the worker's address for both. The coordinator still
+runs the prefix and owns the session.
+
 Layer ranges are inclusive. `20:output` includes the remaining target layers
 and final normalization; the vocabulary projection stays on the coordinator.
 The optional MTP block is separate from the 40 target layers. Choose adjacent
@@ -67,7 +73,7 @@ as the coordinator's session context.
 ## Vision
 
 Use the normal Vulkan layer split and add the matching `--vision` argument
-to the coordinator command. Both boards need a Quarkstar build with pipeline
+to the coordinator command. Both boards need a QuarkStar build with pipeline
 vision support.
 
 | Model | Coordinator argument |
@@ -75,11 +81,14 @@ vision support.
 | Qwen3.6-35B-A3B Q4 | `--vision gguf/Qwen3.6-35B-A3B-mmproj-F16.gguf` |
 | Qwen3.8-27B dense Q6 | `--vision gguf/Qwen3.8-27B-mmproj-F16.gguf` |
 | Qwen4-35B-A3B Q4 | `--vision gguf/Qwen4-35B-A3B-mmproj-F16.gguf` |
+| NemoChonk Nano | `--vision gguf/NemoChonk-Nano-95B-A7B-Preview-mmproj-F16.gguf` |
 
-The projector stays on the coordinator's disk. Encoding streams one weight
-tensor at a time through a reusable Vulkan buffer, then releases the buffer.
-The worker receives FP32 layer activations and image-grid coordinates. Image
-turns use plain decode. Text-only sessions can still use distributed MTP.
+The projector stays on the coordinator's disk. Encoding streams weights
+through a reusable Vulkan buffer and releases it after each image. NemoChonk
+uses its normal token positions and sends the same three residual streams
+as text. Its optional MTP head can also draft on image turns. For the Qwen
+models the worker receives FP32 activations and image-grid coordinates.
+Qwen image turns use plain decode.
 
 Use `/read photo.jpg What is in this image?` in the CLI or send an image to
 the [server image API](SERVER.md#images). See [Vision](MODELS.md#vision) for
@@ -89,7 +98,8 @@ the projector download targets.
 
 Start with the default prefill sizes. `--dist-prefill-chunk N` caps the
 transmitted chunk size; `--dist-prefill-window N` sets the number of chunks
-in flight, from 1 to 64, with a default of 2. Each stage can use its own
+in flight, from 1 to 64. The default is 3 for Nano and 2 otherwise.
+Each stage can use its own
 `--prefill-chunk`. `--debug` reports the route, batch sizes, and timings.
 
 Prefill can overlap the two stages. Plain generation remains serial: each
@@ -97,14 +107,14 @@ token must finish both stages before the next is sampled. Use a pipeline
 primarily to fit larger models; decode gains depend on the split and network.
 Activations use lossless FP32 transport.
 
-Resident stages must fit their entire assigned slice. Adjust the split or
-add `--ssd-streaming` to a stage whose weights and runtime buffers do not
-fit. The two stages may use different residency modes.
+Resident stages must fit their entire assigned slice. For models with
+distributed SSD support, each stage can set `--ssd-streaming` independently.
+NemoChonk requires both stages to be resident.
 
 ## Distributed MTP
 
-For models with an implemented MTP head, add `--mtp` to the coordinator
-command. Both stages must use resident Vulkan. By default, the coordinator
+For embedded heads, add `--mtp` to the coordinator command. For Nano,
+use `--mtp FILE`. Both stages must use resident Vulkan. By default, the coordinator
 owns the head and shares the target embeddings and output weights with it.
 Qwen4 also supports running the head on the worker, as shown below.
 
@@ -112,6 +122,62 @@ Draft verification can overlap work on the two boards. Accepted tokens are
 committed on both stages; rejected tails restore recurrent state. Speed
 depends on draft acceptance and network latency. Compare against ordinary
 decoding with the same prompt and context. See [speculative decoding](SPECULATIVE_DECODING.md).
+
+## NemoChonk Nano 95B-A7B
+
+Run `make vulkan-bc250` and `./download_model.sh nemochonk` on both BC-250s. Keep each
+executable with its matching `vulkan/` shaders. Omit `--ssd-streaming`
+on both boards. The engine requires an explicit layer range on each side.
+
+| Goal | Coordinator | Worker |
+| --- | --- | --- |
+| Plain decode or fastest measured MTP | `--layers 0:18` | `--layers 19:output` |
+| More room for context with MTP on a desktop coordinator | `--layers 0:17` | `--layers 18:output` |
+
+For plain decode, replace `192.168.1.10` with the coordinator's address
+on the trusted link. Start the worker with
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+./q36 --vulkan -m "$model" --ctx 262144 --role worker --layers 19:output \
+  --coordinator 192.168.1.10 9911
+```
+
+On the coordinator run
+
+```sh
+model=gguf/NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf
+./q36 --vulkan -m "$model" --ctx 262144 --role coordinator --layers 0:18 \
+  --listen 192.168.1.10 9911 --temp 0 -n 64 -p "What is the capital of Italy?"
+```
+
+For [MTP](SPECULATIVE_DECODING.md#nemochonk-nano-on-the-bc-250), run
+`./download_model.sh nemochonk-mtp` on the coordinator and append
+`--mtp gguf/NemoChonk-Nano-95B-A7B-Preview-MTP-IQ2_XXS-350M.gguf --mtp-draft 8`
+to its command. Only the coordinator takes `--mtp FILE` and optional
+`--vision FILE`. For 18/22, update **both** commands using the ranges above.
+Use the same context length on both boards.
+
+The coordinator reads input embeddings on demand and keeps the vocabulary
+projection. The worker runs the remaining layers and final normalization.
+Each board stores four sparse layers of [FP8 KV](KV_CACHE.md#nemochonk-nano).
+Prefill defaults to 64 tokens per chunk with up to three chunks in flight.
+
+| Split | Coordinator weights | Worker weights |
+| --- | ---: | ---: |
+| 19/21 plain | 12.15 GiB | 12.33 GiB |
+| 19/21 with MTP | 12.47 GiB | 12.33 GiB |
+| 18/22 with MTP | 11.54 GiB | 13.26 GiB |
+
+These figures exclude sessions and scratch buffers. Set
+`Q36_VK_MEMORY_REPORT=1` on both boards for initial and full-context
+estimates. Resident KV starts at up to 4,096 rows and grows on 16,384-row
+boundaries. On queues with Vulkan sparse binding and buffer residency,
+growth maps additional pages in place. Otherwise the engine needs room
+for a temporary layer copy. Linux UMA checks reserve 512 MiB for other
+activity. Both boards must have enough available RAM as the session grows.
+See [measured capacity](TESTING.md#nemochonk-resident-capacity) before
+choosing a split for long prompts.
 
 ## Qwen3.8 Flash Next
 
@@ -123,9 +189,6 @@ with `-m` on both machines.
 Only the coordinator needs the second, n-gram shard. Keep both shards together
 there. Both stages can keep their transformer weights resident while the
 coordinator reads n-grams from SSD. Flash Next has no implemented MTP head.
-
-See the [recorded pipeline measurements](../speed-bench/qwen38-flash-next/README.md#resident-distributed-pipeline)
-for context sweeps and memory use.
 
 ## Qwen4-35B-A3B UD-Q4_K_M
 
@@ -230,12 +293,13 @@ above and `--mtp` to the coordinator. The worker loads the embedded
 predictor from shard 1 and returns one draft activation row. The
 coordinator scores the full vocabulary with the target output weights.
 
-The usual block contains the seed and one prediction. When the latest
-12–16 tokens match a passage with a unique continuation, the coordinator
-can send up to eight tokens in one block. Both boards commit the prefix
-that agrees with the target. On a partial match each stage restores its
-own state and replays the accepted prefix locally. Use `--mtp-draft 2`
-on the coordinator for pairs only, or `--mtp-draft 4` to cap blocks at four.
+The usual block contains the seed and one prediction. With a
+[matching passage in history](SPECULATIVE_DECODING.md#qwen4-35b-a3b-on-vulkan),
+the coordinator can send up to eight tokens in one block. Both boards
+commit the prefix that agrees with the target. On a partial match each
+stage restores its own state and replays the accepted prefix locally.
+Use `--mtp-draft 2` on the coordinator for pairs only, or `--mtp-draft 4`
+to cap blocks at four.
 
 During prefill the worker builds the predictor cache and returns only the
 final normalized row. On the `0:22` / `23:output` split with a 4K context,
@@ -351,7 +415,7 @@ reuses the verification kernels, shares Q5_K/Q6_K/IQ4_NL weight loads, and
 rounds FP16 recurrent state after every token. This fixes the accumulated
 4K drift without evaluating the whole model one token at a time. The default
 stage capacity is 64 tokens. Other quantizations retain their existing
-prefill selection. See the [measurements](../speed-bench/qwen38-27b-q6/README.md).
+prefill selection.
 
 For interactive CPU inference on one board:
 
@@ -379,8 +443,20 @@ fails the current operation. The next session operation reconnects and
 replays its token checkpoint across both stages. Failed or cancelled work
 does not commit a partial checkpoint.
 
-Pipeline snapshots and disk checkpoints contain tokens, so restoring them
-requires prefill. Single-machine KV payloads cannot be loaded into a pipeline.
+NemoChonk text checkpoints store the committed recurrent states, convolution
+windows, sparse attention rows, logits and tokens. With MTP they also store
+the shifted draft cache and final hidden row. The coordinator streams the
+worker's layers through a 64 KiB buffer. Only the coordinator needs file
+access. Both binaries must support the new checkpoint commands.
+
+The same Vulkan checkpoint can move between SSD and resident pipelines.
+A changed backend or draft uses token replay. A different target model is
+rejected. Legacy token checkpoints remain readable. In-memory snapshots
+fall back to tokens above 128 MiB or when Vulkan has insufficient RAM.
+Disk checkpoints stream the full live prefix. The agent still saves
+image sessions with their original image data.
+
+Other pipelines use token replay for snapshots and disk checkpoints.
 Replay uses the session's current steering strengths. After a fade or a live
 `/steer` change, replaying the same tokens can produce different logits.
 
@@ -411,6 +487,10 @@ compares full logits across prefill, decode, isolated sessions, divergent
 prompts, snapshots, checkpoint replay, and prefix extension.
 [tests/test_distributed_mtp.c](../tests/test_distributed_mtp.c) compares
 speculation with ordinary target decoding, including rejection and replay.
+For Qwen4, pass `--qwen4 --hybrid` and leave both worker cache flags
+unset to exercise the default encoder. The repeated sequences check that
+verification stops at the first greedy disagreement and accepts a full
+eight-token block when the target follows the pattern.
 Match KV types, prefill sizes, and recurrent precision when comparing runs.
 
 ## Current limits

@@ -54,6 +54,7 @@ static void test_cache_layout(void) {
     check(base.raw_bytes == 440ull*1024*1024+15360 && manual.raw_bytes == base.raw_bytes,"Qwen4 FP32 index");
     check(q8.raw_bytes == 600ull*1024*1024+15360,"Qwen4 Q8/Q4 override");
     check(nv.raw_bytes == 380ull*1024*1024+15360,"Qwen4 FP8 index");
+    check(nv.scratch_bytes == base.scratch_bytes,"Qwen4 hybrid uses no extra KV scratch");
     setenv(index,"0",1);
     nv = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,automatic,automatic);
     check(nv.raw_bytes == 680ull*1024*1024,"Qwen4 raw index");

@@ -63,6 +63,7 @@ int64_t q36q_block_size(q36q_type type);
 size_t q36q_row_size(q36q_type type, int64_t ne);
 bool q36q_requires_imatrix(q36q_type type);
 void q36q_quantize_init(q36q_type type);
+void q36q_unpack_iq2_xxs(const uint8_t *src,float *dst,size_t blocks);
 size_t q36q_quantize_chunk(q36q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
