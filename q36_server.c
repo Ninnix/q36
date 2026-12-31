@@ -9305,17 +9305,6 @@ static bool server_mtp_boundary(void *ud, int token) {
     return token == q36_token_eos(ud);
 }
 
-/* Tags start, end and switch the sampling of a tool call. Evaluate every
- * token that can open or close one alone, so a block never spans a switch. */
-static bool server_mtp_tool_boundary(void *ud, int token) {
-    if (server_mtp_boundary(ud, token)) return true;
-    size_t len = 0;
-    char *text = q36_token_text(ud, token, &len);
-    bool boundary = memchr(text, '<', len) || memchr(text, '>', len);
-    free(text);
-    return boundary;
-}
-
 /* Run one turn for every member: an MTP block for each slot that allows it,
  * then one shared step for the rest. Called with the inference lock held. */
 static void server_decode_turn(server *s, server_slot **members, int count,
@@ -9331,7 +9320,7 @@ static void server_decode_turn(server *s, server_slot **members, int count,
         int n = q36_session_eval_speculative_argmax_with_boundary(
             slot->session, slot->decode_token, slot->decode_max, q36_token_eos(s->engine),
             slot->decode_out, Q36_SERVER_BLOCK,
-            slot->decode_tools ? server_mtp_tool_boundary : server_mtp_boundary, s->engine,
+            slot->decode_tools ? tool_mtp_boundary : server_mtp_boundary, s->engine,
             slot->decode_err, sizeof(slot->decode_err));
         slot->decode_count = n > 0 ? n : 0;
         slot->decode_rc = n > 0 ? 0 : 1;
@@ -9774,6 +9763,17 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     slot->pending_tools = xstrdup(r->tool_schema_key ? r->tool_schema_key : "");
 }
 
+static q36_token_boundary_fn server_tool_mtp_boundary(q36_engine *e,
+        const native_tool_stream *stream, bool tool_active, const buf *text, size_t scan_from) {
+    if (q36_engine_is_nemochonk(e)) return tool_mtp_boundary;
+    if (tool_active || stream->in_header || stream->in_body) return NULL;
+    /* Muse chooses the recipient in the header. It cannot change until
+     * the next message. Text tags, in contrast, can span several tokens. */
+    if (q36_engine_is_muse(e)) return stream->chat.body ? q36_muse_message_boundary : NULL;
+    if (!thinking_loop_boundary(text->ptr, text->len, true, scan_from)) return NULL;
+    return tool_mtp_boundary;
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -10157,6 +10157,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
     /* A failed decode can leave the previous request's sampling state set. */
     q36_session_set_mtp_sampling(slot->session, 0, 0, 0, 0, NULL);
+    const bool tools = j->req.has_tools, qwen4 = q36_engine_is_qwen4(s->engine);
+    const bool exact = s->mtp_exact && sampling->temperature > 0.0f;
+    const bool may_speculate = (!s->batched_mode || qwen4) && frequency == 0 &&
+        (!multimodal || (image_in_prompt && j->req.kind == REQ_CHAT && !j->req.ignore_eos)) &&
+        (!tools || !j->req.ignore_eos) &&
+        (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
+        q36_engine_mtp_draft_tokens(s->engine) > 1 && !getenv("Q36_MTP_SPEC_DISABLE");
     server_generation_enter(s);
     while (!g_stop_requested && completion < max_tokens &&
            q36_session_pos(slot->session) < q36_session_ctx(slot->session)) {
@@ -10225,28 +10232,25 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         int toks[Q36_SERVER_BLOCK];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
-        bool native_tools_mtp = nano && j->req.has_tools && !j->req.ignore_eos;
         /* Tool parsing can stop or change sampling inside a draft block.
          * Rewinding that block otherwise rebuilds the entire recurrent state,
-         * so Qwen4 blocks stop before any token that can cause it. NemoChonk
-         * has its own boundary, and no exact sampling inside a block. */
-        const bool tools = j->req.has_tools;
-        const bool exact = s->mtp_exact && sampling->temperature > 0.0f;
-        const bool speculate =
-            (!multimodal || (image_in_prompt && j->req.kind==REQ_CHAT && !j->req.ignore_eos)) &&
-            (!s->batched_mode || q36_engine_is_qwen4(s->engine)) && !period && excluded_token < 0 &&
-            (!tools || native_tools_mtp || (q36_engine_is_qwen4(s->engine) &&
-                        qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len))) &&
-            (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
-            !(exact && (greedy_tool_syntax || nano)) &&
-            frequency == 0 &&
-            q36_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("Q36_MTP_SPEC_DISABLE") == NULL;
+         * so a block stops before any token that can cause it. Qwen4 also
+         * drafts argument values, where the tracker knows the sampling. */
+        q36_token_boundary_fn tool_boundary = !may_speculate || !tools ? NULL :
+            qwen4 ? (qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len) ? tool_mtp_boundary : NULL) :
+            server_tool_mtp_boundary(s->engine, &native_tools, saw_tool_start || in_tool_call,
+                                     &text, think_recovery_scan_from);
+        const bool speculate = may_speculate && !period && excluded_token < 0 &&
+            (!tools || tool_boundary) && !(exact && (greedy_tool_syntax || nano));
         int block_max = speculate ? max_tokens - completion : 1;
         /* Thinking closure is ranked at every token once the budget is spent. */
-        if (speculate && (s->mtp_exact || native_tools_mtp) && in_think && j->req.thinking_budget > 0) {
-            int to_close = j->req.thinking_budget - completion;
-            block_max = to_close < 1 ? 1 : to_close < block_max ? to_close : block_max;
+        if (speculate && (s->mtp_exact || tool_boundary) && in_think && j->req.thinking_budget > 0) {
+            int left = j->req.thinking_budget - completion;
+            if (left < block_max) block_max = left > 0 ? left : 1;
+        }
+        if (speculate && tool_boundary && !nano && guard_reasoning && in_think) {
+            int left = (loop.next_check ? loop.next_check : Q36_LOOP_MIN_TOKENS) - loop.count;
+            if (left < block_max) block_max = left > 0 ? left : 1;
         }
         /* The decode worker can outlive this wait at shutdown, so the random
          * state it advances lives in the slot. */
@@ -10258,9 +10262,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (speculate && !s->batched_mode) {
             ntok = q36_session_eval_speculative_argmax_with_boundary(
                 slot->session, token, block_max, q36_token_eos(s->engine),
-                toks, Q36_SERVER_BLOCK, native_tools_mtp ? nano_mtp_boundary : tools ? server_mtp_tool_boundary : NULL,
-                s->engine, err, sizeof(err));
-            if (native_tools_mtp && ntok > 1)
+                toks, Q36_SERVER_BLOCK, tool_boundary, s->engine, err, sizeof(err));
+            if (tool_boundary && ntok > 1)
                 trace_event(s,trace_id,"native tool MTP block=%d",ntok);
             if (ntok < 0) {
                 finish = "error";

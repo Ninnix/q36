@@ -8507,6 +8507,46 @@ static void test_parity_cache_env(const char *k, const char *v) {
     else unsetenv("Q36_TEST_CACHE_TYPE_V");
 }
 
+static void test_tool_mtp_boundary(q36_engine *e) {
+    native_tool_stream s = {0};
+    buf text = {0};
+    q36_token_boundary_fn boundary = server_tool_mtp_boundary(e, &s, false, &text, 0);
+    TEST_ASSERT(boundary && boundary(e, q36_token_eos(e)));
+    if (!boundary) return;
+    q36_tokens t = {0};
+    q36_tokenize_text(e, "ordinary text", &t);
+    for (int i = 0; i < t.len; i++) TEST_ASSERT(!boundary(e, t.v[i]));
+    TEST_ASSERT(!server_tool_mtp_boundary(e, &s, true, &text, 0));
+
+    if (q36_engine_is_inkling(e)) {
+        t.len = 0;
+        q36_tokenize_rendered_chat(e, "<|message_model|>read<|content_invoke_tool_json|>{}", &t);
+        for (int i = 0; i < t.len; i++) {
+            if (!i) TEST_ASSERT(boundary(e, t.v[i]));
+            else TEST_ASSERT(!server_tool_mtp_boundary(e, &s, false, &text, 0));
+            size_t n;
+            free(inkling_tool_piece(&s, e, t.v[i], true, &n));
+        }
+        TEST_ASSERT(s.in_body);
+        native_tool_reset(&s);
+    } else {
+        buf_puts(&text, "Checking ");
+        size_t start = text.len;
+        for (const char *p = Q36_TOOL_CALLS_START; *p; p++) {
+            buf_append(&text, p, 1);
+            TEST_ASSERT(!server_tool_mtp_boundary(e, &s, false, &text, start));
+        }
+        buf_puts(&text, "arguments");
+        TEST_ASSERT(!server_tool_mtp_boundary(e, &s, false, &text, start));
+        TEST_ASSERT(boundary(e, q36_token_think_end(e)));
+        t.len = 0;
+        q36_tokenize_text(e, "<tool_call>", &t);
+        TEST_ASSERT(t.len && boundary(e, t.v[0]) && boundary(e, t.v[t.len-1]));
+    }
+    q36_tokens_free(&t);
+    buf_free(&text);
+}
+
 static void test_muse_recipient(q36_engine *e,const char **parts) {
     q36_tokens reply={0};
     while (*parts) q36_tokenize_text(e,*parts++,&reply);
@@ -8518,8 +8558,11 @@ static void test_muse_recipient(q36_engine *e,const char **parts) {
         char *text=NULL;
         for (int i=0;i<reply.len;i++) {
             size_t n;
+            q36_token_boundary_fn boundary=server_tool_mtp_boundary(e,&s,false,&(buf){0},0);
+            TEST_ASSERT((boundary!=NULL)==s.chat.body);
             char *part=tools ? muse_tool_piece(&s,e,reply.v[i],show,&n) :
                                q36_chat_stream_text(e,reply.v[i],show,&s.chat,&n);
+            if (boundary) TEST_ASSERT(boundary(e,reply.v[i])==!s.chat.body);
             TEST_ASSERT(n==strlen(part));
             test_append_cstr(&text,&len,&cap,part);
             free(part);
@@ -8554,6 +8597,19 @@ static void test_muse_chat(q36_engine *e) {
         TEST_ASSERT(n==0);
     }
     TEST_ASSERT(tool.in_body && !tool.chat.thinking);
+    TEST_ASSERT(!server_tool_mtp_boundary(e,&tool,false,&(buf){0},0));
+    t.len=0;
+    q36_tokenize_text(e,"<atem:function_calls><atem:invoke name=\"self_check\">"
+                        "</atem:invoke></atem:function_calls>",&t);
+    for (int i=0;i<t.len;i++) {
+        size_t n;
+        TEST_ASSERT(!server_tool_mtp_boundary(e,&tool,false,&(buf){0},0));
+        char *part=muse_tool_piece(&tool,e,t.v[i],true,&n);
+        if (i==t.len-1) TEST_ASSERT(strstr(part,"<function=self_check>"));
+        else TEST_ASSERT(!n);
+        free(part);
+    }
+    TEST_ASSERT(!tool.in_body && !server_tool_mtp_boundary(e,&tool,true,&(buf){0},0));
     native_tool_reset(&tool);
     q36_tokens_free(&t);
 
@@ -8703,6 +8759,7 @@ replay:
     if (!test_require_session_backend("gpu-cpu-parity", gpu_engine, 4096))
         goto done;
     if (q36_engine_is_muse(gpu_engine)) test_muse_chat(gpu_engine);
+    else if (!q36_engine_is_nemochonk(gpu_engine)) test_tool_mtp_boundary(gpu_engine);
     for (size_t i = 0; i < N_CASES; i++) {
         if (!selected[i]) continue;
         fprintf(stderr, "q36-test: gpu-cpu-parity GPU replay %s\n", cases[i].id);

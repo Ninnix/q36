@@ -91,13 +91,18 @@ int q36_muse_prepare_system(q36_engine *e,q36_tokens *t,q36_think_mode mode,cons
     return shift;
 }
 
+bool q36_muse_message_boundary(void *engine,int token) {
+    q36_engine *e=engine;
+    return token==e->vocab.im_end_id || token==e->vocab.eos_id || token==e->vocab.im_start_id;
+}
+
 /* The recipient is ordinary BPE text. Interpret it only between the start
  * of the assistant header and the message delimiter. */
 char *q36_chat_stream_text(q36_engine *e,int token,bool show,q36_chat_stream *s,size_t *len) {
     if (!q36_engine_is_muse(e)) return q36_chat_token_text(e,token,show,&s->thinking,len);
     q36_vocab *v=&e->vocab;
     const char *piece="";
-    if (token==v->im_end_id || token==v->eos_id || token==v->im_start_id) {
+    if (q36_muse_message_boundary(e,token)) {
         if (s->body && s->thinking && show) piece="</think>";
         *s=(q36_chat_stream){0};
     } else if (!s->body) {

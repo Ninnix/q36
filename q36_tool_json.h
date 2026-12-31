@@ -577,15 +577,21 @@ static inline void native_tool_reset(native_tool_stream *s) {
     s->in_header = s->in_body = false;
 }
 
-/* Stop a verifier block on the token that can finish a native call or
- * change channel. This keeps both recurrent stages at the parser frontier. */
-static inline bool nano_mtp_boundary(void *arg, int token) {
+static inline bool tool_mtp_boundary_text(const char *text, size_t len) {
+    return memchr(text, '<', len) || memchr(text, '>', len);
+}
+
+/* Either end of a split tag can change sampling. Nano also has bracketed
+ * controls and can finish a call on the last byte of a JSON object. */
+static inline bool tool_mtp_boundary(void *arg, int token) {
     q36_engine *e = arg;
-    if (token == q36_token_eos(e) || token == q36_token_think_start(e) ||
-        token == q36_token_think_end(e)) return true;
+    bool nano = q36_engine_is_nemochonk(e);
+    if (token == q36_token_eos(e)) return true;
+    if (nano && (token == q36_token_think_start(e) || token == q36_token_think_end(e))) return true;
     size_t n;
-    char *s = q36_token_text(e,token,&n);
-    bool stop = memchr(s,'}',n) || memchr(s,']',n) || memchr(s,'<',n) || memchr(s,'>',n);
+    char *s = q36_token_text(e, token, &n);
+    bool stop = tool_mtp_boundary_text(s, n) ||
+                (nano && (memchr(s, '}', n) || memchr(s, ']', n)));
     free(s);
     return stop;
 }
@@ -734,7 +740,7 @@ static inline char *muse_literal(native_tool_stream *s,char *piece,size_t *len) 
 static inline char *muse_tool_piece(native_tool_stream *s,q36_engine *e,int token,
                                     bool show,size_t *len) {
     char *raw=q36_token_text(e,token,len);
-    if (!strcmp(raw,"<|start|>") || !strcmp(raw,"<|eom|>") || token==q36_token_eos(e)) {
+    if (q36_muse_message_boundary(e,token)) {
         native_tool_reset(s);
     } else if (!s->chat.body) {
         if (!strcmp(raw,"<|message|>")) {
