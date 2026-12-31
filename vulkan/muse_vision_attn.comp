@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 
 // A group handles 16 queries from one patch row. Its left edge is a
 // multiple of 16, so all active queries share the same 32x32 window.
@@ -32,7 +33,12 @@ void main() {
         }
         barrier();
         float s=0;
-        for (uint d=0;d<dim;d++) s+=dot(q[j][d],k[i][d]);
+        // Keep Muse's fixed reduction order and Nano's original loop on RADV.
+        if (p.mode==2) {
+            [[dont_unroll]] for (uint d=0;d<32;d++) s+=dot(q[j][d],k[i][d]);
+        } else {
+            for (uint d=0;d<24;d++) s+=dot(q[j][d],k[i][d]);
+        }
         score[j][i]=base+i<width*height ? s*(p.mode==2 ? 0.088388347648 : 0.102062072616) : -3.4e38;
         barrier();
         if (i==0) {
