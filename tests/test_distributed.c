@@ -301,6 +301,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
         .info={.n_embd=2, .n_hidden=width, .n_vocab=3, .prefill_cap=2, .context_size=32, .layer_start=2, .layer_end=3}};
     bool steer = width == 8;
     if (width==6) {
+        coord.peer.context_size=worker.info.context_size=Q36_CONTEXT_MAX;
         coord.info.nano=worker.info.nano=true;
         coord.info.mtp=worker.peer.mtp=true;
     }
@@ -310,9 +311,9 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     pthread_t thread;
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
     q36_dist_session *a, *b;
-    assert(!q36_dist_session_create(&a, &coord, 32));
+    assert(!q36_dist_session_create(&a, &coord, coord.peer.context_size));
     assert(!q36_dist_session_create(&b, &coord, 32));
-    q36_session owner = {.ctx=32,.width=width}, other = {.ctx=32,.width=width};
+    q36_session owner = {.ctx=a->ctx,.width=width}, other = {.ctx=32,.width=width};
     int tokens[] = {1, 2, 3, 4, 5, 6, 7};
     q36_tokens empty = {0}, prompt = {.v=tokens, .len=7};
     float logits[3];
@@ -360,6 +361,15 @@ static void test_pipeline(uint32_t window, uint32_t width) {
         assert(q36_dist_session_overlap(a,&owner,7,6,frame,hidden,logits,NULL,NULL,err,sizeof(err))==1);
         assert(logits[0]==84 && hidden[1]==-84);
         q36_dist_session_unlock(a);
+        p=(unsigned char *)rows;
+        /* Restore the fixture just before the last token. This exercises
+         * large positions in both the checkpoint and work frames. */
+        q36_tokens tail={.len=Q36_CONTEXT_MAX-1};
+        assert(!q36_dist_nano_state(a,&owner,tail.len,true,sizeof(rows),read_state,&p));
+        owner.pos=owner.mtp_pos=tail.len;
+        owner.state=15;
+        assert(!q36_dist_session_eval(a,&owner,&tail,6,logits,err,sizeof(err)));
+        assert(owner.pos==Q36_CONTEXT_MAX && logits[0]==56);
         p=(unsigned char *)rows;
         assert(!q36_dist_nano_state(a,&owner,5,true,sizeof(rows),read_state,&p));
         owner.pos=owner.mtp_pos=5;
@@ -576,7 +586,7 @@ static void *hello_main(void *opaque) {
 }
 
 static void test_hello(void) {
-    for (int variant = 0; variant < 19; variant++) {
+    for (int variant = 0; variant < 21; variant++) {
         int fds[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
         q36_dist_engine coord = {.opt={.role=Q36_DISTRIBUTED_COORDINATOR},
@@ -609,13 +619,15 @@ static void test_hello(void) {
         if (variant == 14 || variant == 15) worker.info.steering = true;
         if (variant == 16 || variant == 18) coord.info.prompt = true;
         if (variant == 17 || variant == 18) worker.info.prompt = true;
+        if (variant >= 19)
+            coord.info.context_size=worker.info.context_size=Q36_CONTEXT_ALLOC_MAX+(variant==20);
         hello_job job = {&worker, fds[1], -1};
         pthread_t thread;
         assert(!pthread_create(&thread, NULL, hello_main, &job));
         char err[256];
         int result = dist_hello(&coord, fds[0], NULL, err, sizeof(err));
         pthread_join(thread, NULL);
-        bool bad = (variant > 0 && variant < 8 && variant != 5) || variant == 13;
+        bool bad = (variant > 0 && variant < 8 && variant != 5) || variant == 13 || variant == 20;
         assert((result != 0) == bad);
         assert((job.result != 0) == bad);
         assert(coord.peer.vision == (variant == 11));

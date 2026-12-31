@@ -614,7 +614,8 @@ void flash_tile(uint g,uint l) {
     }
 }
 
-shared float flash_rescale[OP==43 ? 513 : 1];
+// One weight per span, including the benchmark's spare row at 1M.
+shared float flash_rescale[OP==43 ? (1u<<20)/flash_span+1u : 1u];
 void flash_merge(uint g,uint l) {
     uint n=p.k, at=g*n*130;
     float top=0;

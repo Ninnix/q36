@@ -201,6 +201,11 @@ also update `q36moe.gguf` for older scripts. Run commands from the repository
 root; `q36-agent --chdir /path/to/project` sets the agent's tool directory
 after loading its model and runtime assets.
 
+Chat, server and worker default to 32,768 tokens. The agent defaults to
+100,000. Use `--ctx` to request a larger [context](docs/KV_CACHE.md#context-limits),
+up to 1,048,576 tokens on supported models. For a [distributed run](docs/DISTRIBUTED.md#context-size),
+set it on both boards.
+
 The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SERVER.md)
 for API access and multiple sessions.
 

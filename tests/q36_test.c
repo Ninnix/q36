@@ -5600,7 +5600,8 @@ static void test_vulkan_inkling_flash(unsigned kt) {
         return;
     }
 
-    enum { keys = 513, spans = 2, pages = (keys+31)/32 };
+    enum { keys = 513, spans = 2, pages = (keys+31)/32,
+           max_spans = (Q36_CONTEXT_ALLOC_MAX+511)/512 };
     bool q4 = kt == Q36_KV_CACHE_Q4_0;
     unsigned kw = q4 ? 144 : 272, page_words = 32*(kw+144);
     float zero[16*1024] = {0}, gate[3072], got[3072], query[3072]={0};
@@ -5623,7 +5624,7 @@ static void test_vulkan_inkling_flash(unsigned kt) {
     q36_gpu_tensor *kv = q36_gpu_tensor_alloc(pages*page_words*sizeof(*packed));
     q36_gpu_tensor *g = q36_gpu_tensor_alloc(sizeof(gate));
     q36_gpu_tensor *out = q36_gpu_tensor_alloc(sizeof(got));
-    q36_gpu_tensor *parts = q36_gpu_tensor_alloc(24*spans*130*sizeof(float));
+    q36_gpu_tensor *parts = q36_gpu_tensor_alloc(max_spans*130*sizeof(float));
     TEST_ASSERT(q && z && kv && g && out && parts);
     if (q && z && kv && g && out && parts) {
         const uint32_t tile[8] = {42, keys-1, spans, 0, 0, 0, 1, 8*spans};
@@ -5640,6 +5641,19 @@ static void test_vulkan_inkling_flash(unsigned kt) {
         for (unsigned i = 0; ok && i < sizeof(got)/sizeof(*got); i++)
             ok = fabsf(got[i] - (keys-1+2*expf(1))/(keys+expf(1))) < 1e-6f;
         TEST_ASSERT(ok);
+
+        /* Merge one head at maximum length without allocating a full KV cache.
+         * Only the last span contributes a value, all spans have unit mass. */
+        float *rows = test_xcalloc(max_spans*130, sizeof(float));
+        for (unsigned i=0;i<max_spans;i++) rows[i*130+129]=1;
+        for (unsigned i=0;i<128;i++) rows[(max_spans-1)*130+i]=max_spans+1;
+        const uint32_t full[8] = {43, Q36_CONTEXT_MAX, max_spans, 0, 0, 0, 1, 1};
+        ok = q36_gpu_tensor_write(parts,0,rows,max_spans*130*sizeof(float)) &&
+             q36_gpu_inkling_op(merge_buf,full,fmt) &&
+             q36_gpu_tensor_read(out,0,got,128*sizeof(float));
+        for (unsigned i=0;ok && i<128;i++) ok=fabsf(got[i]-1)<1e-6f;
+        TEST_ASSERT(ok);
+        free(rows);
     }
     q36_gpu_tensor_free(parts);
     q36_gpu_tensor_free(out);

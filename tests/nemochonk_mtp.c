@@ -3,6 +3,8 @@
  * greedy choice at i+2 is the label. Prompt rows warm the draft cache. */
 #include "../q36.c"
 
+enum { TRACE_CONTEXT = 262144 };
+
 typedef struct {
     uint32_t pos,token;
     int32_t label;
@@ -18,12 +20,12 @@ static void require(bool ok,const char *msg) {
 
 static void capture(const char *target,const char *path,int n) {
     q36_engine_options opt={.model_path=target,.n_threads=12,.backend=Q36_BACKEND_VULKAN,
-                            .ssd_streaming=true,.context_size=Q36_CONTEXT_MAX};
+                            .ssd_streaming=true,.context_size=TRACE_CONTEXT};
     q36_engine *e;
     q36_session *s;
     char err[256]={0},line[8192];
-    require(n>0 && n<Q36_CONTEXT_MAX,"invalid generation length");
-    require(!q36_engine_open(&e,&opt) && e->nc && !q36_session_create(&s,e,Q36_CONTEXT_MAX),
+    require(n>0 && n<TRACE_CONTEXT,"invalid generation length");
+    require(!q36_engine_open(&e,&opt) && e->nc && !q36_session_create(&s,e,TRACE_CONTEXT),
             "open NemoChonk target");
     FILE *f=fopen(path,"wbx");
     require(f && fwrite("NCMTP001",1,8,f)==8,"create new trace");
@@ -35,7 +37,7 @@ static void capture(const char *target,const char *path,int n) {
         if (!len) continue;
         q36_tokens t={0};
         q36_encode_chat_prompt(e,"",line,Q36_THINK_NONE,&t);
-        require(t.len && t.len+n<=Q36_CONTEXT_MAX,"invalid prompt length");
+        require(t.len && t.len+n<=TRACE_CONTEXT,"invalid prompt length");
         q36_session_invalidate(s);
         require(!q36_session_eval(s,t.v[0],err,sizeof(err)),err);
         int drafts=0;
@@ -110,7 +112,7 @@ static draft *load_draft(const char *path,const char *target) {
     q36_layer_weights *l=e->weights.layer;
     bool ref=l->ffn_up_exps->type==Q36_TENSOR_MXFP4;
     require(q36_gpu_init() && q36_gpu_nc_grouped(),"initialize BC-250 kernels");
-    d->g=nc_gpu_create(e,Q36_CONTEXT_MAX);
+    d->g=nc_gpu_create(e,TRACE_CONTEXT);
     require(d->g!=NULL,"allocate draft cache");
     nc_select_row(d->g,0);
     require(nc_head_stage(e),"stage draft block");
@@ -177,7 +179,7 @@ static void bench(const char *path,const char *target,const char *trace) {
     unsigned next=0;
     size_t bytes;
     while ((bytes=fread(&row,1,sizeof(row),f))) {
-        require(bytes==sizeof(row) && row.pos<Q36_CONTEXT_MAX && row.token<NC_VOCAB &&
+        require(bytes==sizeof(row) && row.pos<TRACE_CONTEXT && row.token<NC_VOCAB &&
                 row.label>=-1 && row.label<NC_VOCAB && q36_all_finite(row.h,NC_D),"bad trace row");
         if (!row.pos) {
             prompt++;

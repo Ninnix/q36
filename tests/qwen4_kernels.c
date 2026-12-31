@@ -1,18 +1,19 @@
 #include "../q36.c"
 
 static bool context_scores(void) {
-    const uint32_t counts[]={16384,25000,65536};
+    const uint32_t counts[]={16384,25000,65536,Q36_CONTEXT_MAX/4};
+    const unsigned cases=sizeof(counts)/sizeof(*counts);
     const char *setting=getenv("Q36_VK_FLASH_OPS");
     char *saved=setting ? strdup(setting) : NULL;
     bool ok=true;
-    for (uint32_t test=0; ok && test<6; test++) {
-        setenv("Q36_VK_FLASH_OPS",test<3 ? "0" : "1",1);
-        uint32_t n=counts[test%3], stride=(n+1)*4;
+    for (uint32_t test=0; ok && test<2*cases; test++) {
+        setenv("Q36_VK_FLASH_OPS",test<cases ? "0" : "1",1);
+        uint32_t n=counts[test%cases], stride=(n+1)*4;
         if (stride<65536) stride=65536;
         uint64_t key_bytes=(uint64_t)n*512*4, score_bytes=(uint64_t)3*stride;
         float *data=xmalloc(key_bytes), *got=xmalloc(score_bytes), *want=xmalloc(n*4);
         for (uint64_t i=0; i<key_bytes/4; i++) data[i]=(int)(i%97)*.003f-.1f;
-        q36_q4_gpu g={.batch=true,.tokens=3,.score_stride=stride,.qwen4=test>=3};
+        q36_q4_gpu g={.batch=true,.tokens=3,.score_stride=stride,.qwen4=test>=cases};
         q36_gpu_tensor *keys=q36_gpu_tensor_alloc(key_bytes), *single=q36_gpu_tensor_alloc(n*4);
         g.base[Q4_Q]=g.v[Q4_Q]=q36_gpu_tensor_alloc(3*65536);
         g.scores=q36_gpu_tensor_alloc(score_bytes);
@@ -41,7 +42,7 @@ static bool context_scores(void) {
     }
     if (saved) { setenv("Q36_VK_FLASH_OPS",saved,1); free(saved); }
     else unsetenv("Q36_VK_FLASH_OPS");
-    fprintf(stderr,"64K/100K/256K batched QSA scores match serial scores bit for bit: %s\n",ok ? "OK" : "FAIL");
+    fprintf(stderr,"64K/100K/256K/1M batched QSA scores match serial scores bit for bit: %s\n",ok ? "OK" : "FAIL");
     return ok;
 }
 
@@ -508,6 +509,18 @@ static bool compact_index_chunks(const q36_model *m, bool fp8) {
         for(unsigned b=0;ok && b<length/4;b++) {
             if(score[b]!=(float)reference[b]) {fprintf(stderr,"score %u %.9g vs %.9g\n",b,score[b],reference[b]);ok=false;}
         }
+        /* Move a nonzero pooled key to the final block of the hybrid cache. */
+        unsigned b=0, blocks=Q36_CONTEXT_MAX/4;
+        while (ok && b<length/4 && score[b]==0) b++;
+        uint64_t size=q36_q4_index_bytes(Q36_CONTEXT_MAX,true);
+        q36_gpu_tensor *index=q36_gpu_tensor_alloc(size);
+        float last;
+        ok=ok && b<length/4 && index && q36_q4_gpu_scores(g,Q36_CONTEXT_MAX) &&
+            q36_gpu_tensor_copy(index,size-width,g->index[3],1536+b*width,width) &&
+            q36_q4_gpu_op(g,16,128,blocks,g->scores,index,query,NULL,NULL,NULL,blocks,0,0,2) &&
+            q36_gpu_tensor_read(g->scores,(blocks-1)*sizeof(float),&last,sizeof(last)) &&
+            last==score[b];
+        q36_gpu_tensor_free(index);
         q36_gpu_tensor_free(query);
     } else {
         ok=ok && q36_gpu_tensor_bytes(g->index[3])==q36_q4_index_bytes(length,false);
@@ -528,8 +541,9 @@ static bool compact_index_chunks(const q36_model *m, bool fp8) {
 }
 
 static bool sparse_selection(void) {
-    const uint32_t sizes[] = {512,513,1024,2048,2049,4095,4096,16385,24577,65535,65536};
-    q36_gpu_tensor *input=q36_gpu_tensor_alloc(65536*4), *output=q36_gpu_tensor_alloc(65536);
+    const uint32_t sizes[] = {512,513,1024,2048,2049,4095,4096,16385,24577,65535,65536,
+                              65537,Q36_CONTEXT_MAX/4};
+    q36_gpu_tensor *input=q36_gpu_tensor_alloc(Q36_CONTEXT_MAX/4*sizeof(float)), *output=q36_gpu_tensor_alloc(65536);
     if (!input || !output) return false;
     uint32_t seed = 1;
     for (uint32_t k = 0; k < sizeof(sizes)/sizeof(*sizes); k++) for (uint32_t mode = 0; mode < 10; mode++) {

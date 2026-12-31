@@ -46,7 +46,7 @@ void main() {
             scratch[state+1]=left-prior;
         }
     } else if (op==3) {
-        // At most 8192 entries per stripe. Pack winners and ties locally.
+        // A 1M context has 32768 entries per stripe. Both counts fit in 16 bits.
         uint count=0;
         for (uint t=start+j;t<end;t+=256) {
             uint v=ordered(scores[src+t]);
@@ -57,7 +57,7 @@ void main() {
         barrier();
         if (j==0) scratch[base+g]=bits[0]+bits[1]+bits[2]+bits[3];
     } else {
-        // Unpack before summing across stripes. All 262144 scores may tie.
+        // Unpack before summing across stripes. All scores may tie.
         uint count=lane<g ? scratch[base+lane] : 0;
         uint prior=subgroupAdd(count&65535u);
         uint ties=min(left,subgroupAdd(count>>16));

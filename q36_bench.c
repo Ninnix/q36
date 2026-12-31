@@ -120,6 +120,7 @@ static void usage(FILE *fp) {
         "Sweep:\n"
         "  --ctx-start N          First measured frontier. Default: 2048\n"
         "  --ctx-max N            Last measured frontier. Default: 32768\n"
+        "                         Frontier plus generation must fit the model (up to 1048576).\n"
         "  --ctx-alloc N          Allocated context. Default: ctx-max + gen-tokens + 1\n"
         "  --step-mul F           Multiplicative step. Default: 1\n"
         "  --step-incr N          Linear step when --step-mul is 1. Default: 2048\n"
@@ -561,7 +562,7 @@ int main(int argc, char **argv) {
 
     q36_engine_options opt = {
         .distributed = cfg.distributed,
-        .context_size = cfg.ctx_alloc,
+        .context_size = cfg.ctx_alloc - 1, /* Exclude the spare slot from the model limit. */
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
         .backend = cfg.backend,

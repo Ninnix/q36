@@ -10794,7 +10794,7 @@ static void usage(FILE *fp) {
         "  --mtp-margin F\n"
         "      Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.\n"
         "  -c, --ctx N\n"
-        "      Context size allocated at startup. Default: 32768\n"
+        "      Session context up to the model limit (at most 1048576). Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
         "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
@@ -10931,7 +10931,7 @@ static server_config parse_options(int argc, char **argv) {
         .host = "127.0.0.1",
         .port = 8000,
         .ctx_size = 32768,
-        .default_tokens = Q36_CONTEXT_MAX,
+        .default_tokens = 262144,
         .tool_memory_max_ids = Q36_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = server_prefill_quantum_default(true),
     };
@@ -15142,6 +15142,9 @@ static void test_server_streaming_options(void) {
 
     char *resident_argv[] = {"q36-server", "--vulkan"};
     c = parse_options(2, resident_argv);
+    TEST_ASSERT(c.ctx_size == 32768 && c.default_tokens == 262144);
+    char *long_argv[] = {"q36-server", "--ctx", "1048576"};
+    TEST_ASSERT(parse_options(3, long_argv).ctx_size == Q36_CONTEXT_MAX);
     TEST_ASSERT(c.engine.cache_type_k == Q36_KV_CACHE_AUTO);
     TEST_ASSERT(c.engine.cache_type_v == Q36_KV_CACHE_AUTO);
 

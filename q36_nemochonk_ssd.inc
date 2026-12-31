@@ -306,7 +306,9 @@ static unsigned nc_initial_rows(const q36_engine *e,unsigned ctx) {
 }
 
 static uint64_t nc_session_memory(q36_engine *e,unsigned ctx) {
-    return q36_engine_context_memory(e,nc_initial_rows(e,ctx),0).total_bytes;
+    /* Only KV grows on demand. Scores cover the full context from startup. */
+    q36_context_memory m=q36_engine_context_memory(e,ctx,0);
+    return m.total_bytes-m.raw_bytes+(m.raw_bytes/ctx)*nc_initial_rows(e,ctx);
 }
 
 /* Count loaded experts by layer. A borrowed slot can hold a smaller

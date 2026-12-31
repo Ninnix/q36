@@ -305,7 +305,7 @@ answers, and prints prompt-token, generated-token, and pass/fail results.
 
 The default run uses a 16000-token generation budget and thinking mode. The
 context is sized from the largest selected prompt plus that budget, up to the
-model's 262144-token native context. Press `p` to pause, `q` to stop and print
+model's [context limit](KV_CACHE.md#context-limits). Press `p` to pause, `q` to stop and print
 the report, Up/Down to select a question, and Enter to queue it next. `--plain`
 disables the TUI.
 

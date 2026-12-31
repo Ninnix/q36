@@ -18,7 +18,8 @@
 #endif
 #define Q36_DEFAULT_MODEL_PATH "gguf/" Q36_DEFAULT_MODEL_FILE
 #define Q36_DENSE_VISION_PATH "gguf/Qwen3.8-27B-mmproj-F16.gguf"
-#define Q36_CONTEXT_MAX 262144
+#define Q36_CONTEXT_MAX 1048576
+/* The benchmark keeps a free slot after the last measured token. */
 #define Q36_CONTEXT_ALLOC_MAX (Q36_CONTEXT_MAX + 1)
 
 typedef enum {
@@ -196,6 +197,7 @@ typedef struct {
 int q36_engine_open(q36_engine **out, const q36_engine_options *opt);
 void q36_engine_close(q36_engine *e);
 void q36_engine_summary(q36_engine *e);
+int q36_engine_context_limit(const q36_engine *e);
 int q36_inspect_model(const char *model_path);
 int q36_engine_embd_dim(q36_engine *e);
 int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,

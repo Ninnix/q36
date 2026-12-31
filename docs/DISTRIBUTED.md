@@ -67,8 +67,30 @@ point, not a guarantee of equal memory use or execution time.
 The coordinator can also be `q36-server`, `q36-agent`, `q36-bench`, or
 `q36-eval`, using the same route options. Workers always run `q36`.
 For the server, `--listen` is the pipeline socket; `--host` and `--port`
-select the separate HTTP socket. Set the worker's `--ctx` at least as large
-as the coordinator's session context.
+select the separate HTTP socket.
+
+## Context size
+
+Both stages process the same token positions. Set the worker's `--ctx` at
+least as large as the coordinator's session context. The worker defaults to
+32,768 tokens. For example, add `--ctx 524288` to both Qwen4 commands.
+Qwen4 and Nano support up to `--ctx 1048576` when memory permits. See
+[context limits](KV_CACHE.md#context-limits) for other models.
+
+For `q36-bench`, size the worker for `--ctx-alloc`, which includes one
+spare slot. At the model limit the worker supplies that slot automatically.
+
+These per-board attention cache estimates use the default Vulkan formats
+and include the sparse index. Values are rounded to the nearest MiB.
+
+| Model and layer split | 524,288 tokens | 1,048,576 tokens |
+| --- | ---: | ---: |
+| Qwen4 hybrid, `0:20` and `21:output` | 1,520 MiB | 3,040 MiB |
+| Nano FP8, 18/22 or 19/21 | 1,320 MiB | 2,640 MiB |
+
+Allow extra space for weights, recurrent state, scratch buffers and any
+draft head. At 1,048,576 tokens Qwen4 MTP adds about 608 MiB of attention
+cache on the board running the head.
 
 ## Vision
 

@@ -104,7 +104,22 @@ rotation and signs before applying the gate. Different choices of basis
 are recorded in the Vulkan checkpoint layout.
 
 Checkpoints also identify the hybrid layout. Changing layouts requires a
-fresh prefill. Qwen3.6 retains its 262144-token native context.
+fresh prefill.
+
+## Context limits
+
+`--ctx` covers the prompt and generated tokens together. QuarkStar uses the
+GGUF training context up to 1,048,576 tokens. Run
+`./q36 --cpu -m FILE --inspect` to check a model's training context.
+If the field is absent, the ceiling stays at 262,144.
+
+| Model | Maximum tokens |
+| --- | ---: |
+| Qwen4-35B-A3B, Inkling 2 Mini, Glimmer 1.5, NemoChonk Nano | 1,048,576 |
+| Qwen3.6-35B-A3B, Qwen3.8 27B, Qwen3.8 Flash Next | 262,144 |
+
+Available memory can limit the usable context. For a pipeline, see
+[memory per board](DISTRIBUTED.md#context-size).
 
 ## NemoChonk Nano
 
@@ -137,7 +152,7 @@ unless explicitly overridden. Quarkstar uses FP8 for both caches.
   capacity up front and can temporarily use unfilled rows for expert weights.
 - [Two boards](DISTRIBUTED.md#nemochonk-nano-95b-a7b) store only their own
   layers. The documented splits place four sparse layers on each board
-  (660 MiB apiece at full length). The draft cache stays on the coordinator.
+  (660 MiB per board at 262,144 tokens). The draft cache stays on the coordinator.
   In-place growth avoids copying the previous allocation when extending
   a layer. It does not reduce the final bytes per token.
 

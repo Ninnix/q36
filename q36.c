@@ -234,7 +234,7 @@ static q36_shape g_q36_shape = {
 #define Q36_N_EMBD                  (g_q36_shape.n_embd)
 #define Q36_N_VOCAB                 (g_q36_shape.n_vocab)
 #define Q36_TENSOR_COUNT            (g_q36_shape.n_tensor)
-#define Q36_CONTEXT_TRAIN           Q36_CONTEXT_MAX
+#define Q36_QWEN3_CONTEXT           262144
 #define Q36_N_HEAD                  (g_q36_shape.n_head)
 #define Q36_N_HEAD_KV               (g_q36_shape.n_head_kv)
 #define Q36_N_HEAD_DIM              (g_q36_shape.n_head_dim)
@@ -659,7 +659,7 @@ struct q36_engine {
     uint32_t cpu_prefill_cap;
     uint32_t prefill_cap_override;
     bool precise_prefill;
-    int context_size;
+    int context_size, context_limit;
     uint32_t planned_sessions, live_sessions;
     uint64_t session_bytes, context_hint_bytes;
     uint64_t streaming_model_limit;
@@ -1757,7 +1757,8 @@ static unsigned nc_score_count(unsigned ctx) {
     return n<ctx ? ctx : n;
 }
 
-q36_context_memory q36_context_memory_estimate_configured(
+static q36_context_memory context_memory(
+        const q36_engine *e,
         q36_backend backend,
         int ctx_size,
         uint32_t prefill_chunk,
@@ -1850,10 +1851,16 @@ q36_context_memory q36_context_memory_estimate_configured(
             const char *cache=getenv("Q36_VK_FLASH_QSA_CACHE");
             if (!cache || strcmp(cache,"0")) index_bytes=q36_q4_index_bytes(ctx_size,hybrid);
         }
-        m.raw_bytes=(uint64_t)(Q36_N_LAYER/4)*((uint64_t)ctx_size*kv+index_bytes);
-        uint64_t recurrent = Q36_N_LAYER - Q36_N_LAYER / Q36_FULL_ATTENTION_INTERVAL;
-        m.compressed_bytes = (recurrent * (Q36_N_SSM_DT_RANK * 128 * 128 + 3 * Q36_N_SSM_CONV_DIM) +
-                              9u * 4 * Q36_N_EMBD) * sizeof(float);
+        /* Vulkan owns only the local layer slice. The embedded predictor
+         * adds one attention cache on the stage that runs it. */
+        bool gpu = e && backend == Q36_BACKEND_VULKAN;
+        uint32_t first = gpu ? e->layer_start : 0;
+        uint32_t end = gpu ? e->layer_end + 1 : Q36_N_LAYER;
+        uint32_t full = end / 4 - first / 4;
+        uint64_t recurrent = end - first - full;
+        m.raw_bytes = (full + (gpu && e->q4_mtp)) * ((uint64_t)ctx_size*kv + index_bytes);
+        m.compressed_bytes = recurrent * (Q36_N_SSM_DT_RANK * 128 * 128 + 3 * Q36_N_SSM_CONV_DIM) * sizeof(float);
+        if (first <= 1 && end > 1) m.compressed_bytes += 9u * 4 * Q36_N_EMBD * sizeof(float);
         m.scratch_bytes=2ull*248320*sizeof(float) + 10240u*16;
         if (backend==Q36_BACKEND_VULKAN) {
             uint32_t cap=m.prefill_cap>1 ? 8 : 1;
@@ -1912,7 +1919,7 @@ static unsigned nc_banks(const q36_engine *e) {
  * Both stages have their own scratch buffers and sparse selection workspace. */
 q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, uint32_t prefill_chunk) {
     if (e->nc) prefill_chunk=e->activation_dump_prefix ? 1 : e->prefill_cap_override;
-    q36_context_memory m=q36_context_memory_estimate_configured(e->backend,ctx_size,prefill_chunk,
+    q36_context_memory m=context_memory(e,e->backend,ctx_size,prefill_chunk,
             e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_k,
             e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_v);
     if (!e->nc || e->backend!=Q36_BACKEND_VULKAN || ctx_size<=0) return m;
@@ -1930,6 +1937,12 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
     }
     m.total_bytes=m.raw_bytes+m.compressed_bytes+m.scratch_bytes;
     return m;
+}
+
+q36_context_memory q36_context_memory_estimate_configured(
+        q36_backend backend, int ctx_size, uint32_t prefill_chunk,
+        q36_kv_cache_type k, q36_kv_cache_type v) {
+    return context_memory(NULL,backend,ctx_size,prefill_chunk,k,v);
 }
 
 q36_context_memory q36_context_memory_estimate(q36_backend backend, int ctx_size) {
@@ -6050,8 +6063,7 @@ static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
 
 static uint64_t q36_streaming_context_bytes(q36_engine *e, int ctx) {
     uint32_t cap=e->variant==Q36_VARIANT_QWEN4_35B ? 1 : q36_engine_gpu_prefill_cap(e);
-    q36_context_memory m = q36_context_memory_estimate_configured(
-        e->backend, ctx, cap, e->cache_type_k, e->cache_type_v);
+    q36_context_memory m = q36_engine_context_memory(e,ctx,cap);
     return m.total_bytes;
 }
 #endif
@@ -6760,9 +6772,9 @@ static void config_validate_model(const q36_model *m) {
         fprintf(stderr, "q36: required metadata key is missing: %s\n", key);
         exit(1);
     }
-    if (ctx_train != Q36_CONTEXT_TRAIN) {
+    if (ctx_train != Q36_QWEN3_CONTEXT) {
         fprintf(stderr, "q36: expected %s=%u, got %" PRIu64 "\n",
-                key, Q36_CONTEXT_TRAIN, ctx_train);
+                key, Q36_QWEN3_CONTEXT, ctx_train);
         exit(1);
     }
     Q36_EXPECT_U32("embedding_length", Q36_N_EMBD);
@@ -6805,17 +6817,29 @@ static void print_size(uint64_t bytes) {
     printf("%.2f GiB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
 }
 
+static uint64_t model_context_length(const q36_model *m) {
+    char key[128];
+    uint64_t ctx = 0;
+    snprintf(key, sizeof(key), "%s.context_length", g_q36_shape.arch);
+    model_get_u64_compat(m, key, &ctx);
+    return ctx;
+}
+
+/* Flash Next and Qwen4 share an architecture but have different windows.
+ * Keep the old ceiling for files that omit the training length. */
+static int model_context_limit(const q36_model *m) {
+    uint64_t native = model_context_length(m);
+    if (!native) return Q36_QWEN3_CONTEXT;
+    return native < Q36_CONTEXT_MAX ? (int)native : Q36_CONTEXT_MAX;
+}
+
 static void model_summary(const q36_model *m) {
     q36_str name = {0};
     q36_str arch = {0};
-    uint64_t ctx_train = 0;
     uint64_t tensor_bytes = 0;
     uint64_t params = 0;
     model_get_string(m, "general.name", &name);
     model_get_string(m, "general.architecture", &arch);
-    char ctx_key[128];
-    snprintf(ctx_key,sizeof(ctx_key),"%s.context_length",g_q36_shape.arch);
-    model_get_u64_compat(m,ctx_key,&ctx_train);
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         tensor_bytes += m->tensors[i].bytes;
         params += m->tensors[i].elements;
@@ -6824,7 +6848,7 @@ static void model_summary(const q36_model *m) {
     printf("arch:  %.*s\n", (int)arch.len, arch.ptr);
     printf("gguf:  v%u, %" PRIu64 " metadata keys, %" PRIu64 " tensors\n", m->version, m->n_kv, m->n_tensors);
     printf("layers: %u\n", Q36_N_LAYER);
-    printf("train context: %" PRIu64 "\n", ctx_train);
+    printf("train context: %" PRIu64 "\n", model_context_length(m));
     if (g_q36_shape.variant==Q36_VARIANT_NEMOCHONK)
         printf("attention: %d recurrent, %d sparse MQA, top_k=%d\n",NC_L-NC_SPARSE,NC_SPARSE,NC_TOP);
     else printf("attention: heads=%u kv_heads=%u head_dim=%u full_interval=%u\n",
@@ -12287,6 +12311,13 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         }
     }
     config_validate_model(&e->model);
+    e->context_limit = model_context_limit(&e->model);
+    if (opt->context_size > e->context_limit) {
+        fprintf(stderr, "q36: requested context %d exceeds the %s limit of %d tokens\n",
+                opt->context_size, g_q36_shape.name, e->context_limit);
+        q36_engine_close(e);
+        return 1;
+    }
     bool use_mtp=opt->mtp_path && (g_q36_shape.variant!=Q36_VARIANT_NEMOCHONK ||
                                   (e->mtp_draft_tokens>1 && !getenv("Q36_MTP_SPEC_DISABLE")));
     e->layer_start = 0;
@@ -12752,6 +12783,10 @@ void q36_engine_summary(q36_engine *e) {
     model_summary(&e->model);
 }
 
+int q36_engine_context_limit(const q36_engine *e) {
+    return e ? e->context_limit : 0;
+}
+
 bool q36_engine_has_vision(q36_engine *e) {
     return e && e->vision_ready;
 }
@@ -13097,7 +13132,7 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
 
 int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     q36_session *s;
-    if (!out || !e || ctx_size <= 0 || ctx_size > Q36_CONTEXT_ALLOC_MAX) return 1;
+    if (!out || !e || ctx_size <= 0 || ctx_size > e->context_limit + 1) return 1;
     uint64_t reserved = 0;
 #ifndef Q36_NO_GPU
 #ifndef Q36_METAL
@@ -16805,6 +16840,9 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
     if (e->variant==Q36_VARIANT_MUSE && e->backend==Q36_BACKEND_VULKAN)
         info->prefill_cap=muse_batch(e->prefill_cap_override,e->context_size);
     info->context_size = e->context_size;
+    /* A full-length benchmark needs its spare slot on both stages. */
+    if (e->distributed.role == Q36_DISTRIBUTED_WORKER && e->context_size == e->context_limit)
+        info->context_size++;
     info->directions = e->directional_steering_dirs;
     info->steering = e->variant == Q36_VARIANT_QWEN4_35B &&
         (e->distributed.role == Q36_DISTRIBUTED_WORKER || info->directions);

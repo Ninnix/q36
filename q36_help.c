@@ -152,8 +152,8 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--backend NAME", "Backend name: metal, vulkan, or cpu.");
     if (tool != Q36_HELP_BENCH) {
         opt(fp, c, "-c, --ctx N", tool == Q36_HELP_AGENT ?
-            "Allocated context tokens. Default: 100000 for resident GPU and SSD streaming." :
-            "Allocated context tokens.");
+            "Context up to the model limit (at most 1048576). Default: 100000." :
+            "Context up to the model limit (at most 1048576).");
     }
     opt(fp, c, "-ctk, --cache-type-k TYPE",
         "Use f16, q8_0 or q4_0 keys across all layers. Omit both cache flags for Vulkan defaults. NemoChonk always uses FP8 on Vulkan.");

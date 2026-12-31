@@ -2601,7 +2601,8 @@ static int eval_auto_context_size(q36_engine *engine,
                                   int *max_prompt_out,
                                   int *max_case_out)
 {
-    int ctx = EVAL_MAX_CONTEXT;
+    const int limit = q36_engine_context_limit(engine);
+    int ctx = limit;
     int max_prompt = 0;
     int max_case = -1;
     const int min_ctx = cfg->think_mode == Q36_THINK_MAX ?
@@ -2612,10 +2613,10 @@ static int eval_auto_context_size(q36_engine *engine,
         max_prompt = eval_max_prompt_tokens(engine, cfg, cases, ncases, ctx, &max_case);
         long long required = (long long)max_prompt + (long long)max_generation_tokens;
         if (required < min_ctx) required = min_ctx;
-        if (required > EVAL_MAX_CONTEXT) {
+        if (required > limit) {
             fprintf(stderr,
                     "q36-eval: largest prompt (%d tokens, case %d) + generation budget (%d) exceeds the %d token context cap\n",
-                    max_prompt, max_case + 1, max_generation_tokens, EVAL_MAX_CONTEXT);
+                    max_prompt, max_case + 1, max_generation_tokens, limit);
             exit(2);
         }
         if ((int)required == ctx) break;

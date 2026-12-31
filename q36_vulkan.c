@@ -3239,6 +3239,11 @@ static int q36_vk_descriptor_for_tensor(const q36_gpu_tensor *tensor, VkDescript
     if (root_offset > root->alloc_bytes) return 0;
     if (range > root->alloc_bytes - root_offset) range = root->alloc_bytes - root_offset;
     if (range == 0) range = 1;
+    if (range > q36_vk.props.limits.maxStorageBufferRange) {
+        fprintf(stderr,"q36: Vulkan buffer of %" PRIu64 " bytes exceeds device limit of %u\n",
+                range,q36_vk.props.limits.maxStorageBufferRange);
+        return 0;
+    }
     *info = (VkDescriptorBufferInfo){
         .buffer = root->buffer,
         .offset = root_offset,

@@ -39,6 +39,33 @@ static void test_cache_defaults(void) {
     g_q36_shape.variant = saved;
 }
 
+static void test_context_limits(void) {
+    q36_shape saved = g_q36_shape;
+    g_q36_shape.arch = "qwen4exp";
+    const char key[] = "qwen4exp.context_length";
+    uint64_t native = 262144;
+    q36_kv kv = {.key={key,sizeof(key)-1}, .type=GGUF_VALUE_UINT64};
+    q36_engine e = {.model={.map=(const uint8_t *)&native,.size=sizeof(native),.kv=&kv},
+                    .distributed.role=Q36_DISTRIBUTED_WORKER};
+    check(model_context_limit(&e.model)==262144,"missing context length");
+    e.model.n_kv=1;
+    check(model_context_limit(&e.model)==262144,"Flash Next context");
+    native=UINT64_MAX;
+    check(model_context_limit(&e.model)==Q36_CONTEXT_MAX,"engine context ceiling");
+    native=1048576;
+    kv.type=GGUF_VALUE_UINT32;
+    e.context_limit=model_context_limit(&e.model);
+    check(q36_engine_context_limit(&e)==1048576,"Qwen4 context");
+    q36_dist_model_info info;
+    e.context_size=32768;
+    q36_engine_distributed_info(&e,&info);
+    check(info.context_size==32768,"worker context unchanged");
+    e.context_size=Q36_CONTEXT_MAX;
+    q36_engine_distributed_info(&e,&info);
+    check(info.context_size==Q36_CONTEXT_ALLOC_MAX,"worker benchmark slot");
+    g_q36_shape=saved;
+}
+
 static void test_cache_layout(void) {
     q36_shape saved = g_q36_shape;
     const char *index = "Q36_VK_FLASH_QSA_CACHE";
@@ -55,6 +82,21 @@ static void test_cache_layout(void) {
     check(q8.raw_bytes == 600ull*1024*1024+15360,"Qwen4 Q8/Q4 override");
     check(nv.raw_bytes == 380ull*1024*1024+15360,"Qwen4 FP8 index");
     check(nv.scratch_bytes == base.scratch_bytes,"Qwen4 hybrid uses no extra KV scratch");
+    q36_engine stage = {.backend=Q36_BACKEND_VULKAN, .variant=Q36_VARIANT_QWEN4_35B,
+                        .hybrid_kv=true, .layer_end=20};
+    q36_context_memory left = q36_engine_context_memory(&stage,Q36_CONTEXT_MAX,0);
+    stage.layer_start=21;
+    stage.layer_end=39;
+    q36_context_memory right = q36_engine_context_memory(&stage,Q36_CONTEXT_MAX,0);
+    q36_context_memory whole = q36_context_memory_estimate(Q36_BACKEND_VULKAN,Q36_CONTEXT_MAX);
+    check(left.raw_bytes == 3040ull*1024*1024+7680 && left.raw_bytes == right.raw_bytes &&
+          left.raw_bytes+right.raw_bytes == whole.raw_bytes &&
+          left.compressed_bytes+right.compressed_bytes == whole.compressed_bytes,
+          "Qwen4 pipeline history at 1M");
+    q36_q4_mtp_weights head = {0};
+    stage.q4_mtp=&head;
+    check(q36_engine_context_memory(&stage,Q36_CONTEXT_MAX,0).raw_bytes == 6*right.raw_bytes/5,
+          "Qwen4 worker MTP history");
     setenv(index,"0",1);
     nv = q36_context_memory_estimate_configured(Q36_BACKEND_VULKAN,65536,0,automatic,automatic);
     check(nv.raw_bytes == 680ull*1024*1024,"Qwen4 raw index");
@@ -567,6 +609,7 @@ static void test_layer_slices(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    test_context_limits();
     test_cache_defaults();
     test_cache_layout();
     test_vision_prefix();

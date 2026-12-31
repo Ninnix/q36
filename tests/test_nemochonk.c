@@ -646,6 +646,13 @@ static void test_kv_growth(void) {
     e->weights.layer[0].kind=e->nc_draft->weights.layer[0].kind=Q36_LAYER_FULL_ATTN;
     e->nc=xcalloc(1,sizeof(*e->nc));
     e->nc_draft->nc=xcalloc(1,sizeof(*e->nc));
+    q36_variant saved=g_q36_shape.variant;
+    g_q36_shape.variant=Q36_VARIANT_NEMOCHONK;
+    e->backend=e->nc_draft->backend=Q36_BACKEND_VULKAN;
+    uint64_t startup=nc_session_memory(e,4096);
+    check(nc_session_memory(e,Q36_CONTEXT_MAX)==startup+
+          2*(Q36_CONTEXT_MAX-nc_score_count(4096))*sizeof(float),"target and draft score buffers");
+    g_q36_shape.variant=saved;
     e->prefill_cap_override=NC_MAX_BATCH;
     uint64_t full=(uint64_t)NC_MAX_BATCH*NC_BATCH_BYTES;
     check(nc_trim_batch(e,Q36_CONTEXT_MAX,full,0)==full,"respect explicit batch");
@@ -1135,7 +1142,7 @@ static void test_logits(const char *path,const char *listen,int port) {
 static void test_mtp(const char *path,const char *head,const char *listen,int port) {
     enum { N=48 };
     q36_engine_options opt={.model_path=path,.n_threads=12,.backend=Q36_BACKEND_VULKAN,
-        .ssd_streaming=!listen,.context_size=Q36_CONTEXT_MAX,.mtp_path=head,.mtp_draft_tokens=8,
+        .ssd_streaming=!listen,.context_size=262144,.mtp_path=head,.mtp_draft_tokens=8,
         .mtp_margin=0.001f};
     if (!listen) opt.ssd_streaming_cache_experts=q36_parse_env_u32("Q36_NC_TEST_EXPERTS",0);
     if (listen) opt.distributed=(q36_distributed_options){

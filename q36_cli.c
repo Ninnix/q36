@@ -113,7 +113,7 @@ static void usage(FILE *fp) {
         "  --mtp-margin F\n"
         "      Draft confidence margin. The default 0 selects adaptive depth or a gap of 3 for Nano on SSD.\n"
         "  -c, --ctx N\n"
-        "      Context size allocated for the session. Default: 32768\n"
+        "      Session context up to the model limit (at most 1048576). Default: 32768\n"
         "  -ctk, --cache-type-k TYPE\n"
         "      Use f16, q8_0 or q4_0 keys across all layers.\n"
         "  -ctv, --cache-type-v TYPE\n"
@@ -1448,8 +1448,9 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                 fprintf(stderr, "q36: /ctx needs a positive integer\n");
             } else {
                 int ctx_size = parse_int(arg, "/ctx");
-                if (ctx_size > Q36_CONTEXT_MAX) {
-                    fprintf(stderr, "q36: /ctx must not exceed %d\n", Q36_CONTEXT_MAX);
+                int limit = q36_engine_context_limit(engine);
+                if (ctx_size > limit) {
+                    fprintf(stderr, "q36: /ctx must not exceed %d\n", limit);
                 } else {
                     cfg->gen.ctx_size = ctx_size;
                     log_context_memory(engine, cfg->engine.backend, cfg->gen.ctx_size,
