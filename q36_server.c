@@ -7770,20 +7770,42 @@ static void tokens_append(q36_tokens *dst, const q36_tokens *src) {
     for (int i = 0; i < src->len; i++) q36_tokens_push(dst, src->v[i]);
 }
 
+/* Continue `exact_prefix` with the last `strlen(suffix_text)` bytes of the
+ * request, whose own tokens are `prompt`. A user may write </tool_call> or
+ * <|im_end|> as plain text, and only those tokens still tell it apart from the
+ * real marker, so take them from the end of the prompt. Bytes that share a
+ * token with the prefix are ordinary text. */
 static void build_prompt_from_exact_prefix_and_text_suffix(
         q36_engine *engine,
         const q36_tokens *exact_prefix,
+        const q36_tokens *prompt,
         const char *suffix_text,
         q36_tokens *out)
 {
     q36_tokens_copy(out, exact_prefix);
 
-    q36_tokens suffix = {0};
-    /* The suffix may start with Qwen chat markers such as <|im_start|> or
-     * </think>, so use the rendered-chat tokenizer, not plain text BPE. */
-    q36_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
+    if (!suffix_text) suffix_text = "";
+    size_t left = strlen(suffix_text);
+    int first = prompt->len;
+    bool merged = false;
+    while (left > 0 && first > 0) {
+        size_t len = 0;
+        char *piece = q36_token_text(engine, prompt->v[first - 1], &len);
+        bool same = len <= left && !memcmp(suffix_text + left - len, piece, len);
+        merged = len > left && !memcmp(suffix_text, piece + len - left, left);
+        free(piece);
+        if (!same) break;
+        left -= len;
+        first--;
+    }
+    if (left > 0) {
+        char *head = xstrndup(suffix_text, left);
+        if (merged) q36_tokenize_text(engine, head, out);
+        else q36_tokenize_rendered_chat(engine, head, out);
+        free(head);
+    }
+    q36_tokens suffix = {.v = prompt->v + first, .len = prompt->len - first};
     tokens_append(out, &suffix);
-    q36_tokens_free(&suffix);
 }
 
 static int kv_cache_store_len(const kv_disk_cache *kc, int tokens) {
@@ -8096,7 +8118,8 @@ static int kv_cache_find_text_prefix(kv_disk_cache *kc, const char *prompt_text,
 }
 
 static int kv_cache_try_load_text(server *s, server_slot *slot,
-                                  const char *prompt_text, int live_prefix,
+                                  const char *prompt_text,
+                                  const q36_tokens *prompt, int live_prefix,
                                   q36_tokens *effective_prompt,
                                   char **loaded_path_out) {
     if (loaded_path_out) *loaded_path_out = NULL;
@@ -8157,9 +8180,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt we give q36_session_sync() from that exact history and
-                 * tokenize only the text suffix after the byte prefix. */
+                 * add only the text suffix after the byte prefix. */
                 build_prompt_from_exact_prefix_and_text_suffix(
-                    s->engine, loaded_tokens, prompt_text + text_bytes,
+                    s->engine, loaded_tokens, prompt, prompt_text + text_bytes,
                     effective_prompt);
             }
             if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
@@ -8240,11 +8263,11 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     }
 
     /* This is the core text-prefix case.  The live graph is authoritative, so
-     * keep its sampled tokenization and tokenize only the request bytes that
-     * come after it.  Reusing req->prompt's token suffix would be wrong: full
-     * prompt BPE may have merged across this byte boundary. */
+     * keep its sampled tokenization and add only the request bytes that come
+     * after it.  Full prompt BPE may have merged across this byte boundary, so
+     * the helper tokenizes the rest of such a token on its own. */
     build_prompt_from_exact_prefix_and_text_suffix(
-        s->engine, live_tokens, req->prompt_text + matched,
+        s->engine, live_tokens, &req->prompt, req->prompt_text + matched,
         effective_prompt);
     if (matched != live_text_len) {
         int room = q36_session_ctx(slot->session) - effective_prompt->len;
@@ -8289,7 +8312,7 @@ static int server_kv_try_load(server *s, server_slot *slot,
                               char **loaded_path_out) {
     pthread_mutex_lock(&s->inference_mu);
     pthread_mutex_lock(&s->kv_mu);
-    int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, live_prefix,
+    int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, &req->prompt, live_prefix,
                                         effective_prompt, loaded_path_out);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
