@@ -9899,14 +9899,22 @@ static void test_progressive_jpeg(void) {
     TEST_ASSERT(image.width == 64 && image.height == 48);
     q36_image_free(&image);
 
-    /* The first scan is a three-component DC scan. */
-    size_t i = 0;
-    while (i+14 <= size && (data[i] != 0xff || data[i+1] != 0xda)) i++;
-    TEST_ASSERT(i+14 <= size && data[i+4] == 3 && !data[i+11] && !data[i+12]);
-    if (i+14 <= size) {
-        data[i+12] = 5;
+    /* This 4:2:0 fixture starts with a three-component DC scan. */
+    size_t frame = 0, scan = 0;
+    while (frame+19 <= size && (data[frame] != 0xff || data[frame+1] != 0xc2)) frame++;
+    while (scan+14 <= size && (data[scan] != 0xff || data[scan+1] != 0xda)) scan++;
+    TEST_ASSERT(frame+19 <= size && data[frame+11] == 0x22 && data[frame+14] == 0x11);
+    TEST_ASSERT(scan+14 <= size && data[scan+4] == 3 && !data[scan+11] && !data[scan+12]);
+    if (frame+19 <= size && scan+14 <= size) {
+        data[scan+12] = 5;
         TEST_ASSERT(!q36_image_decode_memory(&image, data, size, err, sizeof(err)));
-        data[i+12] = 64;
+        data[scan+12] = 64;
+        TEST_ASSERT(!q36_image_decode_memory(&image, data, size, err, sizeof(err)));
+        data[scan+12] = 0;
+
+        /* The decoder requires a full-resolution luma plane. */
+        data[frame+11] = 0x11;
+        data[frame+14] = 0x22;
         TEST_ASSERT(!q36_image_decode_memory(&image, data, size, err, sizeof(err)));
     }
     free(data);
@@ -9937,6 +9945,8 @@ static void test_muse_image(void) {
 }
 
 static const q36_test_entry test_entries[] = {
+    /* The GGUF rejection test forks. Run it before starting model workers. */
+    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
     {"--jpeg", "jpeg", "progressive JPEG scan headers", test_progressive_jpeg},
     {"--muse-image", "muse-image", "Muse image resizing, patch order and RGB normalization", test_muse_image},
     {"--routed-q4-quants", "routed-q4-quants", "resident and streaming Q4_K/IQ4_XS routed experts", test_routed_q4_quants},
@@ -9973,7 +9983,6 @@ static const q36_test_entry test_entries[] = {
     {"--dense-quant-model-rows", "dense-quant-model-rows", "dense model quant kernels against CPU-dequantized GGUF rows", test_dense_quant_model_rows},
     {"--dense-model-identity", "dense-model-identity", "distinct checkpoint identities for the two dense GGUFs", test_dense_model_identity},
     {"--steering-sessions", "steering-sessions", "independent steering strengths in native session batches", test_steering_sessions},
-    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 
 static void test_print_help(const char *prog) {
