@@ -7959,7 +7959,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
     }
 
     uint64_t payload_bytes = q36_session_payload_bytes(slot->session);
-    if (payload_bytes == 0) {
+    if (!payload_bytes || (kc->budget_bytes && payload_bytes > kc->budget_bytes)) {
         q36_tokens_free(&store_tokens);
         return false;
     }
@@ -11430,6 +11430,14 @@ int main(int argc, char **argv) {
                 q36_session_enable_muse_disk_cache(s.slots[i].session);
             snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u",
                      (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
+            subdir = layout_dir;
+        } else if (q36_session_enable_qwen4_disk_cache(s.session)) {
+            for (int i = 1; i < slot_count; i++)
+                q36_session_enable_qwen4_disk_cache(s.slots[i].session);
+            snprintf(layout_dir, sizeof(layout_dir), "%s-vulkan-k%u-v%u%s",
+                     q36_engine_is_qwen4(engine) ? "qwen4" : "flash-next",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
+                     q36_engine_has_mtp(engine) ? "-mtp" : "");
             subdir = layout_dir;
         } else if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)

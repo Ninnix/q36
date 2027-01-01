@@ -13250,7 +13250,10 @@ static int agent_worker_init(agent_worker *w, q36_engine *engine, agent_config *
         fprintf(stderr, "q36-agent: session backend is required\n");
         return -1;
     }
-    if (w->session) q36_session_enable_inkling_disk_cache(w->session);
+    if (w->session) {
+        q36_session_enable_inkling_disk_cache(w->session);
+        q36_session_enable_qwen4_disk_cache(w->session);
+    }
     w->cache_dir = agent_default_cache_dir();
     if (!agent_mkdir_p(w->cache_dir)) {
         fprintf(stderr, "q36-agent: failed to create %s: %s\n",
