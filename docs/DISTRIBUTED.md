@@ -474,22 +474,34 @@ fails the current operation. The next session operation reconnects and
 replays its token checkpoint across both stages. Failed or cancelled work
 does not commit a partial checkpoint.
 
-NemoChonk text checkpoints store the committed recurrent states, convolution
-windows, sparse attention rows, logits and tokens. With MTP they also store
-the shifted draft cache and final hidden row. The coordinator streams the
-worker's layers through a 64 KiB buffer. Only the coordinator needs file
-access. Both binaries must support the new checkpoint commands.
+### Disk checkpoints
 
-The same Vulkan checkpoint can move between SSD and resident pipelines.
-A changed backend or draft uses token replay. A different target model is
-rejected. Legacy token checkpoints remain readable. In-memory snapshots
-fall back to tokens above 128 MiB or when Vulkan has insufficient RAM.
-Disk checkpoints stream the full live prefix. The agent still saves
-image sessions with their original image data.
+The server and agent can restore a text checkpoint on two Vulkan boards
+without prefilling the saved tokens. Run the same build on both boards.
+Only the coordinator opens a file. It transfers the worker's layers in
+64 KiB blocks. Restore time includes disk I/O and network transfer, so a
+short prompt can still be faster to prefill.
 
-Other pipelines use token replay for snapshots and disk checkpoints.
-Replay uses the session's current steering strengths. After a fade or a live
-`/steer` change, replaying the same tokens can produce different logits.
+Qwen3.6, Qwen3.8 27B, Qwen4 and Flash Next save both layer ranges,
+attention rows, recurrent state, convolution history and the coordinator's
+logits. Qwen4 and Flash Next include PLE history and the sparse index.
+MTP state follows the head, including Qwen4 with `--mtp-worker`. Keep
+the same model, n-gram file, split, KV formats and steering settings.
+Changing the split, KV layout or MTP configuration requires prefill.
+The server reports a token match that needs prefill as `cache=disk-replay`.
+A different target model is rejected.
+
+NemoChonk stores the recurrent states, convolution windows, sparse attention
+rows, logits and tokens in model order. With MTP it also stores the shifted
+draft cache and final hidden row. The same Vulkan checkpoint can move
+between SSD and resident pipelines and across layer splits. A changed
+backend or draft uses token replay.
+
+Legacy token checkpoints remain readable. Qwen in-memory snapshots still
+use token replay. Replay uses the session's current steering strengths,
+so after a fade or a live `/steer` change the logits can differ. NemoChonk
+in-memory snapshots fall back to tokens above 128 MiB or when Vulkan has
+insufficient RAM. The agent rebuilds image sessions from their image data.
 
 ## Validation
 
@@ -498,6 +510,18 @@ The transport tests need no model or GPU:
 ```sh
 make test-distributed
 ```
+
+To check a disk restore, start the worker with at least 4,096 context
+slots. For example, with the Qwen4 split above, run on the coordinator
+
+```sh
+./q36_test --native-kv --model "$model" \
+  --role coordinator --layers 0:20 --listen 192.168.1.10 9911
+```
+
+The test frees both sessions, reloads from disk and checks that no prefill
+ran. It compares all logits before and after the next decode step. Use the
+matching model and layer range for other pipelines.
 
 To check Qwen4 chat retries and rewritten replies, start the Qwen4 worker
 above with at least 4,096 context slots. Run this on the coordinator
@@ -515,7 +539,7 @@ to the worker.
 
 For model checks, [tests/test_distributed_model.c](../tests/test_distributed_model.c)
 compares full logits across prefill, decode, isolated sessions, divergent
-prompts, snapshots, checkpoint replay, and prefix extension.
+prompts, snapshots, disk restore and prefix extension.
 [tests/test_distributed_mtp.c](../tests/test_distributed_mtp.c) compares
 speculation with ordinary target decoding, including rejection and replay.
 For Qwen4, pass `--qwen4 --hybrid` and leave both worker cache flags

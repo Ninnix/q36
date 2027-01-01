@@ -245,9 +245,10 @@ shell commands, processes, and the web.
 ```
 
 Sessions are stored in `~/.q36/kvcache`. Use `/save`, `/list`, and
-`/switch <sha>` to save and resume work. Qwen4 replays saved tokens when
-restoring a session from disk. `/strip <sha>` keeps the text and title while
-removing the checkpoint payload. Sessions containing images cannot yet be saved.
+`/switch <sha>` to save and resume work. Compatible Vulkan text sessions
+[restore directly from disk](docs/KV_CACHE.md#what-restores-without-prefill)
+on one or two boards. `/strip <sha>` keeps the text and title while
+removing the checkpoint payload. Image sessions rebuild from saved images.
 
 Use `/hints on` for occasional short explanations of the programming choices
 behind the work, and `/hints off` to stop them. See the [agent guide](docs/AGENT.md)

@@ -7997,6 +7997,7 @@ static void test_native_kv(void) {
     q36_engine_options opt = {
         .model_path = test_model_path(), .backend = Q36_BACKEND_VULKAN,
         .mtp_path = draft, .mtp_draft_tokens = draft ? 4 : 1,
+        .distributed = test_distributed, .context_size = 4096,
         .ssd_streaming = getenv("Q36_TEST_SSD_STREAMING") != NULL,
     };
     q36_engine *e = NULL;
@@ -8028,10 +8029,14 @@ static void test_native_kv(void) {
         q36_session_enable_inkling_disk_cache(s);
         double start = now_sec();
         if (!pass) {
-            TEST_ASSERT(!q36_session_sync(s, &t, err, sizeof(err)));
+            int rc = q36_session_sync(s, &t, err, sizeof(err));
+            TEST_ASSERT(!rc);
+            if (rc) goto done;
             prefill = now_sec() - start;
             bytes = q36_session_payload_bytes(s);
-            TEST_ASSERT(bytes && !q36_session_save_payload(s, fp, err, sizeof(err)));
+            rc = !bytes || q36_session_save_payload(s, fp, err, sizeof(err));
+            TEST_ASSERT(!rc);
+            if (rc) goto done;
             TEST_ASSERT(ftello(fp) == (off_t)bytes);
             TEST_ASSERT(!fflush(fp) && !fsync(fd));
 #ifdef __linux__
@@ -8070,6 +8075,26 @@ static void test_native_kv(void) {
         } else {
             TEST_ASSERT(n == count && !memcmp(ids, next, n * sizeof(int)));
             TEST_ASSERT(!memcmp(expected + vocab, z, vocab * sizeof(float)));
+            if (q36_dist_enabled(&test_distributed)) {
+                /* A post-decode checkpoint must also survive a session switch. */
+                rewind(fp);
+                bytes = q36_session_payload_bytes(s);
+                int rc = !bytes || q36_session_save_payload(s, fp, err, sizeof(err));
+                TEST_ASSERT(!rc && ftello(fp) == (off_t)bytes);
+                if (rc) goto done;
+                q36_session_invalidate(s);
+                rewind(fp);
+                TEST_ASSERT(q36_session_restore_payload(s, fp, bytes-1, &replay, NULL, 0));
+                TEST_ASSERT(!replay.len && !q36_session_pos(s));
+                rewind(fp);
+                test_progress_probe probe = {0};
+                q36_session_set_progress(s, test_progress_probe_cb, &probe);
+                rc = q36_session_restore_payload(s, fp, bytes, &replay, err, sizeof(err));
+                q36_session_set_progress(s, NULL, NULL);
+                TEST_ASSERT(!rc && !replay.len && !probe.calls && q36_session_pos(s) == t.len+n);
+                z = q36_session_logits(s, NULL);
+                TEST_ASSERT(z && !memcmp(expected + vocab, z, vocab * sizeof(float)));
+            }
         }
         q36_session_free(s);
         s = NULL;
@@ -10218,12 +10243,13 @@ int main(int argc, char **argv) {
     if (q36_dist_enabled(&test_distributed)) {
         const q36_test_entry *parity = test_find_entry("--gpu-cpu-parity");
         const q36_test_entry *sync = test_find_entry("--session-sync-resume");
+        const q36_test_entry *kv = test_find_entry("--native-kv");
         int count = 0;
         for (size_t i = 0; i < sizeof(test_entries)/sizeof(*test_entries); i++)
             if (selected[i]) count++;
         if (run_all || test_distributed.role != Q36_DISTRIBUTED_COORDINATOR || count != 1 ||
-            !(selected[parity-test_entries] || selected[sync-test_entries])) {
-            fprintf(stderr,"q36-test: pipeline options require a coordinator and either --gpu-cpu-parity or --session-sync-resume\n");
+            !(selected[parity-test_entries] || selected[sync-test_entries] || selected[kv-test_entries])) {
+            fprintf(stderr,"q36-test: pipeline options require a coordinator and --gpu-cpu-parity, --session-sync-resume or --native-kv\n");
             return 2;
         }
     }

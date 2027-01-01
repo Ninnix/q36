@@ -38,8 +38,9 @@
 #define DIST_BANK 9u
 #define DIST_SAVE_PROMPT 10u
 #define DIST_RESTORE_PROMPT 11u
-#define DIST_SAVE_NANO 12u
-#define DIST_LOAD_NANO 13u
+#define DIST_SAVE_STATE 12u
+#define DIST_LOAD_STATE 13u
+#define DIST_STATE_INFO 14u
 #define DIST_RESET 1u
 #define DIST_LOGITS 2u
 #define DIST_ROWS 4u
@@ -50,6 +51,7 @@
 #define DIST_HELLO_LOOKUP 8u
 #define DIST_HELLO_STEERING 16u
 #define DIST_HELLO_PROMPT 32u
+#define DIST_HELLO_STATE 64u
 #define DIST_VISION_BYTES 16u
 
 struct q36_dist_engine {
@@ -304,6 +306,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (coordinator && i->vision) words[10] |= DIST_HELLO_VISION;
     if (coordinator && i->lookup) words[10] |= DIST_HELLO_LOOKUP;
     if (coordinator && i->steering) words[10] |= DIST_HELLO_STEERING;
+    if (coordinator && i->qwen_state) words[10] |= DIST_HELLO_STATE;
     if (coordinator && i->prompt) words[10] |= DIST_HELLO_PROMPT;
     for (size_t k = 0; k < sizeof(words)/sizeof(*words); k++) dist_put(hello + 4*k, words[k]);
     if (coordinator && dist_send(fd, DIST_HELLO, hello, sizeof(hello), owner)) {
@@ -337,6 +340,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         if (i->vision) words[10] |= peer[10] & DIST_HELLO_VISION;
         if (i->lookup) words[10] |= peer[10] & DIST_HELLO_LOOKUP;
         if (i->steering) words[10] |= peer[10] & DIST_HELLO_STEERING;
+        if (i->qwen_state) words[10] |= peer[10] & DIST_HELLO_STATE;
         if (i->prompt) words[10] |= peer[10] & DIST_HELLO_PROMPT;
         dist_put(hello + 4*10, words[10]);
         if (dist_send(fd, DIST_HELLO, hello, sizeof(hello), NULL)) {
@@ -348,7 +352,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
     if (peer[0] != DIST_VERSION || peer[1] != i->n_layers || peer[2] != i->n_embd ||
         peer[3] != i->n_vocab || peer[8] != words[8] || peer[9] != words[9] ||
         !peer[6] || peer[6] > Q36_CONTEXT_ALLOC_MAX || !peer[7] || peer[7] > 8192 ||
-        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP | DIST_HELLO_STEERING | DIST_HELLO_PROMPT) ||
+        peer[10] > (3u | DIST_HELLO_VISION | DIST_HELLO_LOOKUP | DIST_HELLO_STEERING | DIST_HELLO_PROMPT | DIST_HELLO_STATE) ||
         peer[11] > 1u || peer[12] != words[12]) {
         dist_error(err, errlen, "pipeline model, protocol, context or batch mismatch");
         goto done;
@@ -375,6 +379,7 @@ static int dist_hello(q36_dist_engine *d, int fd, q36_session *owner,
         .context_size=peer[6], .prefill_cap=peer[7], .speculation=(peer[10]&1u)!=0,
         .mtp=peer[11], .mtp_worker=(peer[10]&2u)!=0, .n_hidden=peer[12],
         .steering=(peer[10]&DIST_HELLO_STEERING)!=0,
+        .qwen_state=(peer[10]&DIST_HELLO_STATE)!=0,
         .prompt=(peer[10]&DIST_HELLO_PROMPT)!=0,
         .vision=(peer[10]&DIST_HELLO_VISION)!=0, .lookup=(peer[10]&DIST_HELLO_LOOKUP)!=0};
     rc = d->peer.steering ? dist_bank(d, fd, owner, err, errlen) : 0;
@@ -579,29 +584,75 @@ done:
     return ok;
 }
 
-/* An older worker can still run inference with token replay. */
-bool q36_dist_nano_ready(q36_dist_session *s) {
+uint64_t q36_dist_model_key(const q36_dist_session *s) {
+    return s->engine->info.fingerprint;
+}
+
+/* A reconnect recreates empty worker sessions. A local token match is
+ * reusable only while its other half belongs to the same connection. */
+bool q36_dist_session_live(q36_dist_session *s) {
     q36_dist_engine *d=s->engine;
     pthread_mutex_lock(&d->mutex);
-    bool ready=d->fd>=0 && s->generation==d->generation && d->peer.prompt;
+    bool live=d->fd>=0 && s->generation==d->generation;
+    pthread_mutex_unlock(&d->mutex);
+    return live;
+}
+
+static bool dist_has_state(q36_dist_engine *d) {
+    return d->info.nano ? d->peer.prompt : d->info.qwen_state && d->peer.qwen_state;
+}
+
+bool q36_dist_state_ready(q36_dist_session *s) {
+    q36_dist_engine *d=s->engine;
+    pthread_mutex_lock(&d->mutex);
+    bool ready=d->fd>=0 && s->generation==d->generation && dist_has_state(d);
     pthread_mutex_unlock(&d->mutex);
     return ready;
 }
 
+/* KV formats and recurrent precision can differ between the two GPUs.
+ * Ask the owner for its layout before reserving or streaming any data. */
+int q36_dist_qwen_info(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                       q36_slice_info *info) {
+    q36_dist_engine *d=s->engine;
+    uint8_t req[8], *data=NULL;
+    uint32_t type, bytes;
+    int rc=1;
+    pthread_mutex_lock(&d->mutex);
+    if (!d->info.qwen_state || (!load && (d->fd<0 || s->generation!=d->generation))) goto done;
+    if (dist_session_ready(s,owner,NULL,0)) goto fail;
+    if (!d->peer.qwen_state) goto done;
+    dist_put(req,s->id);
+    dist_put(req+4,pos);
+    if (dist_send(d->fd,DIST_STATE_INFO,req,sizeof(req),owner) ||
+        dist_recv(d->fd,&type,&data,&bytes,owner,NULL,0) || type!=DIST_STATE_INFO ||
+        bytes!=24 || memcmp(req,data,sizeof(req))) goto fail;
+    info->bytes=(uint64_t)dist_get(data+8)<<32 | dist_get(data+12);
+    info->layout=(uint64_t)dist_get(data+16)<<32 | dist_get(data+20);
+    rc=0;
+    goto done;
+fail:
+    dist_disconnect(d);
+done:
+    free(data);
+    pthread_mutex_unlock(&d->mutex);
+    return rc;
+}
+
 /* Only the coordinator opens a file. The worker streams its own layers
  * in model order. The receiver derives every size from the loaded model. */
-int q36_dist_nano_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
-                        uint64_t bytes,q36_state_io io,void *ud) {
+int q36_dist_state(q36_dist_session *s,q36_session *owner,unsigned pos,bool load,
+                   uint64_t bytes,q36_state_io io,void *ud) {
     q36_dist_engine *d=s->engine;
     uint8_t req[8],block[65536];
     int rc=1;
     pthread_mutex_lock(&d->mutex);
-    if (!d->info.nano || (!load && (d->fd<0 || s->generation!=d->generation))) goto done;
+    if (!load && (d->fd<0 || s->generation!=d->generation)) goto done;
     if (dist_session_ready(s,owner,NULL,0)) goto fail;
-    if (!d->peer.prompt) goto done;
+    if (!dist_has_state(d)) goto done;
     dist_put(req,s->id);
     dist_put(req+4,pos);
-    if (dist_send(d->fd,load ? DIST_LOAD_NANO : DIST_SAVE_NANO,req,sizeof(req),owner)) goto fail;
+    if (dist_send(d->fd,load ? DIST_LOAD_STATE : DIST_SAVE_STATE,req,sizeof(req),owner)) goto fail;
     while (bytes) {
         size_t n=bytes<sizeof(block) ? bytes : sizeof(block);
         if ((load && io(ud,block,n)) || dist_io(d->fd,block,n,load,owner) ||
@@ -1225,12 +1276,27 @@ static int dist_worker_loop(q36_dist_engine *d, int fd, char *err, size_t errlen
             q36_session_free(s->session);
             free(s);
             rc = dist_worker_result(fd, id, 0, NULL, 0);
-        } else if ((type==DIST_SAVE_NANO || type==DIST_LOAD_NANO) && bytes==8 &&
-                   s && !s->spec && d->info.nano && d->peer.prompt) {
+        } else if (type==DIST_STATE_INFO && bytes==8 && s && !s->spec &&
+                   d->info.qwen_state && d->peer.qwen_state) {
+            uint8_t reply[24];
             uint32_t pos=dist_get(data+4);
-            dist_state st={fd,type==DIST_LOAD_NANO};
-            rc=!pos || pos>=s->ctx ||
-               q36_session_nano_state(s->session,pos,st.load,dist_state_io,&st);
+            q36_slice_info info;
+            rc=!pos || pos>=s->ctx || q36_session_qwen_state(s->session,pos,false,&info,NULL,NULL);
+            if (!rc) {
+                memcpy(reply,data,8);
+                dist_put(reply+8,info.bytes>>32);
+                dist_put(reply+12,info.bytes);
+                dist_put(reply+16,info.layout>>32);
+                dist_put(reply+20,info.layout);
+                rc=dist_send(fd,DIST_STATE_INFO,reply,sizeof(reply),NULL);
+            }
+        } else if ((type==DIST_SAVE_STATE || type==DIST_LOAD_STATE) && bytes==8 &&
+                   s && !s->spec && dist_has_state(d)) {
+            uint32_t pos=dist_get(data+4);
+            dist_state st={fd,type==DIST_LOAD_STATE};
+            rc=!pos || pos>=s->ctx || (d->info.nano ?
+                q36_session_nano_state(s->session,pos,st.load,dist_state_io,&st) :
+                q36_session_qwen_state(s->session,pos,st.load,NULL,dist_state_io,&st));
             if (!rc) rc=dist_worker_result(fd,id,pos,NULL,0);
         } else if ((type == DIST_SAVE_PROMPT || type == DIST_RESTORE_PROMPT) &&
                    bytes == 8 && s && !s->spec && d->info.prompt && d->peer.prompt) {

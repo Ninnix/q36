@@ -931,6 +931,7 @@ enum {
     Q36_PAYLOAD_VERSION_NANO = 9,
     Q36_PAYLOAD_VERSION_QWEN4 = 10,
     Q36_PAYLOAD_VERSION_DFLASH = 11,
+    Q36_PAYLOAD_VERSION_PIPELINE = 12,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
 };
@@ -13913,10 +13914,14 @@ static int vision_prefix_limit(const q36_session *s, const q36_vision_span *imag
     return s->checkpoint.len;
 }
 
+static bool q36_session_live(const q36_session *s) {
+    return s && s->checkpoint_valid && (!s->dist || q36_dist_session_live(s->dist));
+}
+
 bool q36_session_vision_prefix_matches(const q36_session *s,
                                        const q36_vision_span *images, size_t count) {
     const char *reason;
-    return s && s->checkpoint_valid &&
+    return q36_session_live(s) &&
            vision_prefix_limit(s, images, count, &reason) == s->checkpoint.len;
 }
 
@@ -14345,7 +14350,7 @@ q36_session_rewrite_result q36_session_rewrite_from_common(q36_session *s, const
 int q36_session_common_prefix(q36_session *s, const q36_tokens *prompt) {
     int n;
     int i;
-    if (!s || !prompt || !s->checkpoint_valid) return 0;
+    if (!prompt || !q36_session_live(s)) return 0;
     n = s->checkpoint.len < prompt->len ? s->checkpoint.len : prompt->len;
     i = 0;
     while (i < n && s->checkpoint.v[i] == prompt->v[i]) i++;
@@ -16286,7 +16291,7 @@ static unsigned qwen4_disk_tensors(const q36_q4_gpu *g, unsigned rows, unsigned 
     }
     if (g->ple_hist) { t[n] = g->ple_hist; bytes[n++] = q36_gpu_tensor_bytes(g->ple_hist); }
     /* The MTP layer trails the target by one row and starts from its last residual. */
-    if (g->mtp) {
+    if (g->mtp && g->mtp->hidden) {
         t[n] = g->k[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 0, draft_rows);
         t[n] = g->value[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 1, draft_rows);
         t[n] = g->index[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 2, draft_rows);
@@ -16340,7 +16345,7 @@ static int qwen4_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rem
                            q36_tokens *replay, char *err, size_t errlen) {
     qwen4_disk_header m;
     uint64_t bytes = remaining;
-    if (!s->qwen4_disk_key || !rows || rows >= (unsigned)s->ctx_size) {
+    if (s->dist || !s->qwen4_disk_key || !rows || rows >= (unsigned)s->ctx_size) {
         q36_payload_set_err(err, errlen, "Qwen4 checkpoint does not fit current context");
         return 1;
     }
@@ -16692,8 +16697,8 @@ bool q36_session_enable_muse_disk_cache(q36_session *s) {
 
 bool q36_session_enable_qwen4_disk_cache(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && !s->dist && q36_variant_is_qwen4(s->engine->variant) &&
-        s->engine->backend == Q36_BACKEND_VULKAN && !q36_dist_enabled(&s->engine->distributed)) {
+    if (s && q36_variant_is_qwen4(s->engine->variant) &&
+        s->engine->backend == Q36_BACKEND_VULKAN && !s->engine->layer_start) {
         /* Include the separate engram. Sampling mapped weights can touch
          * protected draft pages or fault in streamed experts. */
         const q36_model *m = &s->engine->model;
@@ -16715,7 +16720,30 @@ bool q36_session_enable_qwen4_disk_cache(q36_session *s) {
     return false;
 }
 
+typedef struct {
+    FILE *fp;
+    unsigned char *ptr;
+    uint64_t left;
+    bool load;
+} q36_state_stream;
+
+static int q36_state_transfer(void *ud,void *data,size_t bytes) {
+    q36_state_stream *st=ud;
+    if (!data || bytes>st->left) return 1;
+    if (st->fp) {
+        size_t n=st->load ? fread(data,1,bytes,st->fp) : fwrite(data,1,bytes,st->fp);
+        if (n!=bytes) return 1;
+    } else {
+        if (st->load) memcpy(data,st->ptr,bytes);
+        else memcpy(st->ptr,data,bytes);
+        st->ptr+=bytes;
+    }
+    st->left-=bytes;
+    return 0;
+}
+
 #include "q36_nemochonk_state.inc"
+#include "q36_pipeline_state.inc"
 
 uint64_t q36_session_payload_bytes(q36_session *s) {
     if (!s || s->vision_state) return 0;
@@ -16723,9 +16751,13 @@ uint64_t q36_session_payload_bytes(q36_session *s) {
     if (nano) return nano;
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (rows && pipeline_native(s) && q36_dist_state_ready(s->dist)) {
+        pipeline_header h;
+        return pipeline_info(s,rows,false,&h);
+    }
     if (rows && s->muse_disk_key)
         return sizeof(q36_payload_header) + muse_disk_bytes(s->runtime, rows, s->logits_host_valid);
-    if (rows && s->qwen4_disk_key) {
+    if (!s->dist && rows && s->qwen4_disk_key) {
         const q36_q4_gpu *g = ((q36_q4_state *)s->runtime)->gpu;
         return sizeof(q36_payload_header) + qwen4_disk_bytes(g, rows, g->mtp ? g->mtp->cached : 0,
                                                             s->logits_host_valid || s->gpu_top2_valid);
@@ -16867,12 +16899,14 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
         return 1;
     }
     uint64_t nano=nc_save_size(s);
-    if (nano) return nc_snapshot_save(s,(nc_stream){.fp=fp,.left=nano},err,errlen);
+    if (nano) return nc_snapshot_save(s,(q36_state_stream){.fp=fp,.left=nano},err,errlen);
     uint32_t rows = (uint32_t)s->checkpoint.len;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (rows && pipeline_native(s) && q36_dist_state_ready(s->dist))
+        return pipeline_save(s,fp,rows,err,errlen);
     if (rows && s->muse_disk_key)
         return muse_disk_save(s, fp, rows, err, errlen);
-    if (rows && s->qwen4_disk_key)
+    if (!s->dist && rows && s->qwen4_disk_key)
         return qwen4_disk_save(s, fp, rows, err, errlen);
     if (rows && s->ink_disk_cache)
         return ink_save_vk_payload(s, fp, err, errlen);
@@ -17103,8 +17137,10 @@ int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes
         return 1;
     }
     if (version==Q36_PAYLOAD_VERSION_NANO)
-        return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},replay,err,errlen);
+        return nc_snapshot_load(s,third,(q36_state_stream){.fp=fp,.left=remaining,.load=true},replay,err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (version == Q36_PAYLOAD_VERSION_PIPELINE)
+        return pipeline_load(s,fp,third,remaining,replay,err,errlen);
     if (version == Q36_PAYLOAD_VERSION_MUSE || version == Q36_PAYLOAD_VERSION_DFLASH)
         return muse_disk_load(s, fp, third, remaining, version == Q36_PAYLOAD_VERSION_DFLASH,
                               replay, err, errlen);
@@ -17148,7 +17184,7 @@ int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes
         return 0;
     }
     if (s->dist) {
-        q36_payload_set_err(err, errlen, "pipeline restore requires a token-only checkpoint");
+        q36_payload_set_err(err, errlen, "incompatible pipeline checkpoint");
         return 1;
     }
     if (!q36_engine_uses_qwen3_runtime(s->engine)) {
@@ -17333,7 +17369,7 @@ int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *
             snap->cap=native;
         }
         snap->len=0;
-        if (nc_snapshot_save(s,(nc_stream){.ptr=snap->ptr,.left=native},err,errlen)) return 1;
+        if (nc_snapshot_save(s,(q36_state_stream){.ptr=snap->ptr,.left=native},err,errlen)) return 1;
         snap->len=native;
         return 0;
     }
@@ -17364,7 +17400,7 @@ int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, 
     }
     hdr = (const q36_payload_header *)snap->ptr;
     if (hdr->magic==Q36_PAYLOAD_MAGIC && hdr->version==Q36_PAYLOAD_VERSION_NANO)
-        return nc_snapshot_load(s,hdr->n_tokens,(nc_stream){.ptr=snap->ptr+sizeof(*hdr),
+        return nc_snapshot_load(s,hdr->n_tokens,(q36_state_stream){.ptr=snap->ptr+sizeof(*hdr),
             .left=snap->len-sizeof(*hdr),.load=true},NULL,err,errlen);
     if (hdr->magic != Q36_PAYLOAD_MAGIC ||
         (hdr->version != Q36_PAYLOAD_VERSION_TOKEN_ONLY && hdr->version != Q36_PAYLOAD_VERSION_INK_BATCHES))
@@ -17485,6 +17521,8 @@ void q36_engine_distributed_info(q36_engine *e, q36_dist_model_info *info) {
         (e->distributed.role == Q36_DISTRIBUTED_WORKER ?
             e->variant != Q36_VARIANT_FLASH_NEXT : e->vision_ready);
     info->nano = e->nc != NULL;
+    info->qwen_state = e->backend==Q36_BACKEND_VULKAN &&
+        (q36_engine_uses_qwen3_runtime(e) || q36_variant_is_qwen4(e->variant));
     if (info->nano) info->prompt=true;
     info->speculation = (info->nano || q36_engine_uses_vulkan_runtime(e)) &&
                         e->backend == Q36_BACKEND_VULKAN && !e->ssd_streaming;

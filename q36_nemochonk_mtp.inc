@@ -327,7 +327,7 @@ static bool nc_can_rewind(const q36_session *s,int pos) {
         pos!=s->checkpoint.len-1) return false;
     const nc_gpu *g=s->runtime;
     return g->undo==(unsigned)pos && g->frontier==(unsigned)pos+1 &&
-           (!s->dist || q36_dist_nano_ready(s->dist));
+           (!s->dist || q36_dist_state_ready(s->dist));
 }
 
 static bool nc_restore_one(q36_session *s,unsigned pos) {

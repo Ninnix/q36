@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     assert(payload);
     check(q36_session_save_payload(a, payload, error, sizeof(error)));
     long payload_bytes = ftell(payload);
-    assert(payload_bytes > 0);
+    assert(payload_bytes > 0 && (uint64_t)payload_bytes == q36_session_payload_bytes(a));
     check(q36_session_eval(a, 17, error, sizeof(error)));
     compare(a, fp, reference, "decode");
     check(q36_session_sync(b, &second, error, sizeof(error)));
@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
     compare(a, fp, reference, "snapshot replay");
     rewind(payload);
     check(q36_session_load_payload(a, payload, (uint64_t)payload_bytes, error, sizeof(error)));
-    compare(a, fp, reference, "payload replay");
+    compare(a, fp, reference, "payload restore");
     q36_tokens_push(&first, 17);
     check(q36_session_sync(a, &first, error, sizeof(error)));
     compare(a, fp, reference, "prefix extension");

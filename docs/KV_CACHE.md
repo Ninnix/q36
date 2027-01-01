@@ -501,6 +501,7 @@ only be useful when the request extends the saved prefix.
 | Muse Glimmer 1.5 | 8 or 11 | Full attention rows, sliding rings and the furthest position written. Version 11 adds the DFlash2 rings and draft policy. |
 | NemoChonk Nano | 9 | Recurrent state, KV and index rows, plus the draft cache and last hidden vector with MTP. |
 | Qwen4 and Qwen3.8 Flash Next | 10 | Recurrent state, PLE history, KV and sparse index rows. Qwen4 with MTP also saves the predictor rows and last residual. |
+| Two-stage Qwen Vulkan pipelines | 12 | Both layer ranges, including each board's KV layout and the draft on its owning board. |
 
 The server separates Glimmer, Inkling, Qwen4 and Flash Next by model and
 cache layout under `--kv-disk-dir`. Draft-enabled directories have a
@@ -522,10 +523,12 @@ needs features absent from a target-only file. An incompatible file can
 also result in a cold miss. Use `/save` to upgrade an old agent session
 after loading it.
 
-NemoChonk can also restore compatible CPU checkpoints and combine both
-boards' Vulkan layers in one file. Other distributed pipelines replay
-tokens. Image sessions and stripped agent sessions
-[rebuild the context](AGENT.md#saved-sessions).
+All [two-board Vulkan pipelines](DISTRIBUTED.md#disk-checkpoints) can
+restore both stages from one file. The server keeps Qwen pipeline files in
+a separate directory for each model family. Keep the same split and MTP
+placement for direct restore. NemoChonk can change the split and can also
+restore compatible CPU checkpoints. Image sessions and stripped agent
+sessions [rebuild the context](AGENT.md#saved-sessions).
 
 To check a local model, run `./q36_test --native-kv --model MODEL.gguf`.
 Set `Q36_TEST_MTP` to the draft path (the target path for embedded MTP)

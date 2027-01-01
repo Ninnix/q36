@@ -7919,7 +7919,7 @@ static void kv_cache_rewrite_tool_map(server *s, const char *path, const char *t
 
 static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                        const q36_tokens *tokens,
-                                       int store_len, const char *reason) {
+                                       int store_len, const char *reason, bool refresh) {
     kv_disk_cache *kc = &s->kv;
     if (!kc->enabled || slot->partial_prefill || q36_session_has_vision_state(slot->session)) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
@@ -7970,8 +7970,9 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
     sha1_bytes_hex(text, text_len, sha);
     char *path = kv_path_for_sha(kc, sha);
 
-    if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                     quant_bits, q36_session_ctx(slot->session), payload_bytes)) {
+    /* A changed pipeline split can have exactly the same payload size. */
+    if (!refresh && kv_cache_existing_compatible(kc, path, sha, text, text_len,
+                                                 quant_bits, q36_session_ctx(slot->session), payload_bytes)) {
         kv_cache_rewrite_tool_map(s, path, text);
         free(text);
         free(path);
@@ -8046,7 +8047,7 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
 static void kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
     const q36_tokens *tokens = q36_session_tokens(slot->session);
-    if (tokens) kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+    if (tokens) kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason, false);
 }
 
 static void kv_cache_note_store(server_slot *slot, int tokens) {
@@ -8065,7 +8066,7 @@ static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!target) return;
     server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
-    if (kv_cache_store_live_prefix(s, slot, tokens, target, "continued")) {
+    if (kv_cache_store_live_prefix(s, slot, tokens, target, "continued", false)) {
         kv_cache_note_store(slot, target);
     }
     pthread_mutex_unlock(&s->kv_mu);
@@ -8255,10 +8256,10 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
 
 static bool server_kv_store_live_prefix(server *s, server_slot *slot,
                                         const q36_tokens *tokens,
-                                        int store_len, const char *reason) {
+                                        int store_len, bool refresh) {
     server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
-    bool ok = kv_cache_store_live_prefix(s, slot, tokens, store_len, reason);
+    bool ok = kv_cache_store_live_prefix(s, slot, tokens, store_len, "cold", refresh);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     return ok;
@@ -9537,7 +9538,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         q36_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
         rc = server_session_sync(s, slot, &prefix, err, sizeof(err));
-        if (!rc && server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
+        if (!rc && server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, disk_replay)) {
             kv_cache_note_store(slot, cold_store_len);
         }
         q36_tokens_free(&prefix);
@@ -9604,7 +9605,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         if (image_in_prompt) server_release_images(&j->req);
     }
     if (cold_store_len == prompt_for_sync->len) {
-        if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, "cold")) {
+        if (server_kv_store_live_prefix(s, slot, prompt_for_sync, cold_store_len, disk_replay)) {
             kv_cache_note_store(slot, cold_store_len);
         }
     }
@@ -11423,7 +11424,11 @@ int main(int argc, char **argv) {
         snprintf(name, sizeof(name), "steering-%016llx", (unsigned long long)key);
         const char *subdir = NULL;
         char layout_dir[64];
-        if (q36_session_enable_muse_disk_cache(s.session)) {
+        if (q36_dist_enabled(&cfg.engine.distributed) && cfg.engine.backend==Q36_BACKEND_VULKAN &&
+            !q36_engine_is_nemochonk(engine)) {
+            snprintf(layout_dir,sizeof(layout_dir),"pipeline-%d",q36_engine_model_id(engine));
+            subdir=layout_dir;
+        } else if (q36_session_enable_muse_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_muse_disk_cache(s.slots[i].session);
             snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u%s",

@@ -72,6 +72,13 @@ int q36_session_nano_state(q36_session *s,unsigned pos,bool load,q36_state_io io
     }
     return 0;
 }
+int q36_session_qwen_state(q36_session *s,unsigned pos,bool load,q36_slice_info *info,
+                           q36_state_io io,void *ud) {
+    if (io) return q36_session_nano_state(s,pos,load,io,ud);
+    info->bytes=16391*sizeof(float);
+    info->layout=UINT64_C(0x1234567887654321);
+    return 0;
+}
 static int copy_state(void *ud,void *data,size_t bytes) {
     unsigned char **p=ud;
     memcpy(*p,data,bytes);
@@ -82,6 +89,13 @@ static int read_state(void *ud,void *data,size_t bytes) {
     unsigned char **p=ud;
     memcpy(data,*p,bytes);
     *p+=bytes;
+    return 0;
+}
+static int short_state(void *ud,void *data,size_t bytes) {
+    size_t *left=ud;
+    if (bytes>*left) return 1;
+    memset(data,0,bytes);
+    *left-=bytes;
     return 0;
 }
 bool q36_session_layer_slice_prompt(q36_session *s, uint32_t pos, bool restore) {
@@ -305,6 +319,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
         coord.info.nano=worker.info.nano=true;
         coord.info.mtp=worker.peer.mtp=true;
     }
+    coord.info.qwen_state=coord.peer.qwen_state=worker.info.qwen_state=worker.peer.qwen_state=width!=6;
     coord.peer.steering = worker.peer.steering = steer;
     coord.info.prompt = coord.peer.prompt = worker.info.prompt = worker.peer.prompt = steer || width==6;
     engine.dist = &worker;
@@ -349,10 +364,31 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     q36_tokens prefix = {.v=tokens, .len=3};
     assert(!q36_dist_session_sync(a, &owner, &prefix, &prompt, logits, err, sizeof(err)));
     assert(logits[0] == 35);
+    if (coord.info.qwen_state) {
+        float rows[16391];
+        unsigned char *p=(unsigned char *)rows;
+        q36_slice_info info;
+        assert(!q36_dist_qwen_info(a,&owner,5,false,&info));
+        assert(info.bytes==sizeof(rows) && info.layout==UINT64_C(0x1234567887654321));
+        assert(!q36_dist_state(a,&owner,5,false,info.bytes,copy_state,&p));
+        assert(rows[0]==35 && rows[16390]==35+16390);
+        q36_dist_session *fresh;
+        assert(!q36_dist_session_create(&fresh,&coord,32));
+        assert(!q36_dist_session_live(fresh) && !q36_dist_state_ready(fresh));
+        assert(q36_dist_qwen_info(fresh,&owner,5,false,&info));
+        assert(!q36_dist_qwen_info(fresh,&owner,5,true,&info));
+        p=(unsigned char *)rows;
+        assert(!q36_dist_state(fresh,&owner,5,true,info.bytes,read_state,&p));
+        assert(q36_dist_session_live(fresh) && q36_dist_state_ready(fresh));
+        q36_session restored={.ctx=32,.width=width,.pos=5,.state=15};
+        assert(!q36_dist_session_eval(fresh,&restored,&prompt,6,logits,err,sizeof(err)));
+        assert(logits[0]==56 && !restored.progress);
+        q36_dist_session_free(fresh);
+    }
     if (coord.info.nano) {
         float rows[16391],frame[6],hidden[2];
         unsigned char *p=(unsigned char *)rows;
-        assert(!q36_dist_nano_state(a,&owner,5,false,sizeof(rows),copy_state,&p));
+        assert(!q36_dist_state(a,&owner,5,false,sizeof(rows),copy_state,&p));
         assert(rows[0]==35 && rows[16390]==35+16390);
         assert(owner.mtp_pos==5 && next_prefix(&owner,frame,tokens+5));
         q36_dist_session_lock(a);
@@ -365,24 +401,31 @@ static void test_pipeline(uint32_t window, uint32_t width) {
         /* Restore the fixture just before the last token. This exercises
          * large positions in both the checkpoint and work frames. */
         q36_tokens tail={.len=Q36_CONTEXT_MAX-1};
-        assert(!q36_dist_nano_state(a,&owner,tail.len,true,sizeof(rows),read_state,&p));
+        assert(!q36_dist_state(a,&owner,tail.len,true,sizeof(rows),read_state,&p));
         owner.pos=owner.mtp_pos=tail.len;
         owner.state=15;
         assert(!q36_dist_session_eval(a,&owner,&tail,6,logits,err,sizeof(err)));
         assert(owner.pos==Q36_CONTEXT_MAX && logits[0]==56);
         p=(unsigned char *)rows;
-        assert(!q36_dist_nano_state(a,&owner,5,true,sizeof(rows),read_state,&p));
+        assert(!q36_dist_state(a,&owner,5,true,sizeof(rows),read_state,&p));
         owner.pos=owner.mtp_pos=5;
         owner.state=15;
         assert(!q36_dist_session_eval(a,&owner,&prompt,6,logits,err,sizeof(err)));
         assert(logits[0]==56);
         assert(!q36_dist_session_sync(a,&owner,&empty,&prompt,logits,err,sizeof(err)));
     }
-    /* Invalid work tears down the route; a partial local stage is never committed. */
-    if (steer) owner.ffn = NAN;
-    assert(q36_dist_session_eval(a, &owner, &prompt, steer ? 6 : -1, logits, err, sizeof(err)));
-    if (steer) assert(strstr(err, "invalid pipeline steering scales"));
-    owner.ffn = 0;
+    /* A short file after the first transfer block must tear down the
+     * route too. Otherwise the worker is still waiting for the tail. */
+    if (width==2 && window==3) {
+        size_t left=65536;
+        assert(q36_dist_state(a,&owner,5,true,16391*sizeof(float),short_state,&left));
+        assert(!left && !q36_dist_session_live(a));
+    } else {
+        if (steer) owner.ffn = NAN;
+        assert(q36_dist_session_eval(a, &owner, &prompt, steer ? 6 : -1, logits, err, sizeof(err)));
+        if (steer) assert(strstr(err, "invalid pipeline steering scales"));
+        owner.ffn = 0;
+    }
     assert(coord.fd == -1);
     pthread_join(thread, NULL);
     /* A new worker has no KV state: recreate each session and replay its tokens. */
@@ -391,6 +434,7 @@ static void test_pipeline(uint32_t window, uint32_t width) {
     coord.generation++;
     worker.fd = fds[1];
     assert(!pthread_create(&thread, NULL, worker_main, &worker));
+    assert(!q36_dist_session_live(b) && !q36_dist_state_ready(b));
     assert(!q36_dist_session_prompt(b, &other, 7, true));
     assert(!q36_dist_session_eval(a, &owner, &prompt, 6, logits, err, sizeof(err)));
     assert(logits[0] == 56 && owner.pos == 6);
@@ -617,6 +661,7 @@ static void test_hello(void) {
             coord.info.directions = bank;
         }
         if (variant == 14 || variant == 15) worker.info.steering = true;
+        if (variant == 18) coord.info.qwen_state=worker.info.qwen_state=true;
         if (variant == 16 || variant == 18) coord.info.prompt = true;
         if (variant == 17 || variant == 18) worker.info.prompt = true;
         if (variant >= 19)
@@ -635,6 +680,7 @@ static void test_hello(void) {
         assert(coord.peer.lookup==(variant==12) && worker.peer.lookup==(variant==12));
         assert(coord.peer.steering == (variant == 15) && worker.peer.steering == (variant == 15));
         assert(coord.peer.prompt == (variant == 18));
+        assert(coord.peer.qwen_state == (variant == 18) && worker.peer.qwen_state==coord.peer.qwen_state);
         assert(worker.peer.prompt == coord.info.prompt);
         if (variant == 15) assert(engine.dirs && !memcmp(engine.dirs,bank,sizeof(bank)));
         else assert(!engine.dirs);

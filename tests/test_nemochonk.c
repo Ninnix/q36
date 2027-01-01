@@ -628,8 +628,8 @@ static void test_spare(void) {
 }
 
 static bool copy_kv(q36_gpu_tensor *kv,unsigned rows,void *data,bool load) {
-    nc_stream st={.ptr=data,.left=(uint64_t)rows*NC_FP8_ROW,.load=load};
-    return !nc_transfer_kv(kv,rows,nc_transfer,&st) && !st.left;
+    q36_state_stream st={.ptr=data,.left=(uint64_t)rows*NC_FP8_ROW,.load=load};
+    return !nc_transfer_kv(kv,rows,q36_state_transfer,&st) && !st.left;
 }
 
 static void test_kv_growth(void) {
