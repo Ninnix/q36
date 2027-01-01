@@ -227,8 +227,10 @@ session, `/list` to show saved sessions, and `/switch <sha>` to resume one.
 The session ID remains stable across later saves. `/del <sha>` removes a saved
 session. `/strip <sha>` keeps its transcript and title but removes the KV
 payload. Switching to a stripped session rebuilds the KV cache from the
-saved conversation. [Nano text checkpoints](KV_CACHE.md#on-disk-format)
-restore directly when the target, backend and draft head match.
+saved conversation. On a single Vulkan device, all model families support
+[direct text checkpoint restore](KV_CACHE.md#what-restores-without-prefill)
+with matching weights, layout and draft configuration. Loading a token-only
+checkpoint rebuilds the context. Use `/save` to upgrade it.
 
 `/save` also bookmarks the current log position. `/switch` copies the log
 up to that point into a fresh file, so messages written after the save stay

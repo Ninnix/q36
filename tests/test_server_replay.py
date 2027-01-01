@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check slot choice and token-only disk replay on a private two-slot q36-server.
+"""Check slot choice, native restore and legacy disk replay on a private two-slot q36-server.
 
 Reproduces a long chat interrupted by small title requests, then restores it
 from disk while another client is streaming and after a client disconnects."""
@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -87,7 +88,7 @@ def main():
     log_path = tmp / "server.log"
     cmd = [args.server, "--vulkan", "-m", args.model, "--ctx", "32768", "--batched-session", "2",
            "-ctk", "q8_0", "-ctv", "q4_0", "--host", "127.0.0.1", "--port", str(port),
-           "--kv-disk-dir", str(tmp / "kv"), "--kv-disk-space-mb", "256"]
+           "--kv-disk-dir", str(tmp / "kv"), "--kv-disk-space-mb", "1024"]
     with log_path.open("wb") as out:
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
     log = Log(log_path)
@@ -115,6 +116,29 @@ def main():
     raise SystemExit(1 if FAILED else 0)
 
 
+def legacy_checkpoints(cache):
+    # Keep the real rendered text and token tape, dropping the Qwen4 graph
+    # state to exercise v1 readers without a server switch for old formats.
+    converted = 0
+    for path in cache.rglob("*.kv"):
+        with path.open("r+b") as f:
+            header = bytearray(f.read(52))
+            size = struct.unpack_from("<I", header, 48)[0]
+            text = f.read(size)
+            magic, version, rows = struct.unpack("<III", f.read(12))
+            if version != 10 or b"KESTREL-41" not in text:
+                continue
+            f.seek(struct.calcsize("<QQIIIIiiiIII"), 1)
+            tokens = f.read(rows * 4)
+            assert len(tokens) == rows * 4
+            struct.pack_into("<Q", header, 40, 12 + len(tokens))
+            f.seek(0)
+            f.write(header + text + struct.pack("<III", magic, 1, rows) + tokens)
+            f.truncate()
+            converted += 1
+    return converted
+
+
 def run(url, model, log):
     title = lambda n: [{"role": "user", "content": f"Title request {n}. Reply with one word."}]
     ask = {"role": "user", "content": "What is the access code? Reply with only the code."}
@@ -133,6 +157,15 @@ def run(url, model, log):
     # B takes the title slot. The next title replaces A, the smaller chat.
     b.append({"role": "assistant", "content": chat(url, model, b)})
     chat(url, model, title(2))
+    mark = log.size()
+    with request(url, model, a + [ask], 16) as response:
+        restored = json.load(response)
+    cached = restored["usage"]["prompt_tokens_details"]["cached_tokens"]
+    check("cache=disk-text" in log.since(mark) and cached > 6000,
+          f"native disk restore reuses {cached} tokens")
+    check(restored["choices"][0]["message"]["content"] == reply, "native answer matches resident")
+    chat(url, model, title(3))
+    check(legacy_checkpoints(log.path.parent / "kv") > 0, "prepared a legacy checkpoint")
     mark = log.size()
     times = []
     finished = []
@@ -172,7 +205,10 @@ def run(url, model, log):
           f"replay is visible in the log (longest silence {log.gap(start, end):.2f}s of {end-start:.1f}s)")
 
     # The client gives up during a replay and sends the same request again.
-    chat(url, model, title(3))
+    check(bool(re.search(r"kv cache stored tokens=\d+ .*reason=cold", text)),
+          "replay upgrades the old checkpoint")
+    chat(url, model, title(4))
+    check(legacy_checkpoints(log.path.parent / "kv") > 0, "prepared a legacy checkpoint")
     mark = log.size()
     r = request(url, model, a + [ask], 16, stream=True)
     time.sleep(4)

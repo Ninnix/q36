@@ -179,9 +179,10 @@ the coordinator and `24:output` on the worker. Only the coordinator needs
 the n-gram shard; see [distributed Flash Next](DISTRIBUTED.md#qwen38-flash-next).
 
 N-gram rows are read from SSD on demand in either mode. The n-gram shard is
-never loaded as a resident table. Checkpoints restore by replaying saved
-tokens. This architecture supports Vulkan and the CPU reference; MTP, vision,
-steering, and Metal are unavailable.
+never loaded as a resident table. Single-board Vulkan sessions support
+[direct disk restore](KV_CACHE.md#what-restores-without-prefill).
+The CPU reference and distributed pipeline replay saved tokens. MTP, vision,
+steering and Metal are unavailable.
 
 The shards come from
 [Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf](https://huggingface.co/Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf).
@@ -273,8 +274,9 @@ one weight tensor at a time through a reusable Vulkan buffer.
 Vision execution requires Vulkan. `q36-agent --vision FILE` exposes
 `view_image` for local files. The [server image API](SERVER.md#images) accepts
 inline PNG/JPEG images; remote image URLs are rejected. Image fingerprints
-and geometry participate in prefix reuse. Vision sessions cannot be saved
-as agent sessions or disk KV checkpoints.
+and geometry participate in prefix reuse. The server skips disk KV
+checkpoints for images. The agent saves image bytes and token positions
+and re-encodes the images on resume.
 
 The vendored JPEG/PNG decoder in `third_party/iris` is Copyright (c) 2026
 Salvatore Sanfilippo and distributed under its included MIT license.

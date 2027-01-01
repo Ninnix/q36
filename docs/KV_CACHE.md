@@ -486,49 +486,53 @@ Then it stores:
 - For each recurrent layer: its `float32` convolution history and recurrent
   state tensors.
 
-Version 1 stores tokens and rebuilds runtime state by prefilling the saved
-sequence. Older MTP checkpoints use this format. Version 4 adds MTP K and V
-rows, the last target hidden state, and the draft head mask to the target
-state. Other sessions write version 2 or 3.
-An older token-only checkpoint still needs a full replay when loaded; use a
-new cache directory to avoid loading those files after upgrading.
+### What restores without prefill
 
-The logits are raw IEEE-754 `float32` values from the host `q36_session`
-buffer. They are saved immediately after the checkpoint tokens so a loaded
-snapshot can sample or continue from the exact next-token distribution
-without running one extra decode step.
+On a single Vulkan device, the server and agent can restore compatible
+text checkpoints for every model family. Keep the same target weights,
+KV layout, steering and draft configuration. A complete checkpoint includes
+logits for the next token. A checkpoint saved in the middle of prefill may
+only be useful when the request extends the saved prefix.
 
-Inkling 2 Mini on Vulkan stores live KV rows and convolution history in
-version 7 checkpoints. `q36-agent` also saves the DSpark state when enabled.
-Compatible sessions restore directly from disk. Older token-only sessions
-replay once and can be upgraded with `/save`. The token tape also allows
-replay when the saved KV layout or runtime settings differ.
+| Model | Payload | State saved alongside the token IDs |
+|---|---|---|
+| Qwen3.6 and Qwen3.8 27B | 2, 3 or 4 | Attention rows and recurrent state. Version 4 also saves MTP rows and the last target hidden state. |
+| Inkling 2 Mini | 7 | KV pages, convolution history and, with DSpark, draft rows, pending features and batch boundaries. |
+| Muse Glimmer 1.5 | 8 or 11 | Full attention rows, sliding rings and the furthest position written. Version 11 adds the DFlash2 rings and draft policy. |
+| NemoChonk Nano | 9 | Recurrent state, KV and index rows, plus the draft cache and last hidden vector with MTP. |
+| Qwen4 and Qwen3.8 Flash Next | 10 | Recurrent state, PLE history, KV and sparse index rows. Qwen4 with MTP also saves the predictor rows and last residual. |
 
-`q36-server` uses these checkpoints without DSpark in a KV-type-specific
-subdirectory of `--kv-disk-dir`. Version 6 files with incomplete pages or
-a different rotation also use token replay. A checkpoint made during prefill can omit logits
-and still resume an extended prompt. At 30,720 tokens with Q8 K and Q4 V,
-a checkpoint is about 460 MiB.
+The server separates Glimmer, Inkling, Qwen4 and Flash Next by model and
+cache layout under `--kv-disk-dir`. Draft-enabled directories have a
+`-dflash`, `-dspark` or `-mtp` suffix. Keep Glimmer's `--prefill-chunk`
+unchanged across restarts. Qwen4 and Flash Next check the identity of
+both the target file and the n-gram file. Even a short checkpoint needs
+room for the full recurrent state. Check the disk budget when upgrading
+from token-only files.
 
-Muse Glimmer 1.5 on a single Vulkan device without DFlash uses version 8
-server checkpoints in a separate `muse-vulkan-k*-v*` directory. They store
-token IDs, available logits, full attention rows, sliding rings and the
-furthest position written. Restore checks the weights, steering, KV types,
-row layout and ring size. Old unrotated Q8/Q8 rows are incompatible.
-Keep `--prefill-chunk` unchanged across restarts.
-Muse with DFlash, Qwen4 and Flash Next use token replay on disk load.
-`q36-server` runs that replay as a normal prefill: the log shows
-`cache=disk-replay` with chunk progress, other slots keep decoding, and a
-retry resumes an interrupted replay. API cached-token counts exclude
-replayed tokens; `disk_cached_tokens` in a trace includes them.
+Version 1 stores tokens alone. Inkling version 5 stores batch boundaries
+and version 6 can have incomplete pages. When a checkpoint needs replay,
+the server schedules prefill with `cache=disk-replay`. Other slots can
+decode between chunks and a retry can resume an interrupted prefill.
+The API counts only reused state in `cached_tokens`. The trace field
+`disk_cached_tokens` gives the length of the disk match, including tokens
+that need prefill. When the prefix qualifies for a cold save, the server
+can replace the old file with native state after replay. A new draft head
+needs features absent from a target-only file. An incompatible file can
+also result in a cold miss. Use `/save` to upgrade an old agent session
+after loading it.
 
-NemoChonk Nano text sessions use version 9. They save the token IDs,
-next-token logits, recurrent state and occupied KV and index rows. With
-MTP, the checkpoint also holds the draft cache and last hidden vector.
-On two boards the coordinator includes the worker's layers in the same file.
-Changing between CPU and Vulkan or changing the draft head causes a replay
-of the saved tokens. A different target GGUF invalidates the checkpoint.
-The [agent restores image sessions](AGENT.md#saved-sessions) from saved images.
+NemoChonk can also restore compatible CPU checkpoints and combine both
+boards' Vulkan layers in one file. Other distributed pipelines replay
+tokens. Image sessions and stripped agent sessions
+[rebuild the context](AGENT.md#saved-sessions).
+
+To check a local model, run `./q36_test --native-kv --model MODEL.gguf`.
+Set `Q36_TEST_MTP` to the draft path (the target path for embedded MTP)
+or `Q36_TEST_SSD_STREAMING=1` for Flash Next. The test restores into a
+fresh session and compares logits before and after the next decode step.
+It writes a temporary file in the working directory, syncs it and requests
+page eviction on Linux. Timings exclude model startup.
 
 The tensor payload is q36-specific KV/session state, not a generic
 inference graph dump. It is expected to be portable only across compatible

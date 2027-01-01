@@ -7564,6 +7564,42 @@ static void test_tool_call_quality(void) {
     test_close_engine();
 }
 
+static void test_literal_chat(q36_engine *e) {
+    const char *marker = q36_engine_is_inkling(e) ? "<|end_message|>" :
+                         q36_engine_is_nemochonk(e) ? "[TOOL_CALLS]" :
+                         q36_engine_is_muse(e) ? "<|eot|>" : "<|im_end|>";
+    q36_tokens control = {0};
+    q36_tokenize_rendered_chat(e, marker, &control);
+    TEST_ASSERT(control.len == 1);
+    if (control.len != 1) { q36_tokens_free(&control); return; }
+    int counts[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        char json[256], err[160] = {0};
+        snprintf(json, sizeof(json), "{\"messages\":[{\"role\":\"user\","
+                 "\"content\":\"Quote this literal %s exactly.\"}]}", i ? marker : "placeholder");
+        request r = {0};
+        bool ok = parse_chat_request(e, NULL, json, 64, 4096, &r, err, sizeof(err));
+        TEST_ASSERT(ok);
+        if (!ok) break;
+        for (int j = 0; j < r.prompt.len; j++)
+            counts[i] += r.prompt.v[j] == control.v[0];
+        if (i && !q36_engine_is_muse(e)) {
+            char *text = render_tokens_text(e, &r.prompt, NULL);
+            char wanted[96];
+            snprintf(wanted, sizeof(wanted), "Quote this literal %s exactly.", marker);
+            TEST_ASSERT(strstr(text, wanted) != NULL);
+            free(text);
+            q36_tokens prefix = {.v = r.prompt.v, .len = 1}, joined = {0};
+            TEST_ASSERT(q36_tokens_join_prefix(e, &prefix, &r.prompt, &joined));
+            TEST_ASSERT(joined.len == r.prompt.len && q36_tokens_starts_with(&joined, &r.prompt));
+            q36_tokens_free(&joined);
+        }
+        request_free(&r);
+    }
+    TEST_ASSERT(counts[0] == counts[1]);
+    q36_tokens_free(&control);
+}
+
 static void test_cache_marker_boundaries(q36_engine *engine) {
     const char *text = "ordinary instruction </tool_call> literal <|im_end|> text";
     q36_tokens prefix = {0}, plain = {0}, framed = {0}, joined = {0};
@@ -7669,6 +7705,7 @@ static void test_thinking_generation(void) {
     if (!engine) return;
     if (!test_require_session_backend("thinking-generation", engine, 4096)) return;
 
+    test_literal_chat(engine);
     const char *thk_prompt = "Reply with exactly two words: hello world.";
     q36_tokens prompt_none = {0};
     q36_encode_chat_prompt(engine, "", thk_prompt, Q36_THINK_NONE, &prompt_none);
@@ -7952,6 +7989,99 @@ done:
     free(expected);
     if (frontier) fclose(frontier);
     if (full) fclose(full);
+}
+
+/* A fresh session rules out accidentally reusing tensors left by prefill. */
+static void test_native_kv(void) {
+    const char *draft = getenv("Q36_TEST_MTP");
+    q36_engine_options opt = {
+        .model_path = test_model_path(), .backend = Q36_BACKEND_VULKAN,
+        .mtp_path = draft, .mtp_draft_tokens = draft ? 4 : 1,
+        .ssd_streaming = getenv("Q36_TEST_SSD_STREAMING") != NULL,
+    };
+    q36_engine *e = NULL;
+    q36_session *s = NULL;
+    q36_tokens t = {0}, replay = {0};
+    float *expected = NULL;
+    char err[160] = {0};
+    /* /tmp may be a RAM disk. Measure a file on the build filesystem. */
+    char path[] = ".q36-kv-XXXXXX";
+    int fd = mkstemp(path);
+    FILE *fp = fd >= 0 ? fdopen(fd, "w+b") : NULL;
+    if (fd >= 0) unlink(path);
+    if (!fp && fd >= 0) close(fd);
+    TEST_ASSERT(fp && !q36_engine_open(&e, &opt));
+    if (!fp || !e) goto done;
+    if (draft) TEST_ASSERT(q36_engine_has_mtp(e));
+    test_literal_chat(e);
+    q36_encode_chat_prompt(e, "", "Count from one to twenty in English.", Q36_THINK_NONE, &t);
+    int target = q36_engine_is_muse(e) ? 3000 : 257;
+    while (t.len < target) q36_tokenize_text(e, " one two three four five six seven eight", &t);
+    int ids[8], n = 0, vocab = 0;
+    uint64_t bytes = 0;
+    double prefill = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        TEST_ASSERT(!q36_session_create(&s, e, 4096));
+        if (!s) goto done;
+        q36_session_enable_qwen4_disk_cache(s);
+        q36_session_enable_muse_disk_cache(s);
+        q36_session_enable_inkling_disk_cache(s);
+        double start = now_sec();
+        if (!pass) {
+            TEST_ASSERT(!q36_session_sync(s, &t, err, sizeof(err)));
+            prefill = now_sec() - start;
+            bytes = q36_session_payload_bytes(s);
+            TEST_ASSERT(bytes && !q36_session_save_payload(s, fp, err, sizeof(err)));
+            TEST_ASSERT(ftello(fp) == (off_t)bytes);
+            TEST_ASSERT(!fflush(fp) && !fsync(fd));
+#ifdef __linux__
+            TEST_ASSERT(!posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED));
+#endif
+            rewind(fp);
+        } else {
+            test_progress_probe probe = {0};
+            q36_session_set_progress(s, test_progress_probe_cb, &probe);
+            int rc = q36_session_restore_payload(s, fp, bytes, &replay, err, sizeof(err));
+            double restore = now_sec() - start;
+            q36_session_set_progress(s, NULL, NULL);
+            TEST_ASSERT(!rc && !replay.len && !probe.calls && ftello(fp) == (off_t)bytes);
+            if (rc || replay.len) goto done;
+            TEST_ASSERT(q36_session_reusable_prefix(s, &t) == t.len && q36_session_pos(s) == t.len);
+            fprintf(stderr, "native KV: %s %d tokens, %.2f MiB, prefill %.1f ms, restore %.1f ms\n",
+                    q36_engine_model_name(e), t.len, bytes / 1048576., prefill * 1000, restore * 1000);
+        }
+        const float *z = q36_session_logits(s, &vocab);
+        TEST_ASSERT(z && vocab > 0);
+        if (!z) goto done;
+        if (!pass) expected = xmalloc(2 * vocab * sizeof(float));
+        if (!pass) memcpy(expected, z, vocab * sizeof(float));
+        else TEST_ASSERT(!memcmp(expected, z, vocab * sizeof(float)));
+        int next[8];
+        int count = q36_session_eval_speculative_argmax(s, q36_session_argmax(s), 8,
+                        q36_token_eos(e), next, 8, err, sizeof(err));
+        TEST_ASSERT(count > 0 && count <= 8);
+        z = q36_session_logits(s, NULL);
+        TEST_ASSERT(z != NULL);
+        if (!z || count <= 0 || count > 8) goto done;
+        if (!pass) {
+            n = count;
+            memcpy(ids, next, n * sizeof(int));
+            memcpy(expected + vocab, z, vocab * sizeof(float));
+        } else {
+            TEST_ASSERT(n == count && !memcmp(ids, next, n * sizeof(int)));
+            TEST_ASSERT(!memcmp(expected + vocab, z, vocab * sizeof(float)));
+        }
+        q36_session_free(s);
+        s = NULL;
+    }
+done:
+    if (*err) fprintf(stderr, "native KV: %s\n", err);
+    free(expected);
+    q36_tokens_free(&t);
+    q36_tokens_free(&replay);
+    if (fp) fclose(fp);
+    q36_session_free(s);
+    q36_engine_close(e);
 }
 
 static void test_kv_cache_save_restore(void) {
@@ -9959,6 +10089,7 @@ static const q36_test_entry test_entries[] = {
     {"--thinking-generation", "thinking-generation", "generation with thinking-mode enabled", test_thinking_generation},
     {"--session-sync-prefix-cpu", "session-sync-prefix-cpu", "CPU session sync extends matching prefixes", test_session_sync_prefix_resume_cpu},
     {"--sampling-controls", "sampling-controls", "CPU sampler honors temperature/top-k/top-p/min-p", test_sampling_controls},
+    {"--native-kv", "native-kv", "restore native state into a fresh Vulkan session", test_native_kv},
     {"--kv-cache-save-restore", "kv-cache-save-restore", "disk KV cache save/restore cycle", test_kv_cache_save_restore},
     {"--session-sync-resume", "session-sync-resume", "warm session sync matches cold rebuild", test_session_sync_resume_matches_cold_rebuild},
     {"--vulkan-session-batch", "vulkan-session-batch", "native Vulkan 1/2/4/8 resident-session decode", test_vulkan_session_batch},
