@@ -723,7 +723,7 @@ struct q36_session {
     bool checkpoint_valid;
     bool vision_state;
     bool ink_disk_cache;
-    uint64_t muse_disk_key, qwen4_disk_key;
+    uint64_t muse_disk_key, dflash_disk_key, qwen4_disk_key;
     q36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;
@@ -930,6 +930,7 @@ enum {
     Q36_PAYLOAD_VERSION_MUSE = 8,
     Q36_PAYLOAD_VERSION_NANO = 9,
     Q36_PAYLOAD_VERSION_QWEN4 = 10,
+    Q36_PAYLOAD_VERSION_DFLASH = 11,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
 };
@@ -16093,6 +16094,18 @@ typedef struct {
     uint32_t key_type, value_type, aligned, ring, written, logits;
 } muse_disk_header;
 
+typedef struct {
+    uint64_t model;
+    uint32_t depth, full_blocks;
+} dflash_disk_header;
+
+/* DFlash wraps later than the sliding target. Its taps are scratch, only
+ * committed rows in the physical draft rings survive verification. */
+static uint64_t dflash_disk_bytes(const muse_gpu *g, unsigned rows) {
+    unsigned ring = g->ring + DF_MAX;
+    return 4ull * DF_K * (rows < ring ? rows : ring);
+}
+
 static unsigned muse_disk_rows(const muse_gpu *g, unsigned layer, unsigned rows) {
     return muse_sliding(layer) && rows > g->ring ? g->ring : rows;
 }
@@ -16100,6 +16113,7 @@ static unsigned muse_disk_rows(const muse_gpu *g, unsigned layer, unsigned rows)
 static uint64_t muse_disk_bytes(const muse_gpu *g, unsigned rows, bool logits) {
     uint64_t bytes = sizeof(muse_disk_header) + (uint64_t)rows * sizeof(int32_t);
     if (logits) bytes += MUSE_VOCAB * sizeof(float);
+    if (g->draft) bytes += sizeof(dflash_disk_header) + DF_L * dflash_disk_bytes(g, rows);
     for (unsigned i = 0; i < MUSE_LAYERS; i++) {
         unsigned n = muse_disk_rows(g, i, rows);
         bytes += muse_kv_bytes(g,i,n,g->kb) + muse_kv_bytes(g,i,n,g->vb);
@@ -16114,6 +16128,11 @@ static int muse_disk_kv(muse_gpu *g, FILE *fp, unsigned rows, uint64_t *remainin
         if (q36_payload_tensor_io(fp, g->k[i], muse_kv_bytes(g,i,n,g->kb), remaining, err, errlen) ||
             q36_payload_tensor_io(fp, g->v[i], muse_kv_bytes(g,i,n,g->vb), remaining, err, errlen)) return 1;
     }
+    if (g->draft) {
+        for (unsigned i = 0; i < DF_L; i++)
+            if (q36_payload_tensor_io(fp, g->draft->kv[i], dflash_disk_bytes(g, rows),
+                                      remaining, err, errlen)) return 1;
+    }
     return 0;
 }
 
@@ -16127,19 +16146,22 @@ static unsigned muse_disk_layout(q36_session *s) {
 
 static int muse_disk_save(q36_session *s, FILE *fp, unsigned rows, char *err, size_t errlen) {
     muse_gpu *g = s->runtime;
-    q36_payload_header h = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_MUSE, rows};
+    muse_draft *d = g->draft;
+    q36_payload_header h = {Q36_PAYLOAD_MAGIC, d ? Q36_PAYLOAD_VERSION_DFLASH : Q36_PAYLOAD_VERSION_MUSE, rows};
+    dflash_disk_header draft = {s->dflash_disk_key, d ? d->depth : 0, d ? d->full_blocks : 0};
     muse_disk_header m = {s->muse_disk_key, q36_session_directional_steering_key(s),
         s->engine->cache_type_k, s->engine->cache_type_v, muse_disk_layout(s),
         g->ring, g->written, s->logits_host_valid};
     return q36_payload_write_bytes(fp, &h, sizeof(h), err, errlen) ||
            q36_payload_write_bytes(fp, &m, sizeof(m), err, errlen) ||
            q36_payload_write_bytes(fp, s->checkpoint.v, rows*sizeof(int32_t), err, errlen) ||
+           (d && q36_payload_write_bytes(fp, &draft, sizeof(draft), err, errlen)) ||
            (m.logits && q36_payload_write_bytes(fp, s->logits, MUSE_VOCAB*sizeof(float), err, errlen)) ||
            muse_disk_kv(g, fp, rows, NULL, err, errlen);
 }
 
 static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining,
-                          char *err, size_t errlen) {
+                          bool dflash, char *err, size_t errlen) {
     muse_gpu *g = s->runtime;
     muse_disk_header m;
     uint64_t bytes = remaining;
@@ -16147,7 +16169,7 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
     if (!s->muse_disk_key || !rows || rows >= (unsigned)s->ctx_size ||
         m.model != s->muse_disk_key || m.steering != q36_session_directional_steering_key(s) ||
         m.key_type != s->engine->cache_type_k || m.value_type != s->engine->cache_type_v ||
-        m.aligned != muse_disk_layout(s) || m.ring != g->ring ||
+        m.aligned != muse_disk_layout(s) || m.ring != g->ring || dflash != !!g->draft ||
         m.written < rows || m.written > (unsigned)s->ctx_size ||
         (m.written > g->ring && m.written - rows > g->batch) ||
         m.logits > 1 || bytes != muse_disk_bytes(g, rows, m.logits)) {
@@ -16155,7 +16177,7 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
         return 1;
     }
     q36_session_invalidate(s);
-    if (!q36_session_reserve_kv(s, rows, 0)) {
+    if (!q36_session_reserve_kv(s, rows, 0) || dflash != !!g->draft) {
         q36_payload_set_err(err, errlen, "failed to reserve Muse checkpoint");
         return 1;
     }
@@ -16171,9 +16193,19 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
             return 1;
         }
     }
+    dflash_disk_header draft;
+    if (dflash && (q36_payload_read_bytes(fp, &draft, sizeof(draft), &remaining, err, errlen) ||
+                   draft.model != s->dflash_disk_key || draft.depth > DF_MAX || draft.full_blocks > 4)) {
+        q36_payload_set_err(err, errlen, "incompatible DFlash checkpoint");
+        return 1;
+    }
     if ((m.logits && q36_payload_read_bytes(fp, s->logits, MUSE_VOCAB*sizeof(float),
                                              &remaining, err, errlen)) ||
         muse_disk_kv(g, fp, rows, &remaining, err, errlen)) return 1;
+    if (dflash) {
+        g->draft->depth = draft.depth;
+        g->draft->full_blocks = draft.full_blocks;
+    }
     g->written = m.written;
     s->logits_host_valid = m.logits;
     t->len = rows;
@@ -16608,7 +16640,7 @@ static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
 
 bool q36_session_enable_inkling_disk_cache(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (s && s->engine->ink && s->engine->backend == Q36_BACKEND_VULKAN) {
+    if (s && !s->dist && s->engine->ink && s->engine->backend == Q36_BACKEND_VULKAN) {
         s->ink_disk_cache = true;
         return true;
     }
@@ -16621,7 +16653,9 @@ bool q36_session_enable_inkling_disk_cache(q36_session *s) {
 bool q36_session_enable_muse_disk_cache(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (s && !s->dist && q36_engine_is_muse(s->engine) &&
-        s->engine->backend == Q36_BACKEND_VULKAN && !s->engine->dflash) {
+        s->engine->backend == Q36_BACKEND_VULKAN) {
+        if (((muse_gpu *)s->runtime)->draft)
+            s->dflash_disk_key = q36_model_fingerprint(&s->engine->mtp_model, false);
         s->muse_disk_key = q36_model_fingerprint(&s->engine->model, false);
         return s->muse_disk_key != 0;
     }
@@ -17069,8 +17103,8 @@ int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes
     if (version==Q36_PAYLOAD_VERSION_NANO)
         return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},replay,err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-    if (version == Q36_PAYLOAD_VERSION_MUSE)
-        return muse_disk_load(s, fp, third, remaining, err, errlen);
+    if (version == Q36_PAYLOAD_VERSION_MUSE || version == Q36_PAYLOAD_VERSION_DFLASH)
+        return muse_disk_load(s, fp, third, remaining, version == Q36_PAYLOAD_VERSION_DFLASH, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_QWEN4)
         return qwen4_disk_load(s, fp, third, remaining, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)

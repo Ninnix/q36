@@ -11428,8 +11428,9 @@ int main(int argc, char **argv) {
         if (q36_session_enable_muse_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_muse_disk_cache(s.slots[i].session);
-            snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u",
-                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
+            snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u%s",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
+                     q36_engine_has_mtp(engine) ? "-dflash" : "");
             subdir = layout_dir;
         } else if (q36_session_enable_qwen4_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
@@ -11439,12 +11440,13 @@ int main(int argc, char **argv) {
                      (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
                      q36_engine_has_mtp(engine) ? "-mtp" : "");
             subdir = layout_dir;
-        } else if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
+        } else if (q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
                 q36_session_enable_inkling_disk_cache(s.slots[i].session);
             /* Keep token-only files out of the fast restore lookup. */
-            snprintf(layout_dir, sizeof(layout_dir), "inkling-vulkan-k%u-v%u",
-                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
+            snprintf(layout_dir, sizeof(layout_dir), "inkling-vulkan-k%u-v%u%s",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
+                     q36_engine_has_mtp(engine) ? "-dspark" : "");
             subdir = layout_dir;
         } else if (q36_engine_model_id(engine) == 4) {
             subdir = "qwen38-gsq-rco";
