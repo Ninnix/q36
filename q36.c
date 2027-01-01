@@ -16270,7 +16270,7 @@ static int ink_save_vk_payload(q36_session *s, FILE *fp, char *err, size_t errle
 }
 
 static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
-                               uint64_t remaining, char *err, size_t errlen) {
+                               uint64_t remaining, q36_tokens *replay, char *err, size_t errlen) {
     uint32_t h[3];
     if (!s->engine->ink || s->engine->backend != Q36_BACKEND_VULKAN || s->engine->dspark ||
         !rows || rows >= (unsigned)s->ctx_size) {
@@ -16303,8 +16303,10 @@ static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
         }
         if (remaining > INT64_MAX || fseeko(fp, (off_t)remaining, SEEK_CUR))
             q36_payload_set_err(err, errlen, "failed to skip partial Inkling cache pages");
-        else
-            rc = q36_session_sync(s, &prompt, err, errlen);
+        else if (replay) {
+            q36_tokens_copy(replay, &prompt);
+            rc = 0;
+        } else rc = q36_session_sync(s, &prompt, err, errlen);
 replay_done:
         q36_tokens_free(&prompt);
         return rc;
@@ -16399,7 +16401,15 @@ static int ink_load_vk_state(q36_session *s, FILE *fp, unsigned rows, const uint
 }
 #endif
 
-static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining, char *err, size_t errlen) {
+static int ink_replay_tokens(q36_tokens *out, const int *encoded, unsigned rows,
+                             char *err, size_t errlen) {
+    if (ink_decode_prefix(encoded, rows, out)) return 0;
+    q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
+    return 1;
+}
+
+static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining,
+                          q36_tokens *replay, char *err, size_t errlen) {
     uint32_t h[INK_DISK_FIELDS];
     uint64_t keys[3];
     if (!s->engine->ink || !rows || rows >= (unsigned)s->ctx_size) {
@@ -16432,16 +16442,14 @@ static int ink_load_state(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
             if (remaining > INT64_MAX || fseeko(fp, (off_t)remaining, SEEK_CUR)) {
                 q36_payload_set_err(err, errlen, "failed to skip incompatible Inkling cache state");
                 rc = 1;
+            } else if (replay) {
+                rc = ink_replay_tokens(replay, encoded, rows, err, errlen);
             } else if (h[INK_DISK_DRAFT_WINDOW]) {
                 rc = ink_restore_batches(s, encoded, rows, err, errlen);
             } else {
                 q36_tokens prompt = {0};
-                if (!ink_decode_prefix(encoded, rows, &prompt)) {
-                    q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
-                    rc = 1;
-                } else {
-                    rc = q36_session_sync(s, &prompt, err, errlen);
-                }
+                rc = ink_replay_tokens(&prompt, encoded, rows, err, errlen);
+                if (!rc) rc = q36_session_sync(s, &prompt, err, errlen);
                 q36_tokens_free(&prompt);
             }
         }
@@ -16855,6 +16863,12 @@ int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload
 }
 
 int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    return q36_session_restore_payload(s, fp, payload_bytes, NULL, err, errlen);
+}
+
+int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes,
+                                q36_tokens *replay, char *err, size_t errlen) {
+    if (replay) replay->len = 0;
     if (!s || !fp) {
         if (err && errlen) snprintf(err, errlen, "invalid payload load arguments");
         return 1;
@@ -16873,15 +16887,15 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         return 1;
     }
     if (version==Q36_PAYLOAD_VERSION_NANO)
-        return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},err,errlen);
+        return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},replay,err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (version == Q36_PAYLOAD_VERSION_MUSE)
         return muse_disk_load(s, fp, third, remaining, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)
-        return ink_load_vk_payload(s, fp, third, remaining, err, errlen);
+        return ink_load_vk_payload(s, fp, third, remaining, replay, err, errlen);
 #endif
     if (version == Q36_PAYLOAD_VERSION_INK_STATE)
-        return ink_load_state(s, fp, third, remaining, err, errlen);
+        return ink_load_state(s, fp, third, remaining, replay, err, errlen);
     if (version==Q36_PAYLOAD_VERSION_INK_BATCHES) {
         if (!s->engine->ink || third>(unsigned)s->ctx_size || remaining!=sizeof(int32_t)*(uint64_t)third) {
             q36_payload_set_err(err,errlen,"invalid Inkling checkpoint size");
@@ -16889,11 +16903,17 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
         }
         int *encoded=xcalloc(third ? third : 1,sizeof(*encoded));
         int rc=q36_payload_read_bytes(fp,encoded,remaining,&remaining,err,errlen) ||
-               ink_restore_batches(s,encoded,third,err,errlen);
+               (replay ? ink_replay_tokens(replay,encoded,third,err,errlen) :
+                         ink_restore_batches(s,encoded,third,err,errlen));
         free(encoded);
         return rc;
     }
     if (version == Q36_PAYLOAD_VERSION_TOKEN_ONLY) {
+        if (replay) {
+            if (third) return q36_payload_read_tokens(s, fp, third, remaining, replay, err, errlen);
+            q36_payload_set_err(err, errlen, "empty token-only checkpoint");
+            return 1;
+        }
         q36_tokens prompt = {0};
         if (q36_payload_read_tokens(s, fp, third, remaining, &prompt, err, errlen)) {
             q36_tokens_free(&prompt);
@@ -16961,6 +16981,17 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
     if (version == Q36_PAYLOAD_VERSION_MTP && !q36_engine_has_mtp(s->engine) && !s->engine->autotomy) {
         q36_payload_set_err(err, errlen, "MTP checkpoint requires MTP support");
         return 1;
+    }
+    /* The target rows alone cannot reconstruct a newly enabled draft head. */
+    if (replay && q36_engine_has_mtp(s->engine) && version != Q36_PAYLOAD_VERSION_MTP) {
+        uint64_t bytes = (uint64_t)n_tokens * sizeof(int32_t);
+        if (!n_tokens || remaining < bytes || remaining - bytes > INT64_MAX ||
+            q36_payload_read_tokens(s, fp, n_tokens, bytes, replay, err, errlen) ||
+            fseeko(fp, (off_t)(remaining - bytes), SEEK_CUR)) {
+            q36_payload_set_err(err, errlen, "invalid target-only checkpoint");
+            return 1;
+        }
+        return 0;
     }
     q36_session_reset_runtime(s);
     s->checkpoint.len = 0;
@@ -17123,7 +17154,7 @@ int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, 
     hdr = (const q36_payload_header *)snap->ptr;
     if (hdr->magic==Q36_PAYLOAD_MAGIC && hdr->version==Q36_PAYLOAD_VERSION_NANO)
         return nc_snapshot_load(s,hdr->n_tokens,(nc_stream){.ptr=snap->ptr+sizeof(*hdr),
-            .left=snap->len-sizeof(*hdr),.load=true},err,errlen);
+            .left=snap->len-sizeof(*hdr),.load=true},NULL,err,errlen);
     if (hdr->magic != Q36_PAYLOAD_MAGIC ||
         (hdr->version != Q36_PAYLOAD_VERSION_TOKEN_ONLY && hdr->version != Q36_PAYLOAD_VERSION_INK_BATCHES))
     {

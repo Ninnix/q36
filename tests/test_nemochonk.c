@@ -1231,6 +1231,18 @@ static void test_mtp(const char *path,const char *head,const char *listen,int po
                   ftello(file)==(off_t)size && g->frontier==(unsigned)(t.len+i) &&
                   !g->undo && !g->pending && !memcmp(ref+(i-1)*NC_VOCAB,s->logits,bytes),
                   "restore target and shifted draft");
+            /* A server with a different draft schedules the saved tokens
+             * as prefill. Reading them must leave the live session intact. */
+            q36_tokens replay={0};
+            q36_engine *draft=e->nc_draft;
+            e->nc_draft=NULL;
+            rewind(file);
+            check(!q36_session_restore_payload(s,file,size,&replay,err,sizeof(err)) &&
+                  ftello(file)==(off_t)size && replay.len==t.len+i &&
+                  q36_tokens_starts_with(&replay,&s->checkpoint) &&
+                  g->frontier==(unsigned)replay.len,"defer changed MTP checkpoint");
+            e->nc_draft=draft;
+            q36_tokens_free(&replay);
             fclose(file);
             rewound=true;
         }

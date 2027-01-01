@@ -639,6 +639,12 @@ static void test_replay_tokens(void) {
         if (rc == 1) check(out.len == 3 && out.v[2] == 7 && ftello(fp) == (off_t)(4+bytes),"replay tokens");
         if (rc == 0) check(ftello(fp) == 4,"state payload rewound");
         if (rc < 0) check(err[0] != 0,"replay error text");
+        if (h.version == Q36_PAYLOAD_VERSION_TOKEN_ONLY) {
+            fseeko(fp,4,SEEK_SET);
+            rc = q36_session_restore_payload(&s,fp,bytes,&out,err,sizeof(err));
+            check((rc == 0) == (cases[i].want == 1),"scheduled replay result");
+            if (!rc) check(out.len == 3 && out.v[2] == 7,"scheduled replay tokens");
+        }
         q36_tokens_free(&out);
         fclose(fp);
     }

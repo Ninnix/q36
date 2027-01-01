@@ -137,7 +137,8 @@ static int nc_snapshot_save(q36_session *s,nc_stream st,char *err,size_t errlen)
     return 0;
 }
 
-static int nc_snapshot_load(q36_session *s,unsigned pos,nc_stream st,char *err,size_t errlen) {
+static int nc_snapshot_load(q36_session *s,unsigned pos,nc_stream st,
+                            q36_tokens *replay,char *err,size_t errlen) {
     q36_engine *e=s->engine;
     uint64_t len=st.left+sizeof(q36_payload_header),meta[3];
     if (!e->nc || !pos || pos>=(unsigned)s->ctx_size || nc_transfer(&st,meta,sizeof(meta)) ||
@@ -155,6 +156,11 @@ static int nc_snapshot_load(q36_session *s,unsigned pos,nc_stream st,char *err,s
     if (meta[2]!=(e->backend==Q36_BACKEND_VULKAN) ||
         meta[1]!=(e->nc_draft ? nc_model_key(e->nc_draft) : 0)) {
         if (st.fp && (fseeko(st.fp,st.left-1,SEEK_CUR) || fgetc(st.fp)==EOF)) goto fail;
+        if (replay) {
+            q36_tokens_free(replay);
+            *replay=t;
+            return 0;
+        }
         q36_session_invalidate(s);
         int rc=q36_session_sync(s,&t,err,errlen);
         q36_tokens_free(&t);

@@ -8159,28 +8159,24 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     }
     char err[160] = {0};
     int loaded = 0;
-    /* This function holds the inference lock. A token-only checkpoint needs a
-     * full prefill, so hand its exact tokens to the caller's normal prefill,
-     * which reports progress, yields to other slots and can be resumed. */
+    /* Never run the model while loading, even for an incompatible draft. */
     q36_tokens saved = {0};
-    int replay = header_ok ? q36_session_payload_replay_tokens(slot->session, fp, hdr.payload_bytes,
-                                                               &saved, err, sizeof(err)) : -1;
-    if (replay < 0 || (!replay && q36_session_load_payload(slot->session, fp, hdr.payload_bytes,
-                                                           err, sizeof(err)))) {
-        if (!replay) q36_session_invalidate(slot->session);
+    if (!header_ok || q36_session_restore_payload(slot->session, fp, hdr.payload_bytes,
+                                                   &saved, err, sizeof(err))) {
+        if (header_ok) q36_session_invalidate(slot->session);
         server_log(Q36_LOG_KVCACHE, "q36-server: kv cache load failed %s: %s load=%.1f ms",
                    path, header_ok ? err : fail_reason, (now_sec() - load_t0) * 1000.0);
     } else {
-        const q36_tokens *tokens = replay ? &saved : q36_session_tokens(slot->session);
+        const q36_tokens *tokens = saved.len ? &saved : q36_session_tokens(slot->session);
         if (!tokens || tokens->len != (int)hdr.tokens) {
             unlink(path);
             server_log(Q36_LOG_KVCACHE, "q36-server: kv cache discarded corrupt text-prefix payload %s", path);
         } else if (q36_tokens_join_prefix(s->engine, tokens, prompt, effective_prompt)) {
             loaded = tokens->len;
-            *replay_out = replay > 0;
+            *replay_out = saved.len > 0;
             if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
         }
-        if (!loaded && !replay) q36_session_invalidate(slot->session);
+        if (!loaded && !saved.len) q36_session_invalidate(slot->session);
     }
     fclose(fp);
     q36_tokens_free(&saved);
@@ -8193,7 +8189,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
         server_log(Q36_LOG_KVCACHE,
                    "q36-server: kv cache hit text tokens=%d text=%u quant=%u load=%.1f ms%s file=%s",
                    loaded, text_bytes, hdr.quant_bits, load_ms,
-                   replay > 0 ? " state=none (prefill follows)" : "", path);
+                   *replay_out ? " state=none (prefill follows)" : "", path);
     }
     free(cached_text);
     free(path);
@@ -9474,14 +9470,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         disk_cached = server_kv_try_load(s, slot, &j->req, rewind, &effective_prompt,
                                         &disk_cache_path, &disk_replay);
         if (disk_cached > 0) {
-            cached = disk_cached;
-            cache_source = "disk-text";
+            /* A replay supplies tokens only. A mid-prefill checkpoint may
+             * still need the last token's logits on an exact match. */
             prompt_for_sync = &effective_prompt;
-        }
-        if (disk_replay) {
-            /* Count only state already in memory as cached. */
-            cached = q36_session_reusable_prefix(slot->session, &effective_prompt);
-            cache_source = "disk-replay";
+            cached = q36_session_reusable_prefix(slot->session, prompt_for_sync);
+            cache_source = disk_replay ? "disk-replay" : "disk-text";
         }
         /* An interrupted prefill is only safe to extend from its end. */
         if (try_resume && (!disk_cached || (disk_replay &&
