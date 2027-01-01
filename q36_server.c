@@ -2404,8 +2404,41 @@ static char *assistant_message_parts(const chat_msg *m, char **reasoning_out) {
 
 static const char qwen_empty_think[] = "<think>\n\n</think>\n\n";
 
-static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
-                                          const char *tool_schemas) {
+enum { SERVER_MAX_PROMPT_IMAGES = 16 };
+
+typedef struct {
+    server_image_input **inputs;
+    q36_vision_embedding *embeddings;
+    size_t count;
+    char *err;
+    size_t errlen;
+} chat_images;
+
+static bool append_chat_content(q36_engine *e, request *r, const char *role,
+                                const char *text, chat_images *images);
+
+typedef struct {
+    q36_engine *engine;
+    request *req;
+    chat_images *images;
+    size_t sent;
+    bool failed;
+} qwen_content;
+
+/* Only the template supplies control tokens. Keep the rendered bytes for
+ * cache lookup, encoding message bodies separately when they can contain
+ * a marker. Ordinary prompts retain their original BPE boundaries. */
+static void qwen_append_content(qwen_content *p, buf *out, const char *text) {
+    if (p->engine && !p->failed && (p->images || strchr(text, '<'))) {
+        q36_tokenize_rendered_chat(p->engine, out->ptr + p->sent, &p->req->prompt);
+        p->failed = !append_chat_content(p->engine, p->req, NULL, text, p->images);
+        p->sent = out->len + strlen(text);
+    }
+    buf_puts(out, text);
+}
+
+static char *render_qwen_chat(q36_engine *e, request *r, const chat_msgs *msgs,
+                              const char *tool_schemas, chat_images *images) {
     q36_think_mode think_mode = r->think_mode;
     const char *reasoning_instruction = r->qwen38 ? q36_qwen38_effort_instruction(think_mode) : NULL;
     bool thinking = q36_think_mode_enabled(think_mode);
@@ -2413,6 +2446,7 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
     int failures = 0;
 
     buf out = {0};
+    qwen_content parts = {e, r, images, 0, false};
     if (think_mode == Q36_THINK_MAX) buf_puts(&out, q36_think_max_prefix());
     int system_head = 0;
     char *first_content = leading_system_content(msgs, &system_head);
@@ -2428,7 +2462,7 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
             append_tools_prompt_text(&out, tool_schemas);
             if (has_content) buf_puts(&out, "\n\n");
         }
-        if (has_content) buf_puts(&out, first_content);
+        if (has_content) qwen_append_content(&parts, &out, first_content);
         buf_puts(&out, "<|im_end|>\n");
     }
     free(first_content);
@@ -2439,13 +2473,13 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
             if (i < system_head) continue;
             char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>system\n");
-            buf_puts(&out, content);
+            qwen_append_content(&parts, &out, content);
             buf_puts(&out, "<|im_end|>\n");
             free(content);
         } else if (!strcmp(m->role, "user")) {
             char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>user\n");
-            buf_puts(&out, content);
+            qwen_append_content(&parts, &out, content);
             if (m->result_count && !m->other_content) {
                 failures = m->tool_errors == (int)m->result_count ?
                            failures + m->tool_errors : m->tool_errors;
@@ -2465,7 +2499,7 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
             failures = tool_response_is_error(content) ? failures + 1 : 0;
             if (first) buf_puts(&out, "<|im_start|>user");
             buf_puts(&out, "\n<tool_response>\n");
-            buf_puts(&out, content);
+            qwen_append_content(&parts, &out, content);
             append_tool_error_warning(&out, failures);
             buf_puts(&out, "\n</tool_response>");
             if (last) buf_puts(&out, "<|im_end|>\n");
@@ -2480,12 +2514,12 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
             size_t start = out.len;
             if (keep_reasoning) {
                 buf_puts(&out, "<think>\n");
-                buf_puts(&out, reasoning);
+                qwen_append_content(&parts, &out, reasoning);
                 buf_puts(&out, "\n</think>\n\n");
             }
             if (!keep_reasoning && m->calls.replay_empty_think)
                 buf_puts(&out, qwen_empty_think);
-            buf_puts(&out, content);
+            qwen_append_content(&parts, &out, content);
             append_qwen_tool_calls_text(&out, &m->calls, &r->tool_orders,
                                         content_nonempty);
             if (r->qwen_turns) {
@@ -2503,9 +2537,9 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
         } else {
             char *content = chat_content_text(m->content, NULL);
             buf_puts(&out, "<|im_start|>user\n[");
-            buf_puts(&out, m->role);
+            qwen_append_content(&parts, &out, m->role);
             buf_puts(&out, "]: ");
-            buf_puts(&out, content);
+            qwen_append_content(&parts, &out, content);
             buf_puts(&out, "<|im_end|>\n");
             free(content);
         }
@@ -2514,10 +2548,24 @@ static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs,
     buf_puts(&out, "<|im_start|>assistant\n");
     if (!thinking) buf_puts(&out, qwen_empty_think);
     else buf_puts(&out, "<think>\n");
+    if (parts.failed) {
+        buf_free(&out);
+        return NULL;
+    }
+    if (parts.sent) {
+        q36_tokenize_rendered_chat(e, out.ptr + parts.sent, &r->prompt);
+        /* The empty-thinking shortcut matches bytes only. For literal
+         * controls require the ordinary token-aware prefix check. */
+        r->qwen_turn_count = 0;
+    }
     return buf_take(&out);
 }
 
 #ifdef Q36_SERVER_TEST
+static char *render_qwen_chat_prompt_text(request *r, const chat_msgs *msgs, const char *tools) {
+    return render_qwen_chat(NULL, r, msgs, tools, NULL);
+}
+
 static char *render_chat_prompt_text_model(const chat_msgs *msgs,
                                            const char *tool_schemas,
                                            const tool_schema_orders *tool_orders,
@@ -2648,41 +2696,30 @@ static const char *chat_tool_name(const chat_msgs *msgs, int before, const char 
     return "";
 }
 
-static void render_inkling_image_parts(q36_engine *e, q36_tokens *tokens,
-                                       const chat_msg *m, const char *text,
-                                       size_t len, const char *tool_name) {
+static bool inkling_append_parts(q36_engine *e, request *r, chat_images *images,
+                                 const char *text, size_t len, const char *tool_name) {
     const char *end = text + len;
-    for (size_t i = 0; i <= m->images.len; i++) {
-        const char *part_end = end;
-        const char *marker = i < m->images.len ? m->images.v[i].marker : NULL;
-        if (marker) {
-            part_end = strstr(text, marker);
-            if (!part_end || part_end >= end) continue;
-        }
-        if (part_end > text) {
-            char *part = xstrndup(text, (size_t)(part_end - text));
-            if (tool_name) inkling_append_result(e, tokens, tool_name, part);
-            else q36_chat_append_message(e, tokens, "user", part);
+    while (text < end) {
+        size_t i = r->image_count;
+        const char *marker = images && i < images->count ? images->inputs[i]->marker : NULL;
+        const char *next = marker ? strstr(text, marker) : NULL;
+        if (!next || next >= end) next = end;
+        if (next > text) {
+            char *part = xstrndup(text, (size_t)(next - text));
+            if (tool_name) inkling_append_result(e, &r->prompt, tool_name, part);
+            else if (text_has_trimmed_content(part)) q36_chat_append_message(e, &r->prompt, "user", part);
             free(part);
         }
-        if (!marker) break;
-        // The multimodal tokenizer replaces this marker with the image content and end tokens.
-        if (tool_name) inkling_append_tool_header(e, tokens, tool_name);
-        else q36_tokenize_rendered_chat(e, "<|message_user|>", tokens);
-        q36_tokenize_text(e, marker, tokens);
-        text = part_end + strlen(marker);
+        if (next == end) break;
+        if (tool_name) inkling_append_tool_header(e, &r->prompt, tool_name);
+        else q36_tokenize_rendered_chat(e, "<|message_user|>", &r->prompt);
+        if (!q36_prompt_append_vision(e, &r->prompt, &r->images[i], &images->embeddings[i],
+                                      images->err, images->errlen)) return false;
+        r->image_count++;
+        text = next + strlen(marker);
     }
+    return true;
 }
-
-enum { SERVER_MAX_PROMPT_IMAGES = 16 };
-
-typedef struct {
-    server_image_input **inputs;
-    q36_vision_embedding *embeddings;
-    size_t count;
-    char *err;
-    size_t errlen;
-} chat_images;
 
 static bool append_chat_content(q36_engine *e, request *r, const char *role,
                                 const char *text, chat_images *images) {
@@ -2927,63 +2964,53 @@ static char *render_request_chat(q36_engine *e, request *r,
                                  const chat_msgs *msgs, const char *tools, chat_images *images) {
     if (q36_engine_is_qwen4(e) || q36_engine_is_nemochonk(e)) return render_token_chat(e,r,msgs,tools,images);
     if (q36_engine_is_muse(e)) return render_muse_chat(e,r,msgs,tools,images);
-    if (!q36_engine_is_inkling(e)) return render_qwen_chat_prompt_text(r,msgs,tools);
-    q36_tokens tokens = {0};
-    inkling_append_tools(e, &tokens, tools);
+    if (!q36_engine_is_inkling(e)) {
+        char *text = render_qwen_chat(e,r,msgs,tools,images);
+        if (!text || !images) return text;
+        free(text);
+        return render_tokens_text(e, &r->prompt, NULL);
+    }
+    q36_tokens *tokens = &r->prompt;
+    inkling_append_tools(e, tokens, tools);
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (!strcmp(m->role, "assistant")) {
             buf frame = {0};
             append_inkling_assistant(&frame, m->content, m->reasoning, &m->calls, r->preserve_thinking);
-            q36_tokenize_rendered_chat(e, frame.ptr, &tokens);
+            q36_tokenize_rendered_chat(e, frame.ptr, tokens);
             buf_free(&frame);
         } else if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) {
             const char *name = chat_tool_name(msgs, i, m->tool_call_id);
-            if (m->images.len)
-                render_inkling_image_parts(e, &tokens, m, m->content, strlen(m->content), name);
-            else inkling_append_result(e, &tokens, name, m->content);
-        } else if (m->result_count && !strcmp(m->role, "user")) {
+            if (!m->images.len) inkling_append_result(e, tokens, name, m->content);
+            else if (!inkling_append_parts(e,r,images,m->content,strlen(m->content),name)) return NULL;
+        } else if ((m->result_count || m->images.len) && !strcmp(m->role, "user")) {
             size_t pos = 0;
             for (size_t k = 0; k < m->result_count; k++) {
                 const tool_result_span *result = &m->results[k];
-                if (result->start > pos) {
-                    if (m->images.len) render_inkling_image_parts(e, &tokens, m, m->content + pos,
-                                                                  result->start - pos, NULL);
-                    else {
-                        char *part = xstrndup(m->content + pos, result->start - pos);
-                        if (text_has_trimmed_content(part)) q36_chat_append_message(e, &tokens, "user", part);
-                        free(part);
-                    }
-                }
+                if (result->start > pos && !inkling_append_parts(e,r,images,m->content+pos,
+                                                                  result->start-pos,NULL)) return NULL;
                 const char *name = chat_tool_name(msgs, i, result->id);
-                if (m->images.len)
-                    render_inkling_image_parts(e, &tokens, m, result->text, strlen(result->text), name);
-                else inkling_append_result(e, &tokens, name, result->text);
+                if (!m->images.len) inkling_append_result(e, tokens, name, result->text);
+                else if (!inkling_append_parts(e,r,images,result->text,strlen(result->text),name)) return NULL;
                 pos = result->end;
             }
-            if (m->images.len)
-                render_inkling_image_parts(e, &tokens, m, m->content + pos, strlen(m->content + pos), NULL);
-            else if (text_has_trimmed_content(m->content + pos))
-                q36_chat_append_message(e, &tokens, "user", m->content + pos);
-        } else if (m->images.len && !strcmp(m->role, "user")) {
-            render_inkling_image_parts(e, &tokens, m, m->content, strlen(m->content), NULL);
+            if (!inkling_append_parts(e,r,images,m->content+pos,strlen(m->content+pos),NULL)) return NULL;
         } else {
-            q36_chat_append_message(e, &tokens, m->role, m->content);
+            q36_chat_append_message(e, tokens, m->role, m->content);
         }
     }
     if (r->has_tools) r->repeated_inkling_call = inkling_repeated_tool(msgs);
     if (r->repeated_inkling_call) {
-        int before = tokens.len;
-        q36_chat_append_message(e, &tokens, "system",
+        int before = tokens->len;
+        q36_chat_append_message(e, tokens, "system",
             "The last two identical tool calls returned the same result. "
             "Repeating that call is blocked for this reply. "
             "Use a different call if it can make progress, or report the result.");
-        r->reminder_tokens = tokens.len - before;
+        r->reminder_tokens = tokens->len - before;
     }
-    q36_chat_append_assistant_prefix(e,&tokens,r->think_mode);
-    char *text = render_tokens_text(e,&tokens,NULL);
-    q36_tokens_free(&tokens);
-    return text;
+    int shift = q36_chat_append_assistant_prefix(e, tokens, r->think_mode);
+    for (size_t i = 0; i < r->image_count; i++) r->images[i].token_start += shift;
+    return render_tokens_text(e,tokens,NULL);
 }
 
 static bool request_render_chat(q36_engine *e, server *s, request *r,
@@ -3040,42 +3067,13 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     memset(r->images, 0, count * sizeof(r->images[0]));
-    if (q36_engine_is_qwen4(e) || q36_engine_is_muse(e) || q36_engine_is_nemochonk(e)) {
-        chat_images images = {inputs, embeddings, count, err, errlen};
-        r->prompt_text = render_request_chat(e,r,msgs,tools,&images);
-        ok = r->prompt_text != NULL && r->image_count == count;
-        if (r->prompt_text && !ok)
-            snprintf(err, errlen, "image marker was lost while rendering the request");
-        if (!r->prompt_text && !err[0])
-            snprintf(err, errlen, "invalid tool call in message history");
-        goto done;
-    }
-    r->prompt_text = render_request_chat(e,r,msgs,tools,NULL);
-    const char *cursor = r->prompt_text;
-    for (size_t i = 0; i < count; i++) {
-        const char *marker = strstr(cursor, inputs[i]->marker);
-        if (!marker) {
-            snprintf(err, errlen, "image marker was lost while rendering the request");
-            ok = false;
-            break;
-        }
-        char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
-        q36_tokenize_rendered_chat(e, prefix, &r->prompt);
-        free(prefix);
-        if (!q36_prompt_append_vision(e, &r->prompt, &r->images[i],
-                                      &embeddings[i], err, errlen)) {
-            ok = false;
-            break;
-        }
-        r->image_count++;
-        cursor = marker + strlen(inputs[i]->marker);
-    }
-    if (ok) {
-        q36_tokenize_rendered_chat(e, cursor, &r->prompt);
-        char *rendered = render_tokens_text(e, &r->prompt, NULL);
-        free(r->prompt_text);
-        r->prompt_text = rendered;
-    }
+    chat_images images = {inputs, embeddings, count, err, errlen};
+    r->prompt_text = render_request_chat(e,r,msgs,tools,&images);
+    ok = r->prompt_text != NULL && r->image_count == count;
+    if (r->prompt_text && !ok)
+        snprintf(err, errlen, "image marker was lost while rendering the request");
+    if (!r->prompt_text && !err[0])
+        snprintf(err, errlen, "invalid tool call in message history");
 
 done:
     for (size_t i = 0; i < count; i++)
@@ -9100,6 +9098,22 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
     return buf_take(&suffix);
 }
 
+/* Keep the request's original tokenization, including literal markers.
+ * The only removable suffix is a complete template thinking block. */
+static bool checkpoint_prompt(q36_engine *e, const request *r, const char *strip, q36_tokens *out) {
+    q36_tokens prefix = r->prompt;
+    if (strip) {
+        q36_tokens tag = {0};
+        q36_tokenize_rendered_chat(e, strip, &tag);
+        prefix.len -= tag.len;
+        bool ok = prefix.len >= 0 && !memcmp(prefix.v + prefix.len, tag.v, tag.len * sizeof(int));
+        q36_tokens_free(&tag);
+        if (!ok) return false;
+    }
+    q36_tokens_copy(out, &prefix);
+    return true;
+}
+
 /* Only extend text checkpoints here. Rebuilding before sending the final
  * event can cost a full prefill, and the next request may render a different
  * history. Let normal cache selection handle that request when it arrives.
@@ -9121,26 +9135,22 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
         return;
     }
 
-    buf stable_prefix = {0};
-    buf_append(&stable_prefix, j->req.prompt_text, pt_len - tag_len);
-
-    buf rendered = {0};
-    buf_puts(&rendered, stable_prefix.ptr ? stable_prefix.ptr : "");
-    buf_puts_trimmed(&rendered, content);
-    buf_puts(&rendered, "<|im_end|>\n");
-
-    q36_tokens stable = {0};
     q36_tokens canonical = {0};
-    q36_tokenize_rendered_chat(s->engine, stable_prefix.ptr ? stable_prefix.ptr : "", &stable);
-    q36_tokenize_rendered_chat(s->engine, rendered.ptr ? rendered.ptr : "", &canonical);
+    if (!checkpoint_prompt(s->engine, &j->req, think_tag, &canonical)) return;
+    int stable_len = canonical.len;
+    buf answer = {0};
+    buf_puts_trimmed(&answer, content);
+    q36_tokenize_text(s->engine, answer.ptr, &canonical);
+    buf_free(&answer);
+    q36_tokenize_rendered_chat(s->engine, "<|im_end|>\n", &canonical);
     const int live_len = q36_session_pos(slot->session);
     const int common = q36_session_common_prefix(slot->session, &canonical);
     if (common == live_len && canonical.len == live_len) goto done;
 
-    if (common < stable.len) {
+    if (common < stable_len) {
         trace_event(s, trace_id,
                     "thinking checkpoint canonicalization skipped: common=%d stable=%d live=%d canonical=%d",
-                    common, stable.len, live_len, canonical.len);
+                    common, stable_len, live_len, canonical.len);
         goto done;
     }
 
@@ -9173,10 +9183,7 @@ static void canonicalize_thinking_checkpoint(server *s, server_slot *slot,
     }
 
 done:
-    q36_tokens_free(&stable);
     q36_tokens_free(&canonical);
-    buf_free(&stable_prefix);
-    buf_free(&rendered);
 }
 
 /* Append any missing tool-turn delimiters when the sampled tokens are
@@ -9212,7 +9219,10 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     buf_puts(&rendered, suffix_text);
 
     q36_tokens canonical = {0};
-    q36_tokenize_rendered_chat(s->engine, rendered.ptr ? rendered.ptr : "", &canonical);
+    if (!checkpoint_prompt(s->engine, &j->req, strip_empty ? qwen_empty_think : NULL, &canonical))
+        goto done;
+    int stable_len = canonical.len;
+    q36_tokenize_rendered_chat(s->engine, suffix_text, &canonical);
     const int live_len = q36_session_pos(slot->session);
     const int common = q36_session_common_prefix(slot->session, &canonical);
     if (common == live_len && canonical.len == live_len) goto done;
@@ -9230,15 +9240,6 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     }
     free(live_text);
 
-    int stable_len = j->req.prompt.len;
-    if (strip_empty) {
-        q36_tokens stable = {0};
-        char *prefix = xstrndup(j->req.prompt_text, prefix_len);
-        q36_tokenize_rendered_chat(s->engine, prefix, &stable);
-        stable_len = stable.len;
-        free(prefix);
-        q36_tokens_free(&stable);
-    }
     if (common < stable_len) {
         trace_event(s, trace_id,
                     "tool checkpoint canonicalization skipped: common=%d prompt=%d live=%d canonical=%d",

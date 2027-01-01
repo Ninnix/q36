@@ -11266,7 +11266,7 @@ void q36_chat_append_message(q36_engine *e, q36_tokens *tokens, const char *role
     if (e->ink) {
         q36_tokenize_rendered_chat(e,ink_chat_role(role),tokens);
         q36_tokenize_rendered_chat(e,"<|content_text|>",tokens);
-        q36_tokenize_rendered_chat(e,content,tokens);
+        q36_tokenize_text(e,content,tokens);
         q36_tokens_push(tokens,e->vocab.im_end_id);
         if (!strcmp(role,"assistant")) q36_tokens_push(tokens,e->vocab.eos_id);
         return;
@@ -11275,7 +11275,7 @@ void q36_chat_append_message(q36_engine *e, q36_tokens *tokens, const char *role
         char *text = q36_chat_content_text(content, false);
         chat_append_open_role(e, tokens, "user");
         q36_tokenize_rendered_chat(e, "<tool_response>\n", tokens);
-        q36_tokenize_rendered_chat(e, text, tokens);
+        q36_tokenize_text(e, text, tokens);
         q36_tokenize_rendered_chat(e, "\n</tool_response>", tokens);
         chat_append_close_role(e, tokens);
         free(text);
@@ -11288,7 +11288,7 @@ void q36_chat_append_message(q36_engine *e, q36_tokens *tokens, const char *role
         return;
     }
     chat_append_open_role(e, tokens, role);
-    q36_tokenize_rendered_chat(e, text, tokens);
+    q36_tokenize_text(e, text, tokens);
     chat_append_close_role(e, tokens);
     free(text);
 }
@@ -11347,10 +11347,7 @@ int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,
     chat_append_open_role(e, tokens, tool ? (qwen4 ? "tool" : "user") : role);
     if (tool && !qwen4) q36_tokenize_rendered_chat(e, "<tool_response>\n", tokens);
     for (size_t i = 0; i <= image_count; i++) {
-        if (parts[i]) {
-            if (qwen4) bpe_tokenize_text(&e->vocab, parts[i], tokens);
-            else q36_tokenize_rendered_chat(e, parts[i], tokens);
-        }
+        if (parts[i]) q36_tokenize_text(e, parts[i], tokens);
         if (i < image_count && !q36_prompt_append_vision(e, tokens, &spans[i], &images[i], err, errlen))
             return 0;
     }
@@ -11385,7 +11382,7 @@ int q36_chat_append_vision_message(q36_engine *e, q36_tokens *tokens,
         return ok;
     }
     chat_append_open_role(e, tokens, role ? role : "user");
-    if (text[0]) q36_tokenize_rendered_chat(e, text, tokens);
+    if (text[0]) q36_tokenize_text(e, text, tokens);
     free(text);
     if (!q36_prompt_append_vision(e, tokens, span, embedding, err, errlen))
         return 0;
