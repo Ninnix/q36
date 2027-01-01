@@ -22,9 +22,16 @@ make test-agent-api
 against a local mock server. It requires a build with libcurl. Set
 `Q36_AGENT_LOCAL_MODEL` to a supported GGUF to test switching back to local inference.
 
-With `spirv-val` installed, `make test-tensor-ops` checks the shaders shared
-by Qwen4 and Inkling without loading a model. `make test` and `make test-vulkan`
-include this check. Run `make -B test-tensor-ops` after switching shader compilers.
+With `spirv-val` installed, `make test-tensor-ops` checks the shared Qwen4
+and Inkling shaders, Muse vision and all NemoChonk shaders without loading
+a model. `make test` and `make test-vulkan` include this check. Run
+`make -B test-tensor-ops` after switching shader compilers.
+
+If Nano crashes in RADV on the first prefill, check the deployed shader with
+`spirv-val --target-env vulkan1.1 vulkan/nemochonk_mm.spv`. Older sources
+compiled with glslang 16.4 or 16.6 can reference an undefined `%narrow` in
+`OpSpecConstantOp`. Rebuild from updated sources on both stages with
+`make vulkan-bc250`, then restart the worker and coordinator.
 
 To check the first resident prompt, run these commands from the repository
 root. Each invocation runs the server, agent, CLI, benchmark and evaluator

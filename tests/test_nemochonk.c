@@ -413,7 +413,7 @@ static void test_expert_signs(void) {
  * subtracting the zero point changes the exactly representable result. */
 static void test_q6_sum(void) {
     if (!q36_gpu_nc_packed()) return;
-    static q36_block_q6_k rows[8][3];
+    static q36_block_q6_k rows[8][NC_D/256];
     for (unsigned i=0;i<8;i++) {
         q36_block_q6_k *b=rows[i];
         memset(b->ql,255,sizeof(b->ql));
@@ -421,19 +421,20 @@ static void test_q6_sum(void) {
         memset(b->scales,127,sizeof(b->scales));
         b->d=q36_f32_to_f16(1);
     }
-    float src[4][768]={{0}},got[4][8];
-    for (unsigned t=0;t<4;t++) {
+    float src[NC_TILE][NC_D]={{0}},got[NC_TILE][8];
+    for (unsigned t=0;t<NC_TILE;t++) {
         for (unsigned i=0;i<18;i++) src[t][32*(i/4)+i%4]=127;
         src[t][0]-=2*t+1;
     }
-    check(q36_gpu_inkling_cache(rows,sizeof(rows),0,sizeof(rows),Q36_TENSOR_Q6_K,768),"Q6_K cache");
+    check(q36_gpu_inkling_cache(rows,sizeof(rows),0,sizeof(rows),Q36_TENSOR_Q6_K,NC_D),"Q6_K cache");
     q36_gpu_tensor *w=q36_gpu_cached_tensor(rows,sizeof(rows),0,sizeof(rows));
     q36_gpu_tensor *x=q36_gpu_tensor_alloc(sizeof(src)),*out=q36_gpu_tensor_alloc(sizeof(got));
-    q36_gpu_tensor *q=q36_gpu_tensor_alloc(4*3*Q36_VK_Q8_K_BYTES);
+    q36_gpu_tensor *q=q36_gpu_tensor_alloc(NC_TILE*(NC_D/256)*Q36_VK_Q8_K_BYTES);
     check(w && x && out && q && q36_gpu_tensor_write(x,0,src,sizeof(src)) &&
-          q36_gpu_quantize_q8_k_tensor(q,x,768,4),"Q6_K inputs");
-    for (unsigned n=1;n<=4;n*=4) {
-        check(q36_gpu_nc_k(out,q,w,Q36_TENSOR_Q6_K,768,8,n,8) &&
+          q36_gpu_quantize_q8_k_tensor(q,x,NC_D,NC_TILE),"Q6_K inputs");
+    /* Include the 3072-wide specialization used by the first mixer tile. */
+    for (unsigned n=1;n<=NC_TILE;n*=2) {
+        check(q36_gpu_nc_k(out,q,w,Q36_TENSOR_Q6_K,NC_D,8,n,8) &&
               q36_gpu_tensor_read(out,0,got,n*sizeof(got[0])),"Q6_K projection");
         for (unsigned t=0;t<n;t++) for (unsigned i=0;i<8;i++)
             check(got[t][i]==31*127*(18*127-2*t-1),"Q6_K exact partial sums");

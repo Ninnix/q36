@@ -11,7 +11,9 @@ layout(binding=1) readonly buffer Input { uint x[]; };
 layout(binding=2) writeonly buffer Output { float y[]; };
 layout(constant_id=0) const uint KEY=12+64*3072;
 const uint type=KEY%64, width=(KEY/64)%16384;
-const bool narrow=type==8 && (KEY&(1u<<20))!=0;
+// glslang 16.4 and 16.6 can lower && to a runtime value, leaving
+// TILE with an invalid SPIR-V specialization constant.
+const bool narrow=type==8 ? (KEY&(1u<<20))!=0 : false;
 const uint TILE=(KEY&(1u<<22))!=0 ? 2 : KEY>=(1u<<20) && !narrow ? 4 : 1;
 layout(push_constant) uniform Params { uint stride; };
 
