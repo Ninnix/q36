@@ -11158,6 +11158,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         pthread_mutex_unlock(&w->mu);
 
         bool status_greedy_sampling = false;
+        int eos = q36_token_eos(w->engine);
         int think_close_id = q36_token_think_end(w->engine);
         int think_close_start = cfg->gen.thinking_budget;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
@@ -11206,7 +11207,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_trace(w, "closing thinking at hard token budget=%d",
                             max_tokens);
             token = q36_session_eos_to_think_close(w->session, token);
-            if (token == q36_token_eos(w->engine)) {
+            if (token == eos) {
                 model_stopped = true;
                 break;
             }
@@ -11258,8 +11259,16 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     agent_set_error(w, err);
                     return 1;
                 }
-                for (int i = 0; i < n; i++)
+                /* A verified draft can end the turn. The transcript gets
+                 * its closing token once, after the renderer finishes. */
+                for (int i = 0; i < n; i++) {
+                    if (tokens[i] == eos) {
+                        model_stopped = true;
+                        break;
+                    }
                     worker_emit_generated_token(w, tokens[i], &generated, t0, &stream);
+                }
+                if (model_stopped) break;
             }
 
             greedy_sampling = agent_stream_wants_greedy_sampling(&stream);
