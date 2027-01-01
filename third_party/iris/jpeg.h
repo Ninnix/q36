@@ -1250,6 +1250,9 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
                 if (dec.comp[i].v_samp > dec.max_v_samp) dec.max_v_samp = dec.comp[i].v_samp;
             }
 
+            /* Output reads the Y plane at full size. */
+            if (dec.comp[0].h_samp != dec.max_h_samp || dec.comp[0].v_samp != dec.max_v_samp) goto fail;
+
             /* Calculate MCU dimensions */
             dec.mcu_width = dec.max_h_samp * 8;
             dec.mcu_height = dec.max_v_samp * 8;
@@ -1395,6 +1398,8 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
             dec.se = file_data[sos_offset + 1];
             dec.ah = file_data[sos_offset + 2] >> 4;
             dec.al = file_data[sos_offset + 2] & 0x0F;
+            /* The band end indexes jpeg_zigzag[64]. */
+            if (dec.is_progressive && dec.se > 63) goto fail;
 
             /* Setup bitstream for scan data */
             size_t scan_data_start = pos + seg_len;

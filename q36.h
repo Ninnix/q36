@@ -89,6 +89,11 @@ void q36_apply_sampling_defaults(q36_engine *e, q36_think_mode mode, q36_samplin
 /* Only emitted tokens in the current assistant message count toward presence. */
 void q36_session_begin_sampling(q36_session *s, float presence_penalty);
 void q36_session_note_output(q36_session *s, int token);
+/* Exact mode: sample each drafted row like plain decoding, and accept the
+ * draft only on a match. The sample that rejects a draft is the next token. */
+void q36_session_set_mtp_sampling(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
+int q36_session_take_mtp_sample(q36_session *s);
+void q36_session_put_mtp_sample(q36_session *s, int token);
 
 typedef struct {
     q36_session *session;
@@ -130,6 +135,9 @@ typedef struct {
     const char *model_path;
     const char *mtp_path;
     const char *vision_path;
+    const char *lora_path;  /* Qwen4 attention adapter; fixed while the engine is open. */
+    const char *loop_path;  /* Qwen4 recurrent-depth weights; sessions choose their passes. */
+    float lora_scale;       /* Multiplies alpha/rank. Set 1 for the trained strength. */
     q36_backend backend;
     int n_threads;
     int context_size;   /* Planned context per session; zero uses 4096. */
@@ -152,6 +160,9 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
+    /* Sessions decode through q36_sessions_eval_batch(). The engine then
+     * drops MTP unless the model runs those sessions one after another. */
+    bool batched_sessions;
 } q36_engine_options;
 
 typedef struct {
@@ -414,6 +425,56 @@ int q36_session_eos_to_think_close(q36_session *s, int token);
 int q36_session_token_rank(q36_session *s, int token, int max_rank);
 bool q36_session_token_logprob(q36_session *s, int token, double *logprob);
 int q36_session_top_logprobs(q36_session *s, q36_token_score *out, int k);
+/* Recurrent depth for Qwen4 with a loop file. A session runs its middle layers
+ * 1-3 times. Changing the count drops the session's tokens: each count has its
+ * own caches. Fails without side effects on the count when memory is short. */
+enum { Q36_LOOP_AUTO = 0, Q36_LOOP_MAX = 3, Q36_LOOP_AUTO_PASSES = 3, Q36_LOOP_SWITCH_MAX = 16000 };
+bool q36_engine_has_loop(const q36_engine *e);
+uint64_t q36_session_loop_bytes(const q36_session *s, int passes);
+int q36_session_loop(const q36_session *s);
+int q36_session_set_loop(q36_session *s, int passes, char *err, size_t errlen);
+
+/* How a frontend syncs a prompt. lock, when set, guards direct model access
+ * against other sessions; sync takes that lock itself. */
+typedef struct {
+    int (*sync)(void *ud, const q36_tokens *prompt, char *err, size_t errlen);
+    void (*lock)(void *ud, bool on);
+    void *ud;
+} q36_loop_host;
+
+typedef struct {
+    int requested;          /* Q36_LOOP_AUTO or an explicit pass count. */
+    int switch_max;         /* Longest prompt auto reads again to change passes. */
+    bool thinking;          /* Looping only shortens thinking. */
+    bool new_message;       /* False when the turn only adds tool results. */
+    const char *task;       /* Latest user text, or NULL when auto cannot judge. */
+} q36_loop_request;
+
+typedef struct {
+    int passes;
+    const char *reason;     /* NULL without a loop file. */
+    bool assessed, switched;
+    bool pending;           /* q36_session_finish_loop() must ask after prefill. */
+    float score;            /* Positive scores favour looping. */
+    double seconds;         /* Spent asking, and reading a prompt again. */
+} q36_loop_choice;
+
+/* Choose the passes for one turn. Call start before prefill with the tokens
+ * the session can reuse, and finish once the whole prompt is synced. Either may
+ * drop the session's tokens to change its passes; finish then syncs again. */
+int q36_session_start_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                           int cached, q36_loop_choice *c, char *err, size_t errlen);
+int q36_session_finish_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                            const q36_tokens *prompt, q36_loop_choice *c, char *err, size_t errlen);
+/* Ask the model whether a task is of the kinds that looping shortens: planning,
+ * multi-step tool work and bug fixing. With a synced prompt the question
+ * follows it and the session is restored afterwards. Without one the model
+ * reads only the task, and the session ends up empty. */
+int q36_session_assess_loop(q36_session *s, const q36_loop_host *host, const char *task,
+                            const q36_tokens *prompt, float *score, char *err, size_t errlen);
+/* Parse auto, 1, 2 or 3. */
+bool q36_parse_loop(const char *text, int *passes);
+
 int q36_session_eval(q36_session *s, int token, char *err, size_t errlen);
 int q36_sessions_eval_batch(q36_decode_item *items, int count,
                             char *err, size_t errlen);
@@ -459,6 +520,7 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
 
 bool q36_session_enable_inkling_disk_cache(q36_session *s);
 bool q36_session_enable_muse_disk_cache(q36_session *s);
+bool q36_session_enable_qwen4_disk_cache(q36_session *s);
 uint64_t q36_session_payload_bytes(q36_session *s);
 int q36_session_stage_payload(q36_session *s, q36_session_payload_file *out,
                               char *err, size_t errlen);
@@ -467,6 +529,11 @@ int q36_session_write_staged_payload(const q36_session_payload_file *payload,
 void q36_session_payload_file_free(q36_session_payload_file *payload);
 int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen);
 int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+/* Read a token-only checkpoint without running the model. Returns 1 with the
+ * tokens in out, 0 if the payload holds runtime state (fp is rewound for
+ * q36_session_load_payload), or -1 on error. The session is not changed. */
+int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload_bytes,
+                                      q36_tokens *out, char *err, size_t errlen);
 int q36_session_save_snapshot(q36_session *s, q36_session_snapshot *snap, char *err, size_t errlen);
 int q36_session_load_snapshot(q36_session *s, const q36_session_snapshot *snap, char *err, size_t errlen);
 void q36_session_snapshot_free(q36_session_snapshot *snap);

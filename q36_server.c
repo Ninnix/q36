@@ -48,6 +48,15 @@ static bool g_enable_cors = false;
 #define Q36_SERVER_SEND_TIMEOUT_SEC 10
 #define Q36_SERVER_SEND_STALL_TIMEOUT_MS 2000
 #define Q36_SERVER_PING_SEC 10
+/* Connections beyond the running and waiting requests, for uploads, health
+ * checks and metrics. */
+#define Q36_SERVER_SPARE_CLIENTS 64
+/* Every waiting request also holds a connection and its parsed prompt. */
+enum { Q36_SERVER_QUEUE_DEFAULT = 20, Q36_SERVER_QUEUE_MAX = 512 };
+/* All request bodies being received or parsed. */
+#define Q36_SERVER_UPLOAD_BYTES (128u * 1024 * 1024)
+/* Slower uploads than this are cut off. */
+#define Q36_SERVER_UPLOAD_MIN_RATE (64 * 1024)
 
 #define Q36_TOOL_CALLS_START "<tool_call>"
 #define Q36_TOOL_CALLS_END "</tool_call>"
@@ -446,6 +455,7 @@ typedef struct {
 typedef struct {
     char *name;
     bool is_string;
+    bool is_boolean;
 } tool_schema_property;
 
 typedef struct {
@@ -497,6 +507,18 @@ typedef struct {
     size_t max_len;
 } stop_list;
 
+/* One request's measurements. Times come from now_sec(); zero means the
+ * request ended before reaching that point. */
+typedef struct {
+    double queued, started;     /* Accepted, then taken by a session. */
+    double prefill_start, prefill_end;
+    double first_token, decode_end;
+    int prompt, output, reasoning;
+    int steps;                  /* Model steps. MTP can emit several tokens in one. */
+    q36_loop_choice loop;
+    const char *outcome;        /* Final finish reason, or a server_outcome name. */
+} request_metrics;
+
 typedef struct {
     size_t start, end;
     bool allow_empty_think;
@@ -526,6 +548,7 @@ typedef struct {
     tool_schema_orders tool_orders;
     int max_tokens;
     int cached_tokens;
+    request_metrics metrics;
     q36_sampling_options sampling;
     float frequency_penalty;
     uint64_t seed;
@@ -534,6 +557,10 @@ typedef struct {
     bool ignore_eos;
     q36_think_mode think_mode;
     int thinking_budget;
+    bool return_progress;       /* Send llama.cpp's prompt_progress chunks. */
+    int loop_passes;            /* -1 follows the server's --loop. */
+    char *loop_task;            /* Latest user text, for the automatic choice. */
+    bool loop_new_message;
     bool has_tools;
     bool qwen38;
     bool preserve_thinking;
@@ -655,6 +682,20 @@ static bool tool_schema_property_is_string(const tool_schema_order *order, const
     return false;
 }
 
+/* The model sometimes writes a Python literal for a boolean argument.
+ * Clients reject the string "True", so use the JSON literal instead. */
+static void tool_schema_fix_boolean(const tool_schema_order *order, const char *name, char *value) {
+    bool boolean = false;
+    for (int i = 0; order && name && i < order->len; i++)
+        if (!strcmp(order->prop[i].name, name)) boolean = order->prop[i].is_boolean;
+    if (!boolean || !value) return;
+    while (isspace((unsigned char)*value)) value++;
+    size_t n = strlen(value);
+    while (n && isspace((unsigned char)value[n-1])) n--;
+    if ((n == 4 && !memcmp(value, "True", 4)) || (n == 5 && !memcmp(value, "False", 5)))
+        *value = (char)tolower((unsigned char)*value);
+}
+
 static void request_init(request *r, req_kind kind, int max_tokens) {
     memset(r, 0, sizeof(*r));
     r->kind = kind;
@@ -663,6 +704,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->max_tokens = max_tokens;
     r->think_mode = Q36_THINK_HIGH;
     r->preserve_thinking = true;
+    r->loop_passes = -1;
 }
 
 static void request_set_model_profile(request *r, q36_engine *e) {
@@ -691,6 +733,7 @@ static void request_free(request *r) {
     for (size_t i = 0; i < r->continuation_count; i++) free(r->continuation_ids[i]);
     free(r->continuation_ids);
     free(r->tool_schema_key);
+    free(r->loop_task);
     free(r->repeated_inkling_call);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
@@ -783,6 +826,17 @@ static bool parse_sampling_option(const char **p, const char *name, request *r) 
     } else if (!strcmp(name, "frequency_penalty")) {
         if (!json_number(p, &v)) return false;
         r->frequency_penalty = (float)v;
+    } else if (!strcmp(name, "return_progress")) {
+        json_ws(p);
+        return json_lit(p, "null") || json_bool(p, &r->return_progress);
+    } else if (!strcmp(name, "loop_passes")) {
+        json_ws(p);
+        if (json_lit(p, "null")) return true;
+        if (**p != '"') return json_int(p, &r->loop_passes) && r->loop_passes >= 1 && r->loop_passes <= Q36_LOOP_MAX;
+        char *text = NULL;
+        bool ok = json_string(p, &text) && q36_parse_loop(text, &r->loop_passes);
+        free(text);
+        return ok;
     } else {
         return json_skip_value(p);
     }
@@ -1192,7 +1246,7 @@ done:
     return NULL;
 }
 
-static bool tool_schema_is_string(const char *json) {
+static bool tool_schema_type_is(const char *json, const char *expected) {
     const char *p = json;
     json_ws(&p);
     if (*p++ != '{') return false;
@@ -1212,9 +1266,9 @@ static bool tool_schema_is_string(const char *json) {
         if (type && *p == '"') {
             char *value = NULL;
             if (!json_string(&p, &value)) return false;
-            bool string = !strcmp(value, "string");
+            bool match = !strcmp(value, expected);
             free(value);
-            return string;
+            return match;
         }
         if (!json_skip_value(&p)) return false;
         json_ws(&p);
@@ -1259,7 +1313,8 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     free(prop);
                     return false;
                 }
-                tool_schema_property property = {prop, tool_schema_is_string(schema)};
+                tool_schema_property property = {prop, tool_schema_type_is(schema, "string"),
+                                                 tool_schema_type_is(schema, "boolean")};
                 tool_schema_order_prop_push(order, property);
                 free(schema);
                 json_ws(&p);
@@ -2970,6 +3025,16 @@ static char *render_request_chat(q36_engine *e, request *r,
     return text;
 }
 
+/* Find the task the model is working on. Tool results do not start a new one. */
+static void request_note_loop_task(request *r, const chat_msgs *msgs) {
+    int user = last_chat_query(msgs);
+    while (user >= 0 && (strcmp(msgs->v[user].role, "user") ||
+           (msgs->v[user].result_count && !msgs->v[user].other_content))) user--;
+    if (user < 0 || msgs->v[user].images.len || !msgs->v[user].content) return;
+    r->loop_task = xstrdup(msgs->v[user].content);
+    r->loop_new_message = user == msgs->len - 1;
+}
+
 static bool request_render_chat(q36_engine *e, server *s, request *r,
                                 const chat_msgs *msgs, const char *tools,
                                 char *err, size_t errlen) {
@@ -2985,6 +3050,7 @@ static bool request_render_chat(q36_engine *e, server *s, request *r,
         count += m->images.len;
     }
     if (count == 0) {
+        if (msgs && q36_engine_has_loop(e)) request_note_loop_task(r, msgs);
         r->prompt_text = render_request_chat(e,r,msgs,tools,NULL);
         if (!r->prompt_text) {
             snprintf(err,errlen,"invalid tool call in message history");
@@ -4108,9 +4174,11 @@ static bool parse_generated_message_ex(const char *text, bool thinking,
             if (wrote) buf_putc(&args, ',');
             json_escape(&args, name);
             buf_putc(&args, ':');
-            qwen_tool_append_json_value(&args, text + after,
-                                        (size_t)(end - (text + after)),
+            char *value = xstrndup(text + after, (size_t)(end - (text + after)));
+            tool_schema_fix_boolean(order, name, value);
+            qwen_tool_append_json_value(&args, value, strlen(value),
                                         tool_schema_property_is_string(order, name));
+            free(value);
             free(name);
             wrote = true;
             pos = (size_t)(end - text) + strlen(Q36_PARAM_END);
@@ -4245,28 +4313,36 @@ static void append_tool_call_deltas_json(buf *b, const tool_calls *calls, const 
     buf_putc(b, ']');
 }
 
-static bool http_response(int fd, int code, const char *type, const char *body) {
+/* extra holds complete header lines, or is empty. */
+static bool http_response_with(int fd, int code, const char *type, const char *extra, const char *body) {
     const char *reason = code == 200 ? "OK" :
                          code == 400 ? "Bad Request" :
+                         code == 401 ? "Unauthorized" :
                          code == 408 ? "Request Timeout" :
                          code == 404 ? "Not Found" :
-                         code == 500 ? "Internal Server Error" : "Error";
+                         code == 500 ? "Internal Server Error" :
+                         code == 503 ? "Service Unavailable" :
+                         code == 529 ? "Overloaded" : "Error";
     buf h = {0};
     buf_printf(&h,
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n",
-        code, reason, type, strlen(body));
+        "Content-Length: %zu\r\n%s",
+        code, reason, type, strlen(body), extra);
     if (g_enable_cors) {
         buf_puts(&h,
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: *\r\n");
+            "Access-Control-Allow-Headers: *, Authorization\r\n");
     }
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len) && send_all(fd, body, strlen(body));
     buf_free(&h);
     return ok;
+}
+
+static bool http_response(int fd, int code, const char *type, const char *body) {
+    return http_response_with(fd, code, type, "", body);
 }
 
 static bool http_error(int fd, int code, const char *msg) {
@@ -4331,7 +4407,7 @@ static bool sse_headers(int fd) {
         buf_puts(&h,
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: *\r\n");
+            "Access-Control-Allow-Headers: *, Authorization\r\n");
     }
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
@@ -4385,6 +4461,33 @@ static bool sse_chunk(int fd, const request *r, const char *id, const char *text
     return ok;
 }
 
+/* Chat and Completions share this pair. OpenAI defines usage; timings uses
+ * llama.cpp's names and covers only the prompt tokens evaluated this time. */
+static void append_openai_usage(buf *b, const request *r, int prompt_tokens, int completion_tokens) {
+    const request_metrics *m = &r->metrics;
+    buf_printf(b,
+        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%d},"
+        "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
+        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+        r->cached_tokens, m->reasoning);
+    if (!m->decode_end) return;
+    const int evaluated = prompt_tokens - r->cached_tokens;
+    const double prompt_s = m->prefill_end - m->prefill_start;
+    const double decode_s = m->decode_end - m->prefill_end;
+    buf_printf(b,
+        ",\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_second\":%.3f,"
+        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f",
+        r->cached_tokens, evaluated, prompt_s * 1000.0, prompt_s > 0 ? evaluated / prompt_s : 0.0,
+        completion_tokens, decode_s * 1000.0, decode_s > 0 ? completion_tokens / decode_s : 0.0);
+    if (m->loop.reason) {
+        buf_printf(b, ",\"loop_passes\":%d,\"loop_reason\":\"%s\"", m->loop.passes, m->loop.reason);
+        if (m->loop.assessed)
+            buf_printf(b, ",\"loop_score\":%.2f,\"loop_ms\":%.1f", m->loop.score, m->loop.seconds * 1000.0);
+    }
+    buf_putc(b, '}');
+}
+
 static bool sse_usage_chunk(int fd, const request *r, const char *id,
                             int prompt_tokens, int completion_tokens) {
     if (!r->stream_include_usage) return true;
@@ -4394,15 +4497,14 @@ static bool sse_usage_chunk(int fd, const request *r, const char *id,
     if (r->kind == REQ_CHAT) {
         buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
-        buf_puts(&b, ",\"choices\":[],\"usage\":");
+        buf_puts(&b, ",\"choices\":[],");
     } else {
         buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
-        buf_puts(&b, ",\"choices\":[],\"usage\":");
+        buf_puts(&b, ",\"choices\":[],");
     }
-    buf_printf(&b,
-               "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n\n",
-               prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+    append_openai_usage(&b, r, prompt_tokens, completion_tokens);
+    buf_puts(&b, "}\n\n");
 
     bool ok = send_all(fd, b.ptr, b.len);
     buf_free(&b);
@@ -4821,6 +4923,20 @@ static void qwen_tool_decode_tracker_init(qwen_tool_decode_tracker *dt) {
     dt->decode = QWEN_TOOL_DECODE_OUTSIDE;
 }
 
+/* Names and split tags belong to the protocol: the next token can change
+ * sampling without containing an angle bracket. Draft only in plain text,
+ * reasoning and argument values. */
+static bool qwen_tool_allows_draft(const qwen_tool_decode_tracker *dt,
+                                   const char *text, size_t len) {
+    if (qwen_tool_decode_state_is_tool(dt->decode))
+        return qwen_tool_decode_state_uses_payload_sampling(dt->decode) &&
+               !raw_suffix_partial_lit(text, len, dt->syn->param_end, 1);
+    for (size_t i = 0; i < sizeof(qwen_tool_syntaxes) / sizeof(qwen_tool_syntaxes[0]); i++)
+        if (raw_suffix_partial_lit(text, len, qwen_tool_syntaxes[i].tool_calls_start, 1)) return false;
+    return !raw_suffix_partial_lit(text, len, "<think>", 1) &&
+           !raw_suffix_partial_lit(text, len, "</think>", 1);
+}
+
 /* Track where generation is inside a QWEN_TOOL tool call.  This is intentionally a
  * forgiving recognizer, not a validator: malformed QWEN_TOOL still gets parsed later
  * by the normal tool-call parser.  Here we only need enough state to decide
@@ -5104,6 +5220,7 @@ static bool openai_tool_finish_param(int fd, const request *r, const char *id,
     if (len && value[len - 1] == '\n') len--;
     char *plain = xstrndup(value, len);
     q36_tool_text_unescape(plain, Q36_PARAM_END);
+    tool_schema_fix_boolean(ts->order, ts->param_name, plain);
     bool json_value = !tool_schema_property_is_string(ts->order, ts->param_name) &&
                       json_raw_value_is_complete(plain);
     if (!openai_tool_emit_param_prefix(fd, r, id, ts, ts->param_name,
@@ -5516,7 +5633,7 @@ static bool final_response(int fd, const request *r, const char *id, const char 
         }
         buf_puts(&b, "},\"finish_reason\":");
         json_escape(&b, finish);
-        buf_puts(&b, "}],\"usage\":");
+        buf_puts(&b, "}],");
     } else {
         buf_printf(&b, "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":", id, now);
         json_escape(&b, r->model);
@@ -5524,10 +5641,10 @@ static bool final_response(int fd, const request *r, const char *id, const char 
         json_escape(&b, text);
         buf_puts(&b, ",\"index\":0,\"finish_reason\":");
         json_escape(&b, finish);
-        buf_puts(&b, "}],\"usage\":");
+        buf_puts(&b, "}],");
     }
-    buf_printf(&b, "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d}}}\n",
-               prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+    append_openai_usage(&b, r, prompt_tokens, completion_tokens);
+    buf_puts(&b, "}\n");
     bool ok = http_response(fd, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -5614,8 +5731,10 @@ static void append_responses_object(buf *b, const request *r, const char *id, lo
         buf_puts(b, ",\"incomplete_details\":null");
     }
     buf_printf(b,
-        ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d}}}",
-        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens);
+        ",\"usage\":{\"input_tokens\":%d,\"output_tokens\":%d,\"total_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d},"
+        "\"output_tokens_details\":{\"reasoning_tokens\":%d}}}",
+        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, r->cached_tokens,
+        r->metrics.reasoning);
 }
 
 static bool responses_final_response(int fd, const request *r, const char *id,
@@ -6458,7 +6577,231 @@ static void server_image_cache_put(server_image_cache *cache,
 }
 
 
+/* =========================================================================
+ * Server Metrics.
+ * =========================================================================
+ *
+ * Requests are added once, when they end, so token totals match the usage
+ * clients received. Scrapes take only this mutex and never wait for the GPU.
+ */
+
+typedef enum {
+    ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_RESPONSES, ENDPOINT_MESSAGES, ENDPOINT_COUNT
+} server_endpoint;
+
+typedef enum {
+    OUTCOME_STOP, OUTCOME_LENGTH, OUTCOME_TOOL_CALLS,
+    OUTCOME_ERROR,      /* The server failed after accepting the request. */
+    OUTCOME_CANCELLED,  /* The client left first. */
+    OUTCOME_REJECTED,   /* Invalid, too long, or refused during shutdown. */
+    OUTCOME_COUNT
+} server_outcome;
+
+static const char *const endpoint_paths[ENDPOINT_COUNT] = {
+    "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"
+};
+static const char *const outcome_names[OUTCOME_COUNT] = {
+    "stop", "length", "tool_calls", "error", "cancelled", "rejected"
+};
+
+enum { METRIC_BUCKETS = 14 };
+static const double latency_buckets[METRIC_BUCKETS] = {
+    0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600
+};
+static const double token_buckets[METRIC_BUCKETS] = {
+    0.0025, 0.005, 0.0075, 0.01, 0.0125, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.25, 1
+};
+
+typedef struct {
+    uint64_t bucket[METRIC_BUCKETS], count;
+    double sum;
+} metric_histogram;
+
+typedef struct {
+    pthread_mutex_t mu;
+    uint64_t requests[ENDPOINT_COUNT][OUTCOME_COUNT];
+    uint64_t prompt, cached, output, reasoning, steps;
+    uint64_t unauthorized, queue_full;
+    int waiting, running, queue_limit;
+    metric_histogram queue, first_token, per_token, total;
+    bool has_loop;
+    struct {
+        uint64_t requests, assessed, evaluated, output, reasoning;
+        double prefill, decode, choosing;
+    } loop[Q36_LOOP_MAX + 1];   /* By pass count. */
+} server_metrics;
+
+static void metric_observe(metric_histogram *h, const double *bounds, double seconds) {
+    if (seconds < 0) seconds = 0;
+    for (int i = 0; i < METRIC_BUCKETS; i++) if (seconds <= bounds[i]) {
+        h->bucket[i]++;
+        break;
+    }
+    h->count++;
+    h->sum += seconds;
+}
+
+static server_endpoint request_endpoint(const request *r) {
+    return r->api == API_RESPONSES ? ENDPOINT_RESPONSES :
+           r->api == API_ANTHROPIC ? ENDPOINT_MESSAGES :
+           r->kind == REQ_CHAT ? ENDPOINT_CHAT : ENDPOINT_COMPLETIONS;
+}
+
+static void metrics_reject(server_metrics *m, server_endpoint endpoint) {
+    pthread_mutex_lock(&m->mu);
+    m->requests[endpoint][OUTCOME_REJECTED]++;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_waiting(server_metrics *m, int change) {
+    pthread_mutex_lock(&m->mu);
+    m->waiting += change;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_start(server_metrics *m) {
+    pthread_mutex_lock(&m->mu);
+    m->waiting--;
+    m->running++;
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void metrics_finish(server_metrics *m, const request *r, double now) {
+    const request_metrics *q = &r->metrics;
+    int outcome = OUTCOME_ERROR;
+    for (int i = 0; q->outcome && i < OUTCOME_COUNT; i++)
+        if (!strcmp(q->outcome, outcome_names[i])) outcome = i;
+    pthread_mutex_lock(&m->mu);
+    m->running--;
+    m->requests[request_endpoint(r)][outcome]++;
+    metric_observe(&m->queue, latency_buckets, q->started - q->queued);
+    metric_observe(&m->total, latency_buckets, now - q->queued);
+    /* An interrupted prefill has no reliable count of evaluated tokens. */
+    if (q->prefill_end) {
+        m->prompt += (uint64_t)q->prompt;
+        m->cached += (uint64_t)r->cached_tokens;
+    }
+    m->output += (uint64_t)q->output;
+    m->reasoning += (uint64_t)q->reasoning;
+    m->steps += (uint64_t)q->steps;
+    if (q->first_token) metric_observe(&m->first_token, latency_buckets, q->first_token - q->queued);
+    if (q->output && q->decode_end)
+        metric_observe(&m->per_token, token_buckets, (q->decode_end - q->prefill_end) / q->output);
+    if (q->loop.reason && q->prefill_end) {
+        const int p = q->loop.passes;
+        m->loop[p].requests++;
+        m->loop[p].assessed += q->loop.assessed;
+        m->loop[p].evaluated += (uint64_t)(q->prompt - r->cached_tokens);
+        m->loop[p].output += (uint64_t)q->output;
+        m->loop[p].reasoning += (uint64_t)q->reasoning;
+        m->loop[p].prefill += q->prefill_end - q->prefill_start;
+        m->loop[p].choosing += q->loop.seconds;
+        if (q->decode_end) m->loop[p].decode += q->decode_end - q->prefill_end;
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
+/* The client left before a session took its request. */
+static void metrics_abandon(server_metrics *m, request *r) {
+    r->metrics.started = now_sec();
+    r->metrics.outcome = "cancelled";
+    metrics_start(m);
+    metrics_finish(m, r, r->metrics.started);
+}
+
+static void append_metric_head(buf *b, const char *name, const char *type, const char *help) {
+    buf_printf(b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
+}
+
+static void append_metric(buf *b, const char *name, const char *type, const char *help, uint64_t value) {
+    append_metric_head(b, name, type, help);
+    buf_printf(b, "%s %llu\n", name, (unsigned long long)value);
+}
+
+static void append_histogram(buf *b, const char *name, const char *help,
+                             const metric_histogram *h, const double *bounds) {
+    append_metric_head(b, name, "histogram", help);
+    uint64_t total = 0;
+    for (int i = 0; i < METRIC_BUCKETS; i++) {
+        total += h->bucket[i];
+        buf_printf(b, "%s_bucket{le=\"%g\"} %llu\n", name, bounds[i], (unsigned long long)total);
+    }
+    buf_printf(b, "%s_bucket{le=\"+Inf\"} %llu\n%s_sum %.6f\n%s_count %llu\n",
+               name, (unsigned long long)h->count, name, h->sum, name, (unsigned long long)h->count);
+}
+
+static void append_loop_metrics(buf *b, const server_metrics *m) {
+    static const char *const name[] = {"requests_total", "assessed_total", "prompt_tokens_evaluated_total",
+        "output_tokens_total", "reasoning_tokens_total", "prefill_seconds_total", "decode_seconds_total",
+        "choosing_seconds_total"};
+    static const char *const help[] = {"Requests that finished prefill, by loop passes.",
+        "Requests whose passes the model chose.", "Prompt tokens evaluated.",
+        "Generated tokens, including reasoning.", "Generated reasoning tokens.",
+        "Prefill time, including the choice.", "Decode time.",
+        "Time spent choosing passes and reading prompts again."};
+    for (int i = 0; i < 8; i++) {
+        char metric[64];
+        snprintf(metric, sizeof(metric), "q36_loop_%s", name[i]);
+        append_metric_head(b, metric, "counter", help[i]);
+        for (int p = 1; p <= Q36_LOOP_MAX; p++) {
+            const double value[] = {(double)m->loop[p].requests, (double)m->loop[p].assessed,
+                (double)m->loop[p].evaluated, (double)m->loop[p].output, (double)m->loop[p].reasoning,
+                m->loop[p].prefill, m->loop[p].decode, m->loop[p].choosing};
+            buf_printf(b, "%s{passes=\"%d\"} %.*f\n", metric, p, i < 5 ? 0 : 6, value[i]);
+        }
+    }
+}
+
+static void append_metrics(buf *b, server_metrics *live, const char *model, int slots, int ctx) {
+    pthread_mutex_lock(&live->mu);
+    server_metrics m = *live;
+    pthread_mutex_unlock(&live->mu);
+
+    append_metric_head(b, "q36_info", "gauge", "Loaded model.");
+    buf_puts(b, "q36_info{model=\"");
+    for (const char *p = model; *p; p++) {
+        if (*p == '\n') { buf_puts(b, "\\n"); continue; }
+        if (*p == '"' || *p == '\\') buf_putc(b, '\\');
+        buf_putc(b, *p);
+    }
+    buf_puts(b, "\"} 1\n");
+    append_metric_head(b, "q36_requests_total", "counter", "Finished requests by endpoint and outcome.");
+    for (int e = 0; e < ENDPOINT_COUNT; e++) for (int o = 0; o < OUTCOME_COUNT; o++)
+        buf_printf(b, "q36_requests_total{endpoint=\"%s\",outcome=\"%s\"} %llu\n",
+                   endpoint_paths[e], outcome_names[o], (unsigned long long)m.requests[e][o]);
+    append_metric(b, "q36_unauthorized_total", "counter", "Connections refused for a missing or wrong API key.",
+                  m.unauthorized);
+    append_metric(b, "q36_requests_running", "gauge", "Requests using a session.", (uint64_t)m.running);
+    append_metric(b, "q36_requests_waiting", "gauge", "Requests waiting for a session.", (uint64_t)m.waiting);
+    append_metric(b, "q36_queue_limit", "gauge", "Most requests that may wait.", (uint64_t)m.queue_limit);
+    append_metric(b, "q36_queue_full_total", "counter", "Requests refused because too many were waiting.", m.queue_full);
+    append_metric(b, "q36_sessions", "gauge", "Resident sessions.", (uint64_t)slots);
+    append_metric(b, "q36_context_tokens", "gauge", "Context size of each session.", (uint64_t)ctx);
+    append_metric(b, "q36_prompt_tokens_total", "counter", "Prompt tokens, including cached ones.", m.prompt);
+    append_metric(b, "q36_prompt_tokens_cached_total", "counter", "Prompt tokens reused from a session.", m.cached);
+    append_metric(b, "q36_output_tokens_total", "counter", "Generated tokens, including reasoning.", m.output);
+    append_metric(b, "q36_reasoning_tokens_total", "counter", "Generated reasoning tokens.", m.reasoning);
+    append_metric(b, "q36_decode_steps_total", "counter",
+                  "Decode steps. Output tokens per step rise with MTP.", m.steps);
+    append_histogram(b, "q36_request_queue_seconds", "Time waiting for a session.", &m.queue, latency_buckets);
+    append_histogram(b, "q36_time_to_first_token_seconds", "Time from queueing to the first token.",
+                     &m.first_token, latency_buckets);
+    append_histogram(b, "q36_time_per_output_token_seconds", "Mean decode time per token in each request.",
+                     &m.per_token, token_buckets);
+    append_histogram(b, "q36_request_duration_seconds", "Time from queueing to the end of the request.",
+                     &m.total, latency_buckets);
+    if (m.has_loop) append_loop_metrics(b, &m);
+}
+
+/* Fixed after startup. No keys means that every client is accepted. */
+typedef struct {
+    char **v;
+    int len;
+} api_keys;
+
 struct server {
+    server_metrics metrics;
+    api_keys keys;
     server_image_cache image_cache;
     q36_engine *engine;
     /* slots[0] remains the legacy session when batching is disabled. */
@@ -6474,7 +6817,9 @@ struct server {
     tool_memory tool_mem;
     bool disable_loop_escaping;
     bool disable_exact_tool_replay;
+    bool mtp_exact;
     bool mtp_opportunistic;
+    int loop_passes, loop_switch_max;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -6483,6 +6828,7 @@ struct server {
     bool model_busy;
     bool model_stopping;
     int decode_pending;
+    int inference_waiting;
     int active_generations;
     int last_prefill_slot;
     pthread_mutex_t mu;
@@ -6492,13 +6838,27 @@ struct server {
     job *tail;
     bool stopping;
     int clients;
+    int max_clients;
+    int queue_max;
+    int admitted;       /* Requests being prepared, waiting or running. */
+    size_t upload_bytes;
+    double unauthorized_logged, busy_logged;
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
 };
 
+/* A prefilling slot drops this mutex between chunks but retakes it at once.
+ * Announce the wait so server_prefill_enter() lets this thread go first. */
 static void server_inference_lock(server *s) {
+    pthread_mutex_lock(&s->model_mu);
+    s->inference_waiting++;
+    pthread_mutex_unlock(&s->model_mu);
     pthread_mutex_lock(&s->inference_mu);
+    pthread_mutex_lock(&s->model_mu);
+    s->inference_waiting--;
+    pthread_cond_broadcast(&s->model_cv);
+    pthread_mutex_unlock(&s->model_mu);
 }
 
 static void server_inference_unlock(server *s) {
@@ -6552,6 +6912,9 @@ static void server_release_images(request *r) {
     server_inference_unlock(s);
 }
 
+/* The longest MTP block is 16 tokens; keep room for one more. */
+enum { Q36_SERVER_BLOCK = 17 };
+
 struct server_slot {
     server *srv;
     int id;
@@ -6570,6 +6933,11 @@ struct server_slot {
     bool decode_in_flight;
     bool decode_done;
     int decode_token;
+    int decode_max;     /* One for plain decode; more lets MTP run. */
+    bool decode_tools;
+    int decode_count;
+    int decode_out[Q36_SERVER_BLOCK];
+    uint64_t mtp_rng;
     int decode_rc;
     char decode_err[160];
 };
@@ -6608,26 +6976,75 @@ struct job {
     bool responding;
     bool disconnected;
     double next_ping;
+    char id[96];                /* Chunks sent before and after prefill share it. */
+    struct { int total, cache, processed; double start, sent; } progress;
     bool done;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
 };
 
+/* TCP reports a client that closed as end of input until something is sent.
+ * Half-closed clients count as gone too, as in llama.cpp. */
+static bool job_disconnected_locked(job *j) {
+    if (j->disconnected) return true;
+    struct pollfd p = {.fd = j->fd, .events = POLLIN};
+    if (poll(&p, 1, 0) <= 0) return false;
+    char c;
+    j->disconnected = (p.revents & (POLLHUP | POLLERR | POLLNVAL)) ||
+        ((p.revents & POLLIN) && recv(j->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0);
+    return j->disconnected;
+}
+
+/* Clients count these empty chunks as signs of life and can show them. They
+ * ignore SSE comments. While queued, nothing has been processed yet. */
+static bool job_reports_progress(const job *j) {
+    return j->req.return_progress && j->req.stream && j->req.kind == REQ_CHAT &&
+           j->req.api == API_OPENAI && !j->responding;
+}
+
+static bool job_send_progress_locked(job *j) {
+    const double now = now_sec();
+    if (!j->id[0]) responses_random_id(j->id, sizeof(j->id), "chatcmpl-");
+    buf b = {0};
+    buf_printf(&b, "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":",
+               j->id, (long)time(NULL));
+    json_escape(&b, j->req.model);
+    buf_printf(&b, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}],"
+               "\"prompt_progress\":{\"total\":%d,\"cache\":%d,\"processed\":%d,\"time_ms\":%.0f}}\n\n",
+               j->progress.total ? j->progress.total : j->req.prompt.len, j->progress.cache, j->progress.processed,
+               j->progress.start ? (now - j->progress.start) * 1000.0 : 0.0);
+    bool ok = send_all(j->fd, b.ptr, b.len);
+    buf_free(&b);
+    j->progress.sent = now;
+    j->next_ping = now + Q36_SERVER_PING_SEC;
+    j->disconnected = !ok;
+    return ok;
+}
+
+/* Called by the session as it reads the prompt, at most one chunk a second. */
+static void job_note_progress(job *j, int processed) {
+    pthread_mutex_lock(&j->mu);
+    if (processed > j->progress.total) processed = j->progress.total;
+    j->progress.processed = processed;
+    /* Until the headers are out, the request can still fail with a plain error. */
+    if (job_reports_progress(j) && j->next_ping && !j->disconnected &&
+        (processed == j->progress.total || now_sec() - j->progress.sent >= 1))
+        job_send_progress_locked(j);
+    pthread_mutex_unlock(&j->mu);
+}
+
 /* The client thread can ping even during a single slow GPU submission.
  * Serialize with the worker's cancellation checks until it takes the socket. */
 static bool job_cancelled_locked(job *j) {
-    if (g_stop_requested || j->disconnected) return true;
-    struct pollfd p = {.fd = j->fd};
-    if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-        j->disconnected = true;
-        return true;
-    }
+    if (g_stop_requested || job_disconnected_locked(j)) return true;
     if (!j->req.stream) return false;
     double now = now_sec();
     if (now < j->next_ping) return false;
     static const char ping[] = ": keep-alive\n\n";
-    bool ok = j->next_ping ? send_all(j->fd, ping, sizeof(ping)-1) : sse_headers(j->fd);
+    const bool progress = job_reports_progress(j);
+    bool ok = !j->next_ping ? sse_headers(j->fd) : progress || send_all(j->fd, ping, sizeof(ping)-1);
+    if (ok && progress) return !job_send_progress_locked(j);
     j->next_ping = now + Q36_SERVER_PING_SEC;
     j->disconnected = !ok;
     return !ok;
@@ -7646,13 +8063,20 @@ static double kv_entry_eviction_score(const kv_entry *e) {
     return ((double)e->hits + 1.0) * (double)e->tokens / (double)e->file_size;
 }
 
+/* A checkpoint has no hits until its conversation comes back. While old hits
+ * never expire, a full cache would drop each new conversation at the next
+ * store. Spend everything idle for this long first. */
+#define KV_CACHE_IDLE_SECONDS (2ull * 60ull * 60ull)
+
 static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
     if (!kc->enabled || kc->budget_bytes == 0) return;
     kv_cache_refresh(kc);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
+    const uint64_t now = (uint64_t)time(NULL);
     while (total > kc->budget_bytes && kc->len > 0) {
         int victim = -1;
+        bool victim_idle = false;
         double victim_score = 0;
         for (int i = 0; i < kc->len; i++) {
             const kv_entry *e = &kc->entry[i];
@@ -7662,11 +8086,14 @@ static void kv_cache_evict(kv_disk_cache *kc, const char *saved_sha) {
             }
             /* Give the new checkpoint a chance even if every other entry has hits. */
             if (saved_sha && !strcmp(e->sha, saved_sha)) continue;
+            const bool idle = now > e->last_used + KV_CACHE_IDLE_SECONDS;
             double score = kv_entry_eviction_score(e);
-            if (victim < 0 || score < victim_score ||
-                (score == victim_score && e->last_used < kc->entry[victim].last_used))
+            if (victim < 0 || (idle && !victim_idle) || (idle == victim_idle &&
+                (score < victim_score ||
+                 (score == victim_score && e->last_used < kc->entry[victim].last_used))))
             {
                 victim = i;
+                victim_idle = idle;
                 victim_score = score;
             }
         }
@@ -7751,20 +8178,42 @@ static void tokens_append(q36_tokens *dst, const q36_tokens *src) {
     for (int i = 0; i < src->len; i++) q36_tokens_push(dst, src->v[i]);
 }
 
+/* Continue `exact_prefix` with the last `strlen(suffix_text)` bytes of the
+ * request, whose own tokens are `prompt`. A user may write </tool_call> or
+ * <|im_end|> as plain text, and only those tokens still tell it apart from the
+ * real marker, so take them from the end of the prompt. Bytes that share a
+ * token with the prefix are ordinary text. */
 static void build_prompt_from_exact_prefix_and_text_suffix(
         q36_engine *engine,
         const q36_tokens *exact_prefix,
+        const q36_tokens *prompt,
         const char *suffix_text,
         q36_tokens *out)
 {
     q36_tokens_copy(out, exact_prefix);
 
-    q36_tokens suffix = {0};
-    /* The suffix may start with Qwen chat markers such as <|im_start|> or
-     * </think>, so use the rendered-chat tokenizer, not plain text BPE. */
-    q36_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
+    if (!suffix_text) suffix_text = "";
+    size_t left = strlen(suffix_text);
+    int first = prompt->len;
+    bool merged = false;
+    while (left > 0 && first > 0) {
+        size_t len = 0;
+        char *piece = q36_token_text(engine, prompt->v[first - 1], &len);
+        bool same = len <= left && !memcmp(suffix_text + left - len, piece, len);
+        merged = len > left && !memcmp(suffix_text, piece + len - left, left);
+        free(piece);
+        if (!same) break;
+        left -= len;
+        first--;
+    }
+    if (left > 0) {
+        char *head = xstrndup(suffix_text, left);
+        if (merged) q36_tokenize_text(engine, head, out);
+        else q36_tokenize_rendered_chat(engine, head, out);
+        free(head);
+    }
+    q36_tokens suffix = {.v = prompt->v + first, .len = prompt->len - first};
     tokens_append(out, &suffix);
-    q36_tokens_free(&suffix);
 }
 
 static int kv_cache_store_len(const kv_disk_cache *kc, int tokens) {
@@ -8037,17 +8486,18 @@ static void kv_cache_note_store(server_slot *slot, int tokens) {
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     kv_disk_cache *kc = &s->kv;
-    pthread_mutex_lock(&s->inference_mu);
-    pthread_mutex_lock(&s->kv_mu);
+    /* This runs before every generated token. The slot's worker owns its token
+     * list, so wait for the other slots only when a checkpoint is due. */
     const q36_tokens *tokens = q36_session_tokens(slot->session);
-    if (!tokens) goto done;
+    if (!tokens || !kv_cache_continued_store_target_for(
+            kc, slot->continued_last_store_tokens, tokens->len)) return;
+    server_inference_lock(s);
+    pthread_mutex_lock(&s->kv_mu);
     const int target = kv_cache_continued_store_target_for(
             kc, slot->continued_last_store_tokens, tokens->len);
-    if (target == 0) goto done;
     if (kv_cache_store_live_prefix(s, slot, tokens, target, "continued")) {
         kv_cache_note_store(slot, target);
     }
-done:
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
 }
@@ -8077,10 +8527,12 @@ static int kv_cache_find_text_prefix(kv_disk_cache *kc, const char *prompt_text,
 }
 
 static int kv_cache_try_load_text(server *s, server_slot *slot,
-                                  const char *prompt_text, int live_prefix,
+                                  const char *prompt_text,
+                                  const q36_tokens *prompt, int live_prefix,
                                   q36_tokens *effective_prompt,
-                                  char **loaded_path_out) {
+                                  char **loaded_path_out, bool *replay_out) {
     if (loaded_path_out) *loaded_path_out = NULL;
+    *replay_out = false;
     if (effective_prompt) effective_prompt->len = 0;
     kv_disk_cache *kc = &s->kv;
     if (!kc->enabled || !prompt_text) return 0;
@@ -8130,7 +8582,25 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     }
     char err[160] = {0};
     int loaded = 0;
-    if (header_ok && q36_session_load_payload(slot->session, fp, hdr.payload_bytes, err, sizeof(err)) == 0) {
+    /* This function holds the inference lock. A token-only checkpoint needs a
+     * full prefill, so hand its exact tokens to the caller's normal prefill,
+     * which reports progress, yields to other slots and can be resumed. */
+    q36_tokens saved = {0};
+    int replay = header_ok ? q36_session_payload_replay_tokens(slot->session, fp, hdr.payload_bytes,
+                                                               &saved, err, sizeof(err)) : 0;
+    if (replay > 0 && saved.len != (int)hdr.tokens) {
+        snprintf(err, sizeof(err), "checkpoint token count mismatch");
+        replay = -1;
+    }
+    if (replay > 0) {
+        loaded = saved.len;
+        *replay_out = true;
+        if (effective_prompt)
+            build_prompt_from_exact_prefix_and_text_suffix(
+                s->engine, &saved, prompt, prompt_text + text_bytes, effective_prompt);
+        if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
+    } else if (header_ok && replay == 0 &&
+               q36_session_load_payload(slot->session, fp, hdr.payload_bytes, err, sizeof(err)) == 0) {
         const q36_tokens *loaded_tokens = q36_session_tokens(slot->session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
             loaded = (int)hdr.tokens;
@@ -8138,9 +8608,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt we give q36_session_sync() from that exact history and
-                 * tokenize only the text suffix after the byte prefix. */
+                 * add only the text suffix after the byte prefix. */
                 build_prompt_from_exact_prefix_and_text_suffix(
-                    s->engine, loaded_tokens, prompt_text + text_bytes,
+                    s->engine, loaded_tokens, prompt, prompt_text + text_bytes,
                     effective_prompt);
             }
             if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
@@ -8150,7 +8620,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
             server_log(Q36_LOG_KVCACHE, "q36-server: kv cache discarded corrupt text-prefix payload %s", path);
         }
     } else {
-        if (header_ok) q36_session_invalidate(slot->session);
+        if (header_ok && replay == 0) q36_session_invalidate(slot->session);
         server_log(Q36_LOG_KVCACHE,
                    "q36-server: kv cache load failed %s: %s load=%.1f ms",
                    path,
@@ -8158,6 +8628,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                    (now_sec() - load_t0) * 1000.0);
     }
     fclose(fp);
+    q36_tokens_free(&saved);
 
     if (loaded > 0) {
         const double load_ms = (now_sec() - load_t0) * 1000.0;
@@ -8165,8 +8636,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
         slot->continued_last_store_tokens = loaded;
         kv_cache_touch_file(path, hdr.hits + 1);
         server_log(Q36_LOG_KVCACHE,
-                   "q36-server: kv cache hit text tokens=%d text=%u quant=%u load=%.1f ms file=%s",
-                   loaded, text_bytes, hdr.quant_bits, load_ms, path);
+                   "q36-server: kv cache hit text tokens=%d text=%u quant=%u load=%.1f ms%s file=%s",
+                   loaded, text_bytes, hdr.quant_bits, load_ms,
+                   replay > 0 ? " state=none (prefill follows)" : "", path);
     }
     free(cached_text);
     free(path);
@@ -8221,11 +8693,11 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     }
 
     /* This is the core text-prefix case.  The live graph is authoritative, so
-     * keep its sampled tokenization and tokenize only the request bytes that
-     * come after it.  Reusing req->prompt's token suffix would be wrong: full
-     * prompt BPE may have merged across this byte boundary. */
+     * keep its sampled tokenization and add only the request bytes that come
+     * after it.  Full prompt BPE may have merged across this byte boundary, so
+     * the helper tokenizes the rest of such a token on its own. */
     build_prompt_from_exact_prefix_and_text_suffix(
-        s->engine, live_tokens, req->prompt_text + matched,
+        s->engine, live_tokens, &req->prompt, req->prompt_text + matched,
         effective_prompt);
     if (matched != live_text_len) {
         int room = q36_session_ctx(slot->session) - effective_prompt->len;
@@ -8247,7 +8719,7 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
 static bool server_kv_store_live_prefix(server *s, server_slot *slot,
                                         const q36_tokens *tokens,
                                         int store_len, const char *reason) {
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
     bool ok = kv_cache_store_live_prefix(s, slot, tokens, store_len, reason);
     pthread_mutex_unlock(&s->kv_mu);
@@ -8257,7 +8729,7 @@ static bool server_kv_store_live_prefix(server *s, server_slot *slot,
 
 static void server_kv_store_current(server *s, server_slot *slot,
                                     const char *reason) {
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
     kv_cache_store_current(s, slot, reason);
     pthread_mutex_unlock(&s->kv_mu);
@@ -8267,11 +8739,11 @@ static void server_kv_store_current(server *s, server_slot *slot,
 static int server_kv_try_load(server *s, server_slot *slot,
                               const request *req, int live_prefix,
                               q36_tokens *effective_prompt,
-                              char **loaded_path_out) {
-    pthread_mutex_lock(&s->inference_mu);
+                              char **loaded_path_out, bool *replay) {
+    server_inference_lock(s);
     pthread_mutex_lock(&s->kv_mu);
-    int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, live_prefix,
-                                        effective_prompt, loaded_path_out);
+    int loaded = kv_cache_try_load_text(s, slot, req->prompt_text, &req->prompt, live_prefix,
+                                        effective_prompt, loaded_path_out, replay);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     return loaded;
@@ -8592,6 +9064,7 @@ typedef struct {
     double last_t;
     int last_current;
     bool seen;
+    job *job;
 } server_prefill_progress;
 
 static void request_ctx_span(char *buf, size_t len, int cached, int prompt) {
@@ -8699,9 +9172,6 @@ static bool thinking_loop_boundary(const char *text, size_t len, bool tools, siz
            !raw_suffix_partial_lit(text, len, "</think>", 1);
 }
 
-static int server_eval_token(server *s, server_slot *slot, int token,
-                             char *err, size_t errlen);
-
 static bool should_canonicalize_thinking_checkpoint(const request *r,
                                                     const thinking_state *thinking,
                                                     const char *finish) {
@@ -8750,7 +9220,7 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     slot->prefill_waiting = true;
     pthread_cond_broadcast(&s->model_cv);
     while (!g_stop_requested &&
-           (s->model_busy || s->decode_pending > 0 ||
+           (s->model_busy || s->decode_pending > 0 || s->inference_waiting > 0 ||
             server_next_prefill_slot_locked(s) != slot->id)) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
@@ -8813,7 +9283,7 @@ static int server_session_sync(server *s, server_slot *slot,
         return rc;
     }
 
-    pthread_mutex_lock(&s->inference_mu);
+    server_inference_lock(s);
     int done = q36_session_reusable_prefix(slot->session, prompt);
     pthread_mutex_unlock(&s->inference_mu);
     bool called = false;
@@ -8889,22 +9359,29 @@ static void server_generation_leave(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
-static int server_eval_token(server *s, server_slot *slot, int token,
-                             char *err, size_t errlen) {
-    if (!s || !slot) return 1;
+/* Evaluate token plus up to max-1 drafted tokens in batched mode. Returns the
+ * number of tokens stored in out, or -1. The worker writes to the slot, not to
+ * out: a shutdown can end this wait while the step still runs. */
+static int server_eval_tokens(server *s, server_slot *slot, int token, int max,
+                              bool tools, int *out, char *err, size_t errlen) {
+    if (!s || !slot) return -1;
     if (!s->batched_mode) {
-        pthread_mutex_lock(&s->inference_mu);
+        server_inference_lock(s);
         int rc = q36_session_eval(slot->session, token, err, errlen);
         pthread_mutex_unlock(&s->inference_mu);
-        return rc;
+        out[0] = token;
+        return rc ? -1 : 1;
     }
     pthread_mutex_lock(&s->model_mu);
     if (slot->decode_pending || slot->decode_in_flight) {
         pthread_mutex_unlock(&s->model_mu);
         if (err && errlen) snprintf(err, errlen, "session already has a decode in flight");
-        return 1;
+        return -1;
     }
     slot->decode_token = token;
+    slot->decode_max = max;
+    slot->decode_tools = tools;
+    slot->decode_count = 0;
     slot->decode_rc = 1;
     slot->decode_err[0] = '\0';
     slot->decode_done = false;
@@ -8919,9 +9396,51 @@ static int server_eval_token(server *s, server_slot *slot, int token,
         snprintf(err, errlen, "%s",
                  slot->decode_err[0] ? slot->decode_err : "decode interrupted");
     }
+    int count = rc == 0 ? slot->decode_count : -1;
+    if (count > 0) memcpy(out, slot->decode_out, (size_t)count * sizeof(*out));
     slot->decode_done = false;
     pthread_mutex_unlock(&s->model_mu);
-    return rc;
+    return count;
+}
+
+/* Keep EOS out of a drafted block. The slot then ends in the same state as
+ * plain decode, and no rewind can replay its context while others wait. */
+static bool server_mtp_boundary(void *ud, int token) {
+    return token == q36_token_eos(ud);
+}
+
+/* Run one turn for every member: an MTP block for each slot that allows it,
+ * then one shared step for the rest. Called with the inference lock held. */
+static void server_decode_turn(server *s, server_slot **members, int count,
+                               q36_decode_item *items) {
+    int plain = 0;
+    for (int i = 0; i < count; i++) {
+        server_slot *slot = members[i];
+        if (slot->decode_max <= 1) {
+            items[plain].session = slot->session;
+            items[plain++].token = slot->decode_token;
+            continue;
+        }
+        int n = q36_session_eval_speculative_argmax_with_boundary(
+            slot->session, slot->decode_token, slot->decode_max, q36_token_eos(s->engine),
+            slot->decode_out, Q36_SERVER_BLOCK,
+            slot->decode_tools ? tool_mtp_boundary : server_mtp_boundary, s->engine,
+            slot->decode_err, sizeof(slot->decode_err));
+        slot->decode_count = n > 0 ? n : 0;
+        slot->decode_rc = n > 0 ? 0 : 1;
+    }
+    if (!plain) return;
+    char err[160] = {0};
+    int rc = q36_sessions_eval_batch(items, plain, err, sizeof(err));
+    for (int i = 0; i < count; i++) {
+        server_slot *slot = members[i];
+        if (slot->decode_max > 1) continue;
+        slot->decode_out[0] = slot->decode_token;
+        slot->decode_count = 1;
+        slot->decode_rc = rc;
+        if (rc) snprintf(slot->decode_err, sizeof(slot->decode_err), "%s",
+                         err[0] ? err : "batched decode failed");
+    }
 }
 
 static long server_decode_coalesce_us(void) {
@@ -8985,33 +9504,30 @@ static void *decode_worker_main(void *arg) {
             slot->decode_pending = false;
             slot->decode_in_flight = true;
             s->decode_pending--;
-            members[count] = slot;
-            items[count].session = slot->session;
-            items[count].token = slot->decode_token;
-            count++;
+            members[count++] = slot;
         }
         if (count == 0) continue;
         s->model_busy = true;
         pthread_mutex_unlock(&s->model_mu);
-        char batch_err[160] = {0};
         double t0 = now_sec();
         pthread_mutex_lock(&s->inference_mu);
-        int rc = q36_sessions_eval_batch(items, count, batch_err, sizeof(batch_err));
+        server_decode_turn(s, members, count, items);
         pthread_mutex_unlock(&s->inference_mu);
         if (getenv("Q36_SERVER_BATCH_LOG")) {
+            int tokens = 0, failed = 0;
+            for (int i = 0; i < count; i++) {
+                tokens += members[i]->decode_count;
+                failed += members[i]->decode_rc != 0;
+            }
             server_log(Q36_LOG_DEFAULT,
-                       "q36-server: decode batch count=%d elapsed=%.3f ms status=%s",
-                       count, (now_sec() - t0) * 1000.0,
-                       rc == 0 ? "ok" : "error");
+                       "q36-server: decode batch count=%d tokens=%d elapsed=%.3f ms status=%s",
+                       count, tokens, (now_sec() - t0) * 1000.0, failed ? "error" : "ok");
         }
         pthread_mutex_lock(&s->model_mu);
         s->model_busy = false;
         for (int i = 0; i < count; i++) {
             server_slot *slot = members[i];
             slot->decode_in_flight = false;
-            slot->decode_rc = rc;
-            if (rc != 0) snprintf(slot->decode_err, sizeof(slot->decode_err),
-                                  "%s", batch_err[0] ? batch_err : "batched decode failed");
             slot->decode_done = true;
         }
         pthread_cond_broadcast(&s->model_cv);
@@ -9025,6 +9541,7 @@ static void *decode_worker_main(void *arg) {
 static void server_progress_cb(void *ud, const char *event, int current, int total) {
     server_prefill_progress *p = ud;
     if (!p || !event || strcmp(event, "prefill_chunk")) return;
+    if (p->job) job_note_progress(p->job, current);
 
     double now = now_sec();
     double elapsed = now - p->t0;
@@ -9318,13 +9835,13 @@ static void slot_remember_vision_tools(server *s, server_slot *slot,
     const q36_tokens *live = q36_session_tokens(slot->session);
     if (!live || !q36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return;
     bool ink = q36_engine_is_inkling(s->engine);
-    int eos = q36_token_eos(s->engine);
+    int eos = q36_token_eos(s->engine), closing;
     char err[160] = {0};
     if (q36_engine_is_muse(s->engine) || q36_engine_is_nemochonk(s->engine)) {
         /* This closes the generated reply. Starting a new prefill here
          * would discard the saved prompt window before the client replies. */
         if ((!live->len || live->v[live->len-1]!=eos) &&
-            server_eval_token(s, slot, eos, err, sizeof(err))) return;
+            server_eval_tokens(s, slot, eos, 1, false, &closing, err, sizeof(err)) < 0) return;
     } else {
         q36_tokens_copy(&closed, live);
         if (!ink || !live->len || live->v[live->len - 1] != eos) {
@@ -9371,6 +9888,27 @@ static q36_token_boundary_fn server_tool_mtp_boundary(q36_engine *e,
  * handled before generation: if the stable checkpoint is shorter than the full
  * prompt, we prefill to that boundary, store it, and immediately continue to the
  * real prompt. */
+typedef struct {
+    server *s;
+    server_slot *slot;
+    const q36_tokens *prompt;
+    server_prefill_progress *progress;
+} loop_sync_context;
+
+static int loop_sync(void *ud, const q36_tokens *prompt, char *err, size_t errlen) {
+    loop_sync_context *c = ud;
+    /* Progress also saves disk checkpoints. The question must never reach them. */
+    const bool real = prompt == c->prompt;
+    q36_session_set_progress(c->slot->session, real ? server_progress_cb : NULL, real ? c->progress : NULL);
+    return server_session_sync(c->s, c->slot, prompt, err, errlen);
+}
+
+static void loop_lock(void *ud, bool on) {
+    loop_sync_context *c = ud;
+    if (on) server_inference_lock(c->s);
+    else server_inference_unlock(c->s);
+}
+
 static void generate_job(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
@@ -9379,6 +9917,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (continued_vision && request_exceeds_context(&j->req, q36_session_ctx(slot->session))) {
         http_error_context_length_exceeded(j->fd, &j->req, j->req.prompt.len,
                                            q36_session_ctx(slot->session));
+        j->req.metrics.outcome = "rejected";
         return;
     }
     if (job_cancelled(j)) return;
@@ -9402,6 +9941,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     bool discard = slot->partial_prefill &&
         (vision || j->req.prompt.len <= old_pos || common != old_pos);
     slot->partial_prefill = false;
+    /* A retry can tokenize differently from the disk checkpoint whose replay
+     * was interrupted. Compare with that checkpoint before dropping the work. */
+    const bool try_resume = discard && !replay && !vision && s->kv.enabled;
     if (discard || replay) {
         match = (q36_prefix_match){.common=common, .reason=discard ? "interrupted" : "seed",
                                    .window="none"};
@@ -9414,8 +9956,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (replay && !discard && !vision && s->kv.enabled &&
         old_pos >= s->kv.opt.min_tokens)
         server_kv_store_current(s, slot, "evict");
-    if (discard || replay || (vision && !multimodal && !match.reusable)) {
-        pthread_mutex_lock(&s->inference_mu);
+    if ((discard && !try_resume) || replay || (vision && !multimodal && !match.reusable)) {
+        server_inference_lock(s);
         q36_session_invalidate(slot->session);
         pthread_mutex_unlock(&s->inference_mu);
     }
@@ -9424,6 +9966,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     int cached = match.reusable == old_pos ? old_pos : 0;
     const char *cache_source = cached > 0 ? "memory-token" : "none";
     int disk_cached = 0;
+    bool disk_replay = false;
     char *disk_cache_path = NULL;
     if (!replay && !discard && cached == 0 &&
         q36_session_vision_prefix_matches(slot->session, j->req.images, j->req.image_count)) {
@@ -9441,7 +9984,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     /* A short shared template can coexist with a much longer disk hit. */
     int rewind = cached ? 0 : match.reusable;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    if (!multimodal && !discard && s->kv.enabled && cached == 0 &&
         rewind < s->kv.opt.min_tokens && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the resident slot. Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
@@ -9450,21 +9993,55 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
     if (!replay && !multimodal && cached == 0) {
         disk_cached = server_kv_try_load(s, slot, &j->req, rewind, &effective_prompt,
-                                        &disk_cache_path);
+                                        &disk_cache_path, &disk_replay);
         if (disk_cached > 0) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
         }
+        if (disk_replay) {
+            /* Count only state already in memory as cached. */
+            cached = q36_session_reusable_prefix(slot->session, &effective_prompt);
+            cache_source = "disk-replay";
+        }
+        /* An interrupted prefill is only safe to extend from its end. */
+        if (try_resume && (!disk_cached || (disk_replay &&
+            (cached != old_pos || effective_prompt.len <= old_pos)))) {
+            server_inference_lock(s);
+            q36_session_invalidate(slot->session);
+            pthread_mutex_unlock(&s->inference_mu);
+            cached = 0;
+        }
     }
-    if (!cached && rewind && q36_session_pos(slot->session) == old_pos) {
+    if (!cached && !disk_cached && rewind && q36_session_pos(slot->session) == old_pos) {
         cached = rewind;
         cache_source = "memory-rewind";
     }
-    if (slot->continued_last_store_tokens > cached) slot->continued_last_store_tokens = cached;
+    const double t0 = now_sec();
+    loop_sync_context loop_context = {.s = s, .slot = slot};
+    const q36_loop_host loop_host = {loop_sync, loop_lock, &loop_context};
+    const q36_loop_request loop_request = {
+        .requested = j->req.loop_passes < 0 ? s->loop_passes : j->req.loop_passes,
+        .switch_max = s->loop_switch_max,
+        .thinking = q36_think_mode_enabled(j->req.think_mode),
+        .new_message = j->req.loop_new_message,
+        .task = j->req.loop_task,
+    };
+    q36_loop_choice *passes = &j->req.metrics.loop;
+    int rc = q36_session_start_loop(slot->session, &loop_host, &loop_request, cached, passes, err, sizeof(err));
+    /* Each pass count has its own caches, so a change starts from nothing. */
+    if (cached && passes->switched) {
+        cached = 0;
+        cache_source = "none";
+    }
+    /* The replayed prefix is already on disk; do not store it again. */
+    const int stored = disk_replay ? disk_cached : cached;
+    if (slot->continued_last_store_tokens > stored) slot->continued_last_store_tokens = stored;
     const int prompt_tokens = prompt_for_sync->len;
     j->req.cached_tokens = cached;
-    const double t0 = now_sec();
+    request_metrics *metrics = &j->req.metrics;
+    metrics->prompt = prompt_tokens;
+    metrics->prefill_start = t0;
     uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
                                     cache_source, disk_cached, disk_cache_path);
     free(disk_cache_path);
@@ -9478,7 +10055,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         .cached_tokens = cached,
         .has_tools = j->req.has_tools,
         .t0 = t0,
+        .job = j,
     };
+    pthread_mutex_lock(&j->mu);
+    j->progress.total = prompt_tokens;
+    j->progress.cache = cached;
+    j->progress.start = t0;
+    j->progress.sent = 0;
+    pthread_mutex_unlock(&j->mu);
+    job_note_progress(j, cached);
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
     char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), j->req.has_tools, false, false, false);
@@ -9492,7 +10077,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!replay && !multimodal && cached < s->kv.opt.min_tokens &&
+    if (!replay && !multimodal && !disk_replay && cached < s->kv.opt.min_tokens &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -9501,8 +10086,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         cold_store_len = kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
 
-    int rc = 0;
-    if (s->kv.enabled &&
+    if (!rc && s->kv.enabled &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
@@ -9522,9 +10106,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (!rc) rc = server_session_sync_multimodal(s, slot, &stable,
                                                  j->req.images, j->req.image_count, err, sizeof(err));
     if (!rc && j->req.kind == REQ_CHAT && (inkling || q36_engine_is_qwen4(s->engine))) {
-        pthread_mutex_lock(&s->inference_mu);
+        server_inference_lock(s);
         q36_session_preserve_prompt(slot->session);
-        if (j->req.reminder_tokens)
+        pthread_mutex_unlock(&s->inference_mu);
+        loop_context.prompt = &stable;
+        loop_context.progress = &progress;
+        rc = q36_session_finish_loop(slot->session, &loop_host, &loop_request, &stable, passes, err, sizeof(err));
+        if (passes->switched && cached) j->req.cached_tokens = 0;
+        server_inference_lock(s);
+        if (!rc && j->req.reminder_tokens)
             rc = q36_session_rewrite_from_common(slot->session, prompt_for_sync, stable.len,
                                                  err, sizeof(err)) != Q36_SESSION_REWRITE_OK;
         pthread_mutex_unlock(&s->inference_mu);
@@ -9545,7 +10135,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
         trace_event(s, trace_id, "prefill failed: %s", err);
         if (j->req.stream) sse_error(j->fd, &j->req, err);
-        else http_error(j->fd, 500, err);
+        else http_error(j->fd, loop_request.requested > 1 && !q36_engine_has_loop(s->engine) ? 400 : 500, err);
         return;
     }
     server_log(Q36_LOG_PREFILL,
@@ -9555,6 +10145,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                req_flags[0] ? " " : "",
                req_flags,
                now_sec() - t0);
+    if (passes->reason) {
+        char score[48] = "";
+        if (passes->assessed) snprintf(score, sizeof(score), " score=%.2f assess=%.3fs", passes->score, passes->seconds);
+        server_log(Q36_LOG_PREFILL, "q36-server: chat ctx=%s loop passes=%d reason=\"%s\"%s",
+                   ctx_span, passes->passes, passes->reason, score);
+    }
     if (vision) {
         const request *r = &j->req;
         server_log(Q36_LOG_KVCACHE, "q36-server: vision previous_images=%zu images=%zu "
@@ -9581,7 +10177,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     char id[96];
-    if (j->req.api == API_RESPONSES) {
+    if (j->id[0]) {
+        snprintf(id, sizeof(id), "%s", j->id);
+    } else if (j->req.api == API_RESPONSES) {
         responses_random_id(id, sizeof(id), "resp_");
     } else {
         responses_random_id(id, sizeof(id),
@@ -9641,6 +10239,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (max_tokens > room) max_tokens = room;
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
     const double decode_t0 = now_sec();
+    metrics->prefill_end = decode_t0;
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
@@ -9659,9 +10258,13 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     qwen_tool_decode_tracker qwen_tool_tracker;
     qwen_tool_decode_tracker_init(&qwen_tool_tracker);
 
-    const bool speculate = !s->batched_mode && frequency == 0 &&
+    /* A failed decode can leave the previous request's sampling state set. */
+    q36_session_set_mtp_sampling(slot->session, 0, 0, 0, 0, NULL);
+    const bool tools = j->req.has_tools, qwen4 = q36_engine_is_qwen4(s->engine);
+    const bool exact = s->mtp_exact && sampling->temperature > 0.0f;
+    const bool may_speculate = (!s->batched_mode || qwen4) && frequency == 0 &&
         (!multimodal || (image_in_prompt && j->req.kind == REQ_CHAT && !j->req.ignore_eos)) &&
-        (!j->req.has_tools || !j->req.ignore_eos) &&
+        (!tools || !j->req.ignore_eos) &&
         (sampling->temperature <= 0.0f || s->mtp_opportunistic) &&
         q36_engine_mtp_draft_tokens(s->engine) > 1 && !getenv("Q36_MTP_SPEC_DISABLE");
     server_generation_enter(s);
@@ -9702,9 +10305,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             trace_event(s, trace_id, "closing thinking loop period=%d token=%d", period, completion);
         if (inkling && close_rank && !j->req.ignore_eos)
             excluded_token = q36_token_think_start(s->engine);
+        int drafted = q36_session_take_mtp_sample(slot->session);
         int framing = greedy_tool_syntax ? q36_qwen4_function_token(s->engine,
             text.ptr + qwen_tool_tracker.start, text.len - qwen_tool_tracker.start) : -1;
         int token = period || close_rank ? close : framing >= 0 ? framing :
+            drafted >= 0 && !greedy_tool_syntax ? drafted :
             greedy_tool_syntax ? q36_session_argmax_excluding(slot->session, excluded_token) :
             q36_session_sample_penalized_excluding(slot->session, excluded_token,
                 sampling->temperature, sampling->top_k, sampling->top_p, sampling->min_p,
@@ -9727,28 +10332,40 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             break;
         }
 
-        int toks[17];
+        int toks[Q36_SERVER_BLOCK];
         int ntok = 0;
         const int block_start = q36_session_pos(slot->session);
-        q36_token_boundary_fn tool_boundary = speculate && j->req.has_tools ?
-            server_tool_mtp_boundary(s->engine, &native_tools, saw_tool_start || in_tool_call,
-                                     &text, think_recovery_scan_from) : NULL;
-        int block_limit = max_tokens - completion;
-        if (tool_boundary && in_think && j->req.thinking_budget > 0) {
-            int left = j->req.thinking_budget - completion;
-            if (left < block_limit) block_limit = left > 0 ? left : 1;
-        }
-        if (tool_boundary && !nano && guard_reasoning && in_think) {
-            int left = (loop.next_check ? loop.next_check : Q36_LOOP_MIN_TOKENS) - loop.count;
-            if (left < block_limit) block_limit = left > 0 ? left : 1;
-        }
         /* Tool parsing can stop or change sampling inside a draft block.
-         * Rewinding that block otherwise rebuilds the entire recurrent state. */
-        if (speculate && !period && excluded_token < 0 && (!j->req.has_tools || tool_boundary)) {
-            ntok = q36_session_eval_speculative_argmax_with_boundary(slot->session,
-                token, block_limit, q36_token_eos(s->engine), toks,
-                (int)(sizeof(toks) / sizeof(toks[0])),
-                tool_boundary, s->engine, err, sizeof(err));
+         * Rewinding that block otherwise rebuilds the entire recurrent state,
+         * so a block stops before any token that can cause it. Qwen4 also
+         * drafts argument values, where the tracker knows the sampling. */
+        q36_token_boundary_fn tool_boundary = !may_speculate || !tools ? NULL :
+            qwen4 ? (qwen_tool_allows_draft(&qwen_tool_tracker, text.ptr, text.len) ? tool_mtp_boundary : NULL) :
+            server_tool_mtp_boundary(s->engine, &native_tools, saw_tool_start || in_tool_call,
+                                     &text, think_recovery_scan_from);
+        const bool speculate = may_speculate && !period && excluded_token < 0 &&
+            (!tools || tool_boundary) && !(exact && (greedy_tool_syntax || nano));
+        int block_max = speculate ? max_tokens - completion : 1;
+        /* Thinking closure is ranked at every token once the budget is spent. */
+        if (speculate && (s->mtp_exact || tool_boundary) && in_think && j->req.thinking_budget > 0) {
+            int left = j->req.thinking_budget - completion;
+            if (left < block_max) block_max = left > 0 ? left : 1;
+        }
+        if (speculate && tool_boundary && !nano && guard_reasoning && in_think) {
+            int left = (loop.next_check ? loop.next_check : Q36_LOOP_MIN_TOKENS) - loop.count;
+            if (left < block_max) block_max = left > 0 ? left : 1;
+        }
+        /* The decode worker can outlive this wait at shutdown, so the random
+         * state it advances lives in the slot. */
+        if (speculate && exact) {
+            slot->mtp_rng = rng;
+            q36_session_set_mtp_sampling(slot->session, sampling->temperature, sampling->top_k,
+                                         sampling->top_p, sampling->min_p, &slot->mtp_rng);
+        }
+        if (speculate && !s->batched_mode) {
+            ntok = q36_session_eval_speculative_argmax_with_boundary(
+                slot->session, token, block_max, q36_token_eos(s->engine),
+                toks, Q36_SERVER_BLOCK, tool_boundary, s->engine, err, sizeof(err));
             if (tool_boundary && ntok > 1)
                 trace_event(s,trace_id,"native tool MTP block=%d",ntok);
             if (ntok < 0) {
@@ -9756,12 +10373,11 @@ static void generate_job(server *s, server_slot *slot, job *j) {
                 break;
             }
         } else {
-            if (server_eval_token(s, slot, token, err, sizeof(err)) != 0) {
+            ntok = server_eval_tokens(s, slot, token, block_max, tools, toks, err, sizeof(err));
+            if (ntok < 0) {
                 finish = "error";
                 break;
             }
-            toks[0] = token;
-            ntok = 1;
         }
 
         if (!ntok) {
@@ -9769,6 +10385,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             snprintf(err, sizeof(err), "decode returned no tokens");
             break;
         }
+        metrics->steps++;
+        if (!metrics->first_token) metrics->first_token = now_sec();
         bool stop_decode = false, text_stop = false;
         int kept = 0;
         for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
@@ -9806,7 +10424,10 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             kept++;
             q36_tokens_push(&generated_tokens, token);
             q36_session_note_output(slot->session, token);
+            /* Both think markers count: they belong to the reasoning block. */
+            bool reasoning = loop.thinking;
             q36_loop_note(&loop, s->engine, token, &native_tools.chat);
+            metrics->reasoning += reasoning || loop.thinking;
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
@@ -9982,8 +10603,14 @@ static void generate_job(server *s, server_slot *slot, job *j) {
             if (ti + 1 < ntok && sampling->temperature > 0.0f &&
                 next_greedy != greedy_tool_syntax) break;
         }
+        if (speculate && exact) {
+            rng = slot->mtp_rng;
+            int next = q36_session_take_mtp_sample(slot->session);
+            q36_session_set_mtp_sampling(slot->session, 0, 0, 0, 0, NULL);
+            if (next >= 0 && kept == ntok) q36_session_put_mtp_sample(slot->session, next);
+        }
         if (kept < ntok && !text_stop && strcmp(finish, "error")) {
-            pthread_mutex_lock(&s->inference_mu);
+            server_inference_lock(s);
             q36_session_rewind(slot->session, block_start + kept);
             bool ok = q36_session_pos(slot->session) == block_start + kept;
             pthread_mutex_unlock(&s->inference_mu);
@@ -9997,6 +10624,8 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     }
 
     server_generation_leave(s);
+    metrics->decode_end = now_sec();
+    metrics->output = completion;
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
         snprintf(err, sizeof(err), "shutdown requested");
@@ -10082,6 +10711,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         }
     }
     log_tool_calls_summary(ctx_span, &parsed_calls);
+    metrics->outcome = final_finish;
 
     trace_finish(s, trace_id, &j->req, final_finish, completion,
                  saw_tool_start, saw_tool_end,
@@ -10226,6 +10856,24 @@ static int job_slot_score_values(bool busy, bool assigned,
     return common;
 }
 
+/* With equal reuse, replace the session that is cheapest to rebuild. */
+static bool job_slot_better(int score, int live, int best_score, int best_live) {
+    return score > best_score || (score != INT_MIN && score == best_score && live < best_live);
+}
+
+/* Clients can resend sampled text with different token boundaries. The request
+ * will still extend this session, as in live_text_prefix_prompt(). */
+static bool slot_live_text_matches(server_slot *slot, const request *r) {
+    const q36_tokens *live = q36_session_tokens(slot->session);
+    if (!r->prompt_text || !live || live->len <= 0 ||
+        !q36_session_vision_prefix_matches(slot->session, r->images, r->image_count)) return false;
+    size_t len = 0;
+    char *text = render_tokens_text(slot->srv->engine, live, &len);
+    bool match = byte_prefix_match(r->prompt_text, strlen(r->prompt_text), text, len);
+    free(text);
+    return match;
+}
+
 static int job_slot_score(server_slot *slot, const job *j) {
     if (!slot || !j) return INT_MIN;
     if (slot->busy || slot->assigned) return INT_MIN;
@@ -10238,7 +10886,9 @@ static int job_slot_score(server_slot *slot, const job *j) {
     else
         common = q36_session_vision_prefix_matches(slot->session, r->images, r->image_count) ?
                  q36_session_common_prefix(slot->session, &r->prompt) : 0;
-    return job_slot_score_values(false, false, common, q36_session_pos(slot->session));
+    const int live = q36_session_pos(slot->session);
+    if (common < live && slot_live_text_matches(slot, r)) common = live;
+    return job_slot_score_values(false, false, common, live);
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -10248,12 +10898,15 @@ static void dispatch_jobs_locked(server *s) {
         server_slot *chosen_slot = NULL;
         job *prev = NULL;
         for (job *j = s->head; j; prev = j, j = j->next) {
-            int best_score = INT_MIN;
+            int best_score = INT_MIN, best_live = 0;
             server_slot *best = NULL;
             for (int i = 0; i < s->slot_count; i++) {
                 int score = job_slot_score(&s->slots[i], j);
-                if (score > best_score) {
+                /* A busy slot's session belongs to its worker. */
+                int live = score == INT_MIN ? 0 : q36_session_pos(s->slots[i].session);
+                if (job_slot_better(score, live, best_score, best_live)) {
                     best_score = score;
+                    best_live = live;
                     best = &s->slots[i];
                 }
             }
@@ -10281,6 +10934,8 @@ static bool enqueue(server *s, job *j) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
+    j->req.metrics.queued = now_sec();
+    metrics_waiting(&s->metrics, 1);
     if (s->tail) s->tail->next = j; else s->head = j;
     s->tail = j;
     if (s->batched_mode) {
@@ -10291,6 +10946,41 @@ static bool enqueue(server *s, job *j) {
     }
     pthread_mutex_unlock(&s->mu);
     return true;
+}
+
+/* Drop a request whose client left. False once a session has taken it. */
+static bool queue_remove(server *s, job *j) {
+    pthread_mutex_lock(&s->mu);
+    job *prev = NULL, *at = s->head;
+    while (at && at != j) { prev = at; at = at->next; }
+    if (at) {
+        if (prev) prev->next = j->next; else s->head = j->next;
+        if (s->tail == j) s->tail = prev;
+        j->next = NULL;
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (at) metrics_abandon(&s->metrics, &j->req);
+    return at != NULL;
+}
+
+/* A request takes its place before it is parsed: encoding its images already
+ * uses the GPU. The place covers the wait and the run. */
+static bool server_queue_full_locked(const server *s) {
+    return s->admitted >= s->slot_count + s->queue_max;
+}
+
+static bool server_queue_enter(server *s) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = !server_queue_full_locked(s);
+    if (ok) s->admitted++;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static void server_queue_leave(server *s) {
+    pthread_mutex_lock(&s->mu);
+    s->admitted--;
+    pthread_mutex_unlock(&s->mu);
 }
 
 static job *dequeue(server *s) {
@@ -10309,9 +10999,20 @@ static job *dequeue(server *s) {
 }
 
 static void run_job(server *s, server_slot *slot, job *j) {
+    request_metrics *m = &j->req.metrics;
+    m->started = now_sec();
+    metrics_start(&s->metrics);
     q36_session_set_cancel(slot->session, job_cancelled, j);
     generate_job(s, slot, j);
     q36_session_set_cancel(slot->session, NULL, NULL);
+    if (!m->outcome || !strcmp(m->outcome, "error")) {
+        /* A failed write can notice a closed socket before the cancel poll. */
+        pthread_mutex_lock(&j->mu);
+        bool gone = job_disconnected_locked(j);
+        pthread_mutex_unlock(&j->mu);
+        m->outcome = gone && !g_stop_requested ? "cancelled" : "error";
+    }
+    metrics_finish(&s->metrics, &j->req, now_sec());
     pthread_mutex_lock(&j->mu);
     j->done = true;
     pthread_cond_signal(&j->cv);
@@ -10356,11 +11057,15 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    buf raw;            /* Headers, and any body bytes that came with them. */
+    size_t header_len;
     char *body;
-    size_t body_len;
+    size_t body_len;    /* Declared by the client; body is set once it is read. */
+    double deadline;    /* Sending a byte now and then must not hold a thread. */
 } http_request;
 
 static void http_request_free(http_request *r) {
+    buf_free(&r->raw);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -10375,80 +11080,216 @@ static ssize_t header_end(const char *p, size_t n) {
     return -1;
 }
 
-static long content_length(const char *h, size_t n) {
+/* Return the trimmed value of the first header with this name, or NULL. */
+static const char *header_value(const char *h, size_t n, const char *name, size_t *len_out) {
+    const size_t name_len = strlen(name);
     const char *p = h, *end = h + n;
     while (p < end) {
         const char *line = p;
         while (p < end && *p != '\n') p++;
-        size_t len = (size_t)(p - line);
-        if (len && line[len - 1] == '\r') len--;
-        if (len >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
-            const char *v = line + 15;
-            while (v < line + len && isspace((unsigned char)*v)) v++;
-            return strtol(v, NULL, 10);
-        }
+        const char *stop = p;
         if (p < end) p++;
+        if ((size_t)(stop - line) <= name_len || line[name_len] != ':' ||
+            strncasecmp(line, name, name_len)) continue;
+        const char *v = line + name_len + 1;
+        while (v < stop && isspace((unsigned char)*v)) v++;
+        while (stop > v && isspace((unsigned char)stop[-1])) stop--;
+        *len_out = (size_t)(stop - v);
+        return v;
     }
-    return 0;
+    *len_out = 0;
+    return NULL;
 }
 
-/* Return zero on success or the HTTP error to send before queuing any work. */
-static int read_http_request(int fd, http_request *r) {
-    buf b = {0};
-    ssize_t hend = -1;
-    ssize_t n;
-    int error = 400;
+static long content_length(const char *h, size_t n) {
+    size_t len;
+    const char *v = header_value(h, n, "Content-Length", &len);
+    return v ? strtol(v, NULL, 10) : 0;
+}
+
+/* The socket is still blocking. An idle upload can be retried safely, while a
+ * malformed request or an early EOF remains a client error. */
+static int http_read_error(ssize_t n, size_t received) {
+    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT)) return 400;
+    if (received) server_log(Q36_LOG_DEFAULT,
+                             "q36-server: request timed out after %zu bytes", received);
+    return 408;
+}
+
+static ssize_t http_recv(int fd, const http_request *r, void *dst, size_t len) {
+    if (now_sec() > r->deadline) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return recv(fd, dst, len, 0);
+}
+
+/* Both readers return zero on success or the HTTP error to send. The caller
+ * can refuse a request between them, before its body takes any memory. */
+static int read_http_headers(int fd, http_request *r) {
     const size_t max_header = 64 * 1024;
     const size_t max_body = 64 * 1024 * 1024;
+    buf *b = &r->raw;
+    ssize_t hend = -1;
 
-    while (hend < 0 && b.len < max_header) {
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC;
+    while (hend < 0 && b->len < max_header) {
         char tmp[4096];
-        n = recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = http_recv(fd, r, tmp, sizeof(tmp));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-        hend = header_end(b.ptr, b.len);
+        if (n <= 0) return http_read_error(n, b->len);
+        buf_append(b, tmp, (size_t)n);
+        hend = header_end(b->ptr, b->len);
     }
-    if (hend < 0) goto fail;
+    if (hend < 0) return 400;
+    r->header_len = (size_t)hend;
 
     char line[512];
     size_t i = 0;
-    while (i < b.len && b.ptr[i] != '\n' && i + 1 < sizeof(line)) {
-        line[i] = b.ptr[i];
+    while (i < b->len && b->ptr[i] != '\n' && i + 1 < sizeof(line)) {
+        line[i] = b->ptr[i];
         i++;
     }
     line[i] = '\0';
-    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
+    if (sscanf(line, "%7s %255s", r->method, r->path) != 2) return 400;
     char *q = strchr(r->path, '?');
     if (q) *q = '\0';
 
-    long clen = content_length(b.ptr, (size_t)hend);
-    if (clen < 0 || (size_t)clen > max_body) goto fail;
-    while (b.len < (size_t)hend + (size_t)clen) {
-        char tmp[8192];
-        n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto read_failed;
-        buf_append(&b, tmp, (size_t)n);
-    }
-
+    long clen = content_length(b->ptr, r->header_len);
+    if (clen < 0 || (size_t)clen > max_body) return 400;
     r->body_len = (size_t)clen;
-    r->body = xmalloc(r->body_len + 1);
-    memcpy(r->body, b.ptr + hend, r->body_len);
-    r->body[r->body_len] = '\0';
-    buf_free(&b);
+    r->deadline = now_sec() + Q36_SERVER_RECV_TIMEOUT_SEC + (double)clen / Q36_SERVER_UPLOAD_MIN_RATE;
     return 0;
-read_failed:
-    /* The socket is still blocking. An idle upload can be retried safely,
-     * while a malformed request or an early EOF remains a client error. */
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-        error = 408;
-        if (b.len) server_log(Q36_LOG_DEFAULT,
-                              "q36-server: request timed out after %zu bytes", b.len);
+}
+
+static int read_http_body(int fd, http_request *r) {
+    size_t got = r->raw.len - r->header_len;
+    if (got > r->body_len) got = r->body_len;
+    r->body = xmalloc(r->body_len + 1);
+    memcpy(r->body, r->raw.ptr + r->header_len, got);
+    while (got < r->body_len) {
+        ssize_t n = http_recv(fd, r, r->body + got, r->body_len - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return http_read_error(n, r->header_len + got);
+        got += (size_t)n;
     }
-fail:
+    r->body[r->body_len] = '\0';
+    buf_free(&r->raw);
+    return 0;
+}
+
+/* =========================================================================
+ * API Keys.
+ * =========================================================================
+ *
+ * Same options, headers and error as llama.cpp's server.
+ */
+
+static void api_keys_add(api_keys *k, const char *s, size_t n) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    if (!n) return;
+    k->v = xrealloc(k->v, (size_t)(k->len + 1) * sizeof(*k->v));
+    k->v[k->len++] = xstrndup(s, n);
+}
+
+static void api_keys_add_list(api_keys *k, const char *list) {
+    for (;;) {
+        size_t n = strcspn(list, ",");
+        api_keys_add(k, list, n);
+        if (!list[n]) return;
+        list += n + 1;
+    }
+}
+
+/* One key per line; # starts a comment line. */
+static bool api_keys_add_file(api_keys *k, const char *path, char *err, size_t errlen) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        snprintf(err, errlen, "cannot open API key file %s: %s", path, strerror(errno));
+        return false;
+    }
+    struct stat st;
+    if (fstat(fileno(fp), &st) == 0 && (st.st_mode & (S_IRWXG | S_IRWXO)))
+        server_log(Q36_LOG_DEFAULT, "q36-server: warning: other users may be able to read %s; run chmod 600 on it", path);
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    bool ok = true;
+    errno = 0;
+    while (ok && (n = getline(&line, &cap, fp)) >= 0) {
+        /* A UTF-16 file would otherwise yield one-letter keys. */
+        ok = !memchr(line, '\0', (size_t)n);
+        if (ok && line[0] != '#') api_keys_add(k, line, (size_t)n);
+    }
+    if (!ok) snprintf(err, errlen, "API key file %s is not plain text", path);
+    else if (ferror(fp)) {
+        snprintf(err, errlen, "cannot read API key file %s: %s", path, strerror(errno));
+        ok = false;
+    }
+    free(line);
+    fclose(fp);
+    return ok;
+}
+
+static void api_keys_free(api_keys *k) {
+    for (int i = 0; i < k->len; i++) free(k->v[i]);
+    free(k->v);
+    memset(k, 0, sizeof(*k));
+}
+
+/* The time taken depends on what the client sent, not on how much matches. */
+static bool api_keys_match(const api_keys *k, const char *given, size_t n) {
+    bool match = false;
+    for (int i = 0; i < k->len; i++) {
+        const char *key = k->v[i];
+        const size_t len = strlen(key);
+        volatile unsigned diff = len != n;
+        for (size_t j = 0; j < n; j++) diff |= (unsigned char)(given[j] ^ key[j < len ? j : 0]);
+        match |= diff == 0;
+    }
+    return match;
+}
+
+static bool http_request_authorized(const api_keys *k, const http_request *r) {
+    if (!k->len) return true;
+    size_t n;
+    const char *v = header_value(r->raw.ptr, r->header_len, "Authorization", &n);
+    if (!n) v = header_value(r->raw.ptr, r->header_len, "X-Api-Key", &n);
+    if (n > 7 && !strncasecmp(v, "Bearer ", 7)) {
+        v += 7;
+        n -= 7;
+        while (n && *v == ' ') { v++; n--; }
+    }
+    return n && api_keys_match(k, v, n);
+}
+
+/* Refuse a request whose body may still be unread, in the API's own error format.
+ * Closing at once would reset the connection and could lose the reply, so
+ * discard what the client is still sending for a few seconds. */
+static void http_refuse(int fd, const http_request *r, int code, const char *type,
+                        const char *msg, const char *extra) {
+    buf b = {0};
+    const bool anthropic = !strcmp(r->path, "/v1/messages");
+    buf_puts(&b, anthropic ? "{\"type\":\"error\",\"error\":{\"message\":" : "{\"error\":{\"message\":");
+    json_escape(&b, msg);
+    buf_printf(&b, ",\"type\":\"%s\"", type);
+    if (!anthropic) buf_printf(&b, ",\"code\":%d", code);
+    buf_puts(&b, "}}\n");
+    bool ok = http_response_with(fd, code, "application/json", extra, b.ptr);
     buf_free(&b);
-    return error;
+    size_t got = r->body ? r->body_len : r->raw.len - r->header_len;
+    if (!ok || shutdown(fd, SHUT_WR)) return;
+    const double deadline = now_sec() + 5;
+    while (got < r->body_len && !g_stop_requested) {
+        char tmp[8192];
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        double left = deadline - now_sec();
+        if (left <= 0 || poll(&p, 1, (int)(left * 1000) + 1) <= 0) return;
+        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return;
+        got += (size_t)n;
+    }
 }
 
 typedef struct {
@@ -10504,6 +11345,15 @@ static bool send_model(server *s, int fd) {
     return ok;
 }
 
+static bool send_metrics(server *s, int fd) {
+    buf b = {0};
+    append_metrics(&b, &s->metrics, q36_engine_model_name(s->engine), s->slot_count,
+                   q36_session_ctx(s->session));
+    bool ok = http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
@@ -10523,6 +11373,90 @@ static void client_done(server *s) {
 
 static void set_client_socket_nonblocking(int fd);
 
+/* Something a stranger can trigger at will must not fill the log. */
+static bool log_due(double *last) {
+    const double now = now_sec();
+    if (*last && now - *last < 10) return false;
+    *last = now;
+    return true;
+}
+
+static void server_unauthorized(server *s) {
+    pthread_mutex_lock(&s->metrics.mu);
+    unsigned long long total = ++s->metrics.unauthorized;
+    bool due = log_due(&s->unauthorized_logged);
+    pthread_mutex_unlock(&s->metrics.mu);
+    if (due) server_log(Q36_LOG_DEFAULT, "q36-server: unauthorized: invalid API key (%llu so far)", total);
+}
+
+/* Reserve memory for a body before reading it. */
+static bool server_upload_begin(server *s, size_t bytes) {
+    pthread_mutex_lock(&s->mu);
+    bool ok = bytes <= Q36_SERVER_UPLOAD_BYTES - s->upload_bytes;
+    if (ok) s->upload_bytes += bytes;
+    pthread_mutex_unlock(&s->mu);
+    return ok;
+}
+
+static void server_upload_end(server *s, size_t *bytes) {
+    pthread_mutex_lock(&s->mu);
+    s->upload_bytes -= *bytes;
+    pthread_mutex_unlock(&s->mu);
+    *bytes = 0;
+}
+
+/* 503 means that the server is busy; clients read 429 as a limit on their key
+ * and may give up on it. Anthropic uses 529. */
+static void server_refuse_busy(server *s, int fd, const http_request *r, const char *why) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Server is overloaded: %s", why);
+    pthread_mutex_lock(&s->mu);
+    bool due = log_due(&s->busy_logged);
+    pthread_mutex_unlock(&s->mu);
+    if (due) server_log(Q36_LOG_DEFAULT, "q36-server: request refused: %s", why);
+    http_refuse(fd, r, strcmp(r->path, "/v1/messages") ? 503 : 529, "overloaded_error", msg,
+                "Retry-After: 5\r\n");
+}
+
+static void server_refuse_queue(server *s, int fd, const http_request *r) {
+    char why[64] = "all sessions are busy";
+    if (s->queue_max) snprintf(why, sizeof(why), "%d requests are already waiting", s->queue_max);
+    pthread_mutex_lock(&s->metrics.mu);
+    s->metrics.queue_full++;
+    pthread_mutex_unlock(&s->metrics.mu);
+    server_refuse_busy(s, fd, r, why);
+}
+
+/* Leave new connections in the kernel's queue while too many are open. */
+static void server_client_enter(server *s) {
+    pthread_mutex_lock(&s->mu);
+    while (s->clients >= s->max_clients && !g_stop_requested) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;     /* The stop signal cannot wake this wait. */
+        pthread_cond_timedwait(&s->clients_cv, &s->mu, &until);
+    }
+    s->clients++;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void server_wait_job_locked(server *s, job *j) {
+    while (!j->done) {
+        /* A tool-only vision continuation needs the slot's context check before
+         * committing a 200 response. Other streams have passed validation and
+         * get headers and pings from here until a session answers. */
+        if (!j->responding) {
+            if (j->req.stream && !j->req.continuation_count) job_cancelled_locked(j);
+            else job_disconnected_locked(j);
+            if (j->disconnected && queue_remove(s, j)) break;
+        }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec++;
+        pthread_cond_timedwait(&j->cv, &j->mu, &until);
+    }
+}
+
 static void *client_main(void *arg) {
     client_arg *ca = arg;
     server *s = ca->srv;
@@ -10530,20 +11464,36 @@ static void *client_main(void *arg) {
     free(ca);
 
     http_request hr = {0};
-    int status = read_http_request(fd, &hr);
-    if (status) {
-        http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
-        goto done;
-    }
+    size_t upload = 0;
+    bool admitted = false;
+    int status = read_http_headers(fd, &hr);
+    if (status) goto unreadable;
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, 200, "text/plain", "");
         http_request_free(&hr);
         goto done;
     }
+    if (!strcmp(hr.method, "GET") && (!strcmp(hr.path, "/health") || !strcmp(hr.path, "/v1/health"))) {
+        http_response(fd, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!http_request_authorized(&s->keys, &hr)) {
+        server_unauthorized(s);
+        http_refuse(fd, &hr, 401, "authentication_error", "Invalid API Key",
+                    "WWW-Authenticate: Bearer\r\n");
+        http_request_free(&hr);
+        goto done;
+    }
 
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/metrics")) {
+        send_metrics(s, fd);
         http_request_free(&hr);
         goto done;
     }
@@ -10556,34 +11506,63 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    int endpoint = 0;
+    while (endpoint < ENDPOINT_COUNT && strcmp(hr.path, endpoint_paths[endpoint])) endpoint++;
+    if (strcmp(hr.method, "POST") || endpoint == ENDPOINT_COUNT) {
+        http_refuse(fd, &hr, 404, "invalid_request_error", "unknown endpoint", "");
+        http_request_free(&hr);
+        goto done;
+    }
+    pthread_mutex_lock(&s->mu);
+    bool full = server_queue_full_locked(s);
+    pthread_mutex_unlock(&s->mu);
+    if (full) {
+        server_refuse_queue(s, fd, &hr);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!server_upload_begin(s, hr.body_len)) {
+        server_refuse_busy(s, fd, &hr, "too many uploads at once");
+        http_request_free(&hr);
+        goto done;
+    }
+    upload = hr.body_len;
+    status = read_http_body(fd, &hr);
+    if (status) goto unreadable;
+    admitted = server_queue_enter(s);
+    if (!admitted) {
+        server_refuse_queue(s, fd, &hr);
+        http_request_free(&hr);
+        goto done;
+    }
+
     request req;
     char err[160];
     bool ok = false;
     const int ctx_size = q36_session_ctx(s->session);
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    if (endpoint == ENDPOINT_MESSAGES) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
+    } else if (endpoint == ENDPOINT_RESPONSES) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
+    } else if (endpoint == ENDPOINT_CHAT) {
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/completions")) {
+    } else {
         ok = parse_completion_request(s->engine, hr.body, s->default_tokens,
                                       ctx_size, &req, err, sizeof(err));
-    } else {
-        http_error(fd, 404, "unknown endpoint");
-        http_request_free(&hr);
-        goto done;
     }
-    if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
+    if (ok && s->trace) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
+    server_upload_end(s, &upload);
     if (!ok) {
+        metrics_reject(&s->metrics, endpoint);
         http_error(fd, 400, err);
         goto done;
     }
     if (request_exceeds_context(&req, ctx_size)) {
+        metrics_reject(&s->metrics, endpoint);
         http_error_context_length_exceeded(fd, &req, req.prompt.len, ctx_size);
         request_free(&req);
         goto done;
@@ -10600,28 +11579,26 @@ static void *client_main(void *arg) {
     pthread_mutex_lock(&j.mu);
     if (!enqueue(s, &j)) {
         pthread_mutex_unlock(&j.mu);
+        metrics_reject(&s->metrics, endpoint);
         http_error(fd, 503, "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
         goto done;
     }
-    /* A tool-only vision continuation needs the slot's context check before
-     * committing a 200 response. Other requests have passed validation. */
-    while (j.req.stream && !j.req.continuation_count && !j.responding &&
-           !j.done && !job_cancelled_locked(&j)) {
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += Q36_SERVER_PING_SEC;
-        pthread_cond_timedwait(&j.cv, &j.mu, &until);
-    }
-    while (!j.done) pthread_cond_wait(&j.cv, &j.mu);
+    server_wait_job_locked(s, &j);
     pthread_mutex_unlock(&j.mu);
 
     pthread_cond_destroy(&j.cv);
     pthread_mutex_destroy(&j.mu);
     request_free(&j.req);
+    goto done;
+unreadable:
+    http_error(fd, status, status == 408 ? "request timed out" : "bad HTTP request");
+    http_request_free(&hr);
 done:
+    server_upload_end(s, &upload);
+    if (admitted) server_queue_leave(s);
     close(fd);
     client_done(s);
     return NULL;
@@ -10674,6 +11651,7 @@ typedef struct {
     q36_engine_options engine;
     const char *host;
     int port;
+    api_keys keys;
     int ctx_size;
     int default_tokens;
     const char *trace_path;
@@ -10687,7 +11665,9 @@ typedef struct {
     int tool_memory_max_ids;
     bool enable_cors;
     int batched_sessions;
+    int queue_max;
     int mixed_prefill_quantum;
+    int loop_passes, loop_switch_max;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -10762,6 +11742,8 @@ static void server_close_resources(server *s) {
     }
     free(s->slot_threads);
     free(s->slots);
+    api_keys_free(&s->keys);
+    pthread_mutex_destroy(&s->metrics.mu);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
     pthread_mutex_destroy(&s->inference_mu);
@@ -10809,6 +11791,10 @@ static void usage(FILE *fp) {
         "      CPU helper threads for lightweight host-side work.\n"
         "  --prefill-chunk N\n"
         "      GPU graph prefill chunk size. Default: auto (128 for resident Qwen4).\n"
+        "  --lora FILE\n"
+        "      Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
+        "  --lora-scale F\n"
+        "      Multiply the adapter's own strength. Default: 1\n"
         "  --dir-steering-file FILE\n"
         "      Load one hidden-width f32 direction per model layer.\n"
         "  --dir-steering-ffn F\n"
@@ -10845,6 +11831,13 @@ static void usage(FILE *fp) {
         "      Keep N resident sessions and batch decode-ready GPU requests.\n"
         "  --mixed-prefill-quantum N\n"
         "      Prefill tokens per scheduling turn while generation is active. Default: 128\n"
+        "  --api-key KEY[,KEY...]\n"
+        "      Require one of these keys. Other users can see it in the process list; prefer a file.\n"
+        "      Also read from Q36_API_KEY.\n"
+        "  --api-key-file FILE\n"
+        "      Require a key from FILE: one per line, # starts a comment. Also read from Q36_API_KEY_FILE.\n"
+        "  --queue-max N\n"
+        "      Requests that may wait for a session before new ones get HTTP 503. Default: 20\n"
         "  --cors\n"
         "      Add Access-Control-Allow-* headers and answer browser preflight requests.\n"
         "\n"
@@ -10921,12 +11914,20 @@ static q36_backend default_server_backend(void) {
 #endif
 }
 
+static void load_api_key_file(api_keys *k, const char *path) {
+    char err[512];
+    if (api_keys_add_file(k, path, err, sizeof(err))) return;
+    server_log(Q36_LOG_DEFAULT, "q36-server: %s", err);
+    exit(2);
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
             .model_path = Q36_DEFAULT_MODEL_PATH,
             .backend = default_server_backend(),
             .mtp_draft_tokens = Q36_DEFAULT_MTP_DRAFT,
+            .lora_scale = 1.0f,
         },
         .host = "127.0.0.1",
         .port = 8000,
@@ -10934,6 +11935,9 @@ static server_config parse_options(int argc, char **argv) {
         .default_tokens = Q36_CONTEXT_MAX,
         .tool_memory_max_ids = Q36_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = server_prefill_quantum_default(true),
+        .loop_passes = 1,
+        .loop_switch_max = Q36_LOOP_SWITCH_MAX,
+        .queue_max = Q36_SERVER_QUEUE_DEFAULT,
     };
     c.kv_cache = kv_cache_default_options();
 
@@ -10942,6 +11946,7 @@ static server_config parse_options(int argc, char **argv) {
     bool cache_type_v_set = false;
     bool mtp_embedded = false;
     int mtp_opportunistic = -1;
+    bool keys_expected = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         char dist_err[256] = {0};
@@ -10993,6 +11998,12 @@ static server_config parse_options(int argc, char **argv) {
                     need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--host")) {
             c.host = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--api-key")) {
+            keys_expected = true;
+            api_keys_add_list(&c.keys, need_arg(&i, argc, argv, arg));
+        } else if (!strcmp(arg, "--api-key-file")) {
+            keys_expected = true;
+            load_api_key_file(&c.keys, need_arg(&i, argc, argv, arg));
         } else if (!strcmp(arg, "--port")) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -11001,6 +12012,12 @@ static server_config parse_options(int argc, char **argv) {
             c.batched_sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--queue-max")) {
+            c.queue_max = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+            if (c.queue_max > Q36_SERVER_QUEUE_MAX) {
+                server_log(Q36_LOG_DEFAULT, "q36-server: --queue-max must not exceed %d", Q36_SERVER_QUEUE_MAX);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
@@ -11053,6 +12070,19 @@ static server_config parse_options(int argc, char **argv) {
                            "q36-server: --simulate-used-memory must be a positive GiB value, e.g. 8GB");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--loop-file")) {
+            c.engine.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            if (!q36_parse_loop(need_arg(&i, argc, argv, arg), &c.loop_passes)) {
+                server_log(Q36_LOG_DEFAULT, "q36-server: --loop must be auto, 1, 2 or 3");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--loop-switch-max")) {
+            c.loop_switch_max = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--lora")) {
+            c.engine.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.engine.lora_scale = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
@@ -11080,12 +12110,20 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    const char *env_keys = getenv("Q36_API_KEY"), *env_file = getenv("Q36_API_KEY_FILE");
+    if (env_keys) api_keys_add_list(&c.keys, env_keys);
+    if (env_file) load_api_key_file(&c.keys, env_file);
+    /* A typo here must not leave the server open to everyone. */
+    if ((keys_expected || env_keys || env_file) && !c.keys.len) {
+        server_log(Q36_LOG_DEFAULT, "q36-server: an API key option is set but holds no key");
+        exit(2);
+    }
     if (mtp_embedded) c.engine.mtp_path = c.engine.model_path;
     c.mtp_opportunistic = mtp_opportunistic < 0 ?
-        c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 && !c.batched_sessions : mtp_opportunistic;
-    if (c.mtp_opportunistic && (!c.engine.mtp_path || c.engine.mtp_draft_tokens <= 1 || c.batched_sessions > 0)) {
+        c.engine.mtp_path && c.engine.mtp_draft_tokens > 1 : mtp_opportunistic;
+    if (c.mtp_opportunistic && (!c.engine.mtp_path || c.engine.mtp_draft_tokens <= 1)) {
         server_log(Q36_LOG_DEFAULT,
-                   "q36-server: --mtp-opportunistic requires non-batched --mtp [FILE] and --mtp-draft > 1");
+                   "q36-server: --mtp-opportunistic requires --mtp [FILE] and --mtp-draft > 1");
         exit(2);
     }
     if (c.kv_cache.cold_max_tokens > 0 &&
@@ -11129,10 +12167,7 @@ int main(int argc, char **argv) {
     server_config cfg = parse_options(argc, argv);
     g_enable_cors = cfg.enable_cors;
     bool mtp_requested = cfg.engine.mtp_path != NULL;
-    if (cfg.batched_sessions > 0) {
-        cfg.engine.mtp_path = NULL;
-        cfg.engine.mtp_draft_tokens = 1;
-    }
+    cfg.engine.batched_sessions = cfg.batched_sessions > 0;
 
     q36_engine *engine = NULL;
     cfg.engine.context_size = cfg.ctx_size;
@@ -11156,15 +12191,27 @@ int main(int argc, char **argv) {
         s.slot_threads = xmalloc((size_t)slot_count * sizeof(*s.slot_threads));
         memset(s.slot_threads, 0, (size_t)slot_count * sizeof(*s.slot_threads));
     }
+    s.keys = cfg.keys;
+    s.queue_max = s.metrics.queue_limit = cfg.queue_max;
+    s.max_clients = slot_count + cfg.queue_max + Q36_SERVER_SPARE_CLIENTS;
     s.default_tokens = cfg.default_tokens;
     s.disable_loop_escaping = cfg.disable_loop_escaping;
     s.disable_exact_tool_replay = cfg.disable_exact_tool_replay;
     s.mtp_opportunistic = cfg.mtp_opportunistic;
+    s.loop_passes = cfg.loop_passes;
+    s.loop_switch_max = cfg.loop_switch_max;
+    s.metrics.has_loop = q36_engine_has_loop(engine);
+    if (cfg.loop_passes > 1 && !s.metrics.has_loop) {
+        server_log(Q36_LOG_DEFAULT, "q36-server: --loop needs --loop-file");
+        return 2;
+    }
+    s.mtp_exact = getenv("Q36_MTP_EXACT") != NULL;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     if (s.disable_exact_tool_replay) {
         server_log(Q36_LOG_DEFAULT,
                    "q36-server: exact tool replay disabled; tool history uses canonical JSON rendering");
     }
+    pthread_mutex_init(&s.metrics.mu, NULL);
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.cv, NULL);
     pthread_cond_init(&s.clients_cv, NULL);
@@ -11191,6 +12238,10 @@ int main(int argc, char **argv) {
         }
     }
     s.session = s.slots[0].session;
+    if (s.metrics.has_loop)
+        server_log(Q36_LOG_DEFAULT, "q36-server: looping %s; a session at %d passes uses up to %.0f MiB more",
+                   cfg.loop_passes ? "fixed" : "auto", Q36_LOOP_AUTO_PASSES,
+                   q36_session_loop_bytes(s.session, Q36_LOOP_AUTO_PASSES) / 1048576.0);
     if (cfg.kv_disk_dir) {
         char name[40];
         uint64_t key = q36_session_directional_steering_key(s.session);
@@ -11202,6 +12253,13 @@ int main(int argc, char **argv) {
                 q36_session_enable_muse_disk_cache(s.slots[i].session);
             snprintf(layout_dir, sizeof(layout_dir), "muse-vulkan-k%u-v%u",
                      (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v);
+            subdir = layout_dir;
+        } else if (q36_session_enable_qwen4_disk_cache(s.session)) {
+            for (int i = 1; i < slot_count; i++)
+                q36_session_enable_qwen4_disk_cache(s.slots[i].session);
+            snprintf(layout_dir, sizeof(layout_dir), "qwen4-vulkan-k%u-v%u%s",
+                     (unsigned)cfg.engine.cache_type_k, (unsigned)cfg.engine.cache_type_v,
+                     q36_engine_has_mtp(engine) ? "-mtp" : "");
             subdir = layout_dir;
         } else if (!q36_engine_has_mtp(engine) && q36_session_enable_inkling_disk_cache(s.session)) {
             for (int i = 1; i < slot_count; i++)
@@ -11225,9 +12283,9 @@ int main(int argc, char **argv) {
                    "q36-server: batched mode resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
                    slot_count, server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true), server_decode_coalesce_us());
-        if (mtp_requested) {
+        if (mtp_requested && !q36_engine_has_mtp(engine)) {
             server_log(Q36_LOG_DEFAULT,
-                       "q36-server: MTP is disabled while multi-session batching is active");
+                       "q36-server: MTP is disabled: batched sessions support it only with resident Qwen4");
         }
     }
     if (cfg.trace_path) {
@@ -11281,35 +12339,37 @@ int main(int argc, char **argv) {
     }
     g_listen_fd = lfd;
     server_log(Q36_LOG_DEFAULT, "q36-server: listening on http://%s:%d", cfg.host, cfg.port);
+    if (s.keys.len) server_log(Q36_LOG_DEFAULT, "q36-server: API key required (%d loaded)", s.keys.len);
+    else if (strncmp(cfg.host, "127.", 4) && strcmp(cfg.host, "localhost"))
+        server_log(Q36_LOG_DEFAULT, "q36-server: warning: anyone who can reach this address can use the server; "
+                   "set --api-key-file");
 
+    double accept_logged = 0;
     while (!g_stop_requested) {
+        server_client_enter(&s);
         int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) {
+        if (fd < 0 || g_stop_requested) {
+            int error = errno;
+            if (fd >= 0) close(fd);
+            client_done(&s);
             if (g_stop_requested) break;
-            if (errno == EINTR) continue;
-            server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(errno));
+            if (error == EINTR) continue;
+            if (log_due(&accept_logged))
+                server_log(Q36_LOG_DEFAULT, "q36-server: accept failed: %s", strerror(error));
+            /* Running out of descriptors fails at once, again and again. */
+            poll(NULL, 0, 100);
             continue;
-        }
-        if (g_stop_requested) {
-            close(fd);
-            break;
         }
 
         configure_client_socket(fd);
         client_arg *ca = xmalloc(sizeof(*ca));
         ca->srv = &s;
         ca->fd = fd;
-        pthread_mutex_lock(&s.mu);
-        s.clients++;
-        pthread_mutex_unlock(&s.mu);
         pthread_t th;
         if (pthread_create(&th, NULL, client_main, ca) != 0) {
-            pthread_mutex_lock(&s.mu);
-            s.clients--;
-            pthread_cond_broadcast(&s.clients_cv);
-            pthread_mutex_unlock(&s.mu);
             free(ca);
             close(fd);
+            client_done(&s);
             continue;
         }
         pthread_detach(th);
@@ -12609,6 +13669,57 @@ static void test_qwen_tool_parser_preserves_multiline_parameters(void) {
     tool_calls_free(&calls);
 }
 
+static void test_tool_boolean_python_literals(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.stream = true;
+    r.think_mode = Q36_THINK_NONE;
+    r.has_tools = true;
+    const char *schemas = "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{"
+        "\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\"},\"dry\":{\"type\":\"boolean\"},"
+        "\"text\":{\"type\":\"string\"},\"any\":{}}}}}]";
+    char *prompt = NULL;
+    TEST_ASSERT(parse_tools_value(&schemas, &prompt, &r.tool_orders, true));
+    free(prompt);
+    const char *raw = Q36_TOOL_CALLS_START "\n<function=edit>\n<parameter=all>\nTrue\n</parameter>\n"
+        "<parameter=dry>\nFalse\n</parameter>\n<parameter=text>\nTrue\n</parameter>\n"
+        "<parameter=any>\nTrue\n</parameter>\n</function>\n" Q36_TOOL_CALLS_END;
+    const char *want = "{\"all\":true,\"dry\":false,\"text\":\"True\",\"any\":\"True\"}";
+    char *content = NULL, *reasoning = NULL, err[128] = {0};
+    const char *finish = "tool_calls";
+    tool_calls calls = {0};
+    TEST_ASSERT(parse_generated_message_for_response(raw, false, &r.tool_orders,
+                true, true, &finish, err, sizeof(err), &content, &reasoning, &calls, NULL));
+    TEST_ASSERT(calls.len == 1 && !strcmp(calls.v[0].arguments, want));
+    int sv[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    for (size_t n = 1; n <= strlen(raw); n++)
+        TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "booleans", &st, raw, n, false));
+    TEST_ASSERT(openai_sse_finish_live(sv[0], NULL, &r, "booleans", &st,
+                raw, strlen(raw), &calls, finish, 10, 10));
+    shutdown(sv[0], SHUT_WR);
+    char *wire = read_socket_text(sv[1]);
+    buf streamed = {0};
+    const char *p = wire;
+    while ((p = strstr(p, "\"arguments\":")) != NULL) {
+        char *fragment = NULL;
+        p += strlen("\"arguments\":");
+        if (!json_string(&p, &fragment)) break;
+        buf_puts(&streamed, fragment);
+        free(fragment);
+    }
+    TEST_ASSERT(streamed.ptr && !strcmp(streamed.ptr, want));
+    if (streamed.ptr && strcmp(streamed.ptr, want)) fprintf(stderr, "streamed: %s\n", streamed.ptr);
+    buf_free(&streamed);
+    free(wire); free(content); free(reasoning);
+    close(sv[0]); close(sv[1]);
+    openai_stream_free(&st);
+    tool_calls_free(&calls);
+    request_free(&r);
+}
+
 static void test_tool_arguments_preserve_schema_strings(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -13651,6 +14762,7 @@ static void test_http_request_read_errors(void) {
     };
     server s = {0};
     pthread_mutex_init(&s.mu, NULL);
+    s.slot_count = 1;
     pthread_cond_init(&s.clients_cv, NULL);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int sv[2] = {-1, -1};
@@ -13689,11 +14801,327 @@ static void test_http_request_read_errors(void) {
         http_request hr = {0};
         TEST_ASSERT(send_all(sv[1], body, strlen(body)));
         close(sv[1]);
-        TEST_ASSERT(read_http_request(sv[0], &hr) == 400);
+        TEST_ASSERT(read_http_headers(sv[0], &hr) == 0 && read_http_body(sv[0], &hr) == 400);
+        http_request_free(&hr);
         close(sv[0]);
     } else TEST_ASSERT(false);
     pthread_cond_destroy(&s.clients_cv);
     pthread_mutex_destroy(&s.mu);
+}
+
+/* Send one request through client_main() and return the reply. */
+static char *test_client_reply(server *s, const char *request) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { TEST_ASSERT(false); return xstrdup(""); }
+    TEST_ASSERT(send_all(sv[1], request, strlen(request)));
+    TEST_ASSERT(shutdown(sv[1], SHUT_WR) == 0);
+    client_arg *ca = xmalloc(sizeof(*ca));
+    *ca = (client_arg){.srv = s, .fd = sv[0]};
+    client_main(ca);
+    char *out = read_socket_text(sv[1]);
+    close(sv[1]);
+    return out;
+}
+
+static void test_api_keys(void) {
+    api_keys k = {0};
+    char err[600];
+    api_keys_add_list(&k, " one ,,two,");
+    TEST_ASSERT(k.len == 2 && !strcmp(k.v[0], "one") && !strcmp(k.v[1], "two"));
+    char path[] = "/tmp/q36-keys-XXXXXX";
+    int fd = mkstemp(path);
+    static const char file[] = "# comment\n\nthree\r\n  four  \nfive";
+    TEST_ASSERT(fd >= 0 && write(fd, file, sizeof(file) - 1) == (ssize_t)sizeof(file) - 1);
+    TEST_ASSERT(api_keys_add_file(&k, path, err, sizeof(err)) && k.len == 5);
+    TEST_ASSERT(!strcmp(k.v[2], "three") && !strcmp(k.v[3], "four") && !strcmp(k.v[4], "five"));
+    static const char utf16[] = "s\0i\0x\0\n\0";
+    TEST_ASSERT(ftruncate(fd, 0) == 0 && pwrite(fd, utf16, sizeof(utf16) - 1, 0) == (ssize_t)sizeof(utf16) - 1);
+    TEST_ASSERT(!api_keys_add_file(&k, path, err, sizeof(err)) && k.len == 5);
+    close(fd);
+    unlink(path);
+    TEST_ASSERT(!api_keys_add_file(&k, path, err, sizeof(err)) && strstr(err, "cannot open"));
+
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.keys = k;
+    /* An unknown path answers 404 once the key is accepted, without a model. */
+    static const struct { const char *head; int status; } cases[] = {
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer one\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nauthorization:bearer two\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization: three\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nX-Api-Key: four\r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization:\r\nX-API-KEY: five \r\n", 404},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer bad\r\nX-Api-Key: one\r\n", 401},
+        {"GET /nope HTTP/1.1\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer \r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer on\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer onee\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nAuthorization: Bearer one,two\r\n", 401},
+        {"GET /nope HTTP/1.1\r\nX-Authorization: Bearer one\r\n", 401},
+        {"GET /nope?key=one HTTP/1.1\r\n", 401},
+        {"GET /v1/models HTTP/1.1\r\n", 401},
+        {"GET /metrics HTTP/1.1\r\n", 401},
+        {"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 60000000\r\n", 401},
+        {"POST /v1/messages HTTP/1.1\r\n", 401},
+        {"GET /health HTTP/1.1\r\n", 200},
+        {"GET /v1/health HTTP/1.1\r\n", 200},
+        {"OPTIONS /v1/chat/completions HTTP/1.1\r\n", 200},
+    };
+    unsigned refused = 0;
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        char req[256];
+        snprintf(req, sizeof(req), "%s\r\n", cases[i].head);
+        char *out = test_client_reply(&s, req);
+        int status = 0;
+        bool ok = sscanf(out, "HTTP/1.1 %d", &status) == 1 && status == cases[i].status;
+        if (status == 401) {
+            refused++;
+            ok = ok && strstr(out, "401 Unauthorized\r\n") && strstr(out, "\r\nWWW-Authenticate: Bearer\r\n") &&
+                 strstr(out, "\"Invalid API Key\"") && strstr(out, "\"authentication_error\"") &&
+                 !strstr(out, "{\"type\":\"error\",") == !strstr(cases[i].head, "/v1/messages");
+        }
+        if (!ok) fprintf(stderr, "API key case %zu: %s\n", i, out);
+        TEST_ASSERT(ok);
+        free(out);
+    }
+    TEST_ASSERT(s.metrics.unauthorized == refused && s.clients == 0);
+    api_keys_free(&s.keys);
+    TEST_ASSERT(s.keys.len == 0);
+    char *open = test_client_reply(&s, "GET /nope HTTP/1.1\r\n\r\n");
+    TEST_ASSERT(strstr(open, "HTTP/1.1 404 "));
+    free(open);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.metrics.mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void *test_client_enter(void *arg) {
+    server_client_enter(arg);
+    return NULL;
+}
+
+static void test_connection_limits(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.slot_count = 1;
+    /* Refused before any body arrives. The other uploads keep their share. */
+    s.upload_bytes = Q36_SERVER_UPLOAD_BYTES - 100;
+    static const struct { const char *path; const char *status; } cases[] = {
+        {"/v1/chat/completions", "HTTP/1.1 503 Service Unavailable\r\n"},
+        {"/v1/messages", "HTTP/1.1 529 Overloaded\r\n"},
+    };
+    for (int i = 0; i < 2; i++) {
+        char req[128];
+        snprintf(req, sizeof(req), "POST %s HTTP/1.1\r\nContent-Length: 101\r\n\r\n", cases[i].path);
+        char *out = test_client_reply(&s, req);
+        TEST_ASSERT(!strncmp(out, cases[i].status, strlen(cases[i].status)));
+        TEST_ASSERT(strstr(out, "\r\nRetry-After: 5\r\n") && strstr(out, "\"overloaded_error\""));
+        TEST_ASSERT(s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+        free(out);
+    }
+    /* A body that ends early gives its share back. */
+    char *out = test_client_reply(&s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 400 ") && s.upload_bytes == Q36_SERVER_UPLOAD_BYTES - 100);
+    free(out);
+
+    s.clients = s.max_clients = 2;
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, test_client_enter, &s) == 0);
+    usleep(20000);
+    pthread_mutex_lock(&s.mu);
+    TEST_ASSERT(s.clients == 2);
+    pthread_mutex_unlock(&s.mu);
+    client_done(&s);
+    pthread_join(th, NULL);
+    TEST_ASSERT(s.clients == 2);
+
+    http_request r = {.deadline = now_sec() - 1};
+    char c;
+    TEST_ASSERT(http_recv(-1, &r, &c, 1) < 0 && http_read_error(-1, 0) == 408);
+    double last = 0;
+    TEST_ASSERT(log_due(&last) && !log_due(&last));
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.metrics.mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
+/* Run one stand-in session: it answers each request with its token limit. */
+typedef struct { server *s; bool hold; int order[64], count; } test_worker;
+
+static void *test_worker_main(void *arg) {
+    test_worker *w = arg;
+    for (;;) {
+        job *j = dequeue(w->s);
+        if (!j) return NULL;
+        metrics_start(&w->s->metrics);
+        pthread_mutex_lock(&w->s->mu);
+        w->order[w->count++] = j->req.max_tokens;
+        while (w->hold) pthread_cond_wait(&w->s->cv, &w->s->mu);
+        pthread_mutex_unlock(&w->s->mu);
+        pthread_mutex_lock(&j->mu);
+        j->responding = true;
+        pthread_mutex_unlock(&j->mu);
+        j->req.metrics.outcome = "stop";
+        http_response(j->fd, 200, "application/json", "{}");
+        metrics_finish(&w->s->metrics, &j->req, now_sec());
+        pthread_mutex_lock(&j->mu);
+        j->done = true;
+        pthread_cond_signal(&j->cv);
+        pthread_mutex_unlock(&j->mu);
+    }
+}
+
+typedef struct { server *s; job j; int fd; } test_client;
+
+/* The part of client_main() after parsing, which needs a model. */
+static bool test_queue_add(server *s, test_client *c, int id) {
+    int sv[2];
+    if (!server_queue_enter(s)) return false;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(c, 0, sizeof(*c));
+    c->s = s;
+    c->fd = sv[1];
+    c->j.fd = sv[0];
+    request_init(&c->j.req, REQ_COMPLETION, id);
+    pthread_mutex_init(&c->j.mu, NULL);
+    pthread_cond_init(&c->j.cv, NULL);
+    TEST_ASSERT(enqueue(s, &c->j));
+    return true;
+}
+
+static void test_queue_end(test_client *c) {
+    pthread_mutex_lock(&c->j.mu);
+    server_wait_job_locked(c->s, &c->j);
+    pthread_mutex_unlock(&c->j.mu);
+    server_queue_leave(c->s);
+    request_free(&c->j.req);
+    pthread_cond_destroy(&c->j.cv);
+    pthread_mutex_destroy(&c->j.mu);
+    close(c->j.fd);
+    close(c->fd);
+}
+
+static int test_queue_waiting(server *s) {
+    pthread_mutex_lock(&s->metrics.mu);
+    int n = s->metrics.waiting;
+    pthread_mutex_unlock(&s->metrics.mu);
+    return n;
+}
+
+static void test_request_queue(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.metrics.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.slot_count = 1;
+    s.queue_max = Q36_SERVER_QUEUE_DEFAULT;
+    test_worker w = {.s = &s, .hold = true};
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, test_worker_main, &w) == 0);
+    enum { N = Q36_SERVER_QUEUE_DEFAULT + 1 };
+    test_client *c = xmalloc((N + 1) * sizeof(*c));
+    for (int i = 0; i < N; i++) TEST_ASSERT(test_queue_add(&s, &c[i], i));
+    while (test_queue_waiting(&s) != N - 1) usleep(1000);
+    TEST_ASSERT(!test_queue_add(&s, &c[N], N));
+    /* Refused before the body, and other endpoints still answer. */
+    char *out = test_client_reply(&s, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 9\r\n\r\n");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 503 ") && strstr(out, "Server is overloaded: 20 requests are already waiting"));
+    free(out);
+    out = test_client_reply(&s, "GET /health HTTP/1.1\r\n\r\n");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200 "));
+    free(out);
+    TEST_ASSERT(s.metrics.queue_full == 1 && s.admitted == N);
+
+    /* Clients that leave free the first, a middle and the last place. */
+    static const int gone[] = {1, 7, N - 1};
+    for (int i = 0; i < 3; i++) {
+        close(c[gone[i]].fd);
+        c[gone[i]].fd = -1;
+        test_queue_end(&c[gone[i]]);
+    }
+    TEST_ASSERT(s.admitted == N - 3 && test_queue_waiting(&s) == N - 4);
+    TEST_ASSERT(s.metrics.requests[ENDPOINT_COMPLETIONS][OUTCOME_CANCELLED] == 3);
+    TEST_ASSERT(test_queue_add(&s, &c[N], N));
+
+    pthread_mutex_lock(&s.mu);
+    w.hold = false;
+    pthread_cond_broadcast(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    for (int i = 0; i <= N; i++) if (i != gone[0] && i != gone[1] && i != gone[2]) test_queue_end(&c[i]);
+    pthread_mutex_lock(&s.mu);
+    s.stopping = true;
+    pthread_cond_broadcast(&s.cv);
+    pthread_mutex_unlock(&s.mu);
+    pthread_join(th, NULL);
+    TEST_ASSERT(s.admitted == 0 && !s.head && !s.tail && w.count == N + 1 - 3);
+    for (int i = 1; i < w.count; i++) TEST_ASSERT(w.order[i] > w.order[i - 1]);
+    TEST_ASSERT(s.metrics.waiting == 0 && s.metrics.running == 0);
+
+    /* Bad requests give their place back. */
+    out = test_client_reply(&s, "POST /v1/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n[]");
+    TEST_ASSERT(strstr(out, "HTTP/1.1 400 ") && s.admitted == 0 && s.upload_bytes == 0);
+    free(out);
+    free(c);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_cond_destroy(&s.cv);
+    pthread_mutex_destroy(&s.metrics.mu);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void test_prompt_progress(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { TEST_ASSERT(false); return; }
+    job j;
+    memset(&j, 0, sizeof(j));
+    j.fd = sv[0];
+    pthread_mutex_init(&j.mu, NULL);
+    request_init(&j.req, REQ_CHAT, 8);
+    thinking_switch sw = {0};
+    const char *p = "true", *bad = "3";
+    TEST_ASSERT(parse_generation_option(&p, "return_progress", &j.req, &sw) && j.req.return_progress);
+    TEST_ASSERT(!parse_generation_option(&bad, "return_progress", &j.req, &sw));
+    j.req.stream = true;
+    for (int i = 0; i < 200; i++) q36_tokens_push(&j.req.prompt, 1);
+
+    TEST_ASSERT(!job_cancelled(&j));            /* Queued. */
+    j.progress.total = 200;
+    j.progress.cache = 50;
+    j.progress.start = now_sec();
+    j.progress.sent = 0;
+    job_note_progress(&j, 50);
+    job_note_progress(&j, 100);                 /* Too soon. */
+    job_note_progress(&j, 200);                 /* The last one always goes out. */
+    j.responding = true;
+    j.next_ping = 1;
+    TEST_ASSERT(!job_cancelled(&j));            /* A plain ping once the answer has started. */
+    job_note_progress(&j, 200);
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    static const char *const want[] = {
+        "text/event-stream", "{\"total\":200,\"cache\":0,\"processed\":0,\"time_ms\":0}",
+        "{\"total\":200,\"cache\":50,\"processed\":50,", "{\"total\":200,\"cache\":50,\"processed\":200,",
+        ": keep-alive\n\n"};
+    const char *at = out;
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) {
+        at = at ? strstr(at, want[i]) : NULL;
+        TEST_ASSERT(at);
+    }
+    int chunks = 0;
+    for (const char *q = out; (q = strstr(q, "\"prompt_progress\"")); q++) chunks++;
+    TEST_ASSERT(chunks == 3 && at && at[strlen(want[4])] == 0);
+    free(out);
+    request_free(&j.req);
+    pthread_mutex_destroy(&j.mu);
+    close(sv[0]);
+    close(sv[1]);
 }
 
 static void test_client_socket_nonblocking_flag(void) {
@@ -14185,6 +15613,18 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
     TEST_ASSERT(access(new_path, F_OK) == 0);
     TEST_ASSERT(kc.len == 2);
     char *reply_path = kv_path_for_sha(&kc, reply_sha);
+    unlink(reply_path);
+
+    /* A conversation saved minutes ago outlives one with hits from yesterday,
+     * also when a third one is stored right after it. */
+    const uint64_t now = (uint64_t)time(NULL);
+    test_kv_stub_file(dir, old_sha, KV_REASON_COLD, 8192, 3, now - 86400, 2048);
+    test_kv_stub_file(dir, new_sha, KV_REASON_COLD, 512, 0, now - 60, 2048);
+    test_kv_stub_file(dir, reply_sha, KV_REASON_EVICT, 544, 0, now, 2048);
+    kv_cache_evict(&kc, reply_sha);
+    TEST_ASSERT(access(old_path, F_OK) != 0);
+    TEST_ASSERT(access(new_path, F_OK) == 0);
+    TEST_ASSERT(access(reply_path, F_OK) == 0);
     unlink(reply_path);
     free(reply_path);
 
@@ -14795,6 +16235,193 @@ static void test_responses_output_is_protocol_native(void) {
     close(sv[1]);
 }
 
+static char *metrics_response(request *r, bool stream) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return xstrdup("");
+    r->stream = stream;
+    if (r->api == API_RESPONSES) {
+        if (stream) {
+            responses_stream st = {0};
+            TEST_ASSERT(responses_sse_start(sv[0], &st, r, "id"));
+            TEST_ASSERT(responses_sse_finish(sv[0], r, "id", &st, "hi", NULL, NULL, "stop", 100, 20));
+            buf_free(&st.text);
+            buf_free(&st.reasoning);
+        } else TEST_ASSERT(responses_final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    } else if (r->api == API_ANTHROPIC) {
+        TEST_ASSERT(anthropic_final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    } else if (stream) {
+        TEST_ASSERT(sse_done(sv[0], r, "id", 100, 20));
+    } else TEST_ASSERT(final_response(sv[0], r, "id", "hi", NULL, NULL, "stop", 100, 20));
+    char *out = read_socket_text(sv[1]);
+    close(sv[0]);
+    close(sv[1]);
+    return out;
+}
+
+static void test_usage_reports_reasoning_and_timings(void) {
+    static const char usage[] =
+        "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":60},"
+        "\"completion_tokens_details\":{\"reasoning_tokens\":7}}";
+    static const char timings[] =
+        ",\"timings\":{\"cache_n\":60,\"prompt_n\":40,\"prompt_ms\":500.000,\"prompt_per_second\":80.000,"
+        "\"predicted_n\":20,\"predicted_ms\":250.000,\"predicted_per_second\":80.000}}\n";
+    for (int kind = 0; kind < 2; kind++) {
+        request r;
+        request_init(&r, kind ? REQ_CHAT : REQ_COMPLETION, 128);
+        r.cached_tokens = 60;
+        r.metrics = (request_metrics){.prefill_start=1, .prefill_end=1.5, .decode_end=1.75, .reasoning=7};
+        char want[512];
+        snprintf(want, sizeof(want), "%s%s", usage, timings);
+        char *out = metrics_response(&r, false);
+        TEST_ASSERT(strstr(out, want) != NULL);
+        free(out);
+        out = metrics_response(&r, true);
+        TEST_ASSERT(!strcmp(out, "data: [DONE]\n\n"));
+        free(out);
+        r.stream_include_usage = true;
+        out = metrics_response(&r, true);
+        TEST_ASSERT(strstr(out, want) != NULL && strstr(out, "\"choices\":[],\"usage\"") != NULL);
+        free(out);
+        /* No timing data must not produce infinities or NaN. */
+        r.metrics = (request_metrics){.prefill_start=1, .prefill_end=1, .decode_end=1};
+        out = metrics_response(&r, false);
+        TEST_ASSERT(strstr(out, "\"prompt_per_second\":0.000") && strstr(out, "\"predicted_per_second\":0.000"));
+        free(out);
+        request_free(&r);
+    }
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.cached_tokens = 60;
+    r.metrics.reasoning = 7;
+    r.api = API_RESPONSES;
+    for (int stream = 0; stream < 2; stream++) {
+        char *out = metrics_response(&r, stream);
+        TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120,"
+                                "\"input_tokens_details\":{\"cached_tokens\":60},"
+                                "\"output_tokens_details\":{\"reasoning_tokens\":7}}}") != NULL);
+        TEST_ASSERT(strstr(out, "timings") == NULL);
+        free(out);
+    }
+    r.api = API_ANTHROPIC;
+    char *out = metrics_response(&r, false);
+    TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":40,\"output_tokens\":20,"
+                            "\"cache_read_input_tokens\":60}}\n") != NULL);
+    free(out);
+    request_free(&r);
+}
+
+static void test_loop_request(void) {
+    request r;
+    thinking_switch sw = {0};
+    request_init(&r, REQ_CHAT, 128);
+    TEST_ASSERT(r.loop_passes == -1);
+    static const struct { const char *json; bool ok; int passes; } cases[] = {
+        {"\"auto\"", true, Q36_LOOP_AUTO}, {"3", true, 3}, {"\"2\"", true, 2}, {"1", true, 1},
+        {"0", false, 0}, {"4", false, 0}, {"\"always\"", false, 0}, {"true", false, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        const char *p = cases[i].json;
+        TEST_ASSERT(parse_generation_option(&p, "loop_passes", &r, &sw) == cases[i].ok);
+        TEST_ASSERT(!cases[i].ok || (r.loop_passes == cases[i].passes && !*p));
+    }
+    const char *p = "null";
+    r.loop_passes = -1;
+    TEST_ASSERT(parse_generation_option(&p, "loop_passes", &r, &sw) && r.loop_passes == -1);
+
+    /* Tool results continue the task of the last real user message. */
+    chat_msg v[4] = {{.role="system", .content="s"}, {.role="user", .content="fix it"},
+                     {.role="assistant", .content=""}, {.role="tool", .content="done"}};
+    chat_msgs msgs = {.v = v, .len = 2};
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    msgs.len = 4;
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && !r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    /* Anthropic sends tool results inside user messages. */
+    v[3] = (chat_msg){.role="user", .content="output", .result_count=1};
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(r.loop_task && !strcmp(r.loop_task, "fix it") && !r.loop_new_message);
+    free(r.loop_task); r.loop_task = NULL;
+    msgs.len = 1;
+    request_note_loop_task(&r, &msgs);
+    TEST_ASSERT(!r.loop_task);
+
+    r.metrics = (request_metrics){.queued=1, .started=1, .prefill_start=1, .prefill_end=3, .decode_end=7,
+        .prompt=100, .output=20, .reasoning=8, .steps=20, .outcome="stop",
+        .loop={.passes=3, .reason="suits looping", .assessed=true, .score=2.5f, .seconds=.5}};
+    r.cached_tokens = 40;
+    buf b = {0};
+    append_openai_usage(&b, &r, 100, 20);
+    TEST_ASSERT(strstr(b.ptr, "\"loop_passes\":3,\"loop_reason\":\"suits looping\",\"loop_score\":2.50,\"loop_ms\":500.0}"));
+    buf_free(&b);
+    server_metrics m = {.has_loop = true};
+    pthread_mutex_init(&m.mu, NULL);
+    metrics_finish(&m, &r, 7);
+    append_metrics(&b, &m, "q", 1, 4096);
+    static const char *const want[] = {
+        "q36_loop_requests_total{passes=\"3\"} 1\n", "q36_loop_requests_total{passes=\"1\"} 0\n",
+        "q36_loop_assessed_total{passes=\"3\"} 1\n", "q36_loop_prompt_tokens_evaluated_total{passes=\"3\"} 60\n",
+        "q36_loop_reasoning_tokens_total{passes=\"3\"} 8\n", "q36_loop_decode_seconds_total{passes=\"3\"} 4.000000\n",
+        "q36_loop_choosing_seconds_total{passes=\"3\"} 0.500000\n",
+    };
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) TEST_ASSERT(strstr(b.ptr, want[i]));
+    buf_free(&b);
+    pthread_mutex_destroy(&m.mu);
+    request_free(&r);
+}
+
+static void test_server_metrics_totals(void) {
+    server_metrics m = {0};
+    pthread_mutex_init(&m.mu, NULL);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    metrics_waiting(&m, 1);
+    metrics_waiting(&m, 1);
+    metrics_waiting(&m, 1);
+    metrics_start(&m);
+    r.cached_tokens = 60;
+    r.metrics = (request_metrics){.queued=10, .started=10.2, .prefill_start=10.2, .prefill_end=11,
+        .first_token=11.1, .decode_end=11.4, .prompt=100, .output=20, .reasoning=7, .steps=12,
+        .outcome="tool_calls"};
+    metrics_finish(&m, &r, 11.5);
+    /* A client that leaves during prefill adds a request but no tokens. */
+    metrics_start(&m);
+    r.api = API_RESPONSES;
+    r.metrics = (request_metrics){.queued=20, .started=20, .prefill_start=20, .prompt=500, .outcome="cancelled"};
+    metrics_finish(&m, &r, 720);
+    metrics_reject(&m, ENDPOINT_MESSAGES);
+    buf b = {0};
+    append_metrics(&b, &m, "a\"b\\c", 2, 4096);
+    static const char *const want[] = {
+        "q36_info{model=\"a\\\"b\\\\c\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/chat/completions\",outcome=\"tool_calls\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/responses\",outcome=\"cancelled\"} 1\n",
+        "q36_requests_total{endpoint=\"/v1/messages\",outcome=\"rejected\"} 1\n",
+        "\nq36_requests_running 0\n", "\nq36_requests_waiting 1\n", "\nq36_sessions 2\n",
+        "\nq36_context_tokens 4096\n", "\nq36_prompt_tokens_total 100\n",
+        "\nq36_prompt_tokens_cached_total 60\n", "\nq36_output_tokens_total 20\n",
+        "\nq36_reasoning_tokens_total 7\n", "\nq36_decode_steps_total 12\n",
+        "q36_time_to_first_token_seconds_bucket{le=\"1\"} 0\n",
+        "q36_time_to_first_token_seconds_bucket{le=\"2.5\"} 1\n",
+        "q36_time_per_output_token_seconds_bucket{le=\"0.015\"} 0\n",
+        "q36_time_per_output_token_seconds_bucket{le=\"0.025\"} 1\n",
+        "q36_request_duration_seconds_bucket{le=\"600\"} 1\n",
+        "q36_request_duration_seconds_bucket{le=\"+Inf\"} 2\n",
+        "q36_request_duration_seconds_sum 701.500000\nq36_request_duration_seconds_count 2\n",
+    };
+    for (size_t i = 0; i < sizeof(want)/sizeof(*want); i++) {
+        bool found = strstr(b.ptr, want[i]) != NULL;
+        if (!found) fprintf(stderr, "missing metric: %s", want[i]);
+        TEST_ASSERT(found);
+    }
+    buf_free(&b);
+    request_free(&r);
+    pthread_mutex_destroy(&m.mu);
+}
+
 static void test_responses_terminal_status(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -15188,7 +16815,7 @@ static void test_server_mtp_options(void) {
         {9, {"q36-server", "--mtp-draft", "3", "--mtp-margin", "2", "--no-mtp-opportunistic",
              "--mtp", "-m", "main.gguf"}, "main.gguf", 3, 2, false},
         {6, {"q36-server", "--mtp", "--mtp-draft", "1", "-m", "main.gguf"}, "main.gguf", 1, 0, false},
-        {6, {"q36-server", "--mtp", "--batched-session", "4", "-m", "main.gguf"}, "main.gguf", 8, 0, false},
+        {6, {"q36-server", "--mtp", "--batched-session", "4", "-m", "main.gguf"}, "main.gguf", 8, 0, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         server_config c = parse_options(cases[i].argc, cases[i].argv);
@@ -15229,6 +16856,41 @@ static void test_batched_slot_scoring(void) {
     TEST_ASSERT(job_slot_score_values(true, false, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, true, 80, 80) == INT_MIN);
     TEST_ASSERT(job_slot_score_values(false, false, 0, 0) == 0);
+
+    /* A title request must not replace the long conversation in slot 0. */
+    TEST_ASSERT(job_slot_better(0, 86623, INT_MIN, 0));
+    TEST_ASSERT(job_slot_better(0, 506, 0, 86623));
+    TEST_ASSERT(!job_slot_better(0, 86623, 0, 506));
+    TEST_ASSERT(!job_slot_better(0, 506, 0, 506));
+    TEST_ASSERT(!job_slot_better(10, 0, 40, 86623));
+    TEST_ASSERT(!job_slot_better(INT_MIN, 0, INT_MIN, 10));
+}
+
+static void test_tool_draft_limits(void) {
+    static const struct { const char *text; bool draft; } cases[] = {
+        {"", true},
+        {"Let me look at the file", true},
+        {"a <", false},
+        {"done</thi", false},
+        {"<tool_c", false},
+        {"<tool_call>", false},
+        {"<tool_call>\n<function=write", false},
+        {"<tool_call>\n<function=write>\n<parameter=path", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nif a < b", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx<", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</par", false},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</parent", true},
+        {"<tool_call>\n<function=write>\n<parameter=path>\nx</parameter>", false},
+        {"<tool_call>\n<function=write>\n</function>\n</tool_call>", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        qwen_tool_decode_tracker dt;
+        qwen_tool_decode_tracker_init(&dt);
+        size_t len = strlen(cases[i].text);
+        qwen_tool_decode_tracker_update(&dt, cases[i].text, len);
+        TEST_ASSERT(qwen_tool_allows_draft(&dt, cases[i].text, len) == cases[i].draft);
+    }
 }
 
 static void test_batched_decode_cancellation(void) {
@@ -15464,6 +17126,10 @@ static void test_server_image_embedding_cache(void) {
 }
 
 static void q36_server_unit_tests_run(void) {
+    test_api_keys();
+    test_connection_limits();
+    test_request_queue();
+    test_prompt_progress();
     test_prefill_stream();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
@@ -15476,6 +17142,7 @@ static void q36_server_unit_tests_run(void) {
     test_batched_prefill_round_robin();
     test_batched_slot_scoring();
     test_batched_decode_cancellation();
+    test_tool_draft_limits();
     test_request_defaults_match_qwen_api();
     test_explicit_sampling_wins();
     test_reasoning_effort_mapping();
@@ -15495,6 +17162,9 @@ static void q36_server_unit_tests_run(void) {
     test_responses_input_parses_qwen_tool_continuation();
     test_responses_output_is_protocol_native();
     test_responses_terminal_status();
+    test_usage_reports_reasoning_and_timings();
+    test_server_metrics_totals();
+    test_loop_request();
     test_responses_stream_uses_responses_events();
     test_responses_live_deltas();
     test_responses_native_arguments();
@@ -15520,6 +17190,7 @@ static void q36_server_unit_tests_run(void) {
     test_streaming_holds_partial_utf8();
     test_parse_short_qwen_tool_and_canonical_suffix();
     test_qwen_tool_parser_preserves_multiline_parameters();
+    test_tool_boolean_python_literals();
     test_tool_arguments_preserve_schema_strings();
     test_tool_parse_failure_returns_recoverable_finish();
     test_thinking_tool_markers_are_not_executable();

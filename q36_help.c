@@ -183,6 +183,16 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "--mtp-opportunistic", "Default with --mtp: sample block starts, accept greedy tails; biases sampling.");
         opt(fp, c, "--no-mtp-opportunistic", "Sample every token at positive temperature; keep greedy MTP.");
     }
+    if (tool != Q36_HELP_EVAL) {
+        opt(fp, c, "--lora FILE", "Apply a Qwen4-35B-A3B attention LoRA GGUF.");
+        opt(fp, c, "--lora-scale F", "Multiply the adapter's own strength. Default: 1");
+        opt(fp, c, "--loop-file FILE", "Load looped-qwen4 weights that repeat Qwen4-35B-A3B's middle layers.");
+        opt(fp, c, tool == Q36_HELP_BENCH ? "--loop N" : "--loop MODE", tool == Q36_HELP_BENCH ?
+            "Passes through the looped layers: 1, 2 or 3. Default: 1" :
+            "auto lets the model choose 1 or 3 passes per task; 1, 2 or 3 fixes them. Default: 1");
+        if (tool != Q36_HELP_BENCH)
+            opt(fp, c, "--loop-switch-max N", "Longest prompt auto may read again to change passes. Default: 16000");
+    }
     if (full) {
         if (tool == Q36_HELP_EVAL)
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");
@@ -325,6 +335,9 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     para(fp, c, "ignore_eos=true requires explicit temperature=0 and generates to the output limit unless stopped.");
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--api-key KEY", "Require one of these comma-separated keys. Also Q36_API_KEY.");
+    opt(fp, c, "--api-key-file FILE", "Read keys from FILE, one per line. Also Q36_API_KEY_FILE.");
+    opt(fp, c, "--queue-max N", "Requests that may wait for a session; more get HTTP 503. Default: 20");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");

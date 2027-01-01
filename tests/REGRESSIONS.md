@@ -13,6 +13,10 @@ heavy process at a time, as required by [SPEEDUP.md](../SPEEDUP.md).
 python3 tests/test_server_vision.py --output /tmp/q36-vision-check
 python3 tests/test_server_vision.py --slots 2 --output /tmp/q36-vision-batched
 python3 tests/test_server_vision.py --pi /usr/bin/pi --output /tmp/q36-pi-vision
+python3 tests/test_server_replay.py  # Qwen4: slot choice, disk replay, stream fairness
+python3 tests/test_server_replay.py --mtp
+python3 tests/test_server_mtp.py  # Qwen4: two slots, MTP against plain replies
+python3 tests/test_server_queue.py  # Qwen4: API keys, request queue and progress chunks
 python3 tests/test_agent_compaction.py \
   --model gguf/Qwen3.6-35B-A3B-AntirezExperts-IQ2XXS-gateup-Q2K-down-Q8rest.gguf \
   --ctx 8192 --tokens 2400 --output /tmp/q36-compaction-check

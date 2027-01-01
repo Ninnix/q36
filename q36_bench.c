@@ -30,6 +30,9 @@ typedef struct {
     q36_dist_options distributed;
     const char *model_path;
     const char *mtp_path;
+    const char *lora_path, *loop_path;
+    int loop_passes;
+    float lora_scale;
     const char *prompt_path;
     const char *chat_prompt_path;
     const char *system;
@@ -99,6 +102,10 @@ static void usage(FILE *fp) {
         "                         Resident Metal defaults to q8_0/q4_0. CPU and non-Nano SSD streaming default to f16/f16.\n"
         "  --warm-weights         Touch mapped tensor pages before benchmarking.\n"
         "  --warmup               Untimed prefill and 8 decode tokens at every frontier.\n"
+        "  --lora FILE            Apply a Qwen4-35B-A3B attention LoRA GGUF.\n"
+        "  --lora-scale F         Multiply the adapter's own strength. Default: 1\n"
+        "  --loop-file FILE       Load looped-qwen4 weights.\n"
+        "  --loop N               Passes through the looped layers, 1-3. Default: 1\n"
         "  --mtp [FILE]           Use the embedded head or a separate DFlash2, DSpark or MTP GGUF.\n"
         "                         Greedy decode speculates when --mtp-draft > 1.\n"
         "  --mtp-draft N          Max MTP draft tokens per speculative step. Default: 1\n"
@@ -240,6 +247,8 @@ static bench_config parse_options(int argc, char **argv) {
         .gen_tokens = 128,
         .step_mul = 1.0,
         .mtp_draft_tokens = 1,
+        .lora_scale = 1.0f,
+        .loop_passes = 1,
         .mtp_margin = 3.0f,
         .seed = 1,
     };
@@ -314,6 +323,17 @@ static bench_config parse_options(int argc, char **argv) {
             cache_type_v_set = true;
         } else if (!strcmp(arg, "--warm-weights")) {
             c.warm_weights = true;
+        } else if (!strcmp(arg, "--loop-file")) {
+            c.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            if (!q36_parse_loop(need_arg(&i, argc, argv, arg), &c.loop_passes) || !c.loop_passes) {
+                fprintf(stderr, "q36-bench: --loop must be 1, 2 or 3\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--lora")) {
+            c.lora_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--lora-scale")) {
+            c.lora_scale = (float)parse_double_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--mtp")) {
             mtp_embedded = i + 1 >= argc || argv[i + 1][0] == '-';
             c.mtp_path = mtp_embedded ? NULL : argv[++i];
@@ -564,6 +584,9 @@ int main(int argc, char **argv) {
         .context_size = cfg.ctx_alloc,
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
+        .lora_path = cfg.lora_path,
+        .lora_scale = cfg.lora_scale,
+        .loop_path = cfg.loop_path,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .prefill_chunk = cfg.prefill_chunk,
@@ -617,6 +640,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "q36-bench: failed to create session\n");
         q36_tokens_free(&prompt);
         q36_engine_close(engine);
+        return 1;
+    }
+    char loop_err[160];
+    if (cfg.loop_passes > 1 && q36_session_set_loop(session, cfg.loop_passes, loop_err, sizeof(loop_err))) {
+        fprintf(stderr, "q36-bench: %s\n", loop_err);
+        q36_session_free(session); q36_tokens_free(&prompt); q36_engine_close(engine);
         return 1;
     }
 

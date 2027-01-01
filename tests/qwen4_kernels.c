@@ -1030,7 +1030,123 @@ static bool batched_ple(q36_model *m) {
     return ok;
 }
 
-static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_type value) {
+/* A synthetic adapter with a visible effect on every attention projection. */
+static q36_q4_lora *fake_lora(uint32_t rank) {
+    static const uint32_t in[]={2048,2048,2048,4096}, out[]={8192,512,512,2048};
+    q36_q4_lora *lora=xcalloc(1,sizeof(*lora));
+    lora->rank=rank;
+    for (uint32_t il=3; il<Q36_N_LAYER; il+=4) for (unsigned i=0; i<Q4_LORA_COUNT; i++) {
+        uint64_t a=(uint64_t)in[i]*rank, b=(uint64_t)out[i]*rank;
+        uint16_t *w=xmalloc((a+b)*2);
+        for (uint64_t j=0; j<a+b; j++) w[j]=q36_f32_to_f16(sinf(j*.37f+il+i)*(j<a ? .02f : .05f));
+        lora->layer[il][i]=(q36_q4_lora_pair){.a=w,.b=w+a,.in=in[i],.out=out[i],.rank=rank,.scale=2};
+    }
+    return q36_q4_lora_upload(lora) ? lora : NULL;
+}
+
+static void fake_lora_free(q36_q4_lora *lora) {
+    for (uint32_t il=0; il<Q36_MAX_LAYER; il++) for (unsigned i=0; i<Q4_LORA_COUNT; i++) free((void *)lora->layer[il][i].a);
+    q36_q4_lora_free(lora);
+}
+
+/* Compare each projection and token count with the CPU, and with one token at a time. */
+static bool lora_projections(void) {
+    q36_q4_lora *lora=fake_lora(32);
+    const uint32_t counts[]={1,2,7,128}, max=128;
+    q36_gpu_tensor *in=q36_gpu_tensor_alloc(max*65536), *out=q36_gpu_tensor_alloc(max*65536);
+    q36_gpu_tensor *lo=q36_gpu_tensor_alloc(max*32*4+64);
+    float *x=xmalloc(max*65536), *y=xmalloc(max*65536), *want=xmalloc(8192*4), *first=xmalloc(8192*4);
+    bool ok=lora && in && out && lo;
+    for (uint64_t i=0; i<max*16384; i++) x[i]=sinf(i*.011f)+(i%5)*.1f;
+    ok=ok && q36_gpu_tensor_write(in,0,x,max*65536);
+    float worst=0;
+    for (unsigned slot=0; ok && slot<Q4_LORA_COUNT; slot++) {
+        q36_layer_weights l={.lora=lora->layer[3]};
+        const q36_q4_lora_pair *p=l.lora+slot;
+        for (unsigned c=0; ok && c<4; c++) {
+            uint32_t n=counts[c];
+            for (uint64_t i=0; i<max*16384; i++) y[i]=(float)(i%9);
+            ok=q36_gpu_tensor_write(out,0,y,max*65536) &&
+                q36_gpu_qwen4_lora_down(lo,16,in,p->gpu,p->in,p->rank,n,16384) &&
+                q36_gpu_qwen4_lora_up(out,lo,16,p->gpu,p->in,p->out,p->rank,n,16384,p->scale) &&
+                q36_gpu_tensor_read(out,0,y,max*65536);
+            if (n==1) memcpy(first,y,p->out*4);
+            ok=ok && !memcmp(first,y,p->out*4);
+            for (uint32_t t=0; ok && t<max; t++) {
+                for (uint32_t i=0; i<p->out; i++) want[i]=(float)(((uint64_t)t*16384+i)%9);
+                if (t<n) q36_q4_lora_apply(&l,slot,x+t*16384,want);
+                for (uint32_t i=0; i<p->out; i++) worst=fmaxf(worst,fabsf(want[i]-y[t*16384+i]));
+                for (uint32_t i=p->out; i<16384; i++) ok=ok && y[t*16384+i]==(float)(((uint64_t)t*16384+i)%9);
+            }
+        }
+    }
+    ok=ok && worst<2e-5f;
+    fprintf(stderr,"LoRA projections against CPU: max_abs %.9g %s\n",worst,ok ? "OK" : "FAIL");
+    free(x); free(y); free(want); free(first);
+    q36_gpu_tensor_free(in); q36_gpu_tensor_free(out); q36_gpu_tensor_free(lo);
+    if (lora) fake_lora_free(lora);
+    return ok;
+}
+
+/* A synthetic bridge whose factors are exact in F16. */
+static float *fake_rows(uint64_t n, float base, float scale, uint32_t seed) {
+    float *w=xmalloc(n*sizeof(*w));
+    for (uint64_t i=0; i<n; i++) w[i]=q36_f16_to_f32(q36_f32_to_f16(base+scale*sinf(i*.37f+seed)));
+    return w;
+}
+
+static bool loop_bridge(void) {
+    const uint32_t H=4*Q36_N_EMBD, rank=32, max=128, row=16384;
+    q36_q4_loop *loop=xcalloc(1,sizeof(*loop));
+    for (uint32_t p=2; p<=Q4_LOOP_MAX; p++) for (int i=-1; i<Q4_LOOP_MIXERS; i++) {
+        q36_q4_bridge *b=i<0 ? &loop->bundle[p].entry : &loop->bundle[p].mix[i];
+        b->rank=rank; b->in=i<0 ? 2*H : H;
+        b->norm[0]=fake_rows(H,1,.1f,i+p); b->norm[1]=i<0 ? fake_rows(H,1,.1f,i+p+1) : NULL;
+        b->gate[0]=fake_rows((p-1)*H,i<0 ? .2f : 1,.1f,i+p+2); b->gate[1]=fake_rows((p-1)*H,0,.2f,i+p+3);
+        b->a=fake_rows((uint64_t)b->in*rank,0,.02f,i+p+4); b->b=fake_rows((uint64_t)H*rank,0,.05f,i+p+5);
+    }
+    bool ok=q36_q4_loop_upload(loop);
+    float *x=xmalloc((uint64_t)max*row*4), *y=xmalloc((uint64_t)max*row*4), *one=xmalloc((uint64_t)max*row*4);
+    float *want=xmalloc(max*H*4), *anchor=xmalloc(max*H*4), *prev=xmalloc(max*H*4);
+    float worst=0;
+    for (uint32_t passes=2; ok && passes<=Q4_LOOP_MAX; passes++) for (unsigned mode=0; ok && mode<4; mode++) {
+        const uint32_t counts[]={1,2,7,128}, n=counts[mode];
+        q36_q4_gpu g={.loop=loop,.passes=passes,.tokens=n,.row_cap=n,.last=Q36_N_LAYER-1};
+        g.base[Q4_R]=q36_gpu_tensor_alloc(n*65536ull);
+        g.base[Q4_BLOCK]=q36_gpu_tensor_alloc(n*131072ull);
+        g.base[Q4_GATE]=q36_gpu_tensor_alloc(n*65536ull);
+        for (uint64_t i=0; i<(uint64_t)n*row; i++) x[i]=sinf(i*.011f)*(1+i/H%4)+(i%5)*.1f;
+        for (uint32_t t=0; t<n; t++) memcpy(want+t*H,x+(uint64_t)t*row,H*4);
+        ok=q36_gpu_tensor_write(g.base[Q4_R],0,x,(uint64_t)n*row*4);
+        for (uint32_t i=Q4_LOOP_START; ok && i<Q4_LOOP_END+(passes-1)*Q4_LOOP_WIDTH; i++) {
+            q36_q4_step q=q36_q4_step_at(i,passes);
+            ok=q36_q4_gpu_loop_step(&g,q);
+            for (uint32_t t=0; t<n; t++) q36_q4_loop_step(loop,passes,q,want+t*H,anchor+t*H,prev+t*H);
+        }
+        ok=ok && q36_gpu_tensor_read(g.base[Q4_R],0,y,(uint64_t)n*row*4);
+        if (!mode) memcpy(one,y,H*4);
+        ok=ok && !memcmp(one,y,H*4);
+        for (uint32_t t=0; ok && t<n; t++) {
+            for (uint32_t i=0; i<H; i++) worst=fmaxf(worst,fabsf(y[(uint64_t)t*row+i]-want[t*H+i]));
+            /* The rest of a residual row belongs to other buffers. */
+            ok=!memcmp(y+(uint64_t)t*row+H,x+(uint64_t)t*row+H,(row-H)*4);
+        }
+        q36_gpu_tensor_free(g.base[Q4_R]); q36_gpu_tensor_free(g.base[Q4_BLOCK]); q36_gpu_tensor_free(g.base[Q4_GATE]);
+        q36_gpu_tensor_free(g.loop_anchor); q36_gpu_tensor_free(g.loop_prev); q36_gpu_tensor_free(g.loop_lo);
+    }
+    ok=ok && worst<3e-5f;
+    fprintf(stderr,"Loop bridge against CPU: max_abs %.9g %s\n",worst,ok ? "OK" : "FAIL");
+    for (uint32_t p=2; p<=Q4_LOOP_MAX; p++) for (int i=-1; i<Q4_LOOP_MIXERS; i++) {
+        q36_q4_bridge *b=i<0 ? &loop->bundle[p].entry : &loop->bundle[p].mix[i];
+        const float *w[]={b->norm[0],b->norm[1],b->gate[0],b->gate[1],b->a,b->b};
+        for (unsigned j=0; j<6; j++) free((void *)w[j]);
+    }
+    q36_q4_loop_free(loop);
+    free(x); free(y); free(one); free(want); free(anchor); free(prev);
+    return ok;
+}
+
+static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_type value, q36_q4_lora *lora) {
     const char *setting=getenv("Q36_VK_FLASH_OPS");
     char *saved=setting ? strdup(setting) : NULL;
     q36_engine engine={0};
@@ -1042,6 +1158,8 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     else engine.distributed.role=Q36_DISTRIBUTED_WORKER;
     uint32_t width=4*Q36_N_EMBD;
     q36_q4_bind(&engine.weights,m,NULL);
+    engine.lora=lora;
+    if (lora) for (uint32_t i=3; i<Q36_N_LAYER; i+=4) engine.weights.layer[i].lora=lora->layer[i];
     q36_q4_state state={0}; unsigned nt=qwen4 ? Q36_GPU_QWEN4_BATCH_MAX+1 : 33; state.cap=nt;
     q36_session session={0}; session.engine=&engine; session.runtime=&state;
     /* Qwen4 Q2 switches expert formats at layers 24 and 32. Compare each
@@ -1054,7 +1172,7 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
     bool ok=true;
     for (uint32_t k=0; ok && k<nlayer; k++) {
         uint32_t il=layers[k]; engine.layer_start=engine.layer_end=il;
-        if (nvfp4 && il%4!=3) continue;
+        if ((nvfp4 || lora) && il%4!=3) continue;
         /* Compare prefill and decode on both sides of the 128-row attention span. */
         if (nvfp4) {
             engine.routed_quant_bits=il==3 ? 2 : 0;
@@ -1088,8 +1206,8 @@ static bool batched_layers(q36_model *m, q36_kv_cache_type key, q36_kv_cache_typ
         float max=0;
         for (uint32_t i=0; i<nt*width; i++) if (fabsf(before[i]-after[i])>max) max=fabsf(before[i]-after[i]);
         ok=ok && !memcmp(before,after,nt*width*4);
-        fprintf(stderr,"Batched layer %u %s/%s including following decode: max_abs %.9g %s\n",
-            il,nvfp4 ? "nvfp4" : q36_kv_cache_type_name(key),
+        fprintf(stderr,"Batched layer %u%s %s/%s including following decode: max_abs %.9g %s\n",
+            il,lora ? " with LoRA" : "",nvfp4 ? "nvfp4" : q36_kv_cache_type_name(key),
             nvfp4 ? "nvfp4" : q36_kv_cache_type_name(value),max,ok ? "OK" : "FAIL");
     }
     free(input); free(before); free(after);
@@ -1358,10 +1476,16 @@ int main(int argc, char **argv) {
     if (g_q36_shape.variant==Q36_VARIANT_QWEN4_35B &&
         (!nvfp4_rows() || !compact_index_chunks(&m,false) || !compact_index_chunks(&m,true) || !sparse_refinement())) return 1;
     q36_q4_open_ngrams(&m,argv[1]);
-    if (!batched_layers(&m,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16) ||
+    if (g_q36_shape.variant==Q36_VARIANT_QWEN4_35B) {
+        q36_q4_lora *lora=fake_lora(32);
+        if (!lora || !lora_projections() || !loop_bridge() ||
+            !batched_layers(&m,Q36_KV_CACHE_AUTO,Q36_KV_CACHE_AUTO,lora)) return 1;
+        fake_lora_free(lora);
+    }
+    if (!batched_layers(&m,Q36_KV_CACHE_F16,Q36_KV_CACHE_F16,NULL) ||
         (g_q36_shape.variant==Q36_VARIANT_QWEN4_35B &&
-         (!batched_layers(&m,Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0) ||
-          !batched_layers(&m,Q36_KV_CACHE_AUTO,Q36_KV_CACHE_AUTO))) ||
+         (!batched_layers(&m,Q36_KV_CACHE_Q8_0,Q36_KV_CACHE_Q4_0,NULL) ||
+          !batched_layers(&m,Q36_KV_CACHE_AUTO,Q36_KV_CACHE_AUTO,NULL))) ||
         !batched_ple(&m) || !routed_experts(&m) || !context_scores() || !sparse_selection() ||
         !streamed_head(&m) || !sparse_scores() || !resident_stream_errors() || !suffix_cache_growth()) return 1;
     q36_gpu_cleanup(); model_close(&m);

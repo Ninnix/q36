@@ -68,6 +68,7 @@ server stops drafting before the parser needs to make that decision.
 
 - Qwen3.6, Qwen3.8 and Qwen4 pause at tag delimiters, including tags
   split across tokens. The server decodes the call one token at a time.
+  Qwen4 35B also drafts the argument values inside a call.
 - Inkling pauses at the start of a message and reads the tool name and
   JSON arguments one token at a time.
 - Muse reads the recipient header before drafting the message body.
@@ -75,8 +76,8 @@ server stops drafting before the parser needs to make that decision.
   Tool messages use ordinary decoding.
 - Nano uses its own [native controls and JSON boundaries](#nemochonk-nano-on-the-bc-250).
 
-Tool requests use ordinary decoding in batched mode, with `ignore_eos`
-or with a nonzero frequency penalty. At positive temperature,
+Tool requests use ordinary decoding with `ignore_eos` or a nonzero
+frequency penalty, and in batched mode on every model except Qwen4 35B. At positive temperature,
 [opportunistic sampling](#sampling) can change the output.
 
 The [local agent](AGENT.md#generation-and-thinking) also supports MTP with
@@ -257,6 +258,12 @@ for non-batched text requests without a frequency penalty, including
 Use `--no-mtp-opportunistic` to sample every token at
 positive temperature while retaining exact greedy MTP at temperature zero.
 `--mtp-draft 1` disables speculative blocks.
+
+Set `Q36_MTP_EXACT=1` in `q36-server` to keep MTP without changing the
+sampling distribution. The verifier then samples every drafted row with the
+request's settings and random state, and accepts the draft only while it
+equals the sampled token. The sample that rejects a draft becomes the next
+token. Fewer drafts are accepted than with greedy tails.
 
 With `--mtp-margin 0`, dense Vulkan drafting uses the MTP head's
 confidence to choose its length. It verifies at least one proposal and

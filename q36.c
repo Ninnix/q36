@@ -599,6 +599,8 @@ typedef struct {
     q36_tensor *ffn_up_shexp_scale;
     q36_tensor *ffn_down_exps_scale;
     q36_tensor *ffn_down_shexp_scale;
+    /* One adapter pair per attention projection, or NULL. */
+    const struct q36_q4_lora_pair *lora;
 } q36_layer_weights;
 
 typedef struct {
@@ -640,6 +642,9 @@ struct q36_engine {
     struct ink_dspark_weights *dspark;
     struct muse_dflash *dflash;
     struct q36_q4_mtp_weights *q4_mtp;
+    struct q36_q4_lora *lora;
+    struct q36_q4_loop *loop;
+    q36_session *loop_sessions;     /* All sessions, to see how far their caches can still grow. */
     q36_dist_options distributed;
     q36_dist_engine *dist;
     uint32_t layer_start, layer_end;
@@ -647,6 +652,7 @@ struct q36_engine {
     q36_model mtp_model;
     bool mtp_embedded;
     uint64_t mtp_embedded_bytes;
+    uint64_t lora_bytes;
     q36_model vision_model;
     struct muse_vision *muse_vision;
     struct nc_vision *nc_vision;
@@ -718,11 +724,15 @@ struct q36_session {
     bool checkpoint_valid;
     bool vision_state;
     bool ink_disk_cache;
-    uint64_t muse_disk_key;
+    uint64_t muse_disk_key, qwen4_disk_key;
+    /* Exact speculative sampling: verify drafts against sampled tokens, and
+     * keep the sample that rejected a draft as the next token. */
+    struct { uint64_t *rng; float temperature, top_p, min_p; int top_k, next; } mtp_sample;
     q36_vision_span *vision_spans;
     size_t vision_count;
     int32_t rope_delta;
     uint64_t reserved_context_bytes;
+    q36_session *next;
     float *logits;
     float *prompt_logits;
     float *sample_probs;
@@ -924,6 +934,7 @@ enum {
     Q36_PAYLOAD_VERSION_INK_STATE = 7,
     Q36_PAYLOAD_VERSION_MUSE = 8,
     Q36_PAYLOAD_VERSION_NANO = 9,
+    Q36_PAYLOAD_VERSION_QWEN4 = 10,
     Q36_PAYLOAD_U32_FIELDS = 14,
     Q36_PAYLOAD_U32_FIELDS_TYPED_KV = 16,
 };
@@ -6043,6 +6054,7 @@ static uint64_t q36_streaming_model_limit(q36_engine *e, uint64_t contexts) {
     if (e->variant==Q36_VARIANT_NEMOCHONK && recommended>=(14ull<<30))
         budget=recommended/100*84;
     uint64_t reserve = 256ull * 1024 * 1024;
+    if (e->lora) reserve += e->lora_bytes;
     if (e->mtp_ready) reserve += e->mtp_embedded ? e->mtp_embedded_bytes : e->mtp_model.size;
     if (contexts >= budget || reserve >= budget - contexts) return 0;
     return budget - contexts - reserve;
@@ -6695,6 +6707,8 @@ static bool q36_vulkan_prewarm_weights(const q36_engine *e) {
 #endif
 
 #include "q36_qwen4_model.inc"
+#include "q36_qwen4_lora.inc"
+#include "q36_qwen4_loop.inc"
 #include "q36_inkling_model.inc"
 #include "q36_muse_model.inc"
 #include "q36_nemochonk_model.inc"
@@ -12316,8 +12330,37 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             return 1;
         }
     }
+    if (opt->lora_path && (g_q36_shape.variant != Q36_VARIANT_QWEN4_35B ||
+        e->backend == Q36_BACKEND_METAL || q36_dist_enabled(&e->distributed))) {
+        fprintf(stderr, "q36: --lora requires Qwen4-35B-A3B on one Vulkan or CPU machine\n");
+        q36_engine_close(e);
+        return 1;
+    }
+    if (opt->loop_path && (g_q36_shape.variant != Q36_VARIANT_QWEN4_35B ||
+        e->backend == Q36_BACKEND_METAL || q36_dist_enabled(&e->distributed) ||
+        opt->ssd_streaming || opt->directional_steering_file)) {
+        fprintf(stderr, "q36: --loop-file requires Qwen4-35B-A3B on one Vulkan or CPU machine, "
+                "without SSD streaming or steering\n");
+        q36_engine_close(e);
+        return 1;
+    }
+    if (opt->lora_path && !(fabsf(opt->lora_scale) <= 100.0f)) {
+        fprintf(stderr, "q36: --lora-scale must be between -100 and 100\n");
+        q36_engine_close(e);
+        return 1;
+    }
     e->variant = g_q36_shape.variant;
     e->display_name = g_q36_shape.name;
+    /* Native row batches do not update the draft state of each session.
+     * Resident Qwen4 steps its sessions in turn, so each can speculate. */
+    q36_engine_options plain;
+    if (opt->batched_sessions && opt->mtp_path &&
+        (e->variant != Q36_VARIANT_QWEN4_35B || e->ssd_streaming)) {
+        plain = *opt;
+        plain.mtp_path = NULL;
+        opt = &plain;
+        e->mtp_draft_tokens = 1;
+    }
     e->hybrid_kv = q36_resolve_kv(e->backend, &e->cache_type_k, &e->cache_type_v);
     if (q36_variant_is_qwen4(e->variant) && e->backend == Q36_BACKEND_CPU &&
         (e->cache_type_k != Q36_KV_CACHE_F16 || e->cache_type_v != Q36_KV_CACHE_F16)) {
@@ -12561,6 +12604,11 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         e->cpu_prefill_cap = 1;
         vocab_load(&e->vocab, &e->model);
         q36_q4_bind(&e->weights, &e->model, e->q4_mtp);
+        if (!q36_q4_load_lora(e, opt->lora_path, opt->lora_scale) ||
+            !q36_q4_load_loop(e, opt->loop_path)) {
+            q36_engine_close(e);
+            return 1;
+        }
         if (e->layer_start == 0) q36_q4_open_ngrams(&e->model, opt->model_path);
         e->routed_quant_bits = q36_quant_bits_from_type(e->weights.layer[0].ffn_gate_exps->type);
         e->expert_weights_scale = 1.0f;
@@ -12718,6 +12766,8 @@ void q36_engine_close(q36_engine *e) {
     e->route_reader = NULL;
     q36_dist_engine_close(e->dist);
     q36_engine_set_steering_bank(e,NULL);
+    q36_q4_lora_free(e->lora);
+    q36_q4_loop_free(e->loop);
 #ifndef Q36_NO_GPU
     q36_gpu_tensor_free(e->activation_dump_gpu);
     q36_gpu_tensor_free(e->session_batch_logits);
@@ -13148,7 +13198,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         s->runtime = xcalloc(1, sizeof(ink_state));
     } else if (q36_variant_is_qwen4(e->variant)) {
         q36_q4_state *rt = xcalloc(1, sizeof(*rt));
-        q36_q4_state_init(rt, ctx_size < 256 ? (uint32_t)ctx_size : 256,e);
+        q36_q4_state_init(rt, ctx_size < 256 ? (uint32_t)ctx_size : 256,e,1);
         s->runtime = rt;
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (e->backend == Q36_BACKEND_VULKAN && !q36_q4_gpu_init(rt,e)) {
@@ -13185,6 +13235,7 @@ int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
         memset(s->mtp_logits, 0, (size_t)Q36_N_VOCAB * sizeof(*s->mtp_logits));
 
     }
+    if (e->loop) { s->next = e->loop_sessions; e->loop_sessions = s; }
     e->session_bytes += reserved;
     e->live_sessions++;
     if (e->distributed.role == Q36_DISTRIBUTED_COORDINATOR &&
@@ -13210,6 +13261,8 @@ void q36_session_free(q36_session *s) {
     if (s->engine->distributed.role == Q36_DISTRIBUTED_WORKER &&
         getenv("Q36_VK_MEMORY_REPORT")) q36_gpu_print_memory_report("pipeline worker");
 #endif
+    for (q36_session **p = &s->engine->loop_sessions; *p; p = &(*p)->next)
+        if (*p == s) { *p = s->next; break; }
     s->engine->session_bytes -= s->reserved_context_bytes;
     s->engine->live_sessions--;
     q36_tokens_free(&s->ink_batches);
@@ -14087,6 +14140,10 @@ static float *session_sampling_logits(q36_session *s, float *raw,
     return out;
 }
 
+static int q36_sample_top_p_min_p(const float *logits, uint32_t n_vocab,
+                                  float temperature, int top_k,
+                                  float top_p, float min_p,
+                                  uint64_t *rng, float *prob_scratch);
 #ifndef Q36_NO_GPU
 /* A positive penalty cannot dislodge a winner that hasn't appeared yet.
  * Only read back rows where the winner could change. Keep the cached top
@@ -14094,6 +14151,19 @@ static float *session_sampling_logits(q36_session *s, float *raw,
 static int session_verify_prefix(q36_session *s, const int *tokens, const int *tops,
                                  int count, int eos, int excluded,
                                  const q36_gpu_tensor *rows, uint32_t stride) {
+    if (s->mtp_sample.rng && excluded < 0) {
+        int n = 1;
+        for (; n < count && tokens[n-1] != eos; n++) {
+            uint64_t offset = (uint64_t)(n-1) * stride * sizeof(float);
+            s->logits_host_valid = false;
+            if (!q36_gpu_tensor_read(rows, offset, s->logits, Q36_N_VOCAB * sizeof(float))) return 0;
+            int token = q36_sample_top_p_min_p(session_sampling_logits(s, s->logits, tokens, n),
+                Q36_N_VOCAB, s->mtp_sample.temperature, s->mtp_sample.top_k, s->mtp_sample.top_p,
+                s->mtp_sample.min_p, s->mtp_sample.rng, s->sample_probs);
+            if (token != tokens[n]) { s->mtp_sample.next = token + 1; break; }
+        }
+        return n;
+    }
     if (s->presence_penalty == 0)
         return q36_mtp_accepted_prefix(tokens, tops, count, eos, excluded);
     int n = 1;
@@ -14116,6 +14186,26 @@ static int session_verify_prefix(q36_session *s, const int *tokens, const int *t
     return n;
 }
 #endif
+
+void q36_session_set_mtp_sampling(q36_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
+    if (!s) return;
+    s->mtp_sample.rng = temperature > 0 ? rng : NULL;
+    s->mtp_sample.temperature = temperature;
+    s->mtp_sample.top_k = top_k;
+    s->mtp_sample.top_p = top_p;
+    s->mtp_sample.min_p = min_p;
+    s->mtp_sample.next = 0;
+}
+
+void q36_session_put_mtp_sample(q36_session *s, int token) {
+    if (s) s->mtp_sample.next = token + 1;
+}
+
+int q36_session_take_mtp_sample(q36_session *s) {
+    int token = s ? s->mtp_sample.next - 1 : -1;
+    if (s) s->mtp_sample.next = 0;
+    return token;
+}
 
 int q36_session_sample_excluding(q36_session *s, int excluded_id,
                                   float temperature, int top_k, float top_p,
@@ -15233,9 +15323,9 @@ static void q36_session_reset_runtime(q36_session *s) {
             return;
         }
 #endif
-        uint32_t cap = rt->cap;
+        uint32_t cap = rt->cap, passes = rt->passes;
         q36_q4_state_free(rt);
-        q36_q4_state_init(rt,cap,s->engine);
+        q36_q4_state_init(rt,cap,s->engine,passes);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
         if (s->engine->backend == Q36_BACKEND_VULKAN && !q36_q4_gpu_init(rt,s->engine))
             q36_die("cannot reset qwen4exp Vulkan state");
@@ -15262,6 +15352,249 @@ void q36_session_invalidate(q36_session *s) {
     s->vision_spans = NULL;
     s->vision_count = 0;
     s->rope_delta = 0;
+}
+
+bool q36_engine_has_loop(const q36_engine *e) { return e && e->loop; }
+
+int q36_session_loop(const q36_session *s) {
+    return s && q36_variant_is_qwen4(s->engine->variant) && s->runtime ?
+        (int)((const q36_q4_state *)s->runtime)->passes : 1;
+}
+
+/* One attention cache at full context. */
+static uint64_t q36_q4_attention_bytes(const q36_session *s) {
+    const q36_engine *e = s->engine;
+    uint64_t row = q36_kv_cache_row_bytes(e->cache_type_k,512) + q36_kv_cache_row_bytes(e->cache_type_v,512);
+    return row*(uint64_t)s->ctx_size + q36_q4_index_bytes(s->ctx_size,e->hybrid_kv);
+}
+
+/* Three copies of the recurrent state: live, prompt checkpoint and verifier. */
+uint64_t q36_session_loop_bytes(const q36_session *s, int passes) {
+    if (!s || !q36_engine_has_loop(s->engine) || passes < 2) return 0;
+    uint64_t recurrent = (Q36_N_SSM_DT_RANK*128ull*128ull + 3ull*Q36_N_SSM_CONV_DIM)*sizeof(float);
+    return (uint64_t)(passes-1)*(Q4_LOOP_WIDTH/4*q36_q4_attention_bytes(s) +
+                                 3ull*(Q4_LOOP_WIDTH-Q4_LOOP_WIDTH/4)*recurrent);
+}
+
+/* Caches grow with their conversations, so free memory may already be
+ * promised to them. Add up what all sessions can still claim. */
+static uint64_t q36_q4_unclaimed_bytes(const q36_engine *e) {
+    uint64_t bytes = 0;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    for (const q36_session *s = e->loop_sessions; s; s = s->next) {
+        const q36_q4_gpu *g = ((const q36_q4_state *)s->runtime)->gpu;
+        const uint64_t full = q36_q4_attention_bytes(s);
+        for (uint32_t i = 3; g && i < Q4_SLOTS; i += 4) if (q36_q4_slot_used(g,i)) {
+            uint64_t have = q36_gpu_tensor_bytes(g->k[i]) + q36_gpu_tensor_bytes(g->value[i]) +
+                            q36_gpu_tensor_bytes(g->index[i]);
+            if (have < full) bytes += full-have;
+        }
+    }
+#else
+    (void)e;
+#endif
+    return bytes;
+}
+
+static uint64_t q36_available_memory(void) {
+    unsigned long long kib = 0;
+    char line[128];
+    FILE *fp = fopen("/proc/meminfo","r");
+    while (fp && fgets(line,sizeof(line),fp)) if (sscanf(line,"MemAvailable: %llu",&kib) == 1) break;
+    if (fp) fclose(fp);
+    return kib ? kib*1024ull : UINT64_MAX;
+}
+
+int q36_session_set_loop(q36_session *s, int passes, char *err, size_t errlen) {
+    if (!s || passes < 1 || passes > Q36_LOOP_MAX || (passes > 1 && !q36_engine_has_loop(s->engine))) {
+        if (err && errlen) snprintf(err,errlen,"looping needs Qwen4 with --loop-file and 1-3 passes");
+        return 1;
+    }
+    const int old = q36_session_loop(s);
+    if (old == passes) return 0;
+    /* Check the final cache size now, not halfway through a long prompt, and
+     * keep some room for the rest of the system. */
+    const uint64_t need = q36_session_loop_bytes(s,passes), have = q36_session_loop_bytes(s,old);
+    const uint64_t taken = q36_q4_unclaimed_bytes(s->engine) + (512ull<<20), available = q36_available_memory();
+    if (need > have && available < need-have+taken) {
+        if (err && errlen) snprintf(err,errlen,"%d loop passes need %.0f MiB more memory, but only %.0f MiB is available",
+            passes,(need-have)/1048576.0,available > taken ? (available-taken)/1048576.0 : 0.0);
+        return 1;
+    }
+    q36_session_invalidate(s);
+    q36_q4_state *st = s->runtime;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (st->gpu) {
+        if (!q36_q4_gpu_set_passes(st,(uint32_t)passes)) {
+            (void)q36_q4_gpu_set_passes(st,1);
+            q36_session_invalidate(s);
+            if (err && errlen) snprintf(err,errlen,"cannot allocate caches for %d loop passes",passes);
+            return 1;
+        }
+    }
+#endif
+    st->passes = (uint32_t)passes;
+    q36_session_invalidate(s);
+    return 0;
+}
+
+/* One token answers the question, so the letters carry the whole decision. */
+static const char q36_loop_question[] =
+    "Classify the user's latest request. Do not answer it.\n"
+    "A = fix, debug or repair existing code or a broken system\n"
+    "B = plan or carry out a task with several dependent steps, tools, files or constraints\n"
+    "C = solve a math, logic-puzzle or competitive-programming problem\n"
+    "D = anything else: chat, facts, explanations, writing, translation, or new short code\n"
+    "Reply with one letter.";
+
+/* Set from labelled prompts; see docs/MODELS.md. */
+#define Q36_LOOP_THRESHOLD 0.0f
+
+static float q36_loop_letters(q36_session *s) {
+    const float *logits = q36_session_logits(s,NULL);
+    float v[4];
+    for (int i = 0; logits && i < 4; i++) {
+        char text[2] = {(char)('A'+i),0};
+        q36_tokens t = {0};
+        q36_tokenize_text(s->engine,text,&t);
+        v[i] = t.len == 1 ? logits[t.v[0]] : -INFINITY;
+        q36_tokens_free(&t);
+    }
+    return logits ? log(exp(v[0]-v[2])+exp(v[1]-v[2])) - log(1+exp(v[3]-v[2])) : -INFINITY;
+}
+
+static void q36_loop_lock(const q36_loop_host *host, bool on) {
+    if (host->lock) host->lock(host->ud,on);
+}
+
+int q36_session_assess_loop(q36_session *s, const q36_loop_host *host, const char *task,
+                            const q36_tokens *prompt, float *score, char *err, size_t errlen) {
+    *score = -INFINITY;
+    if (!s || !q36_engine_has_loop(s->engine)) return 1;
+    q36_tokens probe = {0};
+    if (prompt) {
+        q36_tokens_copy(&probe,prompt);
+        q36_tokenize_rendered_chat(s->engine,"\n</think>\n\n<|im_end|>\n<|im_start|>user\n",&probe);
+        q36_loop_lock(host,true);
+        q36_session_preserve_prompt(s);
+        q36_loop_lock(host,false);
+    } else {
+        /* The kind of task shows at the start or the end of a long message. */
+        enum { HEAD = 1500, TAIL = 1500 };
+        size_t n = strlen(task);
+        size_t head = n > HEAD+TAIL ? HEAD : n, tail = n > HEAD+TAIL ? n-TAIL : n;
+        while (head < n && head && (task[head] & 0xc0) == 0x80) head--;
+        while (tail < n && (task[tail] & 0xc0) == 0x80) tail++;
+        char *text = xmalloc(n+16);
+        snprintf(text,n+16,"%.*s%s%s",(int)head,task,tail < n ? "\n...\n" : "",task+tail);
+        q36_tokenize_rendered_chat(s->engine,"<|im_start|>user\nRequest:\n\"\"\"\n",&probe);
+        q36_tokenize_text(s->engine,text,&probe);   /* Quoted control markers stay plain text. */
+        q36_tokenize_rendered_chat(s->engine,"\n\"\"\"\n\n",&probe);
+        free(text);
+    }
+    q36_tokenize_rendered_chat(s->engine,q36_loop_question,&probe);
+    q36_tokenize_rendered_chat(s->engine,"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",&probe);
+    int rc = 0;
+    if (probe.len < s->ctx_size) {
+        rc = host->sync(host->ud,&probe,err,errlen);
+        if (!rc) *score = q36_loop_letters(s);
+        /* Going back uses up the saved prompt that a later rewind needs. */
+        if (!rc && prompt) rc = host->sync(host->ud,prompt,err,errlen);
+        q36_loop_lock(host,true);
+        if (!prompt) q36_session_invalidate(s);
+        else if (!rc) q36_session_preserve_prompt(s);
+        q36_loop_lock(host,false);
+    }
+    q36_tokens_free(&probe);
+    return rc;
+}
+
+bool q36_parse_loop(const char *text, int *passes) {
+    if (text && !strcmp(text,"auto")) *passes = Q36_LOOP_AUTO;
+    else if (text && text[0] >= '1' && text[0] <= '0'+Q36_LOOP_MAX && !text[1]) *passes = text[0]-'0';
+    else return false;
+    return true;
+}
+
+/* Auto never fails for lack of memory: the plain model answers instead. */
+static void q36_loop_apply(q36_session *s, const q36_loop_host *host, q36_loop_choice *c, int want, const char *reason) {
+    char why[160] = "";
+    c->reason = reason;
+    if (want == q36_session_loop(s)) return;
+    q36_loop_lock(host,true);
+    if (q36_session_set_loop(s,want,why,sizeof(why))) {
+        fprintf(stderr,"q36: running without looping: %s\n",why);
+        c->reason = "no memory";
+    } else c->switched = true;
+    q36_loop_lock(host,false);
+}
+
+int q36_session_start_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                           int cached, q36_loop_choice *c, char *err, size_t errlen) {
+    *c = (q36_loop_choice){.passes = q36_session_loop(s)};
+    if (!q36_engine_has_loop(s->engine)) {
+        if (r->requested <= 1) return 0;
+        snprintf(err,errlen,"loop passes need a server or program started with --loop-file");
+        return 1;
+    }
+    int rc = 0;
+    if (r->requested) {
+        c->reason = "requested";
+        if (r->requested != c->passes) {
+            q36_loop_lock(host,true);
+            rc = q36_session_set_loop(s,r->requested,err,errlen);
+            q36_loop_lock(host,false);
+            c->switched = !rc;
+        }
+    } else if (!r->thinking || !r->task) {
+        /* Keep a cached conversation as it is, but never start looping here. */
+        c->reason = r->thinking ? "not assessed" : "no thinking";
+        if (!cached) q36_loop_apply(s,host,c,1,c->reason);
+    } else if (cached) {
+        c->pending = r->new_message;
+        c->reason = "tool results";
+    } else {
+        /* Judge a short copy first, so a long prompt is read only once. */
+        const double start = q36_now_sec();
+        q36_loop_apply(s,host,c,1,NULL);
+        c->switched = false;
+        rc = q36_session_assess_loop(s,host,r->task,NULL,&c->score,err,errlen);
+        c->seconds = q36_now_sec()-start;
+        c->assessed = isfinite(c->score);
+        if (!rc) {
+            bool loop = c->score > Q36_LOOP_THRESHOLD;
+            q36_loop_apply(s,host,c,loop ? Q36_LOOP_AUTO_PASSES : 1,loop ? "suits looping" : "suits one pass");
+        }
+    }
+    c->passes = q36_session_loop(s);
+    return rc;
+}
+
+int q36_session_finish_loop(q36_session *s, const q36_loop_host *host, const q36_loop_request *r,
+                            const q36_tokens *prompt, q36_loop_choice *c, char *err, size_t errlen) {
+    if (!c->pending) return 0;
+    c->pending = false;
+    /* The answer could not change anything, so save the time. */
+    if (prompt->len > r->switch_max) { c->reason = "long prompt"; return 0; }
+    const double start = q36_now_sec();
+    int rc = q36_session_assess_loop(s,host,r->task,prompt,&c->score,err,errlen);
+    c->assessed = isfinite(c->score);
+    if (!rc && c->assessed) {
+        bool loop = c->score > Q36_LOOP_THRESHOLD;
+        q36_loop_apply(s,host,c,loop ? Q36_LOOP_AUTO_PASSES : 1,loop ? "suits looping" : "suits one pass");
+        /* A failed switch may also have dropped the tokens. */
+        if (q36_session_pos(s) != prompt->len) {
+            rc = host->sync(host->ud,prompt,err,errlen);
+            if (!rc) {
+                q36_loop_lock(host,true);
+                q36_session_preserve_prompt(s);
+                q36_loop_lock(host,false);
+            }
+        }
+    }
+    c->passes = q36_session_loop(s);
+    c->seconds = q36_now_sec()-start;
+    return rc;
 }
 
 static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char *err,size_t errlen);
@@ -15441,16 +15774,16 @@ uint64_t q36_session_kv_bytes(const q36_session *s) {
             if (s->prompt_logits) bytes += Q36_N_VOCAB*sizeof(float);
             bytes += q36_gpu_tensor_bytes(g->prompt_draft) +
                      q36_gpu_tensor_bytes(g->prompt.ple_hist) + q36_gpu_tensor_bytes(g->prompt.index);
-            for (uint32_t i=g->first;i<=g->last;i++)
+            for (uint32_t i=0;i<Q4_SLOTS;i++)
                 bytes += q36_gpu_tensor_bytes(g->prompt.state[i]) + q36_gpu_tensor_bytes(g->prompt.hist[i]);
-            for (uint32_t il=3;il<Q36_N_LAYER;il+=4)
+            for (uint32_t il=3;il<Q4_SLOTS;il+=4)
                 bytes += q36_gpu_tensor_bytes(g->k[il]) + q36_gpu_tensor_bytes(g->value[il]);
             if (g->mtp)
                 bytes += q36_gpu_tensor_bytes(g->k[Q36_N_LAYER]) + q36_gpu_tensor_bytes(g->value[Q36_N_LAYER]);
             return bytes;
         }
 #endif
-        return (uint64_t)(Q36_N_LAYER/4)*st->cap*(2 * Q36_N_HEAD_KV * Q36_N_HEAD_DIM * sizeof(uint16_t));
+        return (uint64_t)((st->passes > 1 ? Q4_SLOTS : Q36_N_LAYER)/4)*st->cap*(2 * Q36_N_HEAD_KV * Q36_N_HEAD_DIM * sizeof(uint16_t));
     }
 #ifndef Q36_NO_GPU
     if (q36_engine_uses_vulkan_runtime(s->engine)) {
@@ -15806,6 +16139,143 @@ static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rema
     return 0;
 }
 
+/* Qwen4 keeps recurrent state, PLE history and QSA rows. Saving them avoids
+ * replaying the whole prefix when a conversation comes back. */
+typedef struct {
+    uint64_t model, steering;
+    uint32_t key_type, value_type, layout, logits;
+    int32_t ple_prev[3];
+    uint32_t draft_rows;
+} qwen4_disk_header;
+
+enum { QWEN4_DISK_SYNC_BYTES = 32 << 20 };
+
+static uint32_t qwen4_disk_layout(const q36_q4_gpu *g) {
+    return 1u | (g->cache.nvfp4 ? 2u : 0u) | (g->cache.aligned ? 4u : 0u) | (g->cache_index ? 8u : 0u) | (g->mtp ? 16u : 0u);
+}
+
+static uint64_t qwen4_disk_row_bytes(const q36_q4_gpu *g, unsigned part, unsigned rows) {
+    if (part == 0) return (uint64_t)rows * q36_kv_cache_row_bytes(g->cache.k, 512);
+    if (part == 1) return (uint64_t)rows * q36_kv_cache_row_bytes(g->cache.v, 512);
+    return g->cache_index ? q36_q4_index_bytes(rows, g->cache.nvfp4) : (uint64_t)rows * 128 * sizeof(float);
+}
+
+/* Lists the live part of every tensor, always in the same order. */
+static unsigned qwen4_disk_tensors(const q36_q4_gpu *g, unsigned rows, unsigned draft_rows, q36_gpu_tensor **t, uint64_t *bytes) {
+    unsigned n = 0;
+    for (uint32_t il = g->first; il <= g->last; il++) {
+        if (g->state[il]) {
+            t[n] = g->state[il]; bytes[n++] = q36_gpu_tensor_bytes(g->state[il]);
+            t[n] = g->hist[il]; bytes[n++] = q36_gpu_tensor_bytes(g->hist[il]);
+        } else if (g->k[il]) {
+            t[n] = g->k[il]; bytes[n++] = qwen4_disk_row_bytes(g, 0, rows);
+            t[n] = g->value[il]; bytes[n++] = qwen4_disk_row_bytes(g, 1, rows);
+            t[n] = g->index[il]; bytes[n++] = qwen4_disk_row_bytes(g, 2, rows);
+        }
+    }
+    if (g->ple_hist) { t[n] = g->ple_hist; bytes[n++] = q36_gpu_tensor_bytes(g->ple_hist); }
+    /* The MTP layer trails the target by one row and starts from its last residual. */
+    if (g->mtp) {
+        t[n] = g->k[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 0, draft_rows);
+        t[n] = g->value[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 1, draft_rows);
+        t[n] = g->index[Q36_N_LAYER]; bytes[n++] = qwen4_disk_row_bytes(g, 2, draft_rows);
+        t[n] = g->mtp->hidden; bytes[n++] = q36_gpu_tensor_bytes(g->mtp->hidden);
+    }
+    return n;
+}
+
+static uint64_t qwen4_disk_bytes(const q36_q4_gpu *g, unsigned rows, unsigned draft_rows, bool logits) {
+    q36_gpu_tensor *t[160];
+    uint64_t bytes[160], total = sizeof(qwen4_disk_header) + (uint64_t)rows * sizeof(int32_t);
+    unsigned n = qwen4_disk_tensors(g, rows, draft_rows, t, bytes);
+    for (unsigned i = 0; i < n; i++) total += bytes[i];
+    return total + (logits ? (uint64_t)Q36_N_VOCAB * sizeof(float) : 0);
+}
+
+/* A long conversation is over 1 GiB. Do not let it fill the page cache of a
+ * machine whose memory is already taken by the model. */
+static void qwen4_disk_drop_cache(FILE *fp, bool write) {
+#ifdef __linux__
+    if (write) { fflush(fp); fdatasync(fileno(fp)); }
+    posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)fp; (void)write;
+#endif
+}
+
+static int qwen4_disk_io(q36_q4_gpu *g, FILE *fp, unsigned rows, unsigned draft_rows, uint64_t *remaining, char *err, size_t errlen) {
+    q36_gpu_tensor *t[160];
+    uint64_t bytes[160], pending = 0;
+    unsigned n = qwen4_disk_tensors(g, rows, draft_rows, t, bytes);
+    for (unsigned i = 0; i < n; i++) {
+        if (!t[i] || q36_gpu_tensor_bytes(t[i]) < bytes[i]) {
+            q36_payload_set_err(err, errlen, "Qwen4 checkpoint does not fit its tensors");
+            return 1;
+        }
+        if (q36_payload_tensor_io(fp, t[i], bytes[i], remaining, err, errlen)) return 1;
+        pending += bytes[i];
+        if (pending >= QWEN4_DISK_SYNC_BYTES) { qwen4_disk_drop_cache(fp, !remaining); pending = 0; }
+    }
+    qwen4_disk_drop_cache(fp, !remaining);
+    return 0;
+}
+
+static int qwen4_disk_save(q36_session *s, FILE *fp, unsigned rows, char *err, size_t errlen) {
+    q36_q4_state *st = s->runtime;
+    q36_q4_gpu *g = st->gpu;
+    q36_payload_header h = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_QWEN4, rows};
+    qwen4_disk_header m = {s->qwen4_disk_key, q36_session_directional_steering_key(s), g->cache.k, g->cache.v, qwen4_disk_layout(g), s->logits_host_valid,
+                           {st->ple_prev[0], st->ple_prev[1], st->ple_prev[2]}, g->mtp ? g->mtp->cached : 0};
+    return q36_payload_write_bytes(fp, &h, sizeof(h), err, errlen) ||
+           q36_payload_write_bytes(fp, &m, sizeof(m), err, errlen) ||
+           q36_payload_write_bytes(fp, s->checkpoint.v, rows*sizeof(int32_t), err, errlen) ||
+           (m.logits && q36_payload_write_bytes(fp, s->logits, (uint64_t)Q36_N_VOCAB*sizeof(float), err, errlen)) ||
+           qwen4_disk_io(g, fp, rows, m.draft_rows, NULL, err, errlen);
+}
+
+static int qwen4_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining, char *err, size_t errlen) {
+    qwen4_disk_header m;
+    uint64_t bytes = remaining;
+    if (!s->qwen4_disk_key || !rows || rows >= (unsigned)s->ctx_size) {
+        q36_payload_set_err(err, errlen, "Qwen4 checkpoint does not fit current context");
+        return 1;
+    }
+    q36_q4_state *st = s->runtime;
+    q36_q4_gpu *g = st->gpu;
+    if (q36_payload_read_bytes(fp, &m, sizeof(m), &remaining, err, errlen)) return 1;
+    if (m.model != s->qwen4_disk_key || m.steering != q36_session_directional_steering_key(s) || m.key_type != (uint32_t)g->cache.k || m.value_type != (uint32_t)g->cache.v ||
+        m.layout != qwen4_disk_layout(g) || m.logits > 1 || m.draft_rows > rows || bytes != qwen4_disk_bytes(g, rows, m.draft_rows, m.logits)) {
+        q36_payload_set_err(err, errlen, "incompatible Qwen4 checkpoint");
+        return 1;
+    }
+    q36_q4_gpu_ple_discard(g);
+    q36_session_invalidate(s);
+    if (!q36_q4_reserve(st, rows, (uint32_t)s->ctx_size) || !q36_q4_gpu_reserve(g, st->cap, 0)) {
+        q36_payload_set_err(err, errlen, "failed to reserve Qwen4 checkpoint");
+        return 1;
+    }
+    q36_tokens *t = &s->checkpoint;
+    if ((unsigned)t->cap < rows) {
+        t->v = xrealloc(t->v, rows*sizeof(*t->v));
+        t->cap = rows;
+    }
+    if (q36_payload_read_bytes(fp, t->v, rows*sizeof(int32_t), &remaining, err, errlen)) return 1;
+    for (unsigned i = 0; i < rows; i++) if ((unsigned)t->v[i] >= Q36_N_VOCAB) {
+        q36_payload_set_err(err, errlen, "invalid Qwen4 checkpoint token");
+        return 1;
+    }
+    if ((m.logits && q36_payload_read_bytes(fp, s->logits, (uint64_t)Q36_N_VOCAB*sizeof(float), &remaining, err, errlen)) ||
+        qwen4_disk_io(g, fp, rows, m.draft_rows, &remaining, err, errlen)) return 1;
+    for (unsigned i = 0; i < 3; i++) st->ple_prev[i] = m.ple_prev[i];
+    if (g->mtp) { g->mtp->cached = m.draft_rows; g->mtp->misses = g->mtp->pause = 0; }
+    s->logits_host_valid = m.logits;
+    s->gpu_top2_valid = false;
+    t->len = rows;
+    s->checkpoint_valid = true;
+    return 0;
+}
+
+
 static int ink_payload_target(q36_session *s, FILE *fp, unsigned rows, bool logits,
                               uint64_t *remaining, char *err, size_t errlen) {
     ink_vk *g = s->runtime;
@@ -16100,6 +16570,22 @@ bool q36_session_enable_muse_disk_cache(q36_session *s) {
     return false;
 }
 
+bool q36_session_enable_qwen4_disk_cache(q36_session *s) {
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    /* Adapters and extra passes change the state in ways the file does not
+     * record. Those sessions keep token-only checkpoints. */
+    if (s && !s->dist && s->engine->variant == Q36_VARIANT_QWEN4_35B && s->engine->backend == Q36_BACKEND_VULKAN &&
+        !s->engine->lora && !s->engine->loop && !s->engine->ssd_streaming && !q36_dist_enabled(&s->engine->distributed)) {
+        /* Without MTP the draft weights are mapped PROT_NONE. Reading them would fault. */
+        s->qwen4_disk_key = q36_model_fingerprint(&s->engine->model, true) ^ s->engine->model.ngram.bytes;
+        return s->qwen4_disk_key != 0;
+    }
+#else
+    (void)s;
+#endif
+    return false;
+}
+
 #include "q36_nemochonk_state.inc"
 
 uint64_t q36_session_payload_bytes(q36_session *s) {
@@ -16110,6 +16596,10 @@ uint64_t q36_session_payload_bytes(q36_session *s) {
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
         return sizeof(q36_payload_header) + muse_disk_bytes(s->runtime, rows, s->logits_host_valid);
+    if (rows && s->qwen4_disk_key) {
+        const q36_q4_gpu *g = ((q36_q4_state *)s->runtime)->gpu;
+        return sizeof(q36_payload_header) + qwen4_disk_bytes(g, rows, g->mtp ? g->mtp->cached : 0, s->logits_host_valid);
+    }
     if (rows && s->ink_disk_cache) {
         ink_dspark *d = ink_payload_draft(s);
         return sizeof(q36_payload_header) + INK_DISK_FIELDS * sizeof(uint32_t) + 3 * sizeof(uint64_t) +
@@ -16252,6 +16742,8 @@ int q36_session_save_payload(q36_session *s, FILE *fp, char *err, size_t errlen)
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (rows && s->muse_disk_key)
         return muse_disk_save(s, fp, rows, err, errlen);
+    if (rows && s->qwen4_disk_key)
+        return qwen4_disk_save(s, fp, rows, err, errlen);
     if (rows && s->ink_disk_cache)
         return ink_save_vk_payload(s, fp, err, errlen);
 #endif
@@ -16425,6 +16917,51 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
     return 0;
 }
 
+/* Replaying a long token-only checkpoint takes minutes. Callers that schedule
+ * or report prefill need the tokens, not a load that blocks until it is done. */
+int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload_bytes,
+                                      q36_tokens *out, char *err, size_t errlen) {
+    if (!s || !fp || !out) {
+        q36_payload_set_err(err, errlen, "invalid payload load arguments");
+        return -1;
+    }
+    const off_t start = ftello(fp);
+    uint64_t remaining = payload_bytes;
+    q36_payload_header h;
+    if (start < 0 || q36_payload_read_bytes(fp, &h, sizeof(h), &remaining, err, errlen)) {
+        q36_payload_set_err(err, errlen, "failed to read session payload header");
+        return -1;
+    }
+    if (h.magic != Q36_PAYLOAD_MAGIC) {
+        q36_payload_set_err(err, errlen, "unsupported session payload format");
+        return -1;
+    }
+    if (h.version != Q36_PAYLOAD_VERSION_TOKEN_ONLY) {
+        if (fseeko(fp, start, SEEK_SET) == 0) return 0;
+        q36_payload_set_err(err, errlen, "failed to rewind session payload");
+        return -1;
+    }
+    if (!h.n_tokens || h.n_tokens >= (uint32_t)s->ctx_size) {
+        q36_payload_set_err(err, errlen, "token-only checkpoint does not fit current context");
+        return -1;
+    }
+    if (remaining != (uint64_t)h.n_tokens * sizeof(int32_t)) {
+        q36_payload_set_err(err, errlen, "mismatched token-only payload size");
+        return -1;
+    }
+    out->len = 0;
+    for (uint32_t i = 0; i < h.n_tokens; i++) {
+        int32_t tok = 0;
+        if (q36_payload_read_bytes(fp, &tok, sizeof(tok), &remaining, err, errlen)) return -1;
+        if (tok < 0 || (uint32_t)tok >= Q36_N_VOCAB) {
+            q36_payload_set_err(err, errlen, "invalid token in token-only checkpoint");
+            return -1;
+        }
+        q36_tokens_push(out, tok);
+    }
+    return 1;
+}
+
 int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
     if (!s || !fp) {
         if (err && errlen) snprintf(err, errlen, "invalid payload load arguments");
@@ -16448,6 +16985,8 @@ int q36_session_load_payload(q36_session *s, FILE *fp, uint64_t payload_bytes, c
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (version == Q36_PAYLOAD_VERSION_MUSE)
         return muse_disk_load(s, fp, third, remaining, err, errlen);
+    if (version == Q36_PAYLOAD_VERSION_QWEN4)
+        return qwen4_disk_load(s, fp, third, remaining, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)
         return ink_load_vk_payload(s, fp, third, remaining, err, errlen);
 #endif

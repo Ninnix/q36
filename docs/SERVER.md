@@ -50,6 +50,7 @@ file option to the server command. The worker needs only the target GGUF.
 
 - `GET /v1/models`
 - `GET /v1/models/<loaded-model-id>`
+- `GET /metrics` ([Prometheus metrics](#usage-and-metrics))
 - `POST /v1/chat/completions`
 - `POST /v1/responses`
 - `POST /v1/completions`
@@ -127,8 +128,16 @@ processing the prompt. During long waits it sends SSE comments about every
 10 seconds. These keep the connection active without adding output tokens.
 An absolute client deadline still needs to cover the full request.
 
+Streams from `/v1/chat/completions` can set `return_progress: true`, a
+llama.cpp extension, to get chunks with an empty `delta` and a
+`prompt_progress` object instead of comments. `total`, `cache` and `processed`
+count prompt tokens, and `processed` includes the cached ones. They arrive up
+to once a second while the prompt is read, and every 10 seconds with
+`processed: 0` while the request waits for a session.
+
 While reading request headers or the body, the server allows 60 seconds
-of inactivity between reads. A stalled upload receives HTTP 408 with
+of inactivity between reads. Headers must arrive within 60 seconds in total,
+and a body must average 64 KiB/s after its first minute. A stalled upload receives HTTP 408 with
 error type `request_timeout` before it enters the inference queue. Malformed
 requests and premature EOF still receive HTTP 400.
 
@@ -138,7 +147,8 @@ default.
 
 For fixed-length greedy generation, requests may set `ignore_eos: true`
 with an explicit `temperature: 0`. Context limits, stop strings, and client
-stops still apply. Cache usage is reported in each API's usage fields.
+stops still apply. Token counts are described in
+[Usage and metrics](#usage-and-metrics).
 
 Minimal OpenAI example:
 
@@ -150,6 +160,99 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "messages":[{"role":"user","content":"List three Redis design principles."}],
     "stream":true
   }'
+```
+
+## API keys
+
+By default anyone who can reach the port can use the server. Before using
+`--host` with anything but the loopback address, put keys in a file, one per
+line, that only you can read:
+
+```sh
+mkdir -p ~/.config/q36
+(umask 077; openssl rand -hex 32 > ~/.config/q36/api-keys)
+./q36-server --host 0.0.0.0 --api-key-file ~/.config/q36/api-keys
+curl -H "Authorization: Bearer $(cat ~/.config/q36/api-keys)" http://127.0.0.1:8000/v1/models
+```
+
+Lines starting with `#` are comments. `--api-key KEY[,KEY...]`, `Q36_API_KEY`
+and `Q36_API_KEY_FILE` add keys too. Keys given on the command line show up in
+the process list. The options, headers and error match llama.cpp's server.
+
+Clients send `Authorization: Bearer KEY`, or `X-Api-Key: KEY` as Anthropic
+clients do. A missing or wrong key gets HTTP 401 before the body is read. Only
+`GET /health`, `GET /v1/health` and `OPTIONS` work without one. The server
+reads the keys at startup, so restart it after a change. It stops if the file
+is unreadable or has no key.
+
+Requests and keys travel unencrypted. On a network you do not trust, use a
+VPN or an HTTPS proxy in front of the server.
+
+## Request queue
+
+A request that finds every session busy waits, in arrival order. Up to 20 may
+wait; `--queue-max N` changes that, and 0 refuses requests at once when all
+sessions are busy. Further requests get HTTP 503 with `Retry-After: 5` and
+error type `overloaded_error`, or 529 on `/v1/messages`. A waiting request
+whose client disconnects is dropped within about a second.
+
+The server also accepts at most 64 connections beyond the running and waiting
+requests, and 128 MiB of request bodies at once.
+
+## Usage and metrics
+
+Every reply reports its token counts in the API's own `usage` format:
+
+| API | Cached prompt tokens | Reasoning tokens |
+|---|---|---|
+| Chat, Completions | `prompt_tokens_details.cached_tokens` | `completion_tokens_details.reasoning_tokens` |
+| Responses | `input_tokens_details.cached_tokens` | `output_tokens_details.reasoning_tokens` |
+| Anthropic Messages | `cache_read_input_tokens` | not reported |
+
+Reasoning tokens are part of the output count and include the closing think
+marker. They are counted even when reasoning text is not returned.
+MTP drafts are not reported as `accepted_prediction_tokens`, which OpenAI
+reserves for its Predicted Outputs feature.
+
+Chat and Completions also return `timings`, a llama.cpp extension that is not
+part of the OpenAI API. `prompt_n` and `prompt_per_second` cover only the
+prompt tokens evaluated for this request; `cache_n` counts the reused ones.
+Streams send `usage` and `timings` in the last chunk when the request sets
+`stream_options.include_usage`.
+
+With `--loop-file`, `timings` also holds `loop_passes` and `loop_reason`, plus
+`loop_score` and `loop_ms` when the model judged the prompt. Requests can set
+`loop_passes` to `"auto"`, 1, 2 or 3; see [Looped layers](MODELS.md#looped-layers).
+
+`GET /metrics` returns server totals since startup in Prometheus text format:
+
+- `q36_requests_total{endpoint,outcome}`: outcomes are `stop`, `length`,
+  `tool_calls`, `error`, `cancelled` (the client left) and `rejected`
+  (invalid or too long).
+- `q36_prompt_tokens_total`, `q36_prompt_tokens_cached_total`,
+  `q36_output_tokens_total`, `q36_reasoning_tokens_total`
+- `q36_decode_steps_total`: output tokens divided by steps shows the MTP gain.
+- `q36_requests_running`, `q36_requests_waiting`, `q36_sessions`,
+  `q36_context_tokens`, `q36_info{model}`
+- `q36_queue_limit`, `q36_queue_full_total`: requests refused with a full queue.
+- `q36_unauthorized_total`: requests refused for a missing or wrong key.
+- Histograms: `q36_request_queue_seconds`, `q36_time_to_first_token_seconds`,
+  `q36_time_per_output_token_seconds`, `q36_request_duration_seconds`
+- With `--loop-file`, `q36_loop_*_total{passes}`: requests, automatic choices,
+  tokens, and the seconds spent on prefill, decode and choosing. Compare
+  reasoning tokens and decode time per request between pass counts.
+
+Requests are added when they end. An interrupted prefill counts as a request
+but adds no prompt tokens. The endpoint exposes totals and the model name,
+never prompts or replies. With [API keys](#api-keys) it needs one too:
+
+```yaml
+scrape_configs:
+  - job_name: q36
+    authorization:              # only with API keys
+      credentials_file: /etc/prometheus/q36-key   # holds one key and nothing else
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
 ```
 
 ## Session scheduling
@@ -227,7 +330,9 @@ One coordinator owns model execution. Decode-ready slots coalesce for up to
 2 ms and advance in one model step. Prefills run round-robin in bounded
 quanta: 2048 tokens while no generation is active and 128 while any generation
 is active. This prevents one large prompt from blocking every active decoder.
-MTP speculative decoding is disabled in batched mode.
+With resident Qwen4, `--mtp` also works here: the coordinator gives each
+decode-ready slot its own draft and verify step in turn. Other models disable
+MTP in batched mode.
 
 Resident context memory is multiplied by `N`; startup prints both the
 per-session estimate and the total. Choose `N` and `--ctx` so all session KV,

@@ -1,0 +1,51 @@
+#version 460
+/* Vector steps of the recurrent-depth bridge. One workgroup owns one residual
+ * stream of one token, so results do not depend on the batch size. */
+layout(local_size_x=64) in;
+const uint COPY=0, NORM=1, ENTRY=2, MIX=3;
+layout(binding=0) readonly buffer Gates { float w[]; };
+layout(binding=1) readonly buffer A { float a[]; };     /* COPY, NORM: input. ENTRY: anchor. */
+layout(binding=2) readonly buffer B { float b[]; };     /* ENTRY: normalized previous pass. */
+layout(binding=3) readonly buffer C { float c[]; };     /* ENTRY, MIX: low-rank output. */
+layout(binding=4) buffer Output { float r[]; };
+/* Strides and gate positions count floats. */
+layout(push_constant) uniform Push {
+    uint mode, width, gate0, gate1, a_stride, b_stride, c_stride, r_stride;
+} p;
+shared vec3 sums[64];
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, at=gl_WorkGroupID.x*p.width, token=gl_WorkGroupID.y;
+    uint ai=token*p.a_stride+at, bi=token*p.b_stride+at, ci=token*p.c_stride+at, ri=token*p.r_stride+at;
+    if (p.mode==COPY) {
+        for (uint i=lane;i<p.width;i+=64) r[ri+i]=a[ai+i];
+        return;
+    }
+    precise vec3 sum=vec3(0);
+    for (uint i=lane;i<p.width;i+=64) {
+        vec3 v=p.mode==NORM ? vec3(a[ai+i],0,0) :
+            p.mode==ENTRY ? vec3(a[ai+i],c[ci+i],b[bi+i]) : vec3(r[ri+i],c[ci+i],0);
+        sum+=v*v;
+    }
+    sums[lane]=sum;
+    for (uint step=32;step>0;step/=2) {
+        barrier();
+        if (lane<step) sums[lane]+=sums[lane+step];
+    }
+    barrier();
+    precise vec3 rms=sqrt(sums[0]/float(p.width)+1e-6);
+    for (uint i=lane;i<p.width;i+=64) {
+        uint g0=p.gate0+at+i, g1=p.gate1+at+i;
+        precise float y;
+        if (p.mode==NORM) y=a[ai+i]/rms.x*w[g0];
+        else {
+            precise float delta=c[ci+i]*(rms.x/rms.y);
+            if (p.mode==MIX) y=w[g0]*r[ri+i]+w[g1]*delta;
+            else {
+                precise float state=b[bi+i]*(rms.x/rms.z);
+                y=a[ai+i]+w[g0]*(state-a[ai+i])+w[g1]*delta;
+            }
+        }
+        r[ri+i]=y;
+    }
+}

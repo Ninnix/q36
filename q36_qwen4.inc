@@ -150,6 +150,7 @@ static void q36_q4_grouped_rms(float *out, const float *x, const float *g, uint3
 
 typedef struct {
     uint32_t cap;
+    uint32_t passes;    /* Through the looped layers; 1 is the plain model. */
     void *gpu;
     float *lin_state;   /* [layer][Hv][Dv][Dk] */
     float *lin_hist;    /* [layer][K-1][conv_dim], oldest first, raw qkv */
@@ -161,12 +162,13 @@ typedef struct {
     float last_h[2560];
 } q36_q4_state;
 
-static void q36_q4_state_init(q36_q4_state *st, uint32_t cap, const q36_engine *e) {
-    const uint64_t L = Q36_N_LAYER;
+static void q36_q4_state_init(q36_q4_state *st, uint32_t cap, const q36_engine *e, uint32_t passes) {
+    const uint64_t L = passes > 1 ? Q4_SLOTS : Q36_N_LAYER;
     const uint64_t conv_dim = Q36_N_SSM_CONV_DIM;
     const uint64_t hc_dim = (uint64_t)Q36_N_EMBD * 4u;
     memset(st, 0, sizeof(*st));
     st->cap = cap;
+    st->passes = passes;
     for (uint32_t i = 0; i < 3; i++) st->ple_prev[i] = 248044;
     if (e->backend == Q36_BACKEND_VULKAN) return;
     uint64_t recurrent = L - L / Q36_FULL_ATTENTION_INTERVAL;
@@ -462,6 +464,9 @@ static void q36_q4_attention(const q36_model *m, const q36_layer_weights *l, uin
     q36_q4_matvec(m, l->attn_q, x, qg);
     q36_q4_matvec(m, l->attn_k, x, kc);
     q36_q4_matvec(m, l->attn_v, x, vc);
+    q36_q4_lora_apply(l,Q4_LORA_Q,x,qg);
+    q36_q4_lora_apply(l,Q4_LORA_K,x,kc);
+    q36_q4_lora_apply(l,Q4_LORA_V,x,vc);
     const float *gqn = q36_q4_f32(m, l->attn_q_norm);
     const float *gkn = q36_q4_f32(m, l->attn_k_norm);
     for (uint32_t h = 0; h < H; h++) {
@@ -481,6 +486,7 @@ static void q36_q4_attention(const q36_model *m, const q36_layer_weights *l, uin
     q36_full_attn_scores_ctx scores = {.out=o,.q=q,.qg=qg,.cache=&cache,.selected=selected,.pos0=cache.len-1};
     q36_parallel_for_rows(H,1,g_q36_q4_threads,q36_full_attn_scores_worker,&scores);
     q36_q4_matvec(m, l->attn_output, o, out);
+    q36_q4_lora_apply(l,Q4_LORA_OUT,o,out);
     free(selected); free(o); free(q); free(qg);
 }
 
@@ -544,7 +550,7 @@ static float q36_q4_steering_scale(const q36_session *s, uint32_t il, bool ffn) 
     return ffn ? s->directional_steering_ffn_scale : s->directional_steering_attn_scale;
 }
 
-static bool q36_q4_layer(q36_session *s, uint32_t il, int token, uint32_t pos, float *R) {
+static bool q36_q4_layer(q36_session *s, uint32_t il, uint32_t slot, int token, uint32_t pos, float *R) {
     const q36_model *m=&s->engine->model;
     const q36_layer_weights *l=&s->engine->weights.layer[il];
     q36_q4_state *st=s->runtime;
@@ -554,8 +560,8 @@ static bool q36_q4_layer(q36_session *s, uint32_t il, int token, uint32_t pos, f
     if (!q36_q4_dump_residual(s,Q36_DUMP_RESIDUAL_PRE,il,pos,R)) return false;
     q36_q4_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
     if (!q36_dump_activation_cpu(s,Q36_DUMP_ATTN_NORM,il,mixed)) return false;
-    if (!q36_layer_is_full_attention(il)) q36_q4_linear(m, l, il, st, mixed, blk);
-    else q36_q4_attention(m, l, il, st, mixed, pos, blk);
+    if (!q36_layer_is_full_attention(il)) q36_q4_linear(m, l, slot, st, mixed, blk);
+    else q36_q4_attention(m, l, slot, st, mixed, pos, blk);
     q36_directional_steering_project_rows(blk,s->engine->directional_steering_dirs,il,1,
                                          q36_q4_steering_scale(s,il,false));
     if (!q36_dump_activation_cpu(s,Q36_DUMP_ATTN_OUT,il,blk)) return false;
@@ -583,6 +589,8 @@ static bool q36_q4_forward_slice_token(q36_session *s,
     const q36_weights *w=&s->engine->weights;
     const uint32_t E = Q36_N_EMBD, hc = 4u, hc_dim = E * hc;
     bool ok = false;
+    const uint32_t passes = ((q36_q4_state *)s->runtime)->passes;
+    float *history = passes > 1 ? xmalloc(2*hc_dim*sizeof(float)) : NULL;
     float *R = xmalloc(hc_dim * sizeof(float));
     float *mixed = xmalloc(E * sizeof(float));
     if (input) memcpy(R,input,hc_dim*sizeof(float));
@@ -590,8 +598,11 @@ static bool q36_q4_forward_slice_token(q36_session *s,
         q36_q4_row(m, w->token_embd, (uint64_t)token, R);
         for (uint32_t i = 1; i < hc; i++) memcpy(R + (uint64_t)i * E, R, E * sizeof(float));
     }
-    for (uint32_t il = first; il <= last; il++) {
-        if (!q36_q4_layer(s,il,token,pos,R)) goto done;
+    for (uint32_t step = first; step < q36_q4_steps(last,passes); step++) {
+        const q36_q4_step q = q36_q4_step_at(step,passes);
+        const uint32_t il = q.il;
+        q36_q4_loop_step(s->engine->loop,passes,q,R,history,history ? history+hc_dim : NULL);
+        if (!q36_q4_layer(s,il,q.slot,token,pos,R)) goto done;
         if (!q36_all_finite(R, hc_dim)) {
             fprintf(stderr, "q36: non-finite qwen4exp residual at layer %u\n", il);
             goto done;
@@ -606,6 +617,7 @@ static bool q36_q4_forward_slice_token(q36_session *s,
     }
     ok = true;
 done:
+    free(history);
     free(mixed);
     free(R);
     return ok;
@@ -638,7 +650,7 @@ static bool q36_q4_reserve(q36_q4_state *st, uint32_t need, uint32_t limit) {
         st->cap = cap;
         return true;
     }
-    uint32_t layers = Q36_N_LAYER / 4;
+    uint32_t layers = (st->passes > 1 ? Q4_SLOTS : Q36_N_LAYER) / 4;
     st->attn_k = q36_q4_grow_rows(st->attn_k,layers,st->cap,cap,512*sizeof(uint16_t));
     st->attn_v = q36_q4_grow_rows(st->attn_v,layers,st->cap,cap,512*sizeof(uint16_t));
     st->idx_k = q36_q4_grow_rows(st->idx_k,layers,st->cap,cap,128*sizeof(float));

@@ -1,0 +1,47 @@
+#version 460
+/* Low-rank adapter: DOWN computes lo = A*x, UP adds scale*(B*lo) to a finished
+ * projection.
+ * SET stores B*lo without adding. Each output depends only on its own token row, so prefill,
+ * verification and single-token decode produce identical bits. */
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint UP=0;
+layout(binding=0) readonly buffer Weights { uint w[]; };
+layout(binding=1) readonly buffer Input { float x[]; };
+layout(binding=2) buffer Output { float y[]; };
+/* Strides count floats; first counts packed F16 pairs. */
+layout(push_constant) uniform Push { uint width, rows, first, in_stride, out_stride; float scale; } p;
+shared float sums[64];
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, token=gl_WorkGroupID.y;
+    uint pairs=p.width/2, in_row=token*p.in_stride;
+    if (UP!=0) {
+        /* Rank is small: one lane owns an output row. */
+        uint row=gl_GlobalInvocationID.x;
+        if (row>=p.rows) return;
+        precise float sum=0;
+        for (uint i=0;i<pairs;i++) {
+            vec2 v=unpackHalf2x16(w[p.first+row*pairs+i]);
+            sum+=v.x*x[in_row+2*i];
+            sum+=v.y*x[in_row+2*i+1];
+        }
+        precise float delta=p.scale*sum;
+        if (UP==2) y[token*p.out_stride+row]=delta;
+        else y[token*p.out_stride+row]+=delta;
+        return;
+    }
+    /* Inputs are wide: one workgroup owns a rank row and sums its lanes. */
+    uint row=gl_WorkGroupID.x;
+    precise float sum=0;
+    for (uint i=lane;i<pairs;i+=64) {
+        vec2 v=unpackHalf2x16(w[p.first+row*pairs+i]);
+        sum+=v.x*x[in_row+2*i];
+        sum+=v.y*x[in_row+2*i+1];
+    }
+    sums[lane]=sum;
+    for (uint step=32;step>0;step/=2) {
+        barrier();
+        if (lane<step) sums[lane]+=sums[lane+step];
+    }
+    if (lane==0) y[token*p.out_stride+row]=sums[0];
+}

@@ -292,6 +292,30 @@ agent:
   reasoning_effort: high
 ```
 
+If the server uses [API keys](SERVER.md#api-keys), or several agents share it,
+define it as a named provider instead. Hermes reads the key from
+`Q36_API_KEY` in `~/.hermes/.env`:
+
+```yaml
+model:
+  provider: q36
+  default: qwen4-35b-a3b
+providers:
+  q36:
+    base_url: "http://127.0.0.1:8000/v1"
+    api_key: ${Q36_API_KEY}
+    api_mode: chat_completions
+    extra_body:
+      return_progress: true
+delegation:
+  max_concurrent_children: 4
+```
+
+`return_progress` keeps Hermes 1.0.6 from treating a long wait as a stalled
+stream, since it ignores SSE comments. Hermes runs up to 10 subagents at once by
+default; a lower limit shortens the [queue](SERVER.md#request-queue). It retries
+a 503 from a full queue and does not retry a 401.
+
 For [NemoChonk with vision](MODELS.md#vision), set `model.default` to
 `nemochonk-nano-95b-a7b` and add `supports_vision: true` under `model`.
 This sends the attachment directly to QuarkStar. Without that setting,
@@ -419,4 +443,4 @@ when restoring a checkpoint from disk.
 
 The examples select Qwen4. For other models, use the model ID returned
 by `/v1/models`. The `q36-local` API key is a placeholder for clients
-that require a value.
+that require a value; with [API keys](SERVER.md#api-keys) set, use a real one.
