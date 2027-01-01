@@ -1282,9 +1282,18 @@ int q36_kvstore_try_load_text(q36_kvstore *kc,
     }
     char err[160] = {0};
     int loaded = 0;
-    if (header_ok &&
-        q36_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err)) == 0)
-    {
+    q36_tokens replay = {0};
+    if (header_ok && !q36_session_restore_payload(session, fp, hdr.payload_bytes,
+                                                   &replay, err, sizeof(err))) {
+        /* This lookup only returns actual hits. Let the caller prefill a
+         * token-only prefix together with the rest of the prompt. */
+        if (replay.len) {
+            q36_tokens_free(&replay);
+            fclose(fp);
+            free(cached_text);
+            free(path);
+            return 0;
+        }
         const q36_tokens *loaded_tokens = q36_session_tokens(session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
             loaded = (int)hdr.tokens;
@@ -1311,6 +1320,7 @@ int q36_kvstore_try_load_text(q36_kvstore *kc,
                     path);
         }
     } else {
+        q36_tokens_free(&replay);
         if (header_ok) q36_session_invalidate(session);
         kv_logf(kc, Q36_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache load failed%s%s %s: %s load=%.1f ms",

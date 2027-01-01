@@ -4941,13 +4941,26 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
             ok = false;
         }
         q36_tokens_free(&rebuilt);
-    } else if (ok &&
-               q36_session_load_payload(w->session, fp, hdr.payload_bytes,
-                                        load_err, sizeof(load_err)) != 0)
-    {
-        snprintf(err, err_len, "%s", load_err[0] ? load_err : "failed to load KV payload");
-        q36_session_invalidate(w->session);
-        ok = false;
+    } else if (ok) {
+        q36_tokens replay = {0};
+        ok = !q36_session_restore_payload(w->session, fp, hdr.payload_bytes, &replay,
+                                          load_err, sizeof(load_err));
+        if (ok && replay.len) {
+            /* The system prompt has a normal prefill and cache update path.
+             * A saved conversation must use its own tape, without the
+             * image spans of the conversation we are switching away from. */
+            if (expected_text || (uint32_t)replay.len != expected_tokens) {
+                ok = false;
+            } else {
+                fprintf(stderr, "q36-agent: rebuilding checkpoint from %d tokens\n", replay.len);
+                ok = !q36_session_sync(w->session, &replay, load_err, sizeof(load_err));
+            }
+        }
+        q36_tokens_free(&replay);
+        if (!ok) {
+            snprintf(err, err_len, "%s", load_err[0] ? load_err : "failed to load KV payload");
+            q36_session_invalidate(w->session);
+        }
     }
     fclose(fp);
 
@@ -5380,6 +5393,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
                                     text, text_len, &w->transcript,
                                     NULL,
                                     load_err, sizeof(load_err));
+        if (loaded && (w->transcript.len != sys.len || !q36_tokens_starts_with(&w->transcript, &sys)))
+            loaded = false;
         if (loaded) {
             agent_trace(w, "sysprompt kv hit file=%s tokens=%d",
                         w->sysprompt_path, w->transcript.len);

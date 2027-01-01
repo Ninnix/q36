@@ -7883,13 +7883,8 @@ static bool kv_cache_existing_compatible(kv_disk_cache *kc, const char *path,
                       e.payload_bytes == payload_bytes &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     kv_entry_free(&e);
-    if (!compatible) {
-        if (unlink(path) == 0) {
-            server_log(Q36_LOG_KVCACHE, "q36-server: kv cache replaced incompatible file %s", path);
-        }
-        return false;
-    }
-    return true;
+    /* The replacement is installed by rename only after a successful save. */
+    return compatible;
 }
 
 static void kv_cache_rewrite_tool_map(server *s, const char *path, const char *text) {
@@ -9490,7 +9485,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
         cached = rewind;
         cache_source = "memory-rewind";
     }
-    /* The replayed prefix is already on disk; do not store it again. */
+    /* Continued stores need not repeat the part already on disk. */
     const int stored = disk_replay ? disk_cached : cached;
     if (slot->continued_last_store_tokens > stored) slot->continued_last_store_tokens = stored;
     const int prompt_tokens = prompt_for_sync->len;
@@ -9523,13 +9518,15 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     q36_session_set_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!replay && !multimodal && !disk_replay && cached < s->kv.opt.min_tokens &&
+    if (!replay && !multimodal && cached < s->kv.opt.min_tokens &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
         prompt_for_sync->len <= s->kv.opt.cold_max_tokens)
     {
-        cold_store_len = kv_cache_store_len(&s->kv, prompt_for_sync->len);
+        /* Upgrade the exact replayed prefix at its natural prefill boundary.
+         * Otherwise every eviction would replay the same old checkpoint. */
+        cold_store_len = disk_replay ? disk_cached : kv_cache_store_len(&s->kv, prompt_for_sync->len);
     }
 
     int rc = 0;

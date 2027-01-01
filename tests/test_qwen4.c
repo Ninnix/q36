@@ -651,8 +651,39 @@ static void test_replay_tokens(void) {
     g_q36_shape.n_vocab = vocab;
 }
 
+/* A missing draft or a legacy Inkling tape must not enter inference.
+ * There is deliberately no runtime, and a trailer follows each payload. */
+static void test_deferred_checkpoints(void) {
+    q36_engine e = {.backend=Q36_BACKEND_VULKAN, .variant=Q36_VARIANT_35B_A3B, .mtp_ready=true};
+    q36_session s = {.engine=&e, .ctx_size=64};
+    uint32_t h[] = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_TYPED_KV, 64, 32, 3,
+        Q36_N_VOCAB, Q36_N_LAYER, Q36_N_HEAD_KV, Q36_N_HEAD_DIM, Q36_N_VALUE_DIM,
+        Q36_N_SSM_CONV, Q36_N_SSM_CONV_DIM, Q36_N_SSM_STATE, Q36_N_SSM_DT_RANK,
+        e.cache_type_k, e.cache_type_v, 7, 8, 9, 0};
+    int32_t ink[] = {Q36_PAYLOAD_MAGIC, Q36_PAYLOAD_VERSION_INK_BATCHES, 3, ~7, 8, 9};
+    ink_weights weights = {0};
+    for (int i=0; i<2; i++) {
+        FILE *fp = tmpfile();
+        check(fp!=NULL,"deferred checkpoint file");
+        if (i) e.ink=&weights;
+        if (i) fwrite(ink,1,sizeof(ink),fp);
+        else fwrite(h,1,sizeof(h),fp);
+        uint64_t bytes=ftello(fp);
+        fputc('!',fp);
+        rewind(fp);
+        q36_tokens replay={0};
+        char err[160]={0};
+        check(!q36_session_restore_payload(&s,fp,bytes,&replay,err,sizeof(err)) &&
+              replay.len==3 && replay.v[0]==7 && replay.v[1]==8 && replay.v[2]==9 &&
+              fgetc(fp)=='!' && !s.checkpoint_valid,"deferred prefill and trailer");
+        q36_tokens_free(&replay);
+        fclose(fp);
+    }
+}
+
 int main(int argc, char **argv) {
     test_replay_tokens();
+    test_deferred_checkpoints();
     test_context_limits();
     test_cache_defaults();
     test_cache_layout();

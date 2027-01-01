@@ -16042,6 +16042,43 @@ static int q36_payload_read_recurrent_state(q36_gpu_tensor *tensor, FILE *fp,
 }
 #endif
 
+static int q36_payload_read_tokens(q36_session *s, FILE *fp, uint32_t count,
+                                   uint64_t remaining, q36_tokens *out, char *err, size_t errlen) {
+    if (count >= (uint32_t)s->ctx_size) {
+        q36_payload_set_err(err, errlen, "token-only checkpoint does not fit current context");
+        return 1;
+    }
+    if (remaining != (uint64_t)count * sizeof(int32_t)) {
+        q36_payload_set_err(err, errlen, "mismatched token-only payload size");
+        return 1;
+    }
+    out->len = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        int32_t tok = 0;
+        if (q36_payload_read_bytes(fp, &tok, sizeof(tok), &remaining, err, errlen)) return 1;
+        if (tok < 0 || (uint32_t)tok >= Q36_N_VOCAB) {
+            q36_payload_set_err(err, errlen, "invalid token in token-only checkpoint");
+            return 1;
+        }
+        q36_tokens_push(out, tok);
+    }
+    return 0;
+}
+
+/* Native files carry a token tape before the tensors. A changed draft
+ * cannot consume the old tensors, but the tape still defines the prompt. */
+static int q36_payload_defer(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining,
+                             q36_tokens *replay, char *err, size_t errlen) {
+    uint64_t bytes = (uint64_t)rows * sizeof(int32_t);
+    if (!rows || remaining <= bytes || remaining - bytes > INT64_MAX ||
+        q36_payload_read_tokens(s, fp, rows, bytes, replay, err, errlen) ||
+        fseeko(fp, (off_t)(remaining - bytes - 1), SEEK_CUR) || fgetc(fp) == EOF) {
+        q36_payload_set_err(err, errlen, "invalid checkpoint for replay");
+        return 1;
+    }
+    return 0;
+}
+
 enum {
     INK_DISK_FMT, INK_DISK_RING, INK_DISK_LOGITS, INK_DISK_DRAFT_WINDOW,
     INK_DISK_PENDING, INK_DISK_KEY_INTERLEAVED, INK_DISK_FIELDS
@@ -16158,11 +16195,13 @@ static int muse_disk_save(q36_session *s, FILE *fp, unsigned rows, char *err, si
 }
 
 static int muse_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining,
-                          bool dflash, char *err, size_t errlen) {
+                          bool dflash, q36_tokens *replay, char *err, size_t errlen) {
     muse_gpu *g = s->runtime;
     muse_disk_header m;
     uint64_t bytes = remaining;
     if (q36_payload_read_bytes(fp, &m, sizeof(m), &remaining, err, errlen)) return 1;
+    if (replay && s->muse_disk_key && m.model == s->muse_disk_key && dflash != !!g->draft)
+        return q36_payload_defer(s, fp, rows, remaining, replay, err, errlen);
     if (!s->muse_disk_key || !rows || rows >= (unsigned)s->ctx_size ||
         m.model != s->muse_disk_key || m.steering != q36_session_directional_steering_key(s) ||
         m.key_type != s->engine->cache_type_k || m.value_type != s->engine->cache_type_v ||
@@ -16297,7 +16336,8 @@ static int qwen4_disk_save(q36_session *s, FILE *fp, unsigned rows, char *err, s
            qwen4_disk_io(g, fp, rows, m.draft_rows, NULL, err, errlen);
 }
 
-static int qwen4_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining, char *err, size_t errlen) {
+static int qwen4_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t remaining,
+                           q36_tokens *replay, char *err, size_t errlen) {
     qwen4_disk_header m;
     uint64_t bytes = remaining;
     if (!s->qwen4_disk_key || !rows || rows >= (unsigned)s->ctx_size) {
@@ -16307,6 +16347,8 @@ static int qwen4_disk_load(q36_session *s, FILE *fp, unsigned rows, uint64_t rem
     q36_q4_state *st = s->runtime;
     q36_q4_gpu *g = st->gpu;
     if (q36_payload_read_bytes(fp, &m, sizeof(m), &remaining, err, errlen)) return 1;
+    if (replay && m.model == s->qwen4_disk_key && !!(m.layout & 16u) != !!g->mtp)
+        return q36_payload_defer(s, fp, rows, remaining, replay, err, errlen);
     if (m.model != s->qwen4_disk_key || m.steering != q36_session_directional_steering_key(s) ||
         m.key_type != (uint32_t)g->cache.k || m.value_type != (uint32_t)g->cache.v ||
         m.layout != qwen4_disk_layout(g) || m.logits > 1 || m.draft_rows != (g->mtp ? rows - 1 : 0) ||
@@ -16449,7 +16491,7 @@ static int ink_save_vk_payload(q36_session *s, FILE *fp, char *err, size_t errle
 static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
                                uint64_t remaining, q36_tokens *replay, char *err, size_t errlen) {
     uint32_t h[3];
-    if (!s->engine->ink || s->engine->backend != Q36_BACKEND_VULKAN || s->engine->dspark ||
+    if (!s->engine->ink || s->engine->backend != Q36_BACKEND_VULKAN ||
         !rows || rows >= (unsigned)s->ctx_size) {
         q36_payload_set_err(err, errlen, "incompatible Inkling Vulkan checkpoint");
         return 1;
@@ -16465,26 +16507,12 @@ static int ink_load_vk_payload(q36_session *s, FILE *fp, unsigned rows,
         q36_payload_set_err(err, errlen, "incompatible Inkling Vulkan KV layout");
         return 1;
     }
-    if (rows % 32 || ring % 32 || h[0] != ink_disk_format(g)) {
+    if (s->engine->dspark || rows % 32 || ring % 32 || h[0] != ink_disk_format(g)) {
         /* Legacy pages may be truncated or in the unrotated basis. */
+        if (replay) return q36_payload_defer(s, fp, rows, remaining, replay, err, errlen);
         q36_tokens prompt = {0};
-        int rc = 1;
-        for (unsigned i = 0; i < rows; i++) {
-            uint32_t tok;
-            if (q36_payload_read_u32(fp, &tok, &remaining, err, errlen)) goto replay_done;
-            if (tok >= INK_VOCAB) {
-                q36_payload_set_err(err, errlen, "invalid token in Inkling checkpoint");
-                goto replay_done;
-            }
-            q36_tokens_push(&prompt, (int)tok);
-        }
-        if (remaining > INT64_MAX || fseeko(fp, (off_t)remaining, SEEK_CUR))
-            q36_payload_set_err(err, errlen, "failed to skip partial Inkling cache pages");
-        else if (replay) {
-            q36_tokens_copy(replay, &prompt);
-            rc = 0;
-        } else rc = q36_session_sync(s, &prompt, err, errlen);
-replay_done:
+        int rc = q36_payload_defer(s, fp, rows, remaining, &prompt, err, errlen);
+        if (!rc) rc = q36_session_sync(s, &prompt, err, errlen);
         q36_tokens_free(&prompt);
         return rc;
     }
@@ -17019,29 +17047,6 @@ static int ink_restore_batches(q36_session *s,const int *encoded,unsigned n,char
     return 0;
 }
 
-static int q36_payload_read_tokens(q36_session *s, FILE *fp, uint32_t count,
-                                   uint64_t remaining, q36_tokens *out, char *err, size_t errlen) {
-    if (count >= (uint32_t)s->ctx_size) {
-        q36_payload_set_err(err, errlen, "token-only checkpoint does not fit current context");
-        return 1;
-    }
-    if (remaining != (uint64_t)count * sizeof(int32_t)) {
-        q36_payload_set_err(err, errlen, "mismatched token-only payload size");
-        return 1;
-    }
-    out->len = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        int32_t tok = 0;
-        if (q36_payload_read_bytes(fp, &tok, sizeof(tok), &remaining, err, errlen)) return 1;
-        if (tok < 0 || (uint32_t)tok >= Q36_N_VOCAB) {
-            q36_payload_set_err(err, errlen, "invalid token in token-only checkpoint");
-            return 1;
-        }
-        q36_tokens_push(out, tok);
-    }
-    return 0;
-}
-
 /* Replaying a long token-only checkpoint takes minutes. Callers that schedule
  * or report prefill need the tokens, not a load that blocks until it is done. */
 int q36_session_payload_replay_tokens(q36_session *s, FILE *fp, uint64_t payload_bytes,
@@ -17101,16 +17106,17 @@ int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes
         return nc_snapshot_load(s,third,(nc_stream){.fp=fp,.left=remaining,.load=true},replay,err,errlen);
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
     if (version == Q36_PAYLOAD_VERSION_MUSE || version == Q36_PAYLOAD_VERSION_DFLASH)
-        return muse_disk_load(s, fp, third, remaining, version == Q36_PAYLOAD_VERSION_DFLASH, err, errlen);
+        return muse_disk_load(s, fp, third, remaining, version == Q36_PAYLOAD_VERSION_DFLASH,
+                              replay, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_QWEN4)
-        return qwen4_disk_load(s, fp, third, remaining, err, errlen);
+        return qwen4_disk_load(s, fp, third, remaining, replay, err, errlen);
     if (version == Q36_PAYLOAD_VERSION_INK_VULKAN)
         return ink_load_vk_payload(s, fp, third, remaining, replay, err, errlen);
 #endif
     if (version == Q36_PAYLOAD_VERSION_INK_STATE)
         return ink_load_state(s, fp, third, remaining, replay, err, errlen);
     if (version==Q36_PAYLOAD_VERSION_INK_BATCHES) {
-        if (!s->engine->ink || third>(unsigned)s->ctx_size || remaining!=sizeof(int32_t)*(uint64_t)third) {
+        if (!s->engine->ink || !third || third>=(unsigned)s->ctx_size || remaining!=sizeof(int32_t)*(uint64_t)third) {
             q36_payload_set_err(err,errlen,"invalid Inkling checkpoint size");
             return 1;
         }
@@ -17192,20 +17198,12 @@ int q36_session_restore_payload(q36_session *s, FILE *fp, uint64_t payload_bytes
     }
 
     if (version == Q36_PAYLOAD_VERSION_MTP && !q36_engine_has_mtp(s->engine) && !s->engine->autotomy) {
+        if (replay) return q36_payload_defer(s, fp, n_tokens, remaining, replay, err, errlen);
         q36_payload_set_err(err, errlen, "MTP checkpoint requires MTP support");
         return 1;
     }
-    /* The target rows alone cannot reconstruct a newly enabled draft head. */
-    if (replay && q36_engine_has_mtp(s->engine) && version != Q36_PAYLOAD_VERSION_MTP) {
-        uint64_t bytes = (uint64_t)n_tokens * sizeof(int32_t);
-        if (!n_tokens || remaining < bytes || remaining - bytes > INT64_MAX ||
-            q36_payload_read_tokens(s, fp, n_tokens, bytes, replay, err, errlen) ||
-            fseeko(fp, (off_t)(remaining - bytes), SEEK_CUR)) {
-            q36_payload_set_err(err, errlen, "invalid target-only checkpoint");
-            return 1;
-        }
-        return 0;
-    }
+    if (replay && q36_engine_has_mtp(s->engine) && version != Q36_PAYLOAD_VERSION_MTP)
+        return q36_payload_defer(s, fp, n_tokens, remaining, replay, err, errlen);
     q36_session_reset_runtime(s);
     s->checkpoint.len = 0;
     s->checkpoint_valid = false;
