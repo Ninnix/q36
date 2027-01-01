@@ -199,6 +199,8 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt);
 void q36_engine_close(q36_engine *e);
 void q36_engine_summary(q36_engine *e);
 int q36_engine_context_limit(const q36_engine *e);
+/* Validate a new session size before discarding an existing session. */
+bool q36_engine_check_context(const q36_engine *e, int ctx_size);
 int q36_inspect_model(const char *model_path);
 int q36_engine_embd_dim(q36_engine *e);
 int q36_chat_append_multimodal_message(q36_engine *e, q36_tokens *tokens,

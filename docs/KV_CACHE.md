@@ -132,12 +132,21 @@ and its embedded predictor, run
 ```
 
 The CLI, server, agent, benchmark and evaluator accept the flag. The
-context size is an upper bound. Memory estimates for the full context
-can exceed RAM at startup. QuarkStar allocates KV as the prompt and
-reply grow, normally in blocks of 4,096 tokens. Near the memory limit
-it reduces the allocation to the rows needed for the next write.
-It checks available memory during inference and targets a reserve of 512 MiB for
-the driver and other applications.
+context size is an upper bound. MoE models can start even when keeping
+every expert resident alongside the full context would exceed RAM.
+QuarkStar allocates KV as the prompt and reply grow, normally in blocks
+of 4,096 tokens. Near the memory limit it reduces the allocation to the
+rows needed for the next write.
+Autotomy checks available memory during inference and targets a reserve
+of 256 MiB for the driver and other applications.
+
+Dense Qwen3.8 and Muse keep all target layers resident. Before loading
+MTP or DFlash, QuarkStar checks whether the target weights and the full
+requested context for every planned session fit in the available budget.
+The check includes KV, recurrent state and scratch space at the selected
+precision. If the check fails, reduce `--ctx`. If it passes, the draft head
+can use the space left by the growing KV cache. The interactive `/ctx`
+command checks the same budget before replacing the current session.
 
 1. While there is room, complete routed layers stay on the GPU. On
    Qwen and Inkling, the engine samples recent routes on the device
@@ -154,9 +163,8 @@ the driver and other applications.
 
 The router still chooses the same experts. Every selected expert runs
 with the original weights and scales. KV precision and the existing
-context stay intact. Dense Qwen3.8 and Muse have no routed experts
-to release. If the target state and the next write cannot fit, inference
-reports an error. The model context limit still applies.
+context stay intact. If the target state and the next write cannot fit,
+inference reports an error. The model context limit still applies.
 
 Use `--autotomy` by itself for automatic placement. An explicit SSD cache
 size limits the cache and explicitly pinned layers stay resident.

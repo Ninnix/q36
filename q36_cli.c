@@ -1452,7 +1452,7 @@ static int run_repl(q36_engine *engine, cli_config *cfg) {
                 int limit = q36_engine_context_limit(engine);
                 if (ctx_size > limit) {
                     fprintf(stderr, "q36: /ctx must not exceed %d\n", limit);
-                } else {
+                } else if (q36_engine_check_context(engine,ctx_size)) {
                     cfg->gen.ctx_size = ctx_size;
                     log_context_memory(engine, cfg->engine.backend, cfg->gen.ctx_size,
                                        cfg->engine.prefill_chunk);

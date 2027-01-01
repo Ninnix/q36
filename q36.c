@@ -662,6 +662,7 @@ struct q36_engine {
     int context_size, context_limit;
     uint32_t planned_sessions, live_sessions;
     uint64_t session_bytes, context_hint_bytes;
+    uint64_t dense_session_limit;
     uint64_t streaming_model_limit;
     int power_percent;
     int mtp_draft_tokens;
@@ -1767,7 +1768,8 @@ static q36_context_memory context_memory(
         int ctx_size,
         uint32_t prefill_chunk,
         q36_kv_cache_type cache_type_k,
-        q36_kv_cache_type cache_type_v) {
+        q36_kv_cache_type cache_type_v,
+        unsigned dflash_width) {
     q36_context_memory m = {0};
     uint32_t cpu_prefill_cap = q36_default_cpu_prefill_cap();
 #ifndef Q36_NO_GPU
@@ -1802,7 +1804,7 @@ static q36_context_memory context_memory(
             if (window>(unsigned)ctx_size) window=ctx_size;
             m.scratch_bytes=4ull*(3*MUSE_VOCAB+n*(3*MUSE_D+MUSE_Q+2*MUSE_K+3*MUSE_F+MUSE_HD))+
                             n*(MUSE_F/256)*Q36_VK_Q8_K_BYTES+muse_partial_bytes(n,ctx_size);
-            unsigned width=g_q36_shape.dflash_width;
+            unsigned width=dflash_width;
             if (width>n) width=n;
             if (width>1) {
                 m.raw_bytes=4ull*DF_L*(DF_RING+n-1)*DF_K;
@@ -1925,7 +1927,7 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
     if (e->nc) prefill_chunk=e->activation_dump_prefix ? 1 : e->prefill_cap_override;
     q36_context_memory m=context_memory(e,e->backend,ctx_size,prefill_chunk,
             e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_k,
-            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_v);
+            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_v,g_q36_shape.dflash_width);
     if (!e->nc || e->backend!=Q36_BACKEND_VULKAN || ctx_size<=0) return m;
     m.raw_bytes=m.compressed_bytes=0;
     for (unsigned i=e->layer_start;i<=e->layer_end;i++) {
@@ -1946,7 +1948,7 @@ q36_context_memory q36_engine_context_memory(const q36_engine *e, int ctx_size, 
 q36_context_memory q36_context_memory_estimate_configured(
         q36_backend backend, int ctx_size, uint32_t prefill_chunk,
         q36_kv_cache_type k, q36_kv_cache_type v) {
-    return context_memory(NULL,backend,ctx_size,prefill_chunk,k,v);
+    return context_memory(NULL,backend,ctx_size,prefill_chunk,k,v,g_q36_shape.dflash_width);
 }
 
 q36_context_memory q36_context_memory_estimate(q36_backend backend, int ctx_size) {
@@ -12227,8 +12229,40 @@ static bool q36_load_vision(q36_engine *e, const char *path) {
     return true;
 }
 
+bool q36_engine_check_context(const q36_engine *e,int ctx) {
+    if (!e || ctx<=0 || ctx>e->context_limit+1) return false;
+    if (!e->autotomy || !Q36_MODEL_DENSE) return true;
+    q36_context_memory mem=context_memory(e,e->backend,ctx,e->prefill_cap_override,
+            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_k,
+            e->hybrid_kv ? Q36_KV_CACHE_AUTO : e->cache_type_v,0);
+    if (mem.total_bytes<=e->dense_session_limit) return true;
+    fprintf(stderr,"q36: requested context of %d tokens is too large for %s "
+                   "(%.1f MiB per session without MTP, %.1f MiB available). Reduce --ctx.\n",
+            ctx,g_q36_shape.name,mem.total_bytes/1048576.,e->dense_session_limit/1048576.);
+    return false;
+}
+
 #ifndef Q36_NO_GPU
 #ifndef Q36_METAL
+/* Use the same target tensors and alignment as the Vulkan arena. Save the
+ * budget before binding the draft so /ctx can reuse it without counting MTP. */
+static uint64_t q36_autotomy_dense_budget(const q36_engine *e,uint64_t room) {
+    for (uint64_t i=0;i<e->model.n_tensors;i++) {
+        const q36_tensor *t=e->model.tensors+i;
+        if (q36_vulkan_prewarm_skip_tensor(e,t)) continue;
+        uint64_t bytes=(t->bytes+255)&~255ull;
+        if (bytes>room) return 0;
+        room-=bytes;
+    }
+    return room/e->planned_sessions;
+}
+
+static bool q36_autotomy_prepare_dense(q36_engine *e) {
+    if (!e->autotomy || !Q36_MODEL_DENSE) return true;
+    e->dense_session_limit=q36_autotomy_dense_budget(e,q36_gpu_autotomy_available());
+    return q36_engine_check_context(e,e->context_size);
+}
+
 /* Size from the live heap after the fixed weights are in place. If the
  * entire model fits, the scratch layer is itself the last resident bank.
  * With a partial fit, leave space for the frequency-based cache. */
@@ -12540,7 +12574,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
             return 1;
         }
 #if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
-        q36_gpu_set_uma_reserve(512ull<<20);
+        q36_gpu_set_uma_reserve(256ull<<20);
         if (e->variant==Q36_VARIANT_NEMOCHONK || e->variant==Q36_VARIANT_FLASH_NEXT) e->ssd_streaming=true;
         /* Keep the resident graph and its selected precision. Only routed
          * weight fetches use the SSD cache. */
@@ -12651,7 +12685,7 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
         if (e->backend==Q36_BACKEND_VULKAN) {
             q36_gpu_set_dense_model(true);
             q36_gpu_set_dense_prefill_exact(false);
-            if (!q36_gpu_prepare_model_weights(e)) {
+            if (!q36_autotomy_prepare_dense(e) || !q36_gpu_prepare_model_weights(e)) {
                 q36_engine_close(e);
                 return 1;
             }
@@ -12889,6 +12923,12 @@ int q36_engine_open(q36_engine **out, const q36_engine_options *opt) {
     e->expert_weights_scale = 1.0f;
     model_get_f32_compat(&e->model, "qwen35moe.expert_weights_scale", &e->expert_weights_scale);
     e->mtp_expert_weights_scale = e->expert_weights_scale;
+#if !defined(Q36_NO_GPU) && !defined(Q36_METAL)
+    if (!q36_autotomy_prepare_dense(e)) {
+        q36_engine_close(e);
+        return 1;
+    }
+#endif
     if (opt->mtp_path && opt->mtp_path[0]) {
         if (!q36_backend_uses_graph(opt->backend)) {
             fprintf(stderr, "q36: --mtp requires a GPU graph backend\n");
@@ -13344,7 +13384,7 @@ int q36_engine_debug_tensor_row_packed(q36_engine *e, const char *tensor_name, u
 
 int q36_session_create(q36_session **out, q36_engine *e, int ctx_size) {
     q36_session *s;
-    if (!out || !e || ctx_size <= 0 || ctx_size > e->context_limit + 1) return 1;
+    if (!out || !q36_engine_check_context(e,ctx_size)) return 1;
     uint64_t reserved = 0;
 #ifndef Q36_NO_GPU
 #ifndef Q36_METAL
