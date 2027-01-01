@@ -279,6 +279,9 @@ void q36_tokens_free(q36_tokens *tv);
 void q36_tokens_copy(q36_tokens *dst, const q36_tokens *src);
 bool q36_tokens_starts_with(const q36_tokens *tokens, const q36_tokens *prefix);
 
+/* Pass NULL for out to probe reuse without building the joined prompt. */
+bool q36_tokens_join_prefix(q36_engine *e, const q36_tokens *prefix,
+                            const q36_tokens *prompt, q36_tokens *out);
 void q36_tokenize_text(q36_engine *e, const char *text, q36_tokens *out);
 void q36_tokenize_rendered_chat(q36_engine *e, const char *text, q36_tokens *out);
 void q36_chat_apply_thinking_control(const char *content, bool *thinking);

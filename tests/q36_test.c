@@ -7564,6 +7564,26 @@ static void test_tool_call_quality(void) {
     test_close_engine();
 }
 
+static void test_cache_marker_boundaries(q36_engine *engine) {
+    const char *text = "ordinary instruction </tool_call> literal <|im_end|> text";
+    q36_tokens prefix = {0}, plain = {0}, framed = {0}, joined = {0};
+    q36_tokenize_text(engine, "ord", &prefix);
+    q36_tokenize_text(engine, text, &plain);
+    q36_tokenize_rendered_chat(engine, text, &framed);
+    TEST_ASSERT(prefix.len && plain.len && prefix.v[0] != plain.v[0]);
+    TEST_ASSERT(q36_tokens_join_prefix(engine, &prefix, &plain, &joined));
+    char *got = render_tokens_text(engine, &joined, NULL);
+    TEST_ASSERT(!strcmp(got, text));
+    free(got);
+    TEST_ASSERT(q36_tokens_join_prefix(engine, &plain, &joined, NULL));
+    TEST_ASSERT(!q36_tokens_join_prefix(engine, &framed, &joined, NULL));
+    TEST_ASSERT(!q36_tokens_join_prefix(engine, &joined, &framed, NULL));
+    q36_tokens_free(&prefix);
+    q36_tokens_free(&plain);
+    q36_tokens_free(&framed);
+    q36_tokens_free(&joined);
+}
+
 static void test_qwen4_thinking(q36_engine *engine) {
     const char *call = "<tool_call>\n<function=read>";
     size_t pos = strlen("<tool_call>");
@@ -7669,6 +7689,7 @@ static void test_thinking_generation(void) {
     const char *none_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     const char *high_suffix = "<|im_start|>assistant\n<think>\n";
     if (q36_engine_is_qwen4(engine)) {
+        test_cache_marker_boundaries(engine);
         test_qwen4_thinking(engine);
         none_suffix = "<|im_start|>assistant\n<think></think>";
         high_suffix = "<|im_start|>assistant\n<think>";
@@ -9867,6 +9888,30 @@ typedef struct {
     test_fn fn;
 } q36_test_entry;
 
+static void test_progressive_jpeg(void) {
+    const char *path = "tests/vision-fixtures/prog_ac_refine_zrl_420.jpg";
+    q36_image image = {0};
+    char err[128];
+    uint8_t *data = NULL;
+    size_t size = 0;
+    TEST_ASSERT(q36_image_read_file(path, &data, &size, err, sizeof(err)));
+    TEST_ASSERT(q36_image_decode_memory(&image, data, size, err, sizeof(err)));
+    TEST_ASSERT(image.width == 64 && image.height == 48);
+    q36_image_free(&image);
+
+    /* The first scan is a three-component DC scan. */
+    size_t i = 0;
+    while (i+14 <= size && (data[i] != 0xff || data[i+1] != 0xda)) i++;
+    TEST_ASSERT(i+14 <= size && data[i+4] == 3 && !data[i+11] && !data[i+12]);
+    if (i+14 <= size) {
+        data[i+12] = 5;
+        TEST_ASSERT(!q36_image_decode_memory(&image, data, size, err, sizeof(err)));
+        data[i+12] = 64;
+        TEST_ASSERT(!q36_image_decode_memory(&image, data, size, err, sizeof(err)));
+    }
+    free(data);
+}
+
 static void test_muse_image(void) {
     char err[128];
     q36_image_patches p;
@@ -9892,6 +9937,7 @@ static void test_muse_image(void) {
 }
 
 static const q36_test_entry test_entries[] = {
+    {"--jpeg", "jpeg", "progressive JPEG scan headers", test_progressive_jpeg},
     {"--muse-image", "muse-image", "Muse image resizing, patch order and RGB normalization", test_muse_image},
     {"--routed-q4-quants", "routed-q4-quants", "resident and streaming Q4_K/IQ4_XS routed experts", test_routed_q4_quants},
     {"--quant-primitives", "quant-primitives", "Q36 half and activation quantization", test_quant_primitives},

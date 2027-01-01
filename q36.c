@@ -11613,19 +11613,10 @@ static bool vocab_token_is_literal_special(q36_str s) {
            q36_streq(s, "</think>");
 }
 
-char *q36_token_text(q36_engine *e, int token, size_t *len) {
-    q36_str s;
-    char *out;
+static char *token_piece_text(q36_str s, size_t *len) {
     size_t n = 0;
     uint64_t pos = 0;
-    if (!e || token < 0 || token >= e->vocab.n_vocab) {
-        out = xmalloc(1);
-        out[0] = '\0';
-        if (len) *len = 0;
-        return out;
-    }
-    s = e->vocab.token[token];
-    out = xmalloc((size_t)s.len + 1);
+    char *out = xmalloc((size_t)s.len + 1);
     if (vocab_token_is_literal_special(s)) {
         memcpy(out, s.ptr, (size_t)s.len);
         out[s.len] = '\0';
@@ -11640,6 +11631,60 @@ char *q36_token_text(q36_engine *e, int token, size_t *len) {
     out[n] = '\0';
     if (len) *len = n;
     return out;
+}
+
+char *q36_token_text(q36_engine *e, int token, size_t *len) {
+    q36_str s = {0};
+    if (e && token >= 0 && token < e->vocab.n_vocab) s = e->vocab.token[token];
+    return token_piece_text(s, len);
+}
+
+static bool ordinary_piece(const q36_vocab *v, int id, q36_str *piece) {
+    if (id < 0 || id >= v->n_vocab) return false;
+    for (int i = 0; i < v->n_special && v->special[i].id <= id; i++)
+        if (v->special[i].id == id) return false;
+    *piece = v->token[id];
+    return piece->len != 0;
+}
+
+/* Sampled text and a freshly encoded prompt can have different BPE splits.
+ * Compare ordinary pieces in the vocabulary's byte alphabet. A control token
+ * must match by ID at the same boundary, even when its spelling is identical
+ * to literal user text. Only a token straddling the cut needs re-encoding. */
+bool q36_tokens_join_prefix(q36_engine *e, const q36_tokens *prefix,
+                            const q36_tokens *prompt, q36_tokens *out) {
+    q36_str a = {0}, b = {0};
+    int i = 0, j = 0;
+    while (i < prefix->len || a.len) {
+        if (!a.len && !b.len && j < prompt->len && prefix->v[i] == prompt->v[j]) {
+            i++;
+            j++;
+            continue;
+        }
+        if (!a.len && !ordinary_piece(&e->vocab, prefix->v[i++], &a)) return false;
+        if (!b.len && (j == prompt->len || !ordinary_piece(&e->vocab, prompt->v[j++], &b))) return false;
+        size_t n = a.len < b.len ? a.len : b.len;
+        if (memcmp(a.ptr, b.ptr, n)) return false;
+        a.ptr += n;
+        a.len -= n;
+        b.ptr += n;
+        b.len -= n;
+    }
+    if (!out) return true;
+    q36_tokens_copy(out, prefix);
+    if (b.len) {
+        size_t len;
+        char *tail = token_piece_text(b, &len);
+        if (strlen(tail) != len) {
+            free(tail);
+            out->len = 0;
+            return false;
+        }
+        q36_tokenize_text(e, tail, out);
+        free(tail);
+    }
+    while (j < prompt->len) q36_tokens_push(out, prompt->v[j++]);
+    return true;
 }
 
 /* Convert native chat framing only for display. Transcripts, logprobs and

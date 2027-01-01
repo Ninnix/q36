@@ -443,10 +443,11 @@ typedef struct {
     int missing_ids;
 } tool_replay_stats;
 
+typedef enum { TOOL_AUTO, TOOL_STRING, TOOL_BOOLEAN } tool_type;
+
 typedef struct {
     char *name;
-    bool is_string;
-    bool is_boolean;
+    tool_type type;
 } tool_schema_property;
 
 typedef struct {
@@ -649,20 +650,14 @@ static const tool_schema_order *tool_schema_orders_find(const tool_schema_orders
     return idx >= 0 ? &orders->v[idx] : NULL;
 }
 
-static bool tool_schema_property_is_string(const tool_schema_order *order, const char *name) {
-    for (int i = 0; order && i < order->len; i++) {
-        if (!strcmp(order->prop[i].name, name)) return order->prop[i].is_string;
-    }
-    return false;
+static tool_type tool_property_type(const tool_schema_order *order, const char *name) {
+    for (int i = 0; order && i < order->len; i++)
+        if (!strcmp(order->prop[i].name, name)) return order->prop[i].type;
+    return TOOL_AUTO;
 }
 
-/* The model sometimes writes a Python literal for a boolean argument.
- * Clients reject the string "True", so use the JSON literal instead. */
-static void tool_schema_fix_boolean(const tool_schema_order *order, const char *name, char *value) {
-    bool boolean = false;
-    for (int i = 0; order && name && i < order->len; i++)
-        if (!strcmp(order->prop[i].name, name)) boolean = order->prop[i].is_boolean;
-    if (!boolean || !value) return;
+/* The model sometimes writes Python literals for boolean arguments. */
+static void tool_schema_fix_boolean(char *value) {
     while (isspace((unsigned char)*value)) value++;
     size_t n = strlen(value);
     while (n && isspace((unsigned char)value[n-1])) n--;
@@ -1207,18 +1202,18 @@ done:
     return NULL;
 }
 
-static bool tool_schema_type_is(const char *json, const char *expected) {
+static tool_type tool_schema_type(const char *json) {
     const char *p = json;
     json_ws(&p);
-    if (*p++ != '{') return false;
+    if (*p++ != '{') return TOOL_AUTO;
     json_ws(&p);
     while (*p && *p != '}') {
         char *key = NULL;
-        if (!json_string(&p, &key)) return false;
+        if (!json_string(&p, &key)) return TOOL_AUTO;
         json_ws(&p);
         if (*p != ':') {
             free(key);
-            return false;
+            return TOOL_AUTO;
         }
         p++;
         bool type = !strcmp(key, "type");
@@ -1226,17 +1221,18 @@ static bool tool_schema_type_is(const char *json, const char *expected) {
         json_ws(&p);
         if (type && *p == '"') {
             char *value = NULL;
-            if (!json_string(&p, &value)) return false;
-            bool match = !strcmp(value, expected);
+            if (!json_string(&p, &value)) return TOOL_AUTO;
+            tool_type match = !strcmp(value, "string") ? TOOL_STRING :
+                              !strcmp(value, "boolean") ? TOOL_BOOLEAN : TOOL_AUTO;
             free(value);
             return match;
         }
-        if (!json_skip_value(&p)) return false;
+        if (!json_skip_value(&p)) return TOOL_AUTO;
         json_ws(&p);
         if (*p == ',') p++;
         json_ws(&p);
     }
-    return false;
+    return TOOL_AUTO;
 }
 
 static bool parse_schema_properties(const char *json, tool_schema_order *order) {
@@ -1274,8 +1270,7 @@ static bool parse_schema_properties(const char *json, tool_schema_order *order) 
                     free(prop);
                     return false;
                 }
-                tool_schema_property property = {prop, tool_schema_type_is(schema, "string"),
-                                                 tool_schema_type_is(schema, "boolean")};
+                tool_schema_property property = {prop, tool_schema_type(schema)};
                 tool_schema_order_prop_push(order, property);
                 free(schema);
                 json_ws(&p);
@@ -4037,8 +4032,7 @@ static bool qwen_tool_read_tag(const char *raw, size_t raw_len, size_t pos,
     return true;
 }
 
-static void qwen_tool_append_json_value(buf *out, const char *value, size_t len,
-                                       bool is_string) {
+static char *qwen_tool_value(const char *value, size_t len, tool_type type) {
     if (len && value[0] == '\n') {
         value++;
         len--;
@@ -4046,8 +4040,15 @@ static void qwen_tool_append_json_value(buf *out, const char *value, size_t len,
     if (len && value[len - 1] == '\n') len--;
     char *raw = xstrndup(value, len);
     q36_tool_text_unescape(raw, Q36_PARAM_END);
+    if (type == TOOL_BOOLEAN) tool_schema_fix_boolean(raw);
+    return raw;
+}
+
+static void qwen_tool_append_json_value(buf *out, const char *value, size_t len,
+                                       tool_type type) {
+    char *raw = qwen_tool_value(value, len, type);
     /* Native string parameters are raw text, including JSON file contents. */
-    if (!is_string && json_raw_value_is_complete(raw)) {
+    if (type != TOOL_STRING && json_raw_value_is_complete(raw)) {
         char *minified = json_minify_raw_value(raw);
         buf_puts(out, minified);
         free(minified);
@@ -4124,11 +4125,8 @@ static bool parse_generated_message_ex(const char *text, bool thinking,
             if (wrote) buf_putc(&args, ',');
             json_escape(&args, name);
             buf_putc(&args, ':');
-            char *value = xstrndup(text + after, (size_t)(end - (text + after)));
-            tool_schema_fix_boolean(order, name, value);
-            qwen_tool_append_json_value(&args, value, strlen(value),
-                                        tool_schema_property_is_string(order, name));
-            free(value);
+            qwen_tool_append_json_value(&args, text + after, (size_t)(end - (text + after)),
+                                        tool_property_type(order, name));
             free(name);
             wrote = true;
             pos = (size_t)(end - text) + strlen(Q36_PARAM_END);
@@ -5113,18 +5111,9 @@ static bool responses_string_update(int fd, const request *r, const char *id,
 static bool openai_tool_finish_param(int fd, const request *r, const char *id,
                                      openai_tool_stream *ts,
                                      const char *raw, size_t value_end) {
-    const char *value = raw + ts->parse_pos;
-    size_t len = value_end - ts->parse_pos;
-    if (len && value[0] == '\n') {
-        value++;
-        len--;
-    }
-    if (len && value[len - 1] == '\n') len--;
-    char *plain = xstrndup(value, len);
-    q36_tool_text_unescape(plain, Q36_PARAM_END);
-    tool_schema_fix_boolean(ts->order, ts->param_name, plain);
-    bool json_value = !tool_schema_property_is_string(ts->order, ts->param_name) &&
-                      json_raw_value_is_complete(plain);
+    tool_type type = tool_property_type(ts->order, ts->param_name);
+    char *plain = qwen_tool_value(raw + ts->parse_pos, value_end - ts->parse_pos, type);
+    bool json_value = type != TOOL_STRING && json_raw_value_is_complete(plain);
     if (!openai_tool_emit_param_prefix(fd, r, id, ts, ts->param_name,
                                        !json_value)) {
         free(plain);
@@ -5213,7 +5202,7 @@ static bool openai_tool_stream_update(int fd, server *s, const request *r, const
                                                raw_len - ts->parse_pos,
                                                ts->param_end);
             size_t limit = end ? (size_t)(end - raw) : raw_len;
-            if (ts->responses && tool_schema_property_is_string(ts->order, ts->param_name)) {
+            if (ts->responses && tool_property_type(ts->order, ts->param_name) == TOOL_STRING) {
                 if (!responses_string_update(fd, r, id, ts, raw, limit, end != NULL)) return false;
             } else if (end && !openai_tool_finish_param(fd, r, id, ts, raw, limit)) return false;
             if (!end) return true;
@@ -5439,7 +5428,7 @@ static bool responses_native_update(int fd, server *s, const request *r, const c
                 if (*p != '"') { free(key); break; }
                 p++;
             }
-            if (!tool_schema_property_is_string(ts->order, key)) {
+            if (tool_property_type(ts->order, key) != TOOL_STRING) {
                 free(key);
                 ts->active = false;
                 break;
@@ -7770,44 +7759,6 @@ static void tokens_append(q36_tokens *dst, const q36_tokens *src) {
     for (int i = 0; i < src->len; i++) q36_tokens_push(dst, src->v[i]);
 }
 
-/* Continue `exact_prefix` with the last `strlen(suffix_text)` bytes of the
- * request, whose own tokens are `prompt`. A user may write </tool_call> or
- * <|im_end|> as plain text, and only those tokens still tell it apart from the
- * real marker, so take them from the end of the prompt. Bytes that share a
- * token with the prefix are ordinary text. */
-static void build_prompt_from_exact_prefix_and_text_suffix(
-        q36_engine *engine,
-        const q36_tokens *exact_prefix,
-        const q36_tokens *prompt,
-        const char *suffix_text,
-        q36_tokens *out)
-{
-    q36_tokens_copy(out, exact_prefix);
-
-    if (!suffix_text) suffix_text = "";
-    size_t left = strlen(suffix_text);
-    int first = prompt->len;
-    bool merged = false;
-    while (left > 0 && first > 0) {
-        size_t len = 0;
-        char *piece = q36_token_text(engine, prompt->v[first - 1], &len);
-        bool same = len <= left && !memcmp(suffix_text + left - len, piece, len);
-        merged = len > left && !memcmp(suffix_text, piece + len - left, left);
-        free(piece);
-        if (!same) break;
-        left -= len;
-        first--;
-    }
-    if (left > 0) {
-        char *head = xstrndup(suffix_text, left);
-        if (merged) q36_tokenize_text(engine, head, out);
-        else q36_tokenize_rendered_chat(engine, head, out);
-        free(head);
-    }
-    q36_tokens suffix = {.v = prompt->v + first, .len = prompt->len - first};
-    tokens_append(out, &suffix);
-}
-
 static int kv_cache_store_len(const kv_disk_cache *kc, int tokens) {
     const int trim = kc->opt.boundary_trim_tokens;
     const int align = kc->opt.boundary_align_tokens;
@@ -8174,22 +8125,15 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     int loaded = 0;
     if (header_ok && q36_session_load_payload(slot->session, fp, hdr.payload_bytes, err, sizeof(err)) == 0) {
         const q36_tokens *loaded_tokens = q36_session_tokens(slot->session);
-        if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-            loaded = (int)hdr.tokens;
-            if (effective_prompt) {
-                /* The cache lookup was by bytes, but the graph state is still
-                 * the exact token history stored in the payload.  Build the
-                 * prompt we give q36_session_sync() from that exact history and
-                 * add only the text suffix after the byte prefix. */
-                build_prompt_from_exact_prefix_and_text_suffix(
-                    s->engine, loaded_tokens, prompt, prompt_text + text_bytes,
-                    effective_prompt);
-            }
-            if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
-        } else {
+        if (!loaded_tokens || loaded_tokens->len != (int)hdr.tokens) {
             q36_session_invalidate(slot->session);
             unlink(path);
             server_log(Q36_LOG_KVCACHE, "q36-server: kv cache discarded corrupt text-prefix payload %s", path);
+        } else if (q36_tokens_join_prefix(s->engine, loaded_tokens, prompt, effective_prompt)) {
+            loaded = (int)hdr.tokens;
+            if (hdr.ext_flags & KV_EXT_TOOL_MAP) kv_tool_map_load_from_pos(s, fp, NULL);
+        } else {
+            q36_session_invalidate(slot->session);
         }
     } else {
         if (header_ok) q36_session_invalidate(slot->session);
@@ -8250,39 +8194,32 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     const q36_tokens *live_tokens = q36_session_tokens(slot->session);
     if (!live_tokens || live_tokens->len <= 0) return 0;
 
+    if (q36_tokens_join_prefix(s->engine, live_tokens, &req->prompt, effective_prompt))
+        return live_tokens->len;
+    if (!req->qwen_turn_count) return 0;
+
+    /* Only the legacy Qwen renderer can omit an empty thinking block. */
     size_t live_text_len = 0;
     char *live_text = render_tokens_text(s->engine, live_tokens, &live_text_len);
-    const size_t prompt_text_len = strlen(req->prompt_text);
-    size_t matched = live_text_len;
-    if (!byte_prefix_match(req->prompt_text, prompt_text_len, live_text, live_text_len)) {
-        matched = qwen_reply_prefix(req, live_text, live_text_len);
-        if (!matched) {
-            free(live_text);
-            return 0;
-        }
+    size_t matched = qwen_reply_prefix(req, live_text, live_text_len);
+    if (!matched || matched == live_text_len) {
+        free(live_text);
+        return 0;
     }
-
-    /* This is the core text-prefix case.  The live graph is authoritative, so
-     * keep its sampled tokenization and add only the request bytes that come
-     * after it.  Full prompt BPE may have merged across this byte boundary, so
-     * the helper tokenizes the rest of such a token on its own. */
-    build_prompt_from_exact_prefix_and_text_suffix(
-        s->engine, live_tokens, &req->prompt, req->prompt_text + matched,
-        effective_prompt);
-    if (matched != live_text_len) {
-        int room = q36_session_ctx(slot->session) - effective_prompt->len;
-        if (room <= 0 || (room < req->max_tokens && effective_prompt->len > req->prompt.len)) {
-            q36_tokens_free(effective_prompt);
-            free(live_text);
-            return 0;
-        }
-        /* Subsequent tool checkpoints must extend the same bytes. */
-        size_t tail = prompt_text_len - matched + 1;
-        live_text = xrealloc(live_text, live_text_len + tail);
-        memcpy(live_text + live_text_len, req->prompt_text + matched, tail);
-        free(req->prompt_text);
-        req->prompt_text = live_text;
-    } else free(live_text);
+    q36_tokens_copy(effective_prompt, live_tokens);
+    q36_tokenize_rendered_chat(s->engine, req->prompt_text + matched, effective_prompt);
+    int room = q36_session_ctx(slot->session) - effective_prompt->len;
+    if (room <= 0 || (room < req->max_tokens && effective_prompt->len > req->prompt.len)) {
+        q36_tokens_free(effective_prompt);
+        free(live_text);
+        return 0;
+    }
+    /* Subsequent tool checkpoints must extend the same bytes. */
+    size_t tail = strlen(req->prompt_text + matched) + 1;
+    live_text = xrealloc(live_text, live_text_len + tail);
+    memcpy(live_text + live_text_len, req->prompt_text + matched, tail);
+    free(req->prompt_text);
+    req->prompt_text = live_text;
     return live_tokens->len;
 }
 
@@ -9406,10 +9343,8 @@ static q36_token_boundary_fn server_tool_mtp_boundary(q36_engine *e,
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
  * token-prefix hit, then a rendered-text prefix hit for the live checkpoint,
- * then a safe rewind before consulting the disk index. On text-prefix hits we
- * build a fresh effective prompt from the checkpoint's exact token history plus
- * a newly tokenized string suffix; the canonical full-prompt tokens are not
- * sliced because BPE may merge across the byte boundary.  Cold prompt caching is
+ * then a safe rewind before consulting the disk index. Text hits retain the
+ * sampled prefix and the request's own suffix tokens. Cold prompt caching is
  * handled before generation: if the stable checkpoint is shorter than the full
  * prompt, we prefill to that boundary, store it, and immediately continue to the
  * real prompt. */
@@ -11463,8 +11398,8 @@ static void test_anthropic_tool_schema_uses_qwen_fields(void) {
         "\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"content\":{\"type\":\"string\"},\"cache_control\":{\"type\":\"boolean\"}}}}"));
     const tool_schema_order *order = tool_schema_orders_find(&orders, "write");
-    TEST_ASSERT(tool_schema_property_is_string(order, "content"));
-    TEST_ASSERT(!tool_schema_property_is_string(order, "cache_control"));
+    TEST_ASSERT(tool_property_type(order, "content") == TOOL_STRING);
+    TEST_ASSERT(tool_property_type(order, "cache_control") != TOOL_STRING);
     free(schemas);
     tool_schema_orders_free(&orders);
 }
@@ -12667,7 +12602,7 @@ static void test_tool_boolean_python_literals(void) {
     TEST_ASSERT(parse_tools_value(&schemas, &prompt, &r.tool_orders, true));
     free(prompt);
     const char *raw = Q36_TOOL_CALLS_START "\n<function=edit>\n<parameter=all>\nTrue\n</parameter>\n"
-        "<parameter=dry>\nFalse\n</parameter>\n<parameter=text>\nTrue\n</parameter>\n"
+        "<parameter=dry>\n False \n</parameter>\n<parameter=text>\nTrue\n</parameter>\n"
         "<parameter=any>\nTrue\n</parameter>\n</function>\n" Q36_TOOL_CALLS_END;
     const char *want = "{\"all\":true,\"dry\":false,\"text\":\"True\",\"any\":\"True\"}";
     char *content = NULL, *reasoning = NULL, err[128] = {0};
